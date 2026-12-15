@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Mic, MicOff, Send, Square, Volume2, X } from "lucide-react";
 import { api, type Bot, type BotCard, type ComputerSession, type ComputerSettings } from "../api";
+import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
+import type { BotModel3D, BotMood } from "../components/BotScene3D";
 import { BotCardView } from "../components/BotCard";
-import { openMainRoute } from "../desktop";
+import { isOrbWindow, openMainRoute, windowControls } from "../desktop";
+import { navigate } from "../router";
 import { Problem } from "../ui";
 import { VoiceController, type VoicePhase } from "../voice";
 import { classifySpokenTurn, formatVoiceStateLine } from "../voiceRouting";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 import "./Orb.css";
+
+const WAVE_BARS = [0.34, 0.55, 0.82, 0.64, 0.96, 0.72, 1.0, 0.86, 0.94, 0.68, 0.88, 0.58, 0.76, 0.48, 0.62, 0.36];
 
 /** Floating monochrome voice companion route (`/orb`). */
 export function OrbCompanion() {
@@ -15,6 +20,7 @@ export function OrbCompanion() {
   const [settings, setSettings] = useState<ComputerSettings | null>(null);
   const [loadError, setLoadError] = useState("");
   const [sendError, setSendError] = useState("");
+  const [voiceError, setVoiceError] = useState("");
   const [session, setSession] = useState<ComputerSession | null>(null);
   const [cardError, setCardError] = useState("");
   const [cardBusy, setCardBusy] = useState(false);
@@ -22,7 +28,7 @@ export function OrbCompanion() {
   const [draft, setDraft] = useState("");
   const [interim, setInterim] = useState("");
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
-  const [handsFree, setHandsFree] = useState(false);
+  const [handsFree, setHandsFree] = useState(true);
   const [voiceCloudFallback, setVoiceCloudFallback] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const voiceRef = useRef<VoiceController | null>(null);
@@ -35,12 +41,17 @@ export function OrbCompanion() {
   const sessionRef = useRef<ComputerSession | null>(null);
   const voicePhaseRef = useRef<VoicePhase>("idle");
   const openCardsRef = useRef<BotCard[]>([]);
+  const handsFreeRef = useRef(true);
+  const prevVoicePhaseRef = useRef<VoicePhase>("idle");
+  const lastAudioLevelAtRef = useRef(0);
+  const spaceHoldActiveRef = useRef(false);
 
   botRef.current = bot;
   settingsRef.current = settings;
   sessionRef.current = session;
   voicePhaseRef.current = voicePhase;
   openCardsRef.current = openCards;
+  handsFreeRef.current = handsFree;
 
   const loadInitial = useCallback(async () => {
     setLoadError("");
@@ -68,9 +79,63 @@ export function OrbCompanion() {
     }
   }, []);
 
+  const quitVoiceMode = useCallback(() => {
+    setHandsFree(false);
+    voiceRef.current?.stopSpeaking();
+    void voiceRef.current?.abortListening();
+    if (isOrbWindow()) {
+      windowControls.close();
+    } else {
+      const b = botRef.current;
+      navigate(b ? `/bots?bot=${encodeURIComponent(b.id)}` : "/bots");
+    }
+  }, []);
+
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
+
+  useEffect(() => {
+    let lastEscAt = 0;
+    const isEditable = (el: EventTarget | null) =>
+      el instanceof HTMLElement &&
+      (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        const now = Date.now();
+        const isDoubleEsc = now - lastEscAt <= 450;
+        lastEscAt = isDoubleEsc ? 0 : now;
+        if (isDoubleEsc && sessionRef.current?.status === "running") {
+          void api.cancelComputerSession(sessionRef.current.id).catch(() => {});
+        }
+        quitVoiceMode();
+        return;
+      }
+      // Hold Space to speak long prompts without silence auto-cutoff.
+      if (e.code === "Space" && !e.repeat && !isEditable(e.target)) {
+        e.preventDefault();
+        spaceHoldActiveRef.current = true;
+        setVoiceError("");
+        void voiceRef.current?.startListening({ autoVad: false, autoStopOnSilence: false });
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space" && spaceHoldActiveRef.current) {
+        e.preventDefault();
+        spaceHoldActiveRef.current = false;
+        if (voicePhaseRef.current === "listening") {
+          void voiceRef.current?.stopListening();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [quitVoiceMode]);
 
   async function updateCard(botId: string, submit: () => Promise<unknown>) {
     setCardBusy(true);
@@ -205,13 +270,38 @@ export function OrbCompanion() {
 
   useEffect(() => {
     const vc = new VoiceController({
-      onPhase: setVoicePhase,
-      onLevel: setAudioLevel,
+      onPhase: (next) => {
+        const prev = prevVoicePhaseRef.current;
+        prevVoicePhaseRef.current = next;
+        setVoicePhase(next);
+        if (next === "listening" || next === "speaking") {
+          setVoiceError("");
+        }
+        // Auto-resume hands-free listening cleanly after Taskmaster finishes speaking.
+        if (next === "idle" && prev === "speaking" && handsFreeRef.current && !spaceHoldActiveRef.current) {
+          window.setTimeout(() => {
+            if (handsFreeRef.current && voicePhaseRef.current === "idle" && !spaceHoldActiveRef.current) {
+              void voiceRef.current?.startListening({ autoVad: true });
+            }
+          }, 360);
+        }
+      },
+      onLevel: (lvl) => {
+        const now = performance.now();
+        if (lvl === 0 || now - lastAudioLevelAtRef.current >= 50) {
+          lastAudioLevelAtRef.current = now;
+          setAudioLevel(lvl);
+        }
+      },
       onInterim: setInterim,
       onFallbackChange: setVoiceCloudFallback,
       onTranscript: (text, meta) => {
+        setVoiceError("");
         if (meta?.cloudFallback) setVoiceCloudFallback(true);
         void sendMessage(text, true, meta?.viaPushToTalk ?? true);
+      },
+      onError: (msg) => {
+        setVoiceError(msg);
       },
     });
     voiceRef.current = vc;
@@ -289,26 +379,28 @@ export function OrbCompanion() {
   const toggleMic = () => {
     const vc = voiceRef.current;
     if (!vc) return;
+    setVoiceError("");
     if (voicePhase === "speaking") {
       vc.stopSpeaking();
-      void vc.startListening({ autoVad: false });
+      void vc.startListening({ autoVad: handsFree });
     } else if (voicePhase === "listening") {
       setHandsFree(false);
       void vc.stopListening();
     } else {
-      void vc.startListening({ autoVad: false });
+      void vc.startListening({ autoVad: handsFree });
     }
   };
 
   const toggleHandsFree = () => {
     const vc = voiceRef.current;
     if (!vc) return;
+    setVoiceError("");
     const next = !handsFree;
     setHandsFree(next);
     if (next && voicePhase === "idle") {
       void vc.startListening({ autoVad: true });
     } else if (!next && voicePhase === "listening") {
-      void vc.stopListening();
+      void vc.abortListening();
     }
   };
 
@@ -317,11 +409,32 @@ export function OrbCompanion() {
   const voiceStateLine =
     formatVoiceStateLine(voicePhase, voiceCloudFallback) ||
     (wakeWord
-      ? `Voice: ready · Say “${wakeWord}”`
-      : "Voice: ready · Press mic to speak");
+      ? `Voice: ready · Say “${wakeWord}” or hold Space`
+      : "Voice: ready · Tap mic or hold Space to speak");
+  const isPa = !bot || bot.id === "taskmaster-pa";
+  const orbModel3d = (bot?.model_3d || (isPa ? "chad" : "lumi")) as BotModel3D;
+  const orbColors = {
+    ...(bot?.colors ?? DEFAULT_MODEL_COLORS[orbModel3d] ?? DEFAULT_MODEL_COLORS.chad),
+    bg: "transparent",
+  };
+  const orbMood: BotMood =
+    voicePhase === "speaking"
+      ? "speaking"
+      : voicePhase === "listening"
+        ? "listening"
+        : voicePhase === "processing" || session?.status === "running"
+          ? "thinking"
+          : session?.status === "needs_human"
+            ? "listening"
+            : session?.status === "failed"
+              ? "error"
+              : session?.status === "done"
+                ? "done"
+                : "idle";
+  const waveActive = voicePhase === "listening" || voicePhase === "speaking";
 
   return (
-    <div className="orb-companion" data-testid="orb-companion">
+    <div className="orb-companion" data-testid="orb-companion" data-phase={voicePhase}>
       <header className="orb-companion-top" data-tauri-drag-region>
         <div className="orb-companion-identity">
           <span className="orb-companion-title clip">{bot?.name || "Taskmaster"}</span>
@@ -351,9 +464,9 @@ export function OrbCompanion() {
           <button
             type="button"
             className="orb-mini-btn"
-            onClick={() => window.close()}
-            title="Close companion"
-            aria-label="Close companion"
+            onClick={quitVoiceMode}
+            title="Quit voice mode (Esc)"
+            aria-label="Quit voice mode"
           >
             <X size={15} aria-hidden />
           </button>
@@ -362,24 +475,76 @@ export function OrbCompanion() {
 
       <Problem error={loadError} onRetry={() => void loadInitial()} />
       <Problem error={sendError} />
+      <Problem error={voiceError} onRetry={toggleMic} />
 
       <main className="orb-companion-stage">
-        <button
-          type="button"
-          className={`orb-glyph-btn ${voicePhase === "listening" ? "is-live" : ""}`}
-          style={{ transform: `scale(${1 + audioLevel * 0.08})` }}
-          onClick={toggleMic}
-          aria-label={voicePhase === "speaking" ? "Interrupt speech" : voicePhase === "listening" ? "Stop listening" : "Start speaking"}
-          data-testid="orb-stage-mic"
-        >
-          {voicePhase === "speaking" ? (
-            <Volume2 size={24} strokeWidth={1.6} aria-hidden />
-          ) : voicePhase === "listening" ? (
-            <MicOff size={24} strokeWidth={1.6} aria-hidden />
-          ) : (
-            <Mic size={24} strokeWidth={1.6} aria-hidden />
-          )}
-        </button>
+        <div className={`orb-presence-wrap is-${orbMood}`}>
+          <span
+            className="orb-acoustic-ring orb-ring-outer"
+            aria-hidden
+            style={{ transform: `scale(${1 + audioLevel * 0.22})` }}
+          />
+          <span
+            className="orb-acoustic-ring orb-ring-inner"
+            aria-hidden
+            style={{ transform: `scale(${1 + audioLevel * 0.12})` }}
+          />
+          <div className="orb-avatar-pedestal">
+            <BotAvatar
+              avatar={bot?.avatar}
+              model3d={orbModel3d}
+              colors={orbColors}
+              name={bot?.name || "Taskmaster"}
+              size={132}
+              isMainPa={isPa}
+              interactive
+              mood={orbMood}
+              audioLevel={audioLevel}
+            />
+          </div>
+        </div>
+
+        <div className={`orb-waveform ${waveActive ? "is-active" : ""}`} aria-hidden>
+          {WAVE_BARS.map((weight, idx) => {
+            const amp = waveActive
+              ? Math.max(0.18, Math.min(1, 0.16 + audioLevel * 1.15 * weight))
+              : 0.14 + weight * 0.08;
+            return (
+              <span
+                key={idx}
+                className="orb-wave-bar"
+                style={{ transform: `scaleY(${amp.toFixed(3)})` }}
+              />
+            );
+          })}
+        </div>
+
+        <div className="orb-stage-controls">
+          <button
+            type="button"
+            className={`orb-glyph-btn ${voicePhase === "listening" ? "is-live" : ""}`}
+            style={{ transform: `scale(${1 + audioLevel * 0.06})` }}
+            onClick={toggleMic}
+            aria-label={voicePhase === "speaking" ? "Interrupt speech" : voicePhase === "listening" ? "Stop listening" : "Start speaking"}
+            data-testid="orb-stage-mic"
+          >
+            {voicePhase === "speaking" ? (
+              <Volume2 size={20} strokeWidth={1.7} aria-hidden />
+            ) : voicePhase === "listening" ? (
+              <MicOff size={20} strokeWidth={1.7} aria-hidden />
+            ) : (
+              <Mic size={20} strokeWidth={1.7} aria-hidden />
+            )}
+          </button>
+          <button
+            type="button"
+            className="orb-quit-link"
+            onClick={quitVoiceMode}
+            data-testid="orb-quit-voice"
+          >
+            Quit voice
+          </button>
+        </div>
 
         <p className="orb-companion-voice-line" role="status" data-testid="orb-voice-state">
           {voiceStateLine}

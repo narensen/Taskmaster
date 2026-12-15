@@ -35,6 +35,8 @@ pub const MIGRATION_SQL: &str = concat!(
     include_str!("../../../supabase/migrations/001_taskmaster_phone_bridge.sql"),
     "\n",
     include_str!("../../../supabase/migrations/002_bot_messages_and_voice.sql"),
+    "\n",
+    include_str!("../../../supabase/migrations/003_chrome_extension_and_computer_sync.sql"),
 );
 
 /// Private Storage bucket for Computer screenshots and run previews.
@@ -1146,7 +1148,20 @@ impl SupabaseClient {
             self.upsert_rows("tm_runs", "machine_id,run_id", &snap.run_rows)?;
         }
         self.sync_deleted_runs(machine_id, &snap.run_ids);
-        self.upsert_rows("tm_computer_state", "machine_id", &[snap.computer_row])?;
+        if let Err(err) = self.upsert_rows("tm_computer_state", "machine_id", std::slice::from_ref(&snap.computer_row)) {
+            // Backward-compatible fallback if migration 003 hasn't been applied to Supabase yet.
+            let msg = format!("{err:#}");
+            if msg.contains("chrome_extension_json") || msg.contains("capabilities_json") || msg.contains("PGRST204") {
+                let mut legacy = snap.computer_row.clone();
+                if let Some(obj) = legacy.as_object_mut() {
+                    obj.remove("chrome_extension_json");
+                    obj.remove("capabilities_json");
+                }
+                self.upsert_rows("tm_computer_state", "machine_id", &[legacy])?;
+            } else {
+                return Err(err);
+            }
+        }
 
         // Sync active interactions cleanly: remove resolved rows, upsert pending rows
         let active_ids: Vec<String> = snap
@@ -1416,6 +1431,8 @@ async fn collect_snapshot(
     let screen_path = next_hash
         .as_ref()
         .map(|_| format!("{}/computer/latest", cfg.machine_id));
+    let comp_caps_snap = crate::computer_use::detect_capabilities(comp_enabled);
+    let ext_state_snap = crate::chrome_extension::ChromeExtensionHub::global().status();
     let computer_row = json!({
         "machine_id": cfg.machine_id,
         "enabled": comp_enabled,
@@ -1425,6 +1442,8 @@ async fn collect_snapshot(
         "screen_hash": next_hash,
         "screen_updated_at": screen_upload.as_ref().map(|_| rfc3339_now()),
         "sessions_json": Value::Array(sessions_detail),
+        "chrome_extension_json": ext_state_snap,
+        "capabilities_json": comp_caps_snap,
         "updated_at": rfc3339_now(),
     });
 
@@ -1564,6 +1583,15 @@ async fn collect_snapshot(
         }),
         json!({
             "machine_id": cfg.machine_id,
+            "namespace": "computer_status",
+            "state_json": {
+                "capabilities": crate::computer_use::detect_capabilities(comp_enabled),
+                "chrome_extension": crate::chrome_extension::ChromeExtensionHub::global().status(),
+            },
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
             "namespace": "bots",
             "state_json": {
                 "bots": bots_data,
@@ -1578,6 +1606,7 @@ async fn collect_snapshot(
         }),
     ];
 
+    let ext_snap = crate::chrome_extension::ChromeExtensionHub::global().status();
     let machine_row = json!({
         "id": cfg.machine_id,
         "name": cfg.machine_name,
@@ -1593,6 +1622,9 @@ async fn collect_snapshot(
             "memory_count": memory_ids.len(),
             "computer_enabled": comp_enabled,
             "computer_mode": comp_mode,
+            "chrome_extension_connected": ext_snap.connected,
+            "chrome_extension_paused": ext_snap.paused,
+            "chrome_extension_tabs": ext_snap.tab_count,
         },
     });
 
@@ -1996,7 +2028,63 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 "routine": sanitize_routine_for_relay(&resp["routine"]),
             }))
         }
+        "computer.status" => {
+            let enabled = crate::computer_use::computer_bot_desktop_enabled(&app.project());
+            Ok(json!({
+                "ok": true,
+                "capabilities": crate::computer_use::detect_capabilities(enabled),
+                "chrome_extension": crate::chrome_extension::ChromeExtensionHub::global().status(),
+            }))
+        }
+        "extension.status" => {
+            Ok(json!({
+                "ok": true,
+                "status": crate::chrome_extension::ChromeExtensionHub::global().status(),
+            }))
+        }
+        "extension.pause" => {
+            let paused = payload.get("paused").and_then(Value::as_bool).unwrap_or(true);
+            let hub = crate::chrome_extension::ChromeExtensionHub::global();
+            hub.update_config(crate::chrome_extension::ExtensionConfigPatch {
+                paused: Some(paused),
+                ..Default::default()
+            })
+            .map_err(|e| format!("{e:#}"))?;
+            Ok(json!({ "ok": true, "status": hub.status() }))
+        }
+        "extension.screen" => {
+            let hub = crate::chrome_extension::ChromeExtensionHub::global();
+            if hub.is_connected() {
+                let frame = hub
+                    .call("tabs.screenshot", json!({ "format": "jpeg", "quality": 65 }), Some(8_000))
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok(json!({ "ok": true, "source": "chrome", "frame": frame }))
+            } else if let Some(cached) = hub.last_frame() {
+                Ok(json!({ "ok": true, "source": "chrome", "stale": true, "frame": cached }))
+            } else {
+                Err("Chrome extension is not connected".into())
+            }
+        }
         "computer.screen" => {
+            let source = payload.get("source").and_then(Value::as_str).unwrap_or("desktop");
+            if source == "chrome" {
+                let hub = crate::chrome_extension::ChromeExtensionHub::global();
+                if hub.is_connected()
+                    && let Ok(frame) = hub
+                        .call("tabs.screenshot", json!({ "format": "jpeg", "quality": 65 }), Some(8_000))
+                        .await
+                {
+                    return Ok(json!({
+                        "ok": true,
+                        "source": "chrome",
+                        "mime": frame.get("mime").and_then(Value::as_str).unwrap_or("image/jpeg"),
+                        "data": frame.get("data_base64").and_then(Value::as_str),
+                        "url": frame.get("url"),
+                        "title": frame.get("title"),
+                    }));
+                }
+            }
             let body: crate::api::ops::ScreenPreviewBody =
                 serde_json::from_value(json!({ "compact": true })).map_err(|e| format!("{e}"))?;
             body_of(

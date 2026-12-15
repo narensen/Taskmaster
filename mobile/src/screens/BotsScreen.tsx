@@ -58,6 +58,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [draft, setDraft] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [pendingAside, setPendingAside] = useState<{ text: string; kind: "ask" | "steer" } | null>(null);
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [voicePhase, setVoicePhase] = useState<"idle" | "listening" | "processing" | "speaking">(
     "idle"
@@ -310,20 +311,34 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
 
     setSubmitting(true);
     try {
+      if (activeSession?.status === "needs_human" && activeSession.handoff?.category !== "secret") {
+        setDraft("");
+        await client.resumeComputerSession(activeSession.id, clean);
+        await loadData();
+        if (fromVoice || autoSpeak) await speakLine("Sent, resuming.");
+        return;
+      }
       if (route.action === "cancel_confirmed" && activeSession) {
+        setDraft("");
         await client.cancelComputerSession(activeSession.id);
         await loadData();
         if (fromVoice || autoSpeak) await speakLine(route.spoken_prompt || "Stopped.");
         return;
       }
       if (route.action === "steer" && activeSession) {
+        setDraft("");
+        setPendingAside({ text: route.payload, kind: "steer" });
         await client.steerComputerSession(activeSession.id, route.payload);
+        setPendingAside(null);
         await loadData();
         if (fromVoice) await speakLine("Steer sent.");
         return;
       }
       if (route.action === "ask" && activeSession) {
+        setDraft("");
+        setPendingAside({ text: route.payload, kind: "ask" });
         const res = await client.askComputerSession(activeSession.id, route.payload, true);
+        setPendingAside(null);
         await loadData();
         if (res.aside?.answer && (fromVoice || autoSpeak)) {
           await speakLine(res.aside.answer);
@@ -333,14 +348,15 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       if (fromVoice && autoSpeak) {
         void speakLine("On it.");
       }
+      setDraft("");
       await client.startComputerSession({
         task: route.payload || clean,
         bot_id: activeBot.id,
         parent_session_id: activeSession?.id,
       });
-      setDraft("");
       await loadData();
     } catch (err) {
+      setPendingAside(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
@@ -804,6 +820,21 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
             </View>
           );
         }}
+        ListFooterComponent={
+          pendingAside ? (
+            <View
+              style={[
+                styles.msgCard,
+                { backgroundColor: theme.surfaceElevated, borderColor: theme.line, marginTop: 8 },
+              ]}
+            >
+              <Text style={[styles.msgRole, { color: theme.muted }]}>
+                {pendingAside.kind === "steer" ? "steer · sending…" : "you · replying…"}
+              </Text>
+              <Text style={[styles.msgText, { color: theme.ink }]}>{pendingAside.text}</Text>
+            </View>
+          ) : null
+        }
         ListEmptyComponent={
           <Text style={[styles.empty, { color: theme.muted }]}>
             Ask {activeBot.name} by typing or holding Hold to Talk.
@@ -855,6 +886,30 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
             {autoSpeak ? "Voice On" : "Muted"}
           </Text>
         </Pressable>
+        {liveJob && draft.trim() ? (
+          <Pressable
+            disabled={submitting}
+            onPress={async () => {
+              const clean = draft.trim();
+              if (!clean) return;
+              setDraft("");
+              setSubmitting(true);
+              setPendingAside({ text: clean, kind: "steer" });
+              try {
+                await client.steerComputerSession(liveJob.id, clean);
+                await loadData();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setPendingAside(null);
+                setSubmitting(false);
+              }
+            }}
+            style={[styles.ghostBtn, { borderColor: theme.line }]}
+          >
+            <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>Steer</Text>
+          </Pressable>
+        ) : null}
         <Pressable
           disabled={submitting || !draft.trim()}
           onPress={() => void dispatchText(draft, false)}
@@ -863,7 +918,9 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
           {submitting ? (
             <ActivityIndicator size="small" color={theme.accentInk} />
           ) : (
-            <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "700" }}>Send</Text>
+            <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "700" }}>
+              {liveJob ? "Ask" : "Send"}
+            </Text>
           )}
         </Pressable>
       </View>

@@ -152,6 +152,13 @@
 //! POST /api/git/abort             abort an active merge or rebase
 //! GET  /api/git/diff              working-tree or staged diff (?staged=1&path=)
 //! POST /api/git/hunk              stage, unstage, or discard a single diff hunk
+//! GET  /api/extension/status      Chrome Extension connection status, tabs, and config
+//! POST /api/extension/config      update Chrome Extension pause, safety, and domain rules
+//! GET  /api/extension/stream      authenticated SSE command stream to the Chrome Extension
+//! POST /api/extension/hello       Chrome Extension heartbeat and open tab list
+//! POST /api/extension/reply       Chrome Extension JSON result for an in-flight command
+//! POST /api/extension/command     dispatch an extension command (UI diagnostics & tests)
+//! GET  /api/extension/screen      latest or fresh Chrome tab screenshot for web & phone
 //! ```
 //!
 //! Installing, updating and signing in to harness CLIs is in `api/setup.rs`, and the
@@ -209,6 +216,7 @@ mod alerts;
 pub(crate) mod auth_api;
 pub(crate) mod connect;
 pub(crate) mod desk;
+mod extension;
 mod hosts;
 pub(crate) mod ops;
 mod race;
@@ -937,6 +945,11 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/scorecard/stratified", get(ops::stratified_scorecard))
         .route("/api/ops/pressure", get(ops::host_pressure))
         .route("/api/voice/status", get(ops::voice_status))
+        .route("/api/voice/install", post(ops::voice_install))
+        .route("/api/dexter/status", get(ops::dexter_status))
+        .route("/api/dexter/install", post(ops::dexter_install))
+        .route("/api/dexter/start", post(ops::dexter_start))
+        .route("/api/dexter/stop", post(ops::dexter_stop))
         .route("/api/voice/route", post(ops::voice_route))
         .route("/api/voice/latency", post(ops::record_voice_latency))
         .route("/api/hosts/discover", get(ops::discover_hosts))
@@ -983,6 +996,13 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/connect/supabase/sync", post(connect::supabase_sync))
         .route("/api/connect/supabase/pair", post(connect::supabase_pair))
         .route("/api/connect/supabase/phones/{id}/revoke", post(connect::supabase_revoke_phone))
+        .route("/api/extension/status", get(extension::status))
+        .route("/api/extension/config", post(extension::update_config))
+        .route("/api/extension/stream", get(extension::stream))
+        .route("/api/extension/hello", post(extension::hello))
+        .route("/api/extension/reply", post(extension::reply))
+        .route("/api/extension/command", post(extension::command))
+        .route("/api/extension/screen", get(extension::screen))
         .route("/api/push", get(alerts::push_view))
         .route("/api/push/subscribe", post(alerts::subscribe))
         .route("/api/push/unsubscribe", post(alerts::unsubscribe))

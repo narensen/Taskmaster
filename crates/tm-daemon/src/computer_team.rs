@@ -113,7 +113,7 @@ fn default_settle_ms() -> u64 {
     120
 }
 fn default_voice_endpoint_ms() -> u64 {
-    320
+    1300
 }
 
 /// Dedicated settings for Computer Team & Routines, completely separate from coding worker roles.
@@ -164,6 +164,12 @@ pub struct ComputerSettings {
     /// Optional local hands-free wake phrase (e.g. `"hey taskmaster"`). Blank disables wake gating.
     #[serde(default)]
     pub voice_wake_word: String,
+    /// Route quick conversational turns & mid-task voice asides to a small local Ollama model when available.
+    #[serde(default = "default_true")]
+    pub fast_chat_enabled: bool,
+    /// Preferred small local Ollama model for quick voice/chat turns (blank = auto-detect installed 1B-4B Ollama model).
+    #[serde(default)]
+    pub fast_chat_model: String,
 }
 
 impl Default for ComputerSettings {
@@ -191,6 +197,8 @@ impl Default for ComputerSettings {
             voice_cloud_fallback: true,
             voice_endpoint_ms: default_voice_endpoint_ms(),
             voice_wake_word: String::new(),
+            fast_chat_enabled: true,
+            fast_chat_model: String::new(),
         }
     }
 }
@@ -220,10 +228,168 @@ impl ComputerSettings {
         self.timeout_secs = self.timeout_secs.clamp(60, 1800);
         self.stall_secs = self.stall_secs.clamp(20, 300);
         self.capture_settle_ms = self.capture_settle_ms.clamp(0, 2000);
-        self.voice_endpoint_ms = self.voice_endpoint_ms.clamp(180, 1500);
+        self.voice_endpoint_ms = self.voice_endpoint_ms.clamp(450, 3000);
         self.voice_wake_word = self.voice_wake_word.trim().chars().take(64).collect();
+        self.fast_chat_model = self.fast_chat_model.trim().chars().take(96).collect();
         self
     }
+}
+
+/// Detect whether a short prompt is pure conversational banter / simple direct Q&A that
+/// needs zero tools, browsing, files, or computer actions (ideal for a fast local 3B-4B LLM).
+pub(crate) fn is_pure_small_talk(task: &str) -> bool {
+    let trimmed = task.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 || trimmed.contains('\n') {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("http://")
+        || low.contains("https://")
+        || low.contains("www.")
+        || low.contains('/')
+        || low.contains('\\')
+        || low.contains(".com")
+        || low.contains(".in")
+        || low.contains(".org")
+        || low.contains(".io")
+        || low.contains(".rs")
+        || low.contains(".ts")
+        || low.contains(".py")
+    {
+        return false;
+    }
+    const TOOL_SIGNALS: &[&str] = &[
+        "open ", "click ", "browse", "search ", "google ", "find ", "look up", "lookup",
+        "check my", "my screen", "my tabs", "my email", "my gmail", "my calendar", "my inbox",
+        "linkedin", "github", "youtube", "gmail", "slack", "notion", "chrome", "browser",
+        "create ", "write ", "edit ", "build ", "fix ", "run ", "execute ", "install ",
+        "schedule ", "remind ", "watch ", "routine", "draft ", "send ", "reply ",
+        "read ", "file", "folder", "terminal", "command", "screenshot", "capture",
+        "remember ", "forget ", "memory", "patent", "startup", "research ", "analyze ",
+        "map out", "summarize this", "summarize the page", "bot ", "connector",
+    ];
+    if TOOL_SIGNALS.iter().any(|kw| low.contains(kw)) {
+        return false;
+    }
+    true
+}
+
+fn ollama_base_url() -> String {
+    std::env::var("TM_OLLAMA_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string())
+}
+
+fn resolve_fast_ollama_model_blocking(preferred: &str) -> Option<String> {
+    if std::env::var("TM_DISABLE_LOCAL_FAST_LLM")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(900))
+        .build();
+    let url = format!("{}/api/tags", ollama_base_url());
+    let resp = agent.get(&url).call().ok()?;
+    let body: Value = resp.into_json().ok()?;
+    let names: Vec<String> = body
+        .get("models")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|m| m.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let pref = preferred.trim();
+    if !pref.is_empty() {
+        if let Some(exact) = names.iter().find(|n| n.eq_ignore_ascii_case(pref)) {
+            return Some(exact.clone());
+        }
+        if let Some(prefix) = names
+            .iter()
+            .find(|n| n.to_ascii_lowercase().starts_with(&pref.to_ascii_lowercase()))
+        {
+            return Some(prefix.clone());
+        }
+    }
+    // Prefer compact, fast general chat models (1B-4B) over heavy 7B+ coding models.
+    const PREFERRED_SMALL: &[&str] = &[
+        "llama3.2:3b",
+        "qwen3:4b",
+        "qwen2.5:3b",
+        "gemma3:4b",
+        "llama3.2:1b",
+        "phi4-mini",
+        "qwen2.5:1.5b",
+    ];
+    for cand in PREFERRED_SMALL {
+        if let Some(hit) = names.iter().find(|n| n.to_ascii_lowercase().starts_with(cand)) {
+            return Some(hit.clone());
+        }
+    }
+    names
+        .iter()
+        .find(|n| {
+            let l = n.to_ascii_lowercase();
+            (l.contains("3b") || l.contains("2b") || l.contains("1b") || l.contains("4b"))
+                && !l.contains("embed")
+                && !l.contains("coder")
+        })
+        .cloned()
+}
+
+async fn fast_local_ollama_chat(
+    system_prompt: &str,
+    user_prompt: &str,
+    preferred_model: &str,
+) -> Option<(String, String)> {
+    let sys = system_prompt.to_string();
+    let user = user_prompt.to_string();
+    let pref = preferred_model.to_string();
+    tokio::task::spawn_blocking(move || -> Option<(String, String)> {
+        let model = resolve_fast_ollama_model_blocking(&pref)?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(6))
+            .build();
+        let url = format!("{}/api/chat", ollama_base_url());
+        let payload = json!({
+            "model": model,
+            "stream": false,
+            "keep_alive": "10m",
+            "options": { "temperature": 0.4, "num_predict": 220 },
+            "messages": [
+                { "role": "system", "content": sys },
+                { "role": "user", "content": user }
+            ]
+        });
+        let resp = agent.post(&url).send_json(payload).ok()?;
+        let body: Value = resp.into_json().ok()?;
+        let text = body
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)?
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return None;
+        }
+        Some((text, model))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn has_loopback_provider_override(harness_id: &str) -> bool {
+    let canon = crate::usage::canonical_provider(harness_id);
+    tm_harness::native_agent::all_profiles().iter().any(|p| {
+        (p.id == harness_id || p.id == canon)
+            && (p.base_url.contains("127.0.0.1") || p.base_url.contains("localhost"))
+            && !p.base_url.contains(":11434")
+    })
 }
 
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1278,6 +1444,20 @@ impl ComputerTeamManager {
         if !allow_model || !live || crate::bot_jobs::is_progress_question(question) {
             return self.ask_digest(id, question);
         }
+        let comp_cfg = load_computer_settings();
+        if comp_cfg.fast_chat_enabled
+            && let Some((reply, _model)) = fast_local_ollama_chat(
+                "You answer brief user questions about a running Taskmaster bot job in 1-2 crisp, spoken-friendly sentences using only the facts provided.",
+                &prompt,
+                &comp_cfg.fast_chat_model,
+            )
+            .await
+        {
+            let clean: String = sanitize_final_reply(reply.trim()).chars().take(800).collect();
+            if !clean.is_empty() {
+                return Some(self.record_aside(id, question, clean, "local-fast"));
+            }
+        }
         let Ok(harness) = tm_harness::harness(&crate::usage::canonical_provider(&harness_id)) else {
             return self.ask_digest(id, question);
         };
@@ -1850,6 +2030,58 @@ impl ComputerTeamManager {
         chain_depth: u32,
     ) -> Result<()> {
         let settings = Settings::load(&project).unwrap_or_default();
+        let comp_cfg = load_computer_settings();
+        if comp_cfg.fast_chat_enabled
+            && attachments.is_empty()
+            && chain_depth == 0
+            && is_pure_small_talk(&task)
+            && !has_loopback_provider_override(harness.id())
+        {
+            let bot_bio = if bot.instructions.trim().is_empty() {
+                format!("You are {}, Taskmaster's personal assistant.", bot.name)
+            } else {
+                format!(
+                    "You are {}. {}",
+                    bot.name,
+                    bot.instructions.trim().chars().take(400).collect::<String>()
+                )
+            };
+            let sys = format!(
+                "{bot_bio} Reply concisely and naturally in 1-3 short sentences (suitable for voice playback). If the user is asking for live web/desktop actions, say you'll handle it."
+            );
+            let prompt_with_ctx = if history_ctx.trim().is_empty() {
+                task.clone()
+            } else {
+                let tail: String = history_ctx.chars().rev().take(900).collect::<String>().chars().rev().collect();
+                format!("Recent context:\n{tail}\n\nUser: {task}")
+            };
+            if let Some((reply, fast_model)) =
+                fast_local_ollama_chat(&sys, &prompt_with_ctx, &comp_cfg.fast_chat_model).await
+            {
+                let clean = sanitize_final_reply(&reply);
+                if !clean.is_empty() {
+                    let mut delta = ComputerStreamEvent::of(session_id, "text_delta");
+                    delta.text = Some(clean.clone());
+                    self.emit_stream(delta);
+                    self.update_session(session_id, |s| {
+                        s.model = Some(format!("ollama/{fast_model}"));
+                        s.stream_text = clean.clone();
+                        s.final_reply = clean.clone();
+                        s.status = "done".into();
+                        if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                            main.status = "done".into();
+                            main.report = clean.clone();
+                        }
+                    });
+                    let mut done_ev = ComputerStreamEvent::of(session_id, "done");
+                    done_ev.status = Some("done".into());
+                    done_ev.text = Some(clean);
+                    self.emit_stream(done_ev);
+                    crate::log::note(&format!("computer {session_id}: fast-local reply via ollama/{fast_model}"));
+                    return Ok(());
+                }
+            }
+        }
         let scratch = std::env::temp_dir().join(format!("tm-computer-{session_id}"));
         let _ = std::fs::create_dir_all(&scratch);
         let dict_dir = scratch.join("dict");
@@ -1906,7 +2138,43 @@ impl ComputerTeamManager {
         let terminal_enabled =
             comp_settings.allow_terminal && (computer_desktop_enabled || bot.has_capability("code"));
         let computer_tools = ComputerTools::new(computer_desktop_enabled, live.clone());
-        let browser_cdp_tools = BrowserCdpTools::new();
+        let browser_confirmer: crate::chrome_extension::BrowserActionConfirmer = {
+            let mgr_b = Arc::clone(self);
+            let sid_b = session_id.to_string();
+            Arc::new(move |agent_page, why, summary, tab_url| {
+                let mgr_c = Arc::clone(&mgr_b);
+                let sid_c = sid_b.clone();
+                Box::pin(async move {
+                    let (agent_id, agent_name) = resolve_handoff_agent(&mgr_c, &sid_c, &agent_page);
+                    let decision = mgr_c
+                        .wait_for_human(
+                            &sid_c,
+                            &agent_id,
+                            HumanHandoffPrompt {
+                                agent_name,
+                                category: "confirmation".into(),
+                                reason: format!("Approve Chrome action? ({why})"),
+                                instructions: format!(
+                                    "Action:\n`{summary}`\nPage: `{tab_url}`\n\nChoose Approve to run it in Chrome, or Deny to stop."
+                                ),
+                                options: vec!["Approve".into(), "Deny".into()],
+                            },
+                        )
+                        .await;
+                    if !decision.resume {
+                        return Ok(false);
+                    }
+                    let note = decision.note.unwrap_or_default().trim().to_ascii_lowercase();
+                    let declined = note.starts_with("deny")
+                        || note.starts_with("cancel")
+                        || note.starts_with("reject")
+                        || note == "no"
+                        || note == "stop";
+                    Ok(!declined)
+                })
+            })
+        };
+        let browser_cdp_tools = BrowserCdpTools::with_confirmer(Some(browser_confirmer));
         let meet_tools = crate::meet::MeetTools::new(Arc::clone(&browser_cdp_tools), live.clone(), project.clone());
         let terminal_cfg = if terminal_enabled {
             let mgr_term = Arc::clone(self);
@@ -2181,11 +2449,17 @@ impl ComputerTeamManager {
         };
         let has_virtual = crate::virtual_desktop::active_virtual_display().is_some();
         let cdp_up = crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT);
-        let has_browser_tools = (bot.has_capability("browser") || bot.has_capability("meet")) && (has_virtual || cdp_up);
+        let ext_status = crate::chrome_extension::ChromeExtensionHub::global().status();
+        let ext_ready = ext_status.connected && ext_status.enabled && !ext_status.paused;
+        let has_browser_tools = (bot.has_capability("browser") || bot.has_capability("meet") || bot.has_capability("computer"))
+            && (has_virtual || cdp_up || ext_ready);
         let cdp_tools_note = if has_browser_tools {
             "\
-                 **NATIVE CHROME CDP DOM TOOLS ENABLED (`browser_batch`, `browser_dom`, `browser_click`, `browser_fill`, `browser_eval`, `browser_tabs`, `browser_upload`, `browser_download`, `browser_extract`)**: \
-                 For ANY web app (LinkedIn, Gmail, YouTube, WhatsApp Web, GitHub, forms, search, shadow DOM, same-origin iframes), use CDP tools FIRST (~15ms per call, 100% DOM accuracy with zero OCR misses!). Prefer `browser_batch` (chains up to 12 `open`/`navigate`/`switch`/`click`/`fill`/`press`/`scroll`/`wait` steps over ONE connection and returns the updated DOM) or `dom_after: true` on `browser_click`/`browser_fill`. Use `browser_extract(mode='markdown'|'tables'|'links'|'article')` to read structured page content cleanly."
+                 **LIVE CHROME BROWSER DOM TOOLS ENABLED (`browser_batch`, `browser_tabs`, `browser_dom`, `browser_click`, `browser_fill`, `browser_extract`, `browser_wait`, `browser_eval`, `browser_screenshot`)**: \
+                 For ANY website, research portal, SPA (React/Next/Angular), table/filter directory, LinkedIn, Gmail, YouTube, WhatsApp Web, or GitHub task, ALWAYS use these `browser_*` tools FIRST (~15ms per call, 100% DOM accuracy with zero OCR misses!). \
+                 Open URLs with `browser_tabs(action='open', url=...)`, wait for client-side content with `browser_wait`, inspect filters/buttons/links with `browser_dom`, apply filters with `browser_click`/`browser_fill`, and extract full structured tables/pages with `browser_extract(mode='tables'|'markdown'|'links')`. \
+                 NEVER waste turns using `curl` or `python3` HTTP scripts to scrape interactive JS web apps when you have live Chrome DOM tools! \
+                 For multi-step research prompts (e.g. searching a portal for patents, sectors, TRL filters, then verifying founders on LinkedIn and counting PhDs): work step by step, call `report_milestone` after each stage, combine `browser_extract`/`browser_dom` on the portal with `search_web` + signed-in Chrome tabs for founder verification, and pause via `request_human_intervention` ONLY if a login wall, 2FA, or CAPTCHA blocks you."
         } else {
             ""
         };
@@ -2194,23 +2468,33 @@ impl ComputerTeamManager {
                 format!(
                     "\n\nENVIRONMENT: Virtual Computer ({vdisp}), an isolated 1920×1080 Linux X11 desktop separate from the user's real laptop screen. It supports BOTH Virtual Chrome AND any installed Linux desktop GUI app (`t3code` / `T3 Code`, `code` / `VS Code`, `cursor`, `ai.opencode`, `terminal`, `files`, etc. — call `computer_act(action='list_apps')` to list all installed apps, and `open_app` / `switch_app` to launch and focus them inside {vdisp}).\n{cdp_tools_note}"
                 )
+            } else if ext_ready {
+                format!(
+                    "\n\nENVIRONMENT: Host Desktop (My Screen) + Taskmaster Chrome Extension CONNECTED to the user's REAL signed-in Chrome ({} open tab(s)). Use `browser_*` tools directly on their real Chrome tabs for all web/portal/LinkedIn/Gmail/WhatsApp tasks, and `computer_screen`/`computer_act` only for native non-browser desktop apps. To attach or upload local files (e.g. `.docx`, `.pdf`, images on WhatsApp Web, Gmail, Slack, Drive), call `browser_upload(path=...)` directly on the page WITHOUT clicking buttons that open an OS file picker (if an OS file dialog opens, press `Esc` first).\n{cdp_tools_note}",
+                    ext_status.tab_count
+                )
             } else if cdp_up {
                 format!(
                     "\n\nENVIRONMENT: Host Desktop mode with live Chrome CDP on 127.0.0.1:{}.\n{cdp_tools_note}",
                     crate::virtual_desktop::VIRTUAL_CDP_PORT
                 )
             } else {
-                "\n\nENVIRONMENT: Host Desktop (My Screen) mode — use the user's ALREADY-SIGNED-IN desktop browser & apps directly via `open_url`, `switch_app`, `computer_screen`, and `computer_act`. Do NOT search for Virtual Chrome, `browser_*` CDP tools, or `open_chrome_cdp` (which launches a separate unsigned-in Chrome profile); work directly in the user's real open Chrome.".to_string()
+                "\n\nENVIRONMENT: Host Desktop (My Screen) mode (Taskmaster Chrome Extension is currently not connected) — use the user's ALREADY-SIGNED-IN desktop browser & apps directly via `open_url`, `switch_app`, `computer_screen`, and `computer_act` (`click_text`, `type`, `scroll`, `ui_tree`). If a target URL is an interactive JS/React portal where `web_fetch` returns an empty shell, DO NOT loop on `curl` or `python3` scrapers — open it in Chrome and read/interact with the rendered page via `computer_screen` + `click_text`/`scroll` (and mention that connecting the Taskmaster Chrome Extension in Devices makes web portal inspection instant).".to_string()
             }
         } else if bot.has_capability("browser") || bot.has_capability("meet") {
             let _ = has_virtual;
-            if cdp_up {
+            if ext_ready {
+                format!(
+                    "\n\nENVIRONMENT: Browser mode via Taskmaster Chrome Extension ({} open tab(s) in user's real signed-in Chrome). Desktop OS screen/mouse control is disabled.\n{cdp_tools_note}",
+                    ext_status.tab_count
+                )
+            } else if cdp_up {
                 format!(
                     "\n\nENVIRONMENT: MCP & Browser mode (Chrome CDP active on 127.0.0.1:{}). Desktop OS screen/mouse control is disabled.\n{cdp_tools_note}",
                     crate::virtual_desktop::VIRTUAL_CDP_PORT
                 )
             } else {
-                "\n\nENVIRONMENT: MCP mode (Desktop OS screen/mouse control is disabled; Virtual Chrome CDP is not booted).".to_string()
+                "\n\nENVIRONMENT: MCP mode (Desktop OS screen/mouse control is disabled; neither Chrome Extension nor Virtual Chrome CDP is connected).".to_string()
             }
         } else {
             String::new()
@@ -2331,12 +2615,20 @@ impl ComputerTeamManager {
         } else {
             "Use connector_tools to discover granted services and their tools. Use connector_call to read or prepare an action. A draft requires the user's review in Inbox. Never claim it was sent.\n"
         };
+        let dexter_available = crate::dexter::is_installed() || crate::dexter::is_server_running();
         let desktop_gui_doc = if computer_desktop_enabled {
             let cdp_act = if has_virtual || cdp_up { "`open_chrome_cdp`, " } else { "" };
+            let dexter_act = if dexter_available { "`dexter(instruction)`, " } else { "" };
+            let dexter_line = if dexter_available {
+                "               • **Dexter-first motor control**: Default to `computer_act(action='dexter', instruction='Click ...')` for clicking/selecting visible UI targets (closed-loop local GPU, ~1.2s, zero coordinate guessing). Only if Dexter gets stuck (`impossible`, misses, or you need to read text), take ONE `computer_screen` to unstick that step, then resume back with `dexter`.\n"
+            } else {
+                ""
+            };
             format!(
                 "             - **Desktop GUI Automation (`computer_screen`, `computer_act` — ONLY use when desktop GUI interaction is actually needed, NEVER on pure chat/doc/web/MCP tasks):**\n\
-               • `computer_screen(region?)`: capture desktop with normalized `0–1000` grid + `Visible UI elements` coordinates.\n\
-               • `computer_act(action, ...)`: `list_apps`, `ui_tree`, `windows`, `focus_window`, {cdp_act}`switch_app`, `open_app`, `open_url`, `click_text`, `click(x, y | box)`, `type(text, press_enter?)`, `press(key)`, `scroll`, `drag`, `wait`, `batch(steps)` (up to 12).\n\
+               • `computer_act(action, ...)`: {dexter_act}`list_apps`, `ui_tree`, `windows`, `focus_window`, {cdp_act}`switch_app`, `open_app`, `open_url`, `click_text`, `click(x, y | box)`, `type(text, press_enter?)`, `press(key)`, `scroll`, `drag`, `wait`, `batch(steps)` (up to 12).\n\
+{dexter_line}\
+               • `computer_screen(region?)`: fallback screenshot with `0–1000` grid + `Visible UI elements` (use only when Dexter is stuck or you need to read screen text).\n\
                • `request_human_intervention(category, reason, instructions, options?)`: pause and ask the user for clarification/confirmation/login.\n"
             )
         } else if bot.has_capability("computer") {
@@ -3002,11 +3294,16 @@ impl TeamTools {
         let spec_web_search = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "web_search");
         let spec_web_fetch = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "web_fetch");
         let spec_use_terminal = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "use_terminal");
+        let spec_dexter_hint = if crate::dexter::is_installed() || crate::dexter::is_server_running() {
+            "Default to `computer_act(action='dexter', instruction='Click ...')` for visible desktop clicks/toggles (closed-loop local GPU). Only if Dexter gets stuck (`impossible`, misses, or you need to read text), take ONE `computer_screen` to unstick that single step, then resume back with `dexter`. "
+        } else {
+            ""
+        };
         let brief = format!(
             "You are `{name}` (role: {role}), a specialist agent on Taskmaster's Computer Team.\n\
-             Complete ONLY your assigned task using `{spec_use_terminal}` (ALWAYS use this directly for shell commands, package/skill installs, scripts, and CLI checks instead of GUI terminals/notepads), `computer_screen`, `computer_act` (`ui_tree`, `move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`, `batch`), `computer_files`, `computer_inspect_point`, `computer_macro`, `computer_clipboard_history`, `computer_system`, `doc_create_xlsx`, `computer_pdf`, `request_human_intervention`, `{spec_web_search}`, or `{spec_web_fetch}`.{cdp_hint}\n\
+             Complete ONLY your assigned task using `{spec_use_terminal}` (ALWAYS use this directly for shell commands, package/skill installs, scripts, and CLI checks instead of GUI terminals/notepads), `computer_screen`, `computer_act` (`dexter`, `ui_tree`, `move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`, `batch`), `computer_files`, `computer_inspect_point`, `computer_macro`, `computer_clipboard_history`, `computer_system`, `doc_create_xlsx`, `computer_pdf`, `request_human_intervention`, `{spec_web_search}`, or `{spec_web_fetch}`.{cdp_hint}\n\
              ASK THE HUMAN WHENEVER UNCERTAIN OR BLOCKED: Never guess when multiple contacts, chats, accounts, videos, links, or files match (e.g. unsure who to message, whether the video/person on screen is the right one), or when encountering login/2FA/CAPTCHA/payment. Call `request_human_intervention(category='clarification'|'confirm_target'|'login', reason=..., instructions=..., options=[...])` immediately and wait for the human's answer.\n\
-             When desktop interaction is part of your task, never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`, use `ui_tree` for fast zero-screenshot native UI inspection, use the `0–1000` normalized coordinates from `Visible UI elements` or `computer_act(action='click_text', text='<exact button label>')` (with optional `prefer='right'` or `near_x`/`near_y`). Prefer `type(..., press_enter=true)` / `press('Enter')` to submit/send, `press('Esc')` to dismiss popups/modals, and chain intermediate steps in a single `batch` (up to 12) with `capture_after: true` only at the end.\n\
+             When desktop interaction is part of your task, {spec_dexter_hint}never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`, use `ui_tree` for fast zero-screenshot native UI inspection, and use `click_text` / `0–1000` coordinates only when falling back from Dexter. Prefer `type(..., press_enter=true)` / `press('Enter')` to submit/send, `press('Esc')` to dismiss popups/modals, and chain intermediate steps in a single `batch` (up to 12) with `capture_after: true` only at the end.\n\
              STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\
              Assigned task:\n{task_brief}"
         );
@@ -6413,5 +6710,16 @@ for line in sys.stdin:
             assert_eq!(latest.kind, expected_kind);
             worker.abort();
         }
+    }
+
+    #[test]
+    fn small_talk_classifier_keeps_tool_and_url_tasks_on_primary_provider() {
+        assert!(is_pure_small_talk("Hey, how are you?"));
+        assert!(is_pure_small_talk("What is the capital of Japan?"));
+        assert!(is_pure_small_talk("Thanks, that helps"));
+        assert!(!is_pure_small_talk("https://saral.democratiseresearch.in/discoveranrfresearch"));
+        assert!(!is_pure_small_talk("Open GitHub and check my notifications"));
+        assert!(!is_pure_small_talk("Search for patents in TRL 4 and 5"));
+        assert!(!is_pure_small_talk("Fix the bug in crates/tm-daemon/src/voice.rs"));
     }
 }

@@ -4,12 +4,14 @@ import {
   ArchiveRestore,
   Bot,
   ChevronDown,
+  ChevronRight,
   Circle,
   CircleAlert,
   CircleCheck,
   CircleDot,
   CircleX,
   Clock,
+  Code2,
   Compass,
   Cpu,
   FolderTree,
@@ -80,24 +82,56 @@ export { typing };
 
 type NavItem = { to: string; label: string; icon: LucideIcon; active?: (p: string) => boolean };
 
-const DESTINATIONS: NavItem[] = [
-  { to: "/", label: "Home", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" || p === "/runs/new" },
-  { to: "/inbox", label: "Inbox", icon: Inbox },
-  { to: "/bots", label: "Bots", icon: Bot, active: (p) => p === "/bots" || p.startsWith("/bots/") },
+const BOT_DESTINATIONS: NavItem[] = [
+  { to: "/", label: "Bots", icon: Bot, active: (p) => p === "/" || p === "/bots" || p.startsWith("/bots/") },
   { to: "/routines", label: "Routines", icon: Clock },
-  { to: "/reviews", label: "Reviews", icon: GitPullRequest },
-  { to: "/files", label: "Files", icon: FolderTree },
-  { to: "/knowledge", label: "Knowledge", icon: Compass, active: (p) => ["/knowledge", "/dictionary", "/errorography", "/skills"].includes(p) },
-  { to: "/providers", label: "Models", icon: Cpu },
+  { to: "/inbox", label: "Inbox", icon: Inbox },
   { to: "/connectors", label: "Connectors", icon: Plug },
+  { to: "/providers", label: "Models", icon: Cpu },
   { to: "/connect", label: "Devices", icon: Laptop },
 ];
 
-function Navigation({ path, showBots, onPick }: { path: string; showBots: boolean; onPick: () => void }) {
+const ADE_DESTINATIONS: NavItem[] = [
+  { to: "/runs", label: "Runs", icon: LayoutGrid, active: (p) => p === "/runs" || p === "/runs/new" || p.startsWith("/runs/") || p.startsWith("/races/") },
+  { to: "/reviews", label: "Reviews", icon: GitPullRequest },
+  { to: "/files", label: "Files", icon: FolderTree },
+  { to: "/knowledge", label: "Knowledge", icon: Compass, active: (p) => ["/knowledge", "/dictionary", "/errorography", "/skills"].includes(p) },
+];
+
+function isAdePath(path: string): boolean {
+  return (
+    path === "/runs" ||
+    path.startsWith("/runs/") ||
+    path.startsWith("/races/") ||
+    path === "/reviews" ||
+    path.startsWith("/reviews/") ||
+    path === "/files" ||
+    path.startsWith("/files/") ||
+    path === "/knowledge" ||
+    path === "/dictionary" ||
+    path === "/errorography" ||
+    path === "/skills"
+  );
+}
+
+function Navigation({
+  path,
+  showBots,
+  adeOpen,
+  onToggleAde,
+  onPick,
+}: {
+  path: string;
+  showBots: boolean;
+  adeOpen: boolean;
+  onToggleAde: () => void;
+  onPick: () => void;
+}) {
+  const inAde = isAdePath(path);
   return (
     <nav className="nav destinations" aria-label="Workspace">
-      {DESTINATIONS.map(({ to, label, active, icon: Icon }) => {
-        if (!showBots && (to === "/bots" || to === "/routines")) return null;
+      {BOT_DESTINATIONS.map(({ to, label, active, icon: Icon }) => {
+        if (!showBots && (to === "/" || to === "/bots" || to === "/routines")) return null;
         const on = active ? active(path) : path === to || path.startsWith(to + "/");
         return (
           <Link key={to} to={to} className={on ? "on" : ""} aria-current={on ? "page" : undefined} onClick={onPick}>
@@ -106,6 +140,32 @@ function Navigation({ path, showBots, onPick }: { path: string; showBots: boolea
           </Link>
         );
       })}
+      <div className="nav-ade-group">
+        <button
+          type="button"
+          className={`nav-ade-toggle ${inAde ? "on" : ""}`}
+          aria-expanded={adeOpen}
+          data-testid="nav-ade-studio-toggle"
+          onClick={onToggleAde}
+        >
+          <Code2 size={16} strokeWidth={1.7} aria-hidden />
+          <span className="grow">ADE Studio</span>
+          {adeOpen ? <ChevronDown size={13} strokeWidth={1.7} aria-hidden /> : <ChevronRight size={13} strokeWidth={1.7} aria-hidden />}
+        </button>
+        {adeOpen && (
+          <div className="nav-ade-items" data-testid="nav-ade-studio-items">
+            {ADE_DESTINATIONS.map(({ to, label, active, icon: Icon }) => {
+              const on = active ? active(path) : path === to || path.startsWith(to + "/");
+              return (
+                <Link key={to} to={to} className={`nav-ade-link ${on ? "on" : ""}`} aria-current={on ? "page" : undefined} onClick={onPick}>
+                  <Icon size={15} strokeWidth={1.7} aria-hidden />
+                  {label}
+                </Link>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </nav>
   );
 }
@@ -269,7 +329,8 @@ function PhonePairPage() {
 
 function Screen({ path }: { path: string }) {
   let params: Record<string, string> | null;
-  if (path === "/" || path === "/runs" || path === "/pair") return <Gallery />;
+  if (path === "/" || path === "/pair") return <BotsPage />;
+  if (path === "/runs") return <Gallery />;
   if (path === "/phone") return <PhonePairPage />;
   if (path === "/runs/new") return <Gallery currentProject />;
   if (path === "/inbox") return <InboxPage />;
@@ -325,10 +386,10 @@ const PAGE_NAMES: Record<string, string> = {
 
 /** Project, then the run or page: parents dimmed, the current one in full ink. */
 function crumbsFor(path: string, project: string): Crumb[] {
-  const home: Crumb = { label: project, to: "/" };
-  if (path === "/" || path === "/runs" || path === "/pair") return [{ label: "Home" }];
+  const home: Crumb = { label: project, to: "/runs" };
+  if (path === "/" || path === "/pair" || path === "/bots") return [{ label: "Bots" }];
+  if (path === "/runs") return [{ label: "Runs" }];
   if (path === "/inbox") return [{ label: "Inbox" }];
-  if (path === "/bots") return [{ label: "Bots" }];
   if (PAGE_NAMES[path]) return [home, { label: PAGE_NAMES[path]! }];
   if (path.startsWith("/bots/subagents/")) {
     return [{ label: "Bots", to: "/bots" }, { label: "Subagent" }];
@@ -979,7 +1040,8 @@ function SideBots({
                 name={b.name}
                 size={28}
                 isMainPa={b.id === "taskmaster-pa"}
-                flat
+                interactive
+                mood={st === "needs_human" ? "listening" : st === "running" ? "thinking" : "idle"}
               />
               <span className="side-bot-row-name clip">{b.name}</span>
               {st && (
@@ -1105,7 +1167,9 @@ function useWaitingComputerSession(signedIn: boolean): {
         .catch(() => {});
     };
     const initial = window.setTimeout(() => poll(false), 600);
-    const interval = window.setInterval(() => poll(true), 3500);
+    const interval = window.setInterval(() => {
+      if (!document.hidden) poll(true);
+    }, 6000);
     const onVis = () => {
       if (document.visibilityState === "visible") poll(true);
     };
@@ -1465,9 +1529,25 @@ export function App() {
 
   const project = projectName(settings.data?.project);
   const crumbs = crumbsFor(path, project);
-  const showGit = path !== "/inbox" && path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/bots";
-  const botSurface = path === "/bots" || path.startsWith("/bots/subagents/");
+  const inAdeStudio = isAdePath(path);
+  const adeOpen = Boolean(p.showCoding) || inAdeStudio;
+  const showGit = inAdeStudio && path !== "/runs";
   const showBots = p.showBots !== false;
+  const toggleAdeStudio = () => {
+    if (adeOpen) {
+      setPrefs({ showCoding: false });
+      if (inAdeStudio) {
+        closeDrawer();
+        navigate("/");
+      }
+    } else {
+      setPrefs({ showCoding: true });
+      if (!inAdeStudio) {
+        closeDrawer();
+        navigate("/runs");
+      }
+    }
+  };
   const shareId = /^\/share\/([^/]+)$/.exec(path)?.[1];
   if (shareId) {
     return (
@@ -1505,27 +1585,49 @@ export function App() {
               narrow={narrow}
               menuOpen={drawer}
               splitOpen={splitPath !== null}
-              onToggleSplit={narrow ? undefined : toggleSplit}
+              onToggleSplit={narrow || !inAdeStudio ? undefined : toggleSplit}
               showGit={showGit}
               extra={/^\/runs\/(?!new$)[^/]+/.test(path) ? <RunBar /> : null}
             />
-            <aside ref={sidebar} inert={narrow && !drawer} className={`side ${drawer ? "open" : ""} ${botSurface ? "side-no-gallery" : ""}`} aria-label="Main">
+            <aside ref={sidebar} inert={narrow && !drawer} className={`side ${drawer ? "open" : ""} ${!inAdeStudio ? "side-no-gallery" : ""}`} aria-label="Main">
               <div className="side-brand-row">
                 <Link to="/" className="brand side-brand" onClick={() => setDrawer(false)}>
-                  <img src="/icon.png" alt="" width={22} height={22} className="side-brand-mark" aria-hidden="true" />
+                  <BotAvatar
+                    model3d="chad"
+                    colors={DEFAULT_MODEL_COLORS.chad}
+                    name="Taskmaster"
+                    size={26}
+                    isMainPa
+                    interactive
+                    mood={studioState.mood}
+                    className="side-brand-mark"
+                  />
                   <span>Taskmaster</span>
                 </Link>
                 {narrow && <button type="button" className="icon" aria-label="Close navigation" onClick={closeDrawer}><X size={18} /></button>}
-                <Tip label="New run" keys="N">
-                  <Link
-                    to="/runs/new"
-                    className={`side-new-run-btn ${path === "/runs/new" ? "on" : ""}`}
-                    aria-label="New run"
-                    onClick={() => setDrawer(false)}
-                  >
-                    <Plus size={14} strokeWidth={2} aria-hidden />
-                  </Link>
-                </Tip>
+                {inAdeStudio ? (
+                  <Tip label="New run" keys="N">
+                    <Link
+                      to="/runs/new"
+                      className={`side-new-run-btn ${path === "/runs/new" ? "on" : ""}`}
+                      aria-label="New run"
+                      onClick={() => setDrawer(false)}
+                    >
+                      <Plus size={14} strokeWidth={2} aria-hidden />
+                    </Link>
+                  </Tip>
+                ) : (
+                  <Tip label="New bot" keys="">
+                    <Link
+                      to="/bots?new=1"
+                      className="side-new-run-btn"
+                      aria-label="New bot"
+                      onClick={() => setDrawer(false)}
+                    >
+                      <Plus size={14} strokeWidth={2} aria-hidden />
+                    </Link>
+                  </Tip>
+                )}
               </div>
               <div className="side-search">
                 <button className="palette-hint" onClick={() => setPalette({ open: true, mode: "all" })}>
@@ -1534,9 +1636,15 @@ export function App() {
                   <kbd>{MOD} K</kbd>
                 </button>
               </div>
-              <Navigation path={path} showBots={showBots} onPick={closeDrawer} />
-              {showBots && botSurface && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
-              {!botSurface && <RunList runs={runs.data} path={path} onPick={closeDrawer} />}
+              <Navigation
+                path={path}
+                showBots={showBots}
+                adeOpen={adeOpen}
+                onToggleAde={toggleAdeStudio}
+                onPick={closeDrawer}
+              />
+              {showBots && !inAdeStudio && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
+              {inAdeStudio && <RunList runs={runs.data} path={path} onPick={closeDrawer} />}
               <SideFooter path={path} onPick={closeDrawer} showBots={showBots} />
             </aside>
             {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
@@ -1561,35 +1669,24 @@ export function App() {
             <nav inert={drawer} className="mobile-bottom-bar" aria-label="Quick navigation">
               <Link
                 to="/"
-                className={`mbar-item ${path === "/" || path === "/runs" ? "on" : ""}`}
+                className={`mbar-item ${path === "/" || path.startsWith("/bots") ? "on" : ""}`}
                 onClick={closeDrawer}
               >
-                <LayoutGrid size={16} strokeWidth={1.7} />
-                <span>Home</span>
+                <Bot size={16} strokeWidth={1.7} />
+                <span>Bots</span>
+                {waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
               </Link>
-              {showBots ? (
-                <Link
-                  to="/bots"
-                  className={`mbar-item ${path.startsWith("/bots") ? "on" : ""}`}
-                  onClick={closeDrawer}
-                >
-                  <Bot size={16} strokeWidth={1.7} />
-                  <span>Bots</span>
-                  {waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
-                </Link>
-              ) : (
-                <Link
-                  to="/files"
-                  className={`mbar-item ${path.startsWith("/files") ? "on" : ""}`}
-                  onClick={closeDrawer}
-                >
-                  <FolderTree size={16} strokeWidth={1.7} />
-                  <span>Files</span>
-                </Link>
-              )}
-              <Link to={showBots ? "/routines" : "/reviews"} className={`mbar-item ${path === (showBots ? "/routines" : "/reviews") ? "on" : ""}`} onClick={closeDrawer}>
-                {showBots ? <Clock size={17} /> : <GitPullRequest size={17} />}
-                <span>{showBots ? "Routines" : "Reviews"}</span>
+              <Link
+                to="/connect"
+                className={`mbar-item ${path.startsWith("/connect") ? "on" : ""}`}
+                onClick={closeDrawer}
+              >
+                <Laptop size={16} strokeWidth={1.7} />
+                <span>Devices</span>
+              </Link>
+              <Link to={showBots ? "/routines" : "/runs"} className={`mbar-item ${path === (showBots ? "/routines" : "/runs") ? "on" : ""}`} onClick={closeDrawer}>
+                {showBots ? <Clock size={17} /> : <LayoutGrid size={17} />}
+                <span>{showBots ? "Routines" : "Runs"}</span>
               </Link>
               <button
                 type="button"

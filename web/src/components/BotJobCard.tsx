@@ -109,17 +109,33 @@ export function BotJobCard({
       )}
 
       {open && (
-        <ol className="job-milestones" data-testid="bot-job-milestones">
-          {milestones.length === 0 && <li className="muted">No checkpoints yet</li>}
-          {milestones.map((m) => (
-            <li key={m.seq} className={`job-ms job-ms-${m.kind}`}>
-              <span className="job-ms-time mono">
-                {new Date(m.ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-              </span>
-              <span>{m.text}</span>
-            </li>
-          ))}
-        </ol>
+        <div className="job-details-body">
+          {turn.stream_thought?.trim() && (
+            <div className="comp-thought-body small" data-testid="bot-job-thought">
+              {turn.stream_thought.trim()}
+            </div>
+          )}
+          <ol className="job-milestones" data-testid="bot-job-milestones">
+            {milestones.length === 0 && turn.steps.length === 0 && !turn.stream_thought?.trim() && (
+              <li className="muted">Waiting for first step…</li>
+            )}
+            {milestones.map((m) => (
+              <li key={m.seq} className={`job-ms job-ms-${m.kind}`}>
+                <span className="job-ms-time mono">
+                  {new Date(m.ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                </span>
+                <span>{m.text}</span>
+              </li>
+            ))}
+            {milestones.length === 0 &&
+              turn.steps.slice(-8).map((st, idx) => (
+                <li key={`step-${idx}`} className="job-ms job-ms-progress">
+                  <span className="job-ms-time mono">#{idx + 1}</span>
+                  <span>{st.summary || st.tool}</span>
+                </li>
+              ))}
+          </ol>
+        </div>
       )}
 
       {queued.length > 0 && (

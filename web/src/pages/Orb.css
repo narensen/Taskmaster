@@ -81,47 +81,185 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
-  min-height: 150px;
+  gap: 18px;
+  min-height: 220px;
+  padding: 12px 0;
   text-align: center;
+}
+
+.orb-presence-wrap {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 196px;
+  height: 196px;
+}
+
+.orb-presence-wrap::before {
+  content: "";
+  position: absolute;
+  inset: -18px;
+  border-radius: 999px;
+  background: radial-gradient(circle, color-mix(in srgb, var(--ink) 10%, transparent) 0%, transparent 68%);
+  opacity: 0.55;
+  pointer-events: none;
+  transition: opacity 220ms ease, transform 220ms ease;
+}
+
+.orb-presence-wrap.is-listening::before,
+.orb-presence-wrap.is-speaking::before {
+  opacity: 1;
+}
+
+.orb-acoustic-ring {
+  position: absolute;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+  pointer-events: none;
+  transition: transform 90ms linear, border-color 220ms ease, opacity 220ms ease;
+}
+
+.orb-ring-outer {
+  inset: 0;
+  opacity: 0.5;
+  animation: orb-ring-breathe 4.4s ease-in-out infinite;
+}
+
+.orb-ring-inner {
+  inset: 16px;
+  border-color: color-mix(in srgb, var(--ink) 22%, transparent);
+  opacity: 0.72;
+  animation: orb-ring-breathe 3.4s ease-in-out infinite reverse;
+}
+
+.orb-presence-wrap.is-listening .orb-acoustic-ring,
+.orb-presence-wrap.is-speaking .orb-acoustic-ring {
+  border-color: color-mix(in srgb, var(--ink) 42%, transparent);
+  opacity: 0.95;
+}
+
+.orb-avatar-pedestal {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+}
+
+.orb-avatar-pedestal .bot-avatar {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+}
+
+@keyframes orb-ring-breathe {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 0.78; }
+}
+
+.orb-waveform {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+}
+
+.orb-wave-bar {
+  width: 3px;
+  height: 28px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 38%, transparent);
+  transform-origin: center;
+  transition: transform 75ms ease-out, background-color 180ms ease;
+}
+
+.orb-waveform.is-active .orb-wave-bar {
+  background: var(--ink);
+  animation: orb-wave-pulse 1.15s ease-in-out infinite;
+}
+
+.orb-waveform.is-active .orb-wave-bar:nth-child(odd) {
+  animation-delay: -0.35s;
+}
+
+.orb-waveform.is-active .orb-wave-bar:nth-child(3n) {
+  animation-delay: -0.7s;
+}
+
+@keyframes orb-wave-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+.orb-stage-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
 }
 
 .orb-glyph-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 72px;
-  height: 72px;
+  width: 56px;
+  height: 56px;
   padding: 0;
-  background: transparent !important;
-  border: 1px solid var(--line) !important;
+  background: color-mix(in srgb, var(--ink) 4%, transparent) !important;
+  border: 1px solid var(--line-strong, var(--line)) !important;
   border-radius: 999px;
   color: var(--ink) !important;
   box-shadow: none !important;
   cursor: pointer;
-  transition: border-color 140ms ease, transform 140ms ease;
+  transition: border-color 140ms ease, transform 120ms ease, background-color 140ms ease;
 }
 
 .orb-glyph-btn:hover,
 .orb-glyph-btn:focus-visible,
 .orb-glyph-btn.is-live {
   border-color: var(--ink) !important;
+  background: color-mix(in srgb, var(--ink) 11%, transparent) !important;
+}
+
+.orb-quit-link {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted) !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  padding: 8px 6px;
+  min-height: 36px;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.orb-quit-link:hover,
+.orb-quit-link:focus-visible {
+  color: var(--ink) !important;
 }
 
 .orb-companion-voice-line {
   font-size: 12px;
+  letter-spacing: 0.01em;
   color: var(--muted);
   margin: 0;
 }
 
 .orb-companion-caption {
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.55;
   color: var(--ink);
   max-width: 52ch;
   margin: 0 auto;
   overflow-wrap: anywhere;
   white-space: normal;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orb-ring-outer,
+  .orb-ring-inner {
+    animation: none;
+  }
 }
 
 .orb-companion-card {

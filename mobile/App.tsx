@@ -24,11 +24,13 @@ import { RunDetailScreen } from "./src/screens/RunDetailScreen";
 import { FilesScreen } from "./src/screens/FilesScreen";
 import { IssuesScreen } from "./src/screens/IssuesScreen";
 import { BotsScreen } from "./src/screens/BotsScreen";
+import { ComputerScreen } from "./src/screens/ComputerScreen";
 import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
 
-const destinations = ["Home", "Inbox", "Runs", "Bots", "Issues", "Files", "Devices"] as const;
-type Destination = typeof destinations[number];
+const primaryDestinations = ["Bots", "Computer", "Inbox", "Devices"] as const;
+const codingDestinations = ["Home", "Runs", "Issues", "Files"] as const;
+type Destination = (typeof primaryDestinations)[number] | (typeof codingDestinations)[number];
 const connection = { direct: "Direct", realtime: "Realtime", relay: "Cloud queue", offline: "Offline" };
 
 export default function App() {
@@ -143,7 +145,8 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   switchProject: (path: string) => void;
   remove: (id: string) => void;
 }) {
-  const [screen, setScreen] = useState<Destination>("Home");
+  const [screen, setScreen] = useState<Destination>("Bots");
+  const [showCoding, setShowCoding] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
   const [prompt, setPrompt] = useState("");
@@ -223,7 +226,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     setRunId(null);
     setScreen(next);
   };
-  useBack(!!runId || screen !== "Home", () => runId ? setRunId(null) : navigate("Home"));
+  useBack(!!runId || screen !== "Bots", () => runId ? setRunId(null) : navigate("Bots"));
 
   const project = projects.data.find((p) => active.activeProject ? p.path === active.activeProject : p.current);
   const context = [project?.name || active.activeProject, active.name, connection[client.transportMeta.tier]]
@@ -244,6 +247,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
       {runId ? <RunDetailScreen key={runId} theme={theme} client={client} runId={runId}
         repoFiles={files.data} approvals={approvals.data} approvalError={approvals.error} onBack={() => setRunId(null)} onRefreshParent={refresh} />
       : screen === "Bots" ? <BotsScreen theme={theme} client={client} repoFiles={files.data} />
+      : screen === "Computer" ? <ComputerScreen theme={theme} client={client} onOpenBots={() => navigate("Bots")} />
       : screen === "Issues" ? <IssuesScreen theme={theme} client={client} onStartFixRun={async (issue) => {
           const created = await client.createRun({ prompt: `Fix issue ${issue.key}: ${issue.title}\n${issue.url}`, mode: "auto" });
           setRunId(created.id);
@@ -267,11 +271,25 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
                 <Action theme={theme} label="Close navigation" glyph="×" onPress={() => setMenu(false)} />
               </View>
               <Text style={[ui.meta, { color: theme.muted, marginBottom: 18 }]}>{context}</Text>
-              {destinations.map((name) => (
+              {primaryDestinations.map((name) => (
                 <Pressable key={name} style={[styles.destination, { borderColor: theme.line }]}
                   accessibilityState={{ selected: name === screen }} onPress={() => navigate(name)}>
                   <Text style={[ui.title, { color: theme.ink }]}>{name}</Text>
-                  {name === "Inbox" && <Text style={[ui.meta, { color: theme.muted }]}>{decisions.length} run decisions</Text>}
+                  {name === "Inbox" && <Text style={[ui.meta, { color: theme.muted }]}>{decisions.length} pending</Text>}
+                  {name === screen && <Text style={{ color: theme.ink }}>✓</Text>}
+                </Pressable>
+              ))}
+              <Pressable style={[styles.destination, { borderColor: theme.line }]}
+                onPress={() => setShowCoding((v) => !v)}>
+                <Text style={[ui.meta, { color: theme.muted }]}>
+                  ADE Studio
+                </Text>
+                <Text style={[ui.meta, { color: theme.muted }]}>{showCoding ? "−" : "+"}</Text>
+              </Pressable>
+              {showCoding && codingDestinations.map((name) => (
+                <Pressable key={name} style={[styles.destination, { borderColor: theme.line }]}
+                  accessibilityState={{ selected: name === screen }} onPress={() => navigate(name)}>
+                  <Text style={[ui.title, { color: theme.ink }]}>{name}</Text>
                   {name === screen && <Text style={{ color: theme.ink }}>✓</Text>}
                 </Pressable>
               ))}

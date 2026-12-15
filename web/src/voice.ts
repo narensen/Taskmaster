@@ -1,5 +1,67 @@
 import { api } from "./api";
+import { toast } from "./overlay";
 import { splitSpeechSentences } from "./voiceRouting";
+
+let localVoicePrompted = false;
+let localVoiceInstalling = false;
+
+async function runLocalVoiceInstall(): Promise<void> {
+  if (localVoiceInstalling) return;
+  localVoiceInstalling = true;
+  try {
+    const initial = await api.installLocalVoice();
+    toast(
+      "Installing local voice…",
+      initial.message || "Setting up faster-whisper and kokoro-onnx in ~/.taskmaster/voice-venv.",
+      12_000,
+    );
+    const deadline = Date.now() + 5 * 60_000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const st = await api.voiceStatus().catch(() => null);
+      const state = st?.install?.state;
+      if (state === "ready" || st?.ready) {
+        toast("Local voice installed", "Offline Whisper and Kokoro are ready to use.", 8000);
+        return;
+      }
+      if (state === "failed") {
+        toast("Local voice install failed", st?.install?.message || "Could not install local voice packages.", 10_000);
+        return;
+      }
+    }
+    toast("Local voice install still running", "Check Settings → Voice in a minute for completion.", 8000);
+  } catch (err) {
+    toast("Local voice install failed", err instanceof Error ? err.message : String(err), 10_000);
+  } finally {
+    localVoiceInstalling = false;
+  }
+}
+
+async function maybePromptLocalVoiceInstall(): Promise<void> {
+  if (localVoicePrompted || localVoiceInstalling) return;
+  localVoicePrompted = true;
+  try {
+    const st = await api.voiceStatus();
+    if (st.ready || st.cloud_fallback_configured || st.install?.state === "installing" || st.install?.state === "ready") {
+      return;
+    }
+    toast(
+      "Install local voice?",
+      "Offline Whisper + Kokoro aren't installed yet. Install them locally into ~/.taskmaster/voice-venv?",
+      15_000,
+      {
+        action: {
+          label: "Install",
+          run: () => {
+            void runLocalVoiceInstall();
+          },
+        },
+      },
+    );
+  } catch {
+    // Ignore status probe errors; voice capture continues with browser fallback.
+  }
+}
 
 export type VoicePhase = "idle" | "listening" | "processing" | "speaking";
 
@@ -56,6 +118,29 @@ class TmPcmCaptureProcessor extends AudioWorkletProcessor {
 }
 registerProcessor('tm-pcm16-capture', TmPcmCaptureProcessor);
 `;
+
+const TRAILING_CONTINUATION_RE =
+  /(?:,|\.\.\.|\b(?:and|or|but|so|because|with|for|to|in|on|of|the|a|an|that|which|who|um|uh|erm|like|actually|also|then|if|when|while|where|about|from|into|whether))\s*$/i;
+const SHORT_TERMINAL_RE =
+  /^(?:stop|cancel|yes|yeah|yep|no|nope|ok|okay|pause|resume|done|send|quit|exit|go|hello|hi|hey|thanks|thank you)$/i;
+
+/**
+ * Smart two-tier end-of-turn silence window:
+ * - Short single commands end snappily (~750ms)
+ * - Trailing continuation/filler words extend grace (~2150ms) so mid-sentence thinking pauses don't cut off
+ * - Standard speech uses the configured base window (default 1300ms)
+ */
+export function computeSmartEndpointMs(baseMs: number, interimText: string): number {
+  const clean = interimText.trim();
+  if (!clean) return baseMs;
+  if (SHORT_TERMINAL_RE.test(clean)) {
+    return Math.min(baseMs, 750);
+  }
+  if (TRAILING_CONTINUATION_RE.test(clean)) {
+    return Math.min(3000, Math.max(baseMs + 850, 2150));
+  }
+  return baseMs;
+}
 
 /** Strip markdown & URLs so spoken replies stay concise and natural aloud. */
 export function stripMarkdownForSpeech(raw: string): string {
@@ -170,6 +255,8 @@ export class VoiceController {
   private levelRaf: number | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
   private activeSourceResolve: (() => void) | null = null;
+  private activeAudioEl: HTMLAudioElement | null = null;
+  private activeAudioUrl: string | null = null;
   private fallbackSpeechTimer: number | null = null;
   private playbackSeq = 0;
   private bargeInStream: MediaStream | null = null;
@@ -195,9 +282,12 @@ export class VoiceController {
   private recognition: SpeechRecognitionLike | null = null;
   private browserFinalText = "";
   private browserInterimText = "";
+  private browserSrError: string | null = null;
   private continuousVad = false;
+  private autoStopOnSilence = true;
   private startedViaPushToTalk = true;
-  private vadEndpointMs = 320;
+  private vadEndpointMs = 1300;
+  private noiseFloor = 0.008;
   private heardSpeechInUtterance = false;
   private speechStartedAt = 0;
   private silenceSince = 0;
@@ -212,7 +302,7 @@ export class VoiceController {
   }
 
   setVadEndpointMs(ms: number) {
-    this.vadEndpointMs = Math.max(180, Math.min(1500, ms || 320));
+    this.vadEndpointMs = Math.max(450, Math.min(3000, ms || 1300));
   }
 
   getPhase(): VoicePhase {
@@ -464,6 +554,21 @@ export class VoiceController {
       }
       this.activeSource = null;
     }
+    if (this.activeAudioEl) {
+      try {
+        this.activeAudioEl.onended = null;
+        this.activeAudioEl.onerror = null;
+        this.activeAudioEl.pause();
+        this.activeAudioEl.src = "";
+      } catch {
+        // Ignore
+      }
+      this.activeAudioEl = null;
+    }
+    if (this.activeAudioUrl) {
+      URL.revokeObjectURL(this.activeAudioUrl);
+      this.activeAudioUrl = null;
+    }
     if (this.activeSourceResolve) {
       const done = this.activeSourceResolve;
       this.activeSourceResolve = null;
@@ -484,6 +589,39 @@ export class VoiceController {
       this.stopMeter();
       this.setPhase("idle");
     }
+  }
+
+  private async playBlobViaAudioElement(blob: Blob, seq: number): Promise<void> {
+    if (seq !== this.playbackSeq || this.phase !== "speaking") return;
+    const url = URL.createObjectURL(blob);
+    this.activeAudioUrl = url;
+    const audio = new Audio(url);
+    this.activeAudioEl = audio;
+    const started = performance.now();
+    this.fallbackSpeechTimer = window.setInterval(() => {
+      const t = (performance.now() - started) * 0.014;
+      this.emitLevel(0.28 + Math.abs(Math.sin(t)) * 0.48);
+    }, 45);
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        if (this.fallbackSpeechTimer !== null) {
+          window.clearInterval(this.fallbackSpeechTimer);
+          this.fallbackSpeechTimer = null;
+        }
+        this.emitLevel(0);
+        if (this.activeAudioEl === audio) this.activeAudioEl = null;
+        if (this.activeAudioUrl === url) {
+          URL.revokeObjectURL(url);
+          this.activeAudioUrl = null;
+        }
+        if (this.activeSourceResolve === finish) this.activeSourceResolve = null;
+        resolve();
+      };
+      this.activeSourceResolve = finish;
+      audio.onended = finish;
+      audio.onerror = finish;
+      audio.play().catch(finish);
+    });
   }
 
   /** Stream speech sentence-by-sentence with parallel next-clause prefetch for fast TTFA. */
@@ -514,7 +652,10 @@ export class VoiceController {
 
     try {
       const ctx = this.ensureAudioContext();
-      if (ctx && sentences.length > 0 && Date.now() >= this.serverTtsUnavailableUntil) {
+      if (ctx && ctx.state === "suspended") {
+        await ctx.resume().catch(() => {});
+      }
+      if (sentences.length > 0 && Date.now() >= this.serverTtsUnavailableUntil) {
         const inflight = new Map<number, ReturnType<typeof fetchChunk>>();
         inflight.set(0, fetchChunk(sentences[0]!));
         if (sentences.length > 1) {
@@ -533,31 +674,44 @@ export class VoiceController {
           lastTtsEngine = res.engine;
           if (res.cloudFallback) usedCloud = true;
 
-          const buf = await ctx.decodeAudioData(await res.blob.arrayBuffer());
-          if (seq !== this.playbackSeq || this.phase !== "speaking") return;
-          if (firstAudioMs === 0) {
-            firstAudioMs = Math.round(performance.now() - speakStarted);
+          let playedViaWebAudio = false;
+          if (ctx && ctx.state === "running") {
+            try {
+              const buf = await ctx.decodeAudioData(await res.blob.arrayBuffer());
+              if (seq !== this.playbackSeq || this.phase !== "speaking") return;
+              if (firstAudioMs === 0) {
+                firstAudioMs = Math.round(performance.now() - speakStarted);
+              }
+              const src = ctx.createBufferSource();
+              src.buffer = buf;
+              const analyser = ctx.createAnalyser();
+              analyser.fftSize = 256;
+              src.connect(analyser);
+              analyser.connect(ctx.destination);
+              this.activeSource = src;
+              this.startAnalyserMeter(analyser);
+              await new Promise<void>((resolve) => {
+                this.activeSourceResolve = resolve;
+                src.onended = () => {
+                  if (this.activeSourceResolve === resolve) this.activeSourceResolve = null;
+                  resolve();
+                };
+                src.start(0);
+              });
+              if (this.activeSource === src) {
+                this.activeSource = null;
+                this.stopMeter();
+              }
+              playedViaWebAudio = true;
+            } catch {
+              playedViaWebAudio = false;
+            }
           }
-
-          const src = ctx.createBufferSource();
-          src.buffer = buf;
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 256;
-          src.connect(analyser);
-          analyser.connect(ctx.destination);
-          this.activeSource = src;
-          this.startAnalyserMeter(analyser);
-          await new Promise<void>((resolve) => {
-            this.activeSourceResolve = resolve;
-            src.onended = () => {
-              if (this.activeSourceResolve === resolve) this.activeSourceResolve = null;
-              resolve();
-            };
-            src.start(0);
-          });
-          if (this.activeSource === src) {
-            this.activeSource = null;
-            this.stopMeter();
+          if (!playedViaWebAudio) {
+            if (firstAudioMs === 0) {
+              firstAudioMs = Math.round(performance.now() - speakStarted);
+            }
+            await this.playBlobViaAudioElement(res.blob, seq);
           }
         }
         this.setCloudFallback(usedCloud);
@@ -584,7 +738,7 @@ export class VoiceController {
         return;
       }
     } catch {
-      this.serverTtsUnavailableUntil = Date.now() + 15_000;
+      this.serverTtsUnavailableUntil = Date.now() + 8_000;
       // Fall back cleanly to browser Web Speech when server TTS cannot run.
     }
 
@@ -615,6 +769,8 @@ export class VoiceController {
         };
         utter.onend = done;
         utter.onerror = done;
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.resume();
         window.speechSynthesis.speak(utter);
       } catch {
         this.stopBargeInMonitor();
@@ -627,23 +783,29 @@ export class VoiceController {
   /** Start microphone capture via AudioWorklet PCM (or MediaRecorder fallback) + adaptive VAD. */
   async startListening(opts?: {
     autoVad?: boolean;
+    autoStopOnSilence?: boolean;
     vadEndpointMs?: number;
     reuseStream?: MediaStream;
     seedPcmChunks?: Float32Array[];
   }): Promise<void> {
+    void maybePromptLocalVoiceInstall();
     this.stopSpeaking();
     await this.abortListening();
 
     this.continuousVad = Boolean(opts?.autoVad);
+    // Automatic silence detection is ON by default so users don't have to manually press Stop after speaking.
+    this.autoStopOnSilence = opts?.autoStopOnSilence ?? true;
     this.startedViaPushToTalk = !this.continuousVad;
     if (opts?.vadEndpointMs !== undefined) {
       this.setVadEndpointMs(opts.vadEndpointMs);
     }
+    this.noiseFloor = 0.008;
     this.heardSpeechInUtterance = Boolean(opts?.seedPcmChunks && opts.seedPcmChunks.length > 0);
     this.speechStartedAt = this.heardSpeechInUtterance ? performance.now() : 0;
     this.silenceSince = 0;
     this.browserFinalText = "";
     this.browserInterimText = "";
+    this.browserSrError = null;
     this.pcmChunks = opts?.seedPcmChunks ? [...opts.seedPcmChunks] : [];
     this.firstSpeechChunkIdx = this.pcmChunks.length > 0 ? 0 : -1;
     this.lastSpeechChunkIdx = this.pcmChunks.length > 0 ? this.pcmChunks.length - 1 : -1;
@@ -668,8 +830,14 @@ export class VoiceController {
       }
     } catch (err) {
       if (!SR) {
+        const raw = err instanceof Error ? err.message : "Microphone access unavailable";
+        const isDenied =
+          (err instanceof DOMException && err.name === "NotAllowedError") ||
+          /not allowed|denied permission/i.test(raw);
         this.callbacks.onError?.(
-          err instanceof Error ? err.message : "Microphone access unavailable",
+          isDenied
+            ? "Microphone permission was blocked. Allow mic access in your browser/app permissions (or update Taskmaster Desktop) and click Retry."
+            : raw,
         );
         this.setPhase("idle");
         return;
@@ -705,7 +873,9 @@ export class VoiceController {
             this.callbacks.onInterim?.(combined);
           }
         };
-        rec.onerror = () => {};
+        rec.onerror = (ev) => {
+          this.browserSrError = ev?.error || "speech-error";
+        };
         rec.start();
         this.recognition = rec;
       } catch {
@@ -734,13 +904,17 @@ export class VoiceController {
               const zcr = computeZeroCrossingRatio(samples);
               const rms = Math.min(1, rawRms * 5.0);
               this.emitLevel(rms);
-              // Speech band has voice energy with speech-range ZCR (<0.42 filters steady high-freq fan noise).
-              const speechLikely = rawRms > 0.015 && zcr < 0.42;
+              // Adaptive noise floor tracks ambient room/fan hum so silence detection works on every mic.
+              const speechThreshold = Math.max(0.011, Math.min(0.055, this.noiseFloor * 2.4 + 0.005));
+              const speechLikely = rawRms > speechThreshold && zcr < 0.44;
+              if (!speechLikely) {
+                this.noiseFloor = this.noiseFloor * 0.96 + Math.min(rawRms, 0.025) * 0.04;
+              }
               if (speechLikely) {
                 if (this.firstSpeechChunkIdx < 0) this.firstSpeechChunkIdx = chunkIdx;
                 this.lastSpeechChunkIdx = chunkIdx;
               }
-              if (this.continuousVad) {
+              if (this.continuousVad || this.autoStopOnSilence) {
                 const now = performance.now();
                 if (speechLikely) {
                   if (!this.heardSpeechInUtterance) {
@@ -748,11 +922,17 @@ export class VoiceController {
                     this.speechStartedAt = now;
                   }
                   this.silenceSince = 0;
-                } else if (this.heardSpeechInUtterance && now - this.speechStartedAt > 250) {
+                } else if (this.heardSpeechInUtterance && now - this.speechStartedAt > 420) {
                   if (this.silenceSince === 0) this.silenceSince = now;
-                  else if (now - this.silenceSince >= this.vadEndpointMs && this.phase === "listening") {
-                    this.silenceSince = 0;
-                    void this.stopListening();
+                  else {
+                    const effectiveEndMs = computeSmartEndpointMs(
+                      this.vadEndpointMs,
+                      [this.browserFinalText, this.browserInterimText].filter(Boolean).join(" "),
+                    );
+                    if (now - this.silenceSince >= effectiveEndMs && this.phase === "listening") {
+                      this.silenceSince = 0;
+                      void this.stopListening();
+                    }
                   }
                 }
               }
@@ -778,19 +958,29 @@ export class VoiceController {
           analyser.fftSize = 256;
           src.connect(analyser);
           this.startAnalyserMeter(analyser, (rms) => {
-            if (!this.continuousVad) return;
+            if (!this.continuousVad && !this.autoStopOnSilence) return;
             const now = performance.now();
-            if (rms > 0.08) {
+            const speechThreshold = Math.max(0.055, Math.min(0.24, this.noiseFloor * 12 + 0.03));
+            if (rms > speechThreshold) {
               if (!this.heardSpeechInUtterance) {
                 this.heardSpeechInUtterance = true;
                 this.speechStartedAt = now;
               }
               this.silenceSince = 0;
-            } else if (this.heardSpeechInUtterance && now - this.speechStartedAt > 250) {
-              if (this.silenceSince === 0) this.silenceSince = now;
-              else if (now - this.silenceSince >= this.vadEndpointMs && this.phase === "listening") {
-                this.silenceSince = 0;
-                void this.stopListening();
+            } else {
+              this.noiseFloor = this.noiseFloor * 0.96 + Math.min(rms / 5, 0.025) * 0.04;
+              if (this.heardSpeechInUtterance && now - this.speechStartedAt > 420) {
+                if (this.silenceSince === 0) this.silenceSince = now;
+                else {
+                  const effectiveEndMs = computeSmartEndpointMs(
+                    this.vadEndpointMs,
+                    [this.browserFinalText, this.browserInterimText].filter(Boolean).join(" "),
+                  );
+                  if (now - this.silenceSince >= effectiveEndMs && this.phase === "listening") {
+                    this.silenceSince = 0;
+                    void this.stopListening();
+                  }
+                }
               }
             }
           });
@@ -858,11 +1048,25 @@ export class VoiceController {
     const sr = this.recognition;
     this.recognition = null;
     if (sr) {
-      try {
-        sr.stop();
-      } catch {
-        // Ignore
-      }
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        const prevEnd = sr.onend;
+        sr.onend = () => {
+          prevEnd?.();
+          finish();
+        };
+        window.setTimeout(finish, 260);
+        try {
+          sr.stop();
+        } catch {
+          finish();
+        }
+      });
     }
 
     this.teardownCaptureNodes();
@@ -973,11 +1177,33 @@ export class VoiceController {
         viaPushToTalk: this.startedViaPushToTalk,
         cloudFallback: usedCloud,
       });
+    } else if (this.continuousVad && !this.browserSrError) {
+      // In hands-free mode, ignore brief ambient clicks/breaths and re-arm listening quietly.
+      window.setTimeout(() => {
+        if (this.continuousVad && this.phase === "idle") {
+          void this.startListening({ autoVad: true });
+        }
+      }, 180);
+    } else if (this.browserSrError) {
+      const reason =
+        this.browserSrError === "not-allowed"
+          ? "Microphone permission was denied in the browser."
+          : this.browserSrError === "network"
+            ? "Browser speech recognition requires network access and local Whisper is not installed. Install local Whisper or configure an OpenAI/Groq key in Settings."
+            : `Speech recognition error (${this.browserSrError}).`;
+      this.callbacks.onError?.(reason);
+    } else if (!this.heardSpeechInUtterance) {
+      this.callbacks.onError?.("No speech detected — check your microphone input and try again.");
+    } else {
+      this.callbacks.onError?.(
+        "Could not transcribe audio. Check microphone volume or local Whisper status in Settings.",
+      );
     }
     return text;
   }
 
   async abortListening() {
+    this.continuousVad = false;
     this.stopMeter();
     this.teardownCaptureNodes();
     this.pcmChunks = [];

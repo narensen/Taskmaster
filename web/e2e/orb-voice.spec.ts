@@ -37,9 +37,12 @@ test("Orb renders on pure app-black without pills or tiles and surfaces configur
       });
     }
   }
+  // Clicking X cleanly quits voice mode and returns to Bots.
+  await page.getByRole("button", { name: "Quit voice mode" }).click();
+  await expect(page).toHaveURL(/\/bots/);
 });
 
-test("Wake word setting propagates to Home dictation button", async ({ open, page }) => {
+test("Wake word setting propagates to Runs dictation button", async ({ open, page }) => {
   await page.route("**/api/computer/settings", (route) =>
     route.fulfill({
       json: {
@@ -50,7 +53,7 @@ test("Wake word setting propagates to Home dictation button", async ({ open, pag
       },
     }),
   );
-  await open("/");
+  await open("/runs");
   const dictate = page.getByTestId("gallery-dictate-btn");
   await expect(dictate).toBeVisible();
   await expect(dictate).toHaveAttribute("data-wake-word", "hey taskmaster");

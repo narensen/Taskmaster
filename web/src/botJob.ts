@@ -58,3 +58,23 @@ export function parseSteerCommand(text: string): string | null {
   const m = /^\/steer\s+([\s\S]+)$/i.exec(text.trim());
   return m?.[1]?.trim() || null;
 }
+
+const NATURAL_STEER_CUES = [
+  "also ",
+  "instead ",
+  "skip ",
+  "change ",
+  "focus on ",
+  "switch to ",
+  "don't ",
+  "do not ",
+  "make sure ",
+  "actually ",
+];
+
+/** Natural mid-task redirection instructions automatically steer the live worker. */
+export function isNaturalSteer(text: string): boolean {
+  const low = text.trim().toLowerCase();
+  if (!low || low.endsWith("?")) return false;
+  return NATURAL_STEER_CUES.some((cue) => low.startsWith(cue));
+}

@@ -373,3 +373,36 @@ export interface BotMessageRow {
   via?: string;
   created_at?: string;
 }
+
+export interface ChromeExtensionStatusSummary {
+  connected: boolean;
+  enabled: boolean;
+  paused: boolean;
+  browser_name?: string | null;
+  tab_count: number;
+  active_tab_id?: number | null;
+  tabs?: Array<{ id: number; title: string; url: string; active: boolean }>;
+}
+
+export interface ComputerStatusSummary {
+  enabled: boolean;
+  bot_desktop: boolean;
+  mode: "host" | "virtual" | string;
+  screenshot_backend?: string | null;
+  pointer_backend?: string | null;
+  window_backend?: string | null;
+  chrome_extension_connected?: boolean;
+  chrome_extension_paused?: boolean;
+  chrome_extension_tabs?: number;
+  chrome_extension?: ChromeExtensionStatusSummary | null;
+}
+
+export interface ComputerScreenSnapshot {
+  source: "desktop" | "chrome";
+  mime: string;
+  data?: string | null;
+  url?: string | null;
+  title?: string | null;
+  unchanged?: boolean;
+  stale?: boolean;
+}

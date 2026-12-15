@@ -151,11 +151,83 @@ def _load_stt():
     from faster_whisper import WhisperModel  # type: ignore
 
     cuda = _cuda_available()
-    device = "cuda" if cuda else "cpu"
-    compute_type = "int8_float16" if cuda else "int8"
-    _STT_MODEL = WhisperModel(DEFAULT_STT_MODEL, device=device, compute_type=compute_type)
+    if cuda:
+        try:
+            _STT_MODEL = WhisperModel(DEFAULT_STT_MODEL, device="cuda", compute_type="int8_float16")
+            _STT_NAME = DEFAULT_STT_MODEL
+            return _STT_MODEL, _STT_NAME
+        except Exception:
+            pass
+    _STT_MODEL = WhisperModel(DEFAULT_STT_MODEL, device="cpu", compute_type="int8")
     _STT_NAME = DEFAULT_STT_MODEL
     return _STT_MODEL, _STT_NAME
+
+
+def _decode_audio_16k(audio_path: str):
+    """Decode WAV/audio into 16 kHz mono float32 numpy array without relying on PyAV's metadata_errors kwarg."""
+    import numpy as np  # type: ignore
+
+    # Fast zero-dependency path for PCM WAV (what Web AudioWorklet & mobile send).
+    try:
+        with wave.open(audio_path, "rb") as wf:
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sr = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+        if sampwidth == 2 and frames:
+            audio = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+            if n_channels > 1:
+                audio = audio.reshape(-1, n_channels).mean(axis=1)
+            if sr != 16000 and len(audio) > 1:
+                target_len = max(1, int(round(len(audio) * 16000.0 / float(sr))))
+                xp = np.linspace(0.0, 1.0, num=len(audio), endpoint=False)
+                x = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+                audio = np.interp(x, xp, audio).astype(np.float32)
+            return audio
+    except Exception:
+        pass
+
+    # Fallback via soundfile for FLAC/OGG/non-PCM WAV.
+    if _has_mod("soundfile"):
+        try:
+            import soundfile as sf  # type: ignore
+
+            data, sr = sf.read(audio_path, dtype="float32", always_2d=False)
+            audio = np.asarray(data, dtype=np.float32)
+            if audio.ndim > 1:
+                audio = audio.mean(axis=1)
+            if sr != 16000 and len(audio) > 1:
+                target_len = max(1, int(round(len(audio) * 16000.0 / float(sr))))
+                xp = np.linspace(0.0, 1.0, num=len(audio), endpoint=False)
+                x = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+                audio = np.interp(x, xp, audio).astype(np.float32)
+            return audio
+        except Exception:
+            pass
+
+    # Fallback via PyAV without the removed `metadata_errors` kwarg (compatible with PyAV 14-19+).
+    if _has_mod("av"):
+        try:
+            import av  # type: ignore
+
+            resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=16000)
+            parts = []
+            with av.open(audio_path, mode="r") as container:
+                stream = next((s for s in container.streams if s.type == "audio"), None)
+                if stream is not None:
+                    for frame in container.decode(stream):
+                        for resampled in resampler.resample(frame):
+                            arr = resampled.to_ndarray()
+                            parts.append(arr.reshape(-1).astype(np.float32) / 32768.0)
+                    for resampled in resampler.resample(None):
+                        arr = resampled.to_ndarray()
+                        parts.append(arr.reshape(-1).astype(np.float32) / 32768.0)
+            if parts:
+                return np.concatenate(parts)
+        except Exception:
+            pass
+
+    return str(audio_path)
 
 
 def _handle_transcribe(req: dict[str, Any]) -> dict[str, Any]:
@@ -171,10 +243,11 @@ def _handle_transcribe(req: dict[str, Any]) -> dict[str, Any]:
     language = req.get("language") or "en"
     pre_trimmed = bool(req.get("pre_trimmed", False))
     use_vad = (not pre_trimmed) and (_has_mod("onnxruntime") or _has_mod("silero_vad"))
+    audio_input = _decode_audio_16k(str(audio_path))
 
     t_stt = time.perf_counter()
     segments, _info = model.transcribe(
-        str(audio_path),
+        audio_input,
         language=language,
         vad_filter=bool(use_vad),
         vad_parameters={"min_silence_duration_ms": 300} if use_vad else None,
@@ -231,7 +304,10 @@ def _handle_speak(req: dict[str, Any]) -> dict[str, Any]:
     import numpy as np  # type: ignore
 
     if mode == "kokoro-onnx":
-        samples, sr = engine_inst.create(text, voice=voice, speed=speed, lang="en-us")
+        try:
+            samples, sr = engine_inst.create(text, voice=voice, speed=speed, lang="en-us")
+        except Exception:
+            samples, sr = engine_inst.create(text, voice=DEFAULT_VOICE, speed=speed, lang="en-us")
         pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
         wav_bytes = _encode_wav_pcm16(pcm, sample_rate=int(sr or 24000))
     else:

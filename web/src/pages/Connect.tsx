@@ -8,7 +8,7 @@
 //   watch and steer runs here.
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Bot, Check, Cloud, Copy, ExternalLink, KeyRound, Laptop, Link2, LogOut, Monitor, Pencil, Plug, RefreshCw, Server, Smartphone, Trash2, Wifi } from "lucide-react";
+import { Bot, Check, Cloud, Copy, ExternalLink, Globe, KeyRound, Laptop, Link2, LogOut, Monitor, Pencil, Plug, RefreshCw, Server, Smartphone, Trash2, Wifi } from "lucide-react";
 import { SelectMenu } from "../components/SelectMenu";
 import {
   api,
@@ -1224,6 +1224,202 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
   );
 }
 
+function ChromeExtensionCard({ view }: { view: ConnectView | null }) {
+  const ext = useLoad(api.extensionStatus, [], 4000);
+  const [offer, setOffer] = useState<PairingOffer | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [blockedText, setBlockedText] = useState("");
+  const [dirtyBlocked, setDirtyBlocked] = useState(false);
+
+  const st = ext.data?.status ?? null;
+  const installPath = ext.data?.install_path ?? null;
+
+  useEffect(() => {
+    if (st && !dirtyBlocked) {
+      setBlockedText(st.config.blocked_domains.join("\n"));
+    }
+  }, [st, dirtyBlocked]);
+
+  const localLink = useMemo(() => {
+    if (!offer) return null;
+    const localRoute = offer.links.find((l) => l.kind === "this-computer") ?? offer.links[0];
+    if (localRoute) return localRoute.url;
+    const base = view?.routes.find((r) => r.kind === "this-computer")?.url ?? window.location.origin + "/";
+    return `${base.replace(/\/+$/, "")}/pair#code=${offer.code}`;
+  }, [offer, view]);
+
+  const generatePair = async () => {
+    setBusy(true);
+    try {
+      const created = await api.createPairing({ label: "Chrome Extension", kind: "browser", ttl_secs: 600 });
+      setOffer(created);
+    } catch {
+      toast("Couldn’t create a Chrome extension pairing code");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const togglePaused = async () => {
+    if (!st) return;
+    setBusy(true);
+    try {
+      await api.extensionConfig({ paused: !st.paused });
+      await ext.reload();
+      toast(st.paused ? "Chrome extension resumed" : "Chrome extension paused", undefined, 2000);
+    } catch {
+      toast("Couldn’t update Chrome extension pause state");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleConfirm = async () => {
+    if (!st) return;
+    setBusy(true);
+    try {
+      await api.extensionConfig({ confirm_sensitive_actions: !st.config.confirm_sensitive_actions });
+      await ext.reload();
+    } catch {
+      toast("Couldn’t update confirmation rule");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveBlocked = async () => {
+    setBusy(true);
+    try {
+      const blocked_domains = blockedText
+        .split(/\r?\n|,/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await api.extensionConfig({ blocked_domains });
+      setDirtyBlocked(false);
+      await ext.reload();
+      toast("Blocked domains saved", undefined, 2000);
+    } catch {
+      toast("Couldn’t save blocked domains");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const statusLine = !st
+    ? "Checking…"
+    : st.connected
+      ? st.paused
+        ? `Paused · ${st.tab_count} ${st.tab_count === 1 ? "tab" : "tabs"}`
+        : `Connected · ${st.browser_name ?? "Chrome"} · ${st.tab_count} ${st.tab_count === 1 ? "tab" : "tabs"}`
+      : "Not connected";
+
+  return (
+    <Card
+      id="chrome-extension"
+      icon={<Globe size={16} strokeWidth={1.7} aria-hidden />}
+      title="Chrome extension"
+      note="Let bots inspect and act in your signed-in Chrome tabs with approval gates for sensitive actions."
+    >
+      <div className="stack" data-testid="connect-chrome-extension">
+        <div className="row gap wrap" style={{ alignItems: "center", justifyContent: "space-between" }}>
+          <span className="small" data-testid="chrome-extension-status">{statusLine}</span>
+          <div className="row gap">
+            {st?.connected && (
+              <button
+                type="button"
+                className="small ghost"
+                disabled={busy}
+                onClick={() => void togglePaused()}
+                data-testid="chrome-extension-pause"
+              >
+                {st.paused ? "Resume control" : "Pause control"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="small"
+              disabled={busy}
+              onClick={() => void generatePair()}
+              data-testid="chrome-extension-pair"
+            >
+              {offer ? "New pairing link" : "Create pairing link"}
+            </button>
+          </div>
+        </div>
+
+        {installPath && (
+          <div className="row gap wrap" style={{ alignItems: "center" }}>
+            <span className="small muted">Load unpacked in chrome://extensions:</span>
+            <code className="small mono grow" style={{ wordBreak: "break-all" }}>{installPath}</code>
+            <CopyButton text={installPath} what="Extension folder path" testId="chrome-extension-copy-path" />
+          </div>
+        )}
+
+        {localLink && offer && (
+          <div className="stack" style={{ paddingTop: 6, borderTop: "1px solid var(--line)" }}>
+            <span className="small muted">Paste this one-time pairing link or code into the Taskmaster Chrome popup:</span>
+            <div className="row gap wrap" style={{ alignItems: "center" }}>
+              <code className="small mono grow" style={{ wordBreak: "break-all" }} data-testid="chrome-extension-pair-link">
+                {localLink}
+              </code>
+              <CopyButton text={localLink} what="Extension pairing link" testId="chrome-extension-copy-link" />
+              <CopyButton text={offer.code} what="Extension pairing code" testId="chrome-extension-copy-code" />
+            </div>
+          </div>
+        )}
+
+        {st?.connected && st.tabs.length > 0 && (
+          <details>
+            <summary className="small muted">Open Chrome tabs ({st.tabs.length})</summary>
+            <ul className="plain-list" style={{ marginTop: 6 }}>
+              {st.tabs.slice(0, 12).map((tab) => (
+                <li key={tab.id} className="ops-row">
+                  <span className={tab.active ? "small" : "small muted"} style={{ fontWeight: tab.active ? 600 : 400 }}>
+                    {tab.title || tab.url}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+
+        {st && (
+          <details>
+            <summary className="small muted">Safety rules &amp; blocked domains</summary>
+            <div className="stack" style={{ marginTop: 8 }}>
+              <label className="row gap small" style={{ alignItems: "center" }}>
+                <input
+                  type="checkbox"
+                  checked={st.config.confirm_sensitive_actions}
+                  disabled={busy}
+                  onChange={() => void toggleConfirm()}
+                />
+                <span>Ask for approval before checkout, send, publish, or delete actions</span>
+              </label>
+              <textarea
+                rows={3}
+                className="mono small"
+                aria-label="Blocked domains"
+                placeholder="One domain per line, e.g. bank.example.com"
+                value={blockedText}
+                onChange={(e) => {
+                  setBlockedText(e.target.value);
+                  setDirtyBlocked(true);
+                }}
+              />
+              <div className="row end">
+                <button type="button" className="small ghost" disabled={busy || !dirtyBlocked} onClick={() => void saveBlocked()}>
+                  Save blocked domains
+                </button>
+              </div>
+            </div>
+          </details>
+        )}
+      </div>
+    </Card>
+  );
+}
+
 export function Connect() {
   const view = useLoad(api.connect, []);
   const devices = useLoad(api.devices, [], 5000);
@@ -1259,6 +1455,7 @@ export function Connect() {
       <Reach view={view.data} onChange={() => view.reload()} />
       <div className="device-sections">
         <PairCard view={view.data} devices={devices.data} onChange={reload} />
+        <ChromeExtensionCard view={view.data} />
         <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />
         <DirectLoginCard onChange={reload} />
         <MachinesCard />

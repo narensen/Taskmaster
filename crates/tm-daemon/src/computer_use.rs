@@ -177,6 +177,9 @@ pub struct ComputerCapabilities {
     pub window_backend: Option<String>,
     pub clipboard_backend: Option<String>,
     pub install_hint: Option<String>,
+    pub chrome_extension_connected: bool,
+    pub chrome_extension_paused: bool,
+    pub chrome_extension_tabs: usize,
 }
 
 pub(crate) fn parse_xrdb_dpi_scale(out: &str) -> Option<f64> {
@@ -286,7 +289,19 @@ pub fn detect_session_scale(in_virtual: bool) -> f64 {
 }
 
 pub(crate) fn has_bin(name: &str) -> bool {
-    tm_harness::sandbox::resolve_binary(name).is_ok()
+    static BIN_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    let cache = BIN_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&found) = guard.get(name)
+    {
+        return found;
+    }
+    let found = tm_harness::sandbox::resolve_binary(name).is_ok();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(name.to_string(), found);
+    }
+    found
 }
 
 fn is_gnome_desktop() -> bool {
@@ -450,6 +465,7 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
     };
 
     let display_scale = detect_session_scale(in_virtual);
+    let ext = crate::chrome_extension::ChromeExtensionHub::global().status();
     ComputerCapabilities {
         enabled,
         bot_desktop: enabled,
@@ -465,6 +481,9 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         window_backend,
         clipboard_backend,
         install_hint,
+        chrome_extension_connected: ext.connected,
+        chrome_extension_paused: ext.paused,
+        chrome_extension_tabs: ext.tab_count,
     }
 }
 
@@ -708,7 +727,7 @@ impl ComputerTools {
         }
         let action_owned = action.to_string();
         let enabled = self.enabled;
-        let settle_after = args_owned.get("settle").and_then(Value::as_bool).unwrap_or(false);
+        let settle_after = args_owned.get("settle").and_then(Value::as_bool).unwrap_or(wait_after >= 0.4);
         let force_full = args_owned.get("full").and_then(Value::as_bool).unwrap_or(false);
         let target_hint: Option<(i64, i64)> = if matches!(action, "click" | "move")
             && let (Some(nx), Some(ny)) = (
@@ -722,8 +741,24 @@ impl ComputerTools {
         } else {
             None
         };
+        // Only pay for before/after screenshot luma diffing when explicitly requested (`verify: true`)
+        // or on `click_text`, avoiding two extra screenshot captures + 120ms sleep per keypress/scroll/click.
+        let verify_change = args_owned.get("verify").and_then(Value::as_bool).unwrap_or(false);
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Option<AgentShot>)> {
-            let msg = run_computer_action(&action_owned, &args_owned)?;
+            let caps_before = if verify_change || capture_after {
+                Some(detect_capabilities(enabled))
+            } else {
+                None
+            };
+            let before_luma = if verify_change {
+                caps_before
+                    .as_ref()
+                    .and_then(|c| c.screenshot_backend.as_deref())
+                    .and_then(sample_luma_vec)
+            } else {
+                None
+            };
+            let mut msg = run_computer_action(&action_owned, &args_owned)?;
             if wait_after > 0.05 {
                 if settle_after {
                     let _ = wait_until_visually_settled((wait_after * 1000.0) as u64);
@@ -732,10 +767,36 @@ impl ComputerTools {
                 }
             } else if settle_after {
                 let _ = wait_until_visually_settled(2200);
+            } else if before_luma.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            if let (Some(before), Some(backend)) = (
+                before_luma.as_deref(),
+                caps_before
+                    .as_ref()
+                    .and_then(|c| c.screenshot_backend.as_deref()),
+            ) && let Some(after) = sample_luma_vec(backend)
+                && let Some(ver) = compute_luma_change_ratio(before, &after)
+            {
+                if ver.screen_changed {
+                    msg.push_str(&format!(
+                        " [verified: screen_changed=true, changed_cells={:.1}%, mean_delta={:.1}]",
+                        ver.changed_ratio * 100.0,
+                        ver.mean_luma_delta
+                    ));
+                } else {
+                    msg.push_str(&format!(
+                        " [warning: screen_changed=false, changed_cells={:.1}%, mean_delta={:.1} — action may have missed or window was unfocused; verify with computer_screen or computer_inspect_point]",
+                        ver.changed_ratio * 100.0,
+                        ver.mean_luma_delta
+                    ));
+                }
             }
             let shot = if capture_after {
-                let caps = detect_capabilities(enabled);
-                if let Some(backend) = caps.screenshot_backend {
+                let backend = caps_before
+                    .and_then(|c| c.screenshot_backend)
+                    .or_else(|| detect_capabilities(enabled).screenshot_backend);
+                if let Some(backend) = backend {
                     capture_screen_for_agent_opts(&backend, None, force_full, target_hint).ok()
                 } else {
                     None
@@ -2446,6 +2507,111 @@ fn ocr_find_non_overlay_with_retry(query: &str) -> anyhow::Result<Vec<OcrMatch>>
     Ok(filter_non_overlay_matches(ocr_find_text(&fresh, query)?))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LumaVerification {
+    pub screen_changed: bool,
+    pub changed_ratio: f64,
+    pub mean_luma_delta: f64,
+}
+
+/// Compare two downscaled luma grids captured before and after a desktop action.
+/// Flags `screen_changed = true` if either >= 0.8% of grid cells shifted by >= 12 luma
+/// units (catching focused buttons, text insertion, caret/menu changes) or the whole-frame
+/// mean delta is >= 1.5.
+pub(crate) fn compute_luma_change_ratio(before: &[u8], after: &[u8]) -> Option<LumaVerification> {
+    if before.is_empty() || before.len() != after.len() {
+        return None;
+    }
+    let mut sum_diff: u64 = 0;
+    let mut changed_cells: usize = 0;
+    for (&a, &b) in before.iter().zip(after.iter()) {
+        let diff = (a as i32 - b as i32).unsigned_abs();
+        sum_diff += diff as u64;
+        if diff >= 12 {
+            changed_cells += 1;
+        }
+    }
+    let total = before.len() as f64;
+    let changed_ratio = changed_cells as f64 / total;
+    let mean_luma_delta = sum_diff as f64 / total;
+    let screen_changed = changed_ratio >= 0.008 || mean_luma_delta >= 1.5;
+    Some(LumaVerification {
+        screen_changed,
+        changed_ratio,
+        mean_luma_delta,
+    })
+}
+
+/// Query Linux AT-SPI2 directly over session D-Bus (for X11 desktops where the Wayland
+/// RemoteDesktop portal helper is not used). Returns a concise UI tree string or matches.
+#[cfg(target_os = "linux")]
+fn query_linux_atspi_x11(mode: &str, query: &str, app_hint: &str) -> anyhow::Result<Value> {
+    if !has_bin("python3") {
+        bail!("python3 not installed for AT-SPI2 query");
+    }
+    const SCRIPT: &str = r#"
+import json, sys
+mode, query, app_hint = sys.argv[1], sys.argv[2].lower(), sys.argv[3].lower()
+try:
+    import pyatspi
+except Exception as exc:
+    print(json.dumps({"ok": False, "error": f"pyatspi unavailable: {exc}"}))
+    sys.exit(0)
+desktop = pyatspi.Registry.getDesktop(0)
+items = []
+def walk(node, app_name, depth=0):
+    if depth > 9 or len(items) >= 120:
+        return
+    try:
+        role = node.getRoleName()
+        name = (node.name or "").strip()
+        if name and role in ("push button", "menu item", "text", "entry", "link", "page tab", "check box", "radio button", "toggle button", "list item", "combo box", "label"):
+            try:
+                comp = node.queryComponent()
+                ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
+                if ext.width >= 2 and ext.height >= 2:
+                    px = int(ext.x + ext.width / 2)
+                    py = int(ext.y + ext.height / 2)
+                    if mode == "find":
+                        if query in name.lower():
+                            items.append({"app": app_name, "role": role, "name": name[:120], "px": px, "py": py})
+                    else:
+                        items.append({"app": app_name, "role": role, "name": name[:120], "px": px, "py": py})
+            except Exception:
+                pass
+        for i in range(min(node.childCount, 40)):
+            walk(node.getChildAtIndex(i), app_name, depth + 1)
+    except Exception:
+        return
+for i in range(min(desktop.childCount, 24)):
+    try:
+        app = desktop.getChildAtIndex(i)
+        aname = (app.name or "").strip()
+        if app_hint and app_hint not in aname.lower():
+            continue
+        walk(app, aname, 0)
+    except Exception:
+        continue
+print(json.dumps({"ok": True, "items": items}))
+"#;
+    let out = Command::new("python3")
+        .args(["-c", SCRIPT, mode, query, app_hint])
+        .output()
+        .context("failed to run AT-SPI2 python3 helper")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: Value = serde_json::from_str(stdout.trim()).context("invalid JSON from AT-SPI2 helper")?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = parsed.get("error").and_then(Value::as_str).unwrap_or("AT-SPI2 query failed");
+        bail!("{err}");
+    }
+    Ok(parsed)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn query_linux_atspi_x11(_mode: &str, _query: &str, _app_hint: &str) -> anyhow::Result<Value> {
+    bail!("AT-SPI2 is only available on Linux desktops")
+}
+
 fn sample_luma_vec(backend: &str) -> Option<Vec<u8>> {
     let bytes = capture_screen_bytes_fast(backend).ok()?;
     let parsed = vision_worker_call(&bytes, json!({ "mode": "luma_hash" }))?;
@@ -2463,17 +2629,17 @@ fn sample_luma_vec(backend: &str) -> Option<Vec<u8>> {
 fn wait_until_visually_settled(max_ms: u64) -> u64 {
     let caps = detect_capabilities(true);
     let Some(backend) = caps.screenshot_backend else {
-        std::thread::sleep(std::time::Duration::from_millis(max_ms.min(1200)));
-        return max_ms.min(1200);
+        std::thread::sleep(std::time::Duration::from_millis(max_ms.min(600)));
+        return max_ms.min(600);
     };
     let start = std::time::Instant::now();
-    let max_dur = std::time::Duration::from_millis(max_ms.clamp(250, 8000));
+    let max_dur = std::time::Duration::from_millis(max_ms.clamp(110, 8000));
     let Some(mut prev) = sample_luma_vec(&backend) else {
-        std::thread::sleep(std::time::Duration::from_millis(max_ms.min(1200)));
+        std::thread::sleep(std::time::Duration::from_millis(max_ms.min(600)));
         return start.elapsed().as_millis() as u64;
     };
     while start.elapsed() < max_dur {
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        std::thread::sleep(std::time::Duration::from_millis(55));
         let Some(cur) = sample_luma_vec(&backend) else {
             break;
         };
@@ -3178,6 +3344,211 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         }
         return Ok(results.join(" | "));
     }
+    if action == "dexter" {
+        let instruction = args
+            .get("instruction")
+            .or_else(|| args.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("`instruction` is required for action=dexter")?;
+        let max_steps = args
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .unwrap_or(12)
+            .clamp(1, 25) as usize;
+        let caps = detect_capabilities(true);
+        let backend = caps
+            .screenshot_backend
+            .as_deref()
+            .context("no screenshot backend available for Dexter-1 motor loop")?;
+
+        let first_frame = capture_screen_bytes_fast(backend)?;
+        let session_id = format!(
+            "tm{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                % 1_000_000_000
+        );
+        crate::dexter::begin_session(&session_id, instruction, sw, sh, Some(&first_frame))?;
+
+        let (mut cursor_x, mut cursor_y) = get_cursor_pos()
+            .ok()
+            .and_then(|s| {
+                let mut px: Option<f64> = None;
+                let mut py: Option<f64> = None;
+                for tok in s.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix("x:") {
+                        px = v.parse::<f64>().ok();
+                    } else if let Some(v) = tok.strip_prefix("y:") {
+                        py = v.parse::<f64>().ok();
+                    }
+                }
+                Some((
+                    (px? / (sw.max(1) as f64)).clamp(0.0, 1.0),
+                    (py? / (sh.max(1) as f64)).clamp(0.0, 1.0),
+                ))
+            })
+            .unwrap_or((0.5, 0.5));
+        let mut buttons = crate::dexter::DexterButtonState::default();
+        let mut trace = Vec::new();
+        let mut outcome_impossible = false;
+        let single_click_goal = crate::dexter::is_single_click_instruction(instruction);
+        let mut last_click: Option<(i64, i64, std::time::Instant)> = None;
+        let mut next_frame_opt: Option<Vec<u8>> = Some(first_frame);
+
+        let loop_res: anyhow::Result<()> = (|| {
+            for step_idx in 0..max_steps {
+                let frame = match next_frame_opt.take() {
+                    Some(f) => f,
+                    None => capture_screen_bytes_fast(backend)?,
+                };
+                let pre_fp = crate::dexter::fast_frame_fingerprint(&frame);
+                let cursor_state = [
+                    cursor_x,
+                    cursor_y,
+                    if buttons.left_down { 1.0 } else { 0.0 },
+                    if buttons.right_down { 1.0 } else { 0.0 },
+                    0.0,
+                ];
+                let chunk = crate::dexter::step_session(&session_id, &frame, cursor_state)?;
+                let events = crate::dexter::extract_motor_events(&chunk.rows, &mut buttons);
+                let mut clicked_this_step = false;
+
+                for ev in events {
+                    match ev {
+                        crate::dexter::DexterMotorEvent::Move { x, y } => {
+                            let px = (x * sw as f64).round() as i64;
+                            let py = (y * sh as f64).round() as i64;
+                            if !is_in_top_hud(px, py, sw) {
+                                let _ = run_computer_action(
+                                    "move",
+                                    &json!({ "x": px, "y": py, "coord_space": "pixels" }),
+                                )?;
+                                cursor_x = x;
+                                cursor_y = y;
+                            }
+                        }
+                        crate::dexter::DexterMotorEvent::LeftClick { x, y } => {
+                            let px = (x * sw as f64).round() as i64;
+                            let py = (y * sh as f64).round() as i64;
+                            let now = std::time::Instant::now();
+                            if is_in_top_hud(px, py, sw) {
+                                trace.push(format!("step {}: skipped HUD click ({px},{py})", step_idx + 1));
+                            } else if crate::dexter::is_duplicate_click(last_click, px, py, now) {
+                                cursor_x = x;
+                                cursor_y = y;
+                            } else {
+                                let res = run_computer_action(
+                                    "click",
+                                    &json!({ "x": px, "y": py, "coord_space": "pixels" }),
+                                )?;
+                                cursor_x = x;
+                                cursor_y = y;
+                                last_click = Some((px, py, now));
+                                clicked_this_step = true;
+                                trace.push(format!("step {}: {res}", step_idx + 1));
+                            }
+                        }
+                        crate::dexter::DexterMotorEvent::RightClick { x, y } => {
+                            let px = (x * sw as f64).round() as i64;
+                            let py = (y * sh as f64).round() as i64;
+                            let now = std::time::Instant::now();
+                            if is_in_top_hud(px, py, sw) {
+                                trace.push(format!("step {}: skipped HUD right-click ({px},{py})", step_idx + 1));
+                            } else if crate::dexter::is_duplicate_click(last_click, px, py, now) {
+                                cursor_x = x;
+                                cursor_y = y;
+                            } else {
+                                let res = run_computer_action(
+                                    "click",
+                                    &json!({ "x": px, "y": py, "button": "right", "coord_space": "pixels" }),
+                                )?;
+                                cursor_x = x;
+                                cursor_y = y;
+                                last_click = Some((px, py, now));
+                                clicked_this_step = true;
+                                trace.push(format!("step {}: {res}", step_idx + 1));
+                            }
+                        }
+                        crate::dexter::DexterMotorEvent::Drag { x1, y1, x2, y2 } => {
+                            let px1 = (x1 * sw as f64).round() as i64;
+                            let py1 = (y1 * sh as f64).round() as i64;
+                            let px2 = (x2 * sw as f64).round() as i64;
+                            let py2 = (y2 * sh as f64).round() as i64;
+                            if is_in_top_hud(px1, py1, sw) {
+                                trace.push(format!("step {}: skipped HUD drag ({px1},{py1})", step_idx + 1));
+                            } else {
+                                let res = run_computer_action(
+                                    "drag",
+                                    &json!({
+                                        "x": px1,
+                                        "y": py1,
+                                        "to_x": px2,
+                                        "to_y": py2,
+                                        "coord_space": "pixels"
+                                    }),
+                                )?;
+                                cursor_x = x2;
+                                cursor_y = y2;
+                                trace.push(format!("step {}: {res}", step_idx + 1));
+                            }
+                        }
+                        crate::dexter::DexterMotorEvent::Scroll { dy } => {
+                            let res = run_computer_action("scroll", &json!({ "dy": dy }))?;
+                            trace.push(format!("step {}: {res}", step_idx + 1));
+                        }
+                    }
+                }
+
+                if chunk.step_status == "complete" {
+                    trace.push(format!(
+                        "step {}: complete ({:.0}ms)",
+                        step_idx + 1,
+                        chunk.inference_ms
+                    ));
+                    break;
+                }
+                if chunk.step_status == "impossible" {
+                    outcome_impossible = true;
+                    break;
+                }
+                if clicked_this_step && single_click_goal {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    if let Ok(post_frame) = capture_screen_bytes_fast(backend) {
+                        if crate::dexter::fast_frame_fingerprint(&post_frame) != pre_fp {
+                            trace.push(format!(
+                                "step {}: settled after click ({:.0}ms)",
+                                step_idx + 1,
+                                chunk.inference_ms
+                            ));
+                            break;
+                        }
+                        next_frame_opt = Some(post_frame);
+                        continue;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Ok(())
+        })();
+
+        crate::dexter::end_session(&session_id);
+        loop_res?;
+
+        if outcome_impossible {
+            return Ok(format!(
+                "dexter impossible: target not visible for `{instruction}`"
+            ));
+        }
+        return Ok(if trace.is_empty() {
+            format!("dexter ({instruction}): moved to ({:.2}, {:.2})", cursor_x, cursor_y)
+        } else {
+            format!("dexter ({instruction}): {}", trace.join(" -> "))
+        });
+    }
     if action == "wait" {
         if args.get("settled").and_then(Value::as_bool) == Some(true) {
             let max_ms = args
@@ -3203,14 +3574,47 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         if !in_virtual && crate::wayland_input::is_wayland() {
             return crate::wayland_input::execute("ui_tree", args);
         }
-        bail!("`ui_tree` requires Wayland AT-SPI2 on Host desktop; in Virtual Chrome use `browser_dom` or `computer_screen`.");
+        if !in_virtual && cfg!(target_os = "linux") {
+            let app_hint = args.get("app").and_then(Value::as_str).unwrap_or("");
+            let res = query_linux_atspi_x11("tree", "", app_hint)?;
+            let lines: Vec<String> = res
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .take(80)
+                        .filter_map(|it| {
+                            let app = it.get("app").and_then(Value::as_str).unwrap_or("");
+                            let role = it.get("role").and_then(Value::as_str).unwrap_or("");
+                            let name = it.get("name").and_then(Value::as_str).unwrap_or("");
+                            let px = it.get("px").and_then(Value::as_i64)?;
+                            let py = it.get("py").and_then(Value::as_i64)?;
+                            let (nx, ny) = norm_xy(px, py, sw, sh);
+                            Some(format!("[{app}] {role} `{name}` norm=({nx},{ny}) [px {px},{py}]"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if lines.is_empty() {
+                return Ok("AT-SPI2 tree returned no visible interactive widgets.".into());
+            }
+            return Ok(lines.join("\n"));
+        }
+        bail!("`ui_tree` requires Linux AT-SPI2 on Host desktop; in Chrome use `browser_dom` or `computer_screen`.");
     }
     if action == "find_text" {
         let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for find_text")?;
         let mut matches = Vec::new();
-        if !in_virtual && crate::wayland_input::is_wayland()
-            && let Ok(ui_hits) = crate::wayland_input::find_ui_elements(query, args.get("app").and_then(Value::as_str))
-        {
+        let ui_hits_opt: Option<Vec<Value>> = if !in_virtual && crate::wayland_input::is_wayland() {
+            crate::wayland_input::find_ui_elements(query, args.get("app").and_then(Value::as_str)).ok()
+        } else if !in_virtual && cfg!(target_os = "linux") {
+            query_linux_atspi_x11("find", query, args.get("app").and_then(Value::as_str).unwrap_or(""))
+                .ok()
+                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
+        } else {
+            None
+        };
+        if let Some(ui_hits) = ui_hits_opt {
             for item in ui_hits {
                 if let (Some(px), Some(py), Some(name)) = (
                     item.get("px").and_then(Value::as_i64),
@@ -3257,9 +3661,16 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for click_text")?;
         let mut grounded_via = "OCR";
         let mut matches = Vec::new();
-        if !in_virtual && crate::wayland_input::is_wayland()
-            && let Ok(ui_hits) = crate::wayland_input::find_ui_elements(query, args.get("app").and_then(Value::as_str))
-        {
+        let ui_hits_opt: Option<Vec<Value>> = if !in_virtual && crate::wayland_input::is_wayland() {
+            crate::wayland_input::find_ui_elements(query, args.get("app").and_then(Value::as_str)).ok()
+        } else if !in_virtual && cfg!(target_os = "linux") {
+            query_linux_atspi_x11("find", query, args.get("app").and_then(Value::as_str).unwrap_or(""))
+                .ok()
+                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
+        } else {
+            None
+        };
+        if let Some(ui_hits) = ui_hits_opt {
             for item in ui_hits {
                 if let (Some(px), Some(py), Some(name)) = (
                     item.get("px").and_then(Value::as_i64),
@@ -3757,7 +4168,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
                 .spawn()
                 .with_context(|| format!("failed to open `{url}` with `{opener}`"))?;
             if crate::wayland_input::is_wayland() {
-                std::thread::sleep(std::time::Duration::from_millis(450));
+                std::thread::sleep(std::time::Duration::from_millis(180));
                 if let Some(summary) = crate::wayland_input::active_window_summary() {
                     let low = summary.to_ascii_lowercase();
                     let active_is_browser = low.starts_with("active window: google chrome")
@@ -3870,6 +4281,9 @@ impl Extension for ComputerTools {
         {
             act_enum.push("open_chrome_cdp");
         }
+        if crate::dexter::is_server_running() || crate::dexter::is_installed() {
+            act_enum.push("dexter");
+        }
         act_enum.extend(["cursor_pos", "clipboard_read", "clipboard_write"]);
         vec![
             json!({
@@ -3907,6 +4321,7 @@ impl Extension for ComputerTools {
                             "type": "string",
                             "enum": act_enum
                         },
+                        "instruction": { "type": "string", "description": "Short visual-motor instruction for a target currently visible on screen when action=dexter (SteelmanLabs Dexter-1 0.8B local motor model; use only when the target is visible)" },
                         "maximize": { "type": "boolean", "description": "For switch_app: whether to maximize the focused window via Super+Up (default true) so buttons are unclipped and full-screen" },
                         "steps": {
                             "type": "array",
@@ -4334,5 +4749,27 @@ mod tests {
         .unwrap();
         assert_eq!(msg, "waited 0.2s");
         assert!(shot.is_none());
+    }
+
+    #[test]
+    fn luma_change_verification_distinguishes_missed_and_effective_actions() {
+        let frame = vec![100u8; 256];
+        // Identical frame => no change (missed click / unfocused window).
+        let same = compute_luma_change_ratio(&frame, &frame).unwrap();
+        assert!(!same.screen_changed);
+        assert_eq!(same.changed_ratio, 0.0);
+
+        // Localized click effect (3 cells out of 256 = 1.17% shifted by +40) => verified change.
+        let mut clicked = frame.clone();
+        clicked[10] = 140;
+        clicked[11] = 140;
+        clicked[12] = 140;
+        let changed = compute_luma_change_ratio(&frame, &clicked).unwrap();
+        assert!(changed.screen_changed);
+        assert!(changed.changed_ratio > 0.008);
+
+        // Empty or mismatched grids safely return None.
+        assert!(compute_luma_change_ratio(&[], &[]).is_none());
+        assert!(compute_luma_change_ratio(&frame, &frame[..10]).is_none());
     }
 }

@@ -1143,6 +1143,27 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
+      <Section title="ADE Studio" note="Keep the sidebar focused on Bots & Computer, or keep ADE Studio (Runs, Reviews, Files, Knowledge) expanded on the left.">
+        <div className="seg" role="radiogroup" aria-label="ADE Studio sidebar" data-testid="sidebar-focus-picker">
+          <button
+            role="radio"
+            aria-checked={!p.showCoding}
+            className={!p.showCoding ? "on" : ""}
+            onClick={() => setPrefs({ showCoding: false })}
+          >
+            Bots &amp; Computer
+          </button>
+          <button
+            role="radio"
+            aria-checked={Boolean(p.showCoding)}
+            className={p.showCoding ? "on" : ""}
+            onClick={() => setPrefs({ showCoding: true })}
+          >
+            Expand ADE Studio
+          </button>
+        </div>
+      </Section>
+
       <Section title="Run view" note="Choose whether to open a live preview alongside a run.">
         <div className="seg" role="radiogroup" aria-label="Workspace complexity" data-testid="workspace-mode-picker">
           {([

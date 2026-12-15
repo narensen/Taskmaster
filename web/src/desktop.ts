@@ -40,6 +40,7 @@ export async function installUpdate(): Promise<void> {
 }
 
 interface TauriWindow {
+  label?: string;
   minimize: () => Promise<void>;
   unminimize?: () => Promise<void>;
   show?: () => Promise<void>;
@@ -53,6 +54,10 @@ interface TauriWindow {
 function currentWindow(): TauriWindow | null {
   const w = (window as unknown as { __TAURI__?: { window?: { getCurrentWindow: () => TauriWindow } } }).__TAURI__?.window;
   return w ? w.getCurrentWindow() : null;
+}
+
+export function isOrbWindow(): boolean {
+  return currentWindow()?.label === "orb";
 }
 
 export const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);

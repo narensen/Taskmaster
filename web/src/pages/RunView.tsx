@@ -1488,6 +1488,30 @@ export function RunView({ id }: { id: string }) {
   }, [detail?.pages, allSurfaces]);
 
   const opened = useMemo(() => new Set(turns.flatMap(t => t.notes)), [turns]);
+  const selectedRepo = useMemo(
+    () => detail?.multi_repo_task?.repos.find((r) => r.id === selectedRepoId) ?? null,
+    [detail?.multi_repo_task, selectedRepoId],
+  );
+  const openActionPreviewUrl = useCallback(
+    (url: string) => {
+      if (url.startsWith("http://") || url.startsWith("https://")) {
+        // Open the exact verified ready URL (including port and path) without starting an unrelated daemon preview server.
+        setExternalPreviewUrl(url);
+        setTab("preview");
+        if (narrow) {
+          sheetReturnToComposerRef.current = isDirectAgent;
+          setSheet(true);
+        } else {
+          setPanelOpen(true);
+        }
+        return;
+      }
+      setExternalPreviewUrl(null);
+      if (url.startsWith("/")) openLivePreview(url);
+      else openLivePreview();
+    },
+    [narrow, isDirectAgent, setTab, setPanelOpen, openLivePreview],
+  );
   if (data.error && (!detail || !data.historyReady)) {
     return <div className="page"><Problem error="Couldn’t open the run activity." onRetry={data.retryHistory} /></div>;
   }
@@ -1545,32 +1569,6 @@ export function RunView({ id }: { id: string }) {
       onEditFromHere={handleEditFromHere} onForkFromHere={handleForkFromHere}
       onOpenTurnDiff={(n) => openTurnDiff(n)} />;
   };
-
-  const selectedRepo = useMemo(
-    () => detail.multi_repo_task?.repos.find((r) => r.id === selectedRepoId) ?? null,
-    [detail.multi_repo_task, selectedRepoId],
-  );
-
-  const openActionPreviewUrl = useCallback(
-    (url: string) => {
-      if (url.startsWith("http://") || url.startsWith("https://")) {
-        // Open the exact verified ready URL (including port and path) without starting an unrelated daemon preview server.
-        setExternalPreviewUrl(url);
-        setTab("preview");
-        if (narrow) {
-          sheetReturnToComposerRef.current = isDirectAgent;
-          setSheet(true);
-        } else {
-          setPanelOpen(true);
-        }
-        return;
-      }
-      setExternalPreviewUrl(null);
-      if (url.startsWith("/")) openLivePreview(url);
-      else openLivePreview();
-    },
-    [narrow, isDirectAgent, setTab, setPanelOpen, openLivePreview],
-  );
 
   const terminalStack = (
     <div className="run-term-stack">

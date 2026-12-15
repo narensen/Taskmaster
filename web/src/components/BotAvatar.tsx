@@ -240,9 +240,17 @@ export function BotAvatar({
       mood?: BotMood;
     }) => void;
     setHovered: (h: boolean) => void;
+    setDragging: (d: boolean) => void;
+    drag: (dx: number, dy: number) => void;
     poke: () => void;
     dispose: () => void;
   } | null>(null);
+  const dragState = useRef<{ active: boolean; moved: boolean; lastX: number; lastY: number }>({
+    active: false,
+    moved: false,
+    lastX: 0,
+    lastY: 0,
+  });
 
   const resolvedModel = resolveModel(model3d, avatar, isMainPa);
   const resolvedColors = useMemo<BotColors>(() => {
@@ -331,13 +339,74 @@ export function BotAvatar({
 
   return (
     <span
-      className={`bot-avatar ${isMainPa ? "is-chad-pa" : ""} ${className}`}
-      style={{ width: size, height: size, borderRadius: radius }}
-      title={name}
+      className={`bot-avatar ${isMainPa ? "is-chad-pa" : ""} ${interactive ? "is-360" : ""} ${className}`}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: radius,
+        cursor: interactive ? "grab" : undefined,
+        touchAction: interactive && size >= 44 ? "none" : undefined,
+      }}
+      title={interactive ? `${name} — drag to rotate 360° or click to spin` : name}
       data-model-3d={resolvedModel}
       onPointerEnter={() => ctrlRef.current?.setHovered(true)}
-      onPointerLeave={() => ctrlRef.current?.setHovered(false)}
-      onClick={() => ctrlRef.current?.poke()}
+      onPointerLeave={() => {
+        ctrlRef.current?.setHovered(false);
+        if (dragState.current.active) {
+          dragState.current.active = false;
+          ctrlRef.current?.setDragging(false);
+        }
+      }}
+      onPointerDown={(e) => {
+        if (!interactive) return;
+        dragState.current = { active: true, moved: false, lastX: e.clientX, lastY: e.clientY };
+        ctrlRef.current?.setDragging(true);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore pointer capture errors on synthetic events.
+        }
+      }}
+      onPointerMove={(e) => {
+        if (!interactive || !dragState.current.active) return;
+        const dx = e.clientX - dragState.current.lastX;
+        const dy = e.clientY - dragState.current.lastY;
+        if (Math.abs(dx) + Math.abs(dy) > 2) {
+          dragState.current.moved = true;
+        }
+        dragState.current.lastX = e.clientX;
+        dragState.current.lastY = e.clientY;
+        ctrlRef.current?.drag(dx, dy);
+      }}
+      onPointerUp={(e) => {
+        if (!interactive) return;
+        const wasMoved = dragState.current.moved;
+        dragState.current.active = false;
+        dragState.current.moved = false;
+        ctrlRef.current?.setDragging(false);
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // Ignore.
+        }
+        if (wasMoved) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+      onPointerCancel={() => {
+        dragState.current.active = false;
+        dragState.current.moved = false;
+        ctrlRef.current?.setDragging(false);
+      }}
+      onClick={(e) => {
+        if (dragState.current.moved) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        ctrlRef.current?.poke();
+      }}
     >
       <canvas
         ref={canvasRef}

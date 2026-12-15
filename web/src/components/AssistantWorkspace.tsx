@@ -12,6 +12,7 @@ import {
   AppWindow,
   ArrowLeft,
   ArrowUp,
+  ArrowUpRight,
   Camera,
   Check,
   CheckCircle2,
@@ -65,12 +66,14 @@ import {
 import { SelectMenu } from "./SelectMenu";
 
 
+import { BotAvatar, DEFAULT_MODEL_COLORS } from "./BotAvatar";
+import type { BotModel3D, BotMood } from "./BotScene3D";
 import { BotEditorModal } from "./BotEditorModal";
 import { BotMarkdown } from "./BotMarkdown";
 import { BotJobCard } from "./BotJobCard";
 import { BotCardView } from "./BotCard";
 import { PageView } from "./PageView";
-import { isLiveJob, jobStatusLine, parseSteerCommand } from "../botJob";
+import { isLiveJob, isNaturalSteer, jobStatusLine, parseSteerCommand } from "../botJob";
 import { ComputerLogsPanel } from "./ComputerLogsPanel";
 import { ComputerRoutinesPanel } from "./ComputerRoutinesPanel";
 import { ComputerSettingsPanel } from "./ComputerSettingsPanel";
@@ -258,10 +261,26 @@ function humanizeActivityHint(toolRaw: string, summaryRaw: string): string {
 
 function buildReasoningHints(turn: ComputerSession): string[] {
   const hints: string[] = [];
+  const pushUnique = (text: string) => {
+    const clean = text.trim();
+    if (clean && hints[hints.length - 1] !== clean) {
+      hints.push(clean);
+    }
+  };
+  for (const m of turn.job?.milestones ?? []) {
+    if (m.text?.trim()) pushUnique(m.text.trim());
+  }
   for (const st of turn.steps ?? []) {
     const h = humanizeActivityHint(st.tool || "", st.summary || "");
-    if (h && hints[hints.length - 1] !== h) {
-      hints.push(h);
+    if (h) pushUnique(h);
+  }
+  if (hints.length === 0) {
+    const main = turn.agents?.find((a) => a.id === "main") ?? turn.agents?.[0];
+    for (const raw of main?.activity ?? []) {
+      const line = raw.trim();
+      if (!line || line.startsWith("Result:") || line.startsWith("Starting Computer Team")) continue;
+      const h = humanizeActivityHint(line, line);
+      if (h) pushUnique(h);
     }
   }
   return hints;
@@ -293,6 +312,7 @@ export function AssistantWorkspace({
   const [windows, setWindows] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
   const [launching, setLaunching] = useState(false);
+  const [pendingAside, setPendingAside] = useState<{ sessionId: string; question: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
@@ -348,8 +368,17 @@ export function AssistantWorkspace({
   const [editingBot, setEditingBot] = useState<Bot | null>(null);
   const [voiceModeOn, setVoiceModeOn] = useState(false);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
+  const [voiceAudioLevel, setVoiceAudioLevel] = useState(0);
   const [voiceCloudFallback, setVoiceCloudFallback] = useState(false);
   const [interimSpeech, setInterimSpeech] = useState("");
+  const voiceModeOnRef = useRef(false);
+  const voicePhaseRef = useRef<VoicePhase>("idle");
+  const prevVoicePhaseRef = useRef<VoicePhase>("idle");
+  const activeSessionRunningRef = useRef(false);
+  const lastAudioLevelAtRef = useRef(0);
+  const lastTurnWasVoiceRef = useRef(false);
+  voiceModeOnRef.current = voiceModeOn;
+  voicePhaseRef.current = voicePhase;
   const [acIdx, setAcIdx] = useState(0);
   const historyCursorRef = useRef<number | null>(null);
   const voiceRef = useRef<VoiceController | null>(null);
@@ -830,6 +859,7 @@ export function AssistantWorkspace({
       return;
     }
     if (voiceModeOn) {
+      lastTurnWasVoiceRef.current = true;
       speakShort("On it.");
     }
     void sendPrompt(route.payload);
@@ -837,10 +867,29 @@ export function AssistantWorkspace({
 
   const handleVoiceTranscriptRef = useRef(handleVoiceTranscript);
   handleVoiceTranscriptRef.current = handleVoiceTranscript;
+  activeSessionRunningRef.current = activeSession?.status === "running";
 
   useEffect(() => {
     const vc = new VoiceController({
-      onPhase: setVoicePhase,
+      onPhase: (next) => {
+        const prev = prevVoicePhaseRef.current;
+        prevVoicePhaseRef.current = next;
+        setVoicePhase(next);
+        if (next === "idle" && prev === "speaking" && voiceModeOnRef.current) {
+          window.setTimeout(() => {
+            if (voiceModeOnRef.current && voicePhaseRef.current === "idle") {
+              void voiceRef.current?.startListening({ autoVad: true });
+            }
+          }, 360);
+        }
+      },
+      onLevel: (lvl) => {
+        const now = performance.now();
+        if (lvl === 0 || now - lastAudioLevelAtRef.current >= 65) {
+          lastAudioLevelAtRef.current = now;
+          setVoiceAudioLevel(lvl);
+        }
+      },
       onInterim: setInterimSpeech,
       onFallbackChange: setVoiceCloudFallback,
       onTranscript: (text, meta) => {
@@ -849,19 +898,55 @@ export function AssistantWorkspace({
       },
       onError: (msg) => toast("Voice input", msg),
     });
-    vc.setVadEndpointMs(compSettings?.voice_endpoint_ms ?? 320);
+    vc.setVadEndpointMs(compSettings?.voice_endpoint_ms && compSettings.voice_endpoint_ms >= 500 ? compSettings.voice_endpoint_ms : 1300);
     voiceRef.current = vc;
     return () => vc.dispose();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [compSettings?.voice_endpoint_ms]);
 
   useEffect(() => {
+    let lastEscAt = 0;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape" || fullscreen) return;
+      const now = Date.now();
+      const isDoubleEsc = now - lastEscAt <= 450;
+      lastEscAt = isDoubleEsc ? 0 : now;
+      if (isDoubleEsc && activeSession && isLiveJob(activeSession)) {
+        e.preventDefault();
+        setVoiceModeOn(false);
+        setInterimSpeech("");
+        setVoiceAudioLevel(0);
+        voiceRef.current?.stopSpeaking();
+        void voiceRef.current?.abortListening();
+        void api.cancelComputerSession(activeSession.id).then(() => {
+          setTurns((prev) => prev.map((t) => (t.id === activeSession.id ? { ...t, status: "cancelled" } : t)));
+          toast("Stopped (Esc × 2)", "Bot task cancelled immediately");
+          loadSessions();
+        }, () => {});
+        return;
+      }
+      if (voiceModeOn || voicePhase !== "idle") {
+        e.preventDefault();
+        setVoiceModeOn(false);
+        setInterimSpeech("");
+        setVoiceAudioLevel(0);
+        voiceRef.current?.stopSpeaking();
+        void voiceRef.current?.abortListening();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceModeOn, voicePhase, fullscreen, activeSession?.id, activeSession?.status]);
+
+  useEffect(() => {
     if (!activeSession || !isLiveJob(activeSession)) {
       return;
     }
     const id = activeSession.id;
+    const shouldSpeak = voiceModeOn || Boolean(activeBot?.auto_speak) || lastTurnWasVoiceRef.current;
     const speakOnceForEvent = (key: string, message: string) => {
-      if (!(voiceModeOn || activeBot?.auto_speak)) return;
+      if (!shouldSpeak) return;
       if (spokenEventsRef.current.has(key)) return;
       spokenEventsRef.current.add(key);
       void voiceRef.current?.speak(message, {
@@ -872,7 +957,7 @@ export function AssistantWorkspace({
     const handleTerminal = (full: ComputerSession) => {
       if (
         full.final_reply &&
-        (voiceModeOn || activeBot?.auto_speak) &&
+        shouldSpeak &&
         lastSpokenSessionRef.current !== full.id
       ) {
         lastSpokenSessionRef.current = full.id;
@@ -887,9 +972,27 @@ export function AssistantWorkspace({
     };
 
     let closeStream: (() => void) | null = null;
+    let streamRaf: number | null = null;
+    const pendingEvents: Array<{ eventName: string; data: Record<string, unknown> }> = [];
+    const flushStreamBatch = () => {
+      streamRaf = null;
+      if (pendingEvents.length === 0) return;
+      const batch = pendingEvents.splice(0, pendingEvents.length);
+      setTurns((prev) =>
+        prev.map((t) => {
+          if (t.id !== id) return t;
+          let cur = t;
+          for (const item of batch) {
+            cur = applyComputerStreamEvent(cur, item.eventName, item.data).next;
+          }
+          return cur;
+        }),
+      );
+    };
     if (activeSession.status === "running") {
       closeStream = subscribeComputerStream(id, {
         onSnapshot: (snap) => {
+          pendingEvents.length = 0;
           setTurns((prev) => prev.map((t) => (t.id === snap.id ? snap : t)));
           if (snap.status === "needs_human") {
             const msg =
@@ -922,14 +1025,13 @@ export function AssistantWorkspace({
                       : ""
                 ).replace(/^Noted:\s*/i, "")
               : "";
-          setTurns((prev) =>
-            prev.map((t) =>
-              t.id === id ? applyComputerStreamEvent(t, eventName, data).next : t,
-            ),
-          );
+          pendingEvents.push({ eventName, data });
+          if (streamRaf === null) {
+            streamRaf = window.requestAnimationFrame(flushStreamBatch);
+          }
           if (effCard) {
             setBotCards((prev) => [...prev.filter((x) => x.id !== effCard.id), effCard]);
-            if (effCard.kind === "draft" && (voiceModeOn || activeBot?.auto_speak)) {
+            if (effCard.kind === "draft" && shouldSpeak) {
               lastReadbackAtRef.current = Date.now();
               lastDraftEditedRef.current = false;
               speakOnceForEvent(`card:${effCard.id}`, `Draft ready: ${effCard.prompt}`);
@@ -966,6 +1068,7 @@ export function AssistantWorkspace({
           }
           if (needsRefresh) {
             void api.getComputerSession(id).then((full) => {
+              pendingEvents.length = 0;
               setTurns((prev) => prev.map((t) => (t.id === full.id ? full : t)));
               loadSessions();
               if (full.status === "needs_human") {
@@ -985,8 +1088,22 @@ export function AssistantWorkspace({
     }
 
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void api.getComputerSession(id).then((next) => {
-        setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
+        setTurns((prev) => {
+          const cur = prev.find((t) => t.id === next.id);
+          if (
+            cur &&
+            cur.status === next.status &&
+            cur.steps.length === next.steps.length &&
+            (cur.stream_text?.length ?? 0) === (next.stream_text?.length ?? 0) &&
+            (cur.stream_thought?.length ?? 0) === (next.stream_thought?.length ?? 0) &&
+            cur.final_reply === next.final_reply
+          ) {
+            return prev;
+          }
+          return prev.map((t) => (t.id === next.id ? next : t));
+        });
         if (next.latest_screen && !(isVirtual && liveFeed)) {
           setScreen(next.latest_screen);
         }
@@ -994,9 +1111,10 @@ export function AssistantWorkspace({
           loadSessions();
         }
       }, () => {});
-    }, 3000);
+    }, closeStream ? 6000 : 3000);
     return () => {
       closeStream?.();
+      if (streamRaf !== null) window.cancelAnimationFrame(streamRaf);
       window.clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1110,6 +1228,9 @@ export function AssistantWorkspace({
           }, () => {});
       } else {
         toast("Switched to My Screen", "Controlling your host desktop");
+        if (updated.wayland && !updated.wayland_remote_connected) {
+          autoWaylandAttemptedRef.current = false;
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1159,6 +1280,32 @@ export function AssistantWorkspace({
     void navigator.clipboard?.writeText(cmd);
     toast("Copied install command", cmd);
   };
+
+  const autoWaylandAttemptedRef = useRef(false);
+
+  useEffect(() => {
+    if (
+      !caps?.enabled ||
+      !caps.wayland ||
+      caps.wayland_remote_connected ||
+      connectingWayland ||
+      autoWaylandAttemptedRef.current
+    ) {
+      return;
+    }
+    autoWaylandAttemptedRef.current = true;
+    void api
+      .computerWaylandConnect()
+      .then((res) => {
+        if (res.connected) {
+          loadStatus();
+        }
+      })
+      .catch(() => {
+        // User may have dismissed the portal dialog; manual Grant cursor button remains available.
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [caps?.enabled, caps?.wayland, caps?.wayland_remote_connected]);
 
   const connectWayland = async () => {
     setConnectingWayland(true);
@@ -1360,10 +1507,13 @@ export function AssistantWorkspace({
     if (!trimmed) return;
     if (executeSlashIfExact(trimmed)) return;
     if (activeSession?.status === "running") {
-      const steer = parseSteerCommand(trimmed);
-      if (steer) {
+      const explicitSteer = parseSteerCommand(trimmed);
+      if (explicitSteer) {
         setDraft("");
-        void steerJob(steer);
+        void steerJob(explicitSteer);
+      } else if (isNaturalSteer(trimmed)) {
+        setDraft("");
+        void steerJob(trimmed);
       } else {
         void askJob(trimmed);
       }
@@ -1430,19 +1580,21 @@ export function AssistantWorkspace({
     }
   };
 
+  const quitVoiceMode = () => {
+    setVoiceModeOn(false);
+    setInterimSpeech("");
+    setVoiceAudioLevel(0);
+    voiceRef.current?.stopSpeaking();
+    void voiceRef.current?.abortListening();
+  };
+
   const toggleVoiceMode = () => {
-    setVoiceModeOn((prev) => {
-      const next = !prev;
-      toast(
-        next ? "Voice mode active" : "Voice mode muted",
-        next ? "Bot replies will speak aloud & mic hands-free enabled" : "Auto-speak paused",
-      );
-      if (!next) {
-        voiceRef.current?.stopSpeaking();
-        void voiceRef.current?.abortListening();
-      }
-      return next;
-    });
+    if (voiceModeOn) {
+      quitVoiceMode();
+      return;
+    }
+    setVoiceModeOn(true);
+    void voiceRef.current?.startListening({ autoVad: true });
   };
 
   type AutocompleteItem = { id: string; label: string; desc: string; insert: string; kind: "slash" | "mention" | "skill" };
@@ -1635,12 +1787,14 @@ export function AssistantWorkspace({
   /** Ask the running job a question. The worker keeps going; the chat side answers. */
   const askJob = async (question: string): Promise<string | null> => {
     if (!activeSession) return null;
+    const sid = activeSession.id;
     setDraft("");
+    setPendingAside({ sessionId: sid, question });
     try {
-      const res = await api.askComputerSession(activeSession.id, question);
+      const res = await api.askComputerSession(sid, question);
       setTurns((prev) =>
         prev.map((t) => {
-          if (t.id !== activeSession.id) return t;
+          if (t.id !== sid) return t;
           const job = t.job ?? { milestones: [], asides: [], steers: [] };
           const seen = job.asides.some((a) => a.ts === res.aside.ts && a.question === res.aside.question);
           const base = res.session ? { ...res.session, latest_screen: t.latest_screen } : t;
@@ -1652,6 +1806,8 @@ export function AssistantWorkspace({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       return null;
+    } finally {
+      setPendingAside((cur) => (cur?.sessionId === sid && cur?.question === question ? null : cur));
     }
   };
 
@@ -1723,9 +1879,66 @@ export function AssistantWorkspace({
           ))}
         </div>
       )}
-      {interimSpeech && (
-        <div className="comp-voice-interim small muted">
-          <Mic size={11} aria-hidden /> <span>{interimSpeech}</span>
+      {(voiceModeOn || voicePhase !== "idle") && (
+        <div
+          className={`comp-voice-dock is-${voicePhase}`}
+          role="region"
+          aria-label="Voice mode"
+          data-testid="comp-voice-dock"
+        >
+          <button
+            type="button"
+            className={`comp-voice-dock-mic ${voicePhase === "listening" ? "is-live" : ""}`}
+            onClick={toggleVoiceMic}
+            title={
+              voicePhase === "listening"
+                ? "Stop & send"
+                : voicePhase === "speaking"
+                  ? "Interrupt & speak"
+                  : "Speak now"
+            }
+            aria-label={voicePhase === "listening" ? "Stop listening" : voicePhase === "speaking" ? "Interrupt speech" : "Start speaking"}
+          >
+            {voicePhase === "speaking" ? (
+              <Volume2 size={14} aria-hidden />
+            ) : voicePhase === "listening" ? (
+              <MicOff size={14} aria-hidden />
+            ) : (
+              <Mic size={14} aria-hidden />
+            )}
+          </button>
+          <div className={`comp-voice-eq ${voicePhase === "listening" || voicePhase === "speaking" ? "is-live" : ""}`} aria-hidden>
+            {[0.38, 0.72, 0.52, 0.96, 0.66, 1.0, 0.78, 0.9, 0.56, 0.82, 0.46, 0.62].map((w, i) => {
+              const active = voicePhase === "listening" || voicePhase === "speaking";
+              const scale = active
+                ? Math.max(0.18, Math.min(1, 0.16 + voiceAudioLevel * 1.18 * w))
+                : 0.18 + w * 0.08;
+              return <span key={i} className="comp-voice-eq-bar" style={{ transform: `scaleY(${scale.toFixed(3)})` }} />;
+            })}
+          </div>
+          <div className="comp-voice-dock-copy">
+            <span className="comp-voice-dock-state">
+              {voicePhase === "listening"
+                ? voiceModeOn ? "Listening hands-free" : "Listening"
+                : voicePhase === "processing"
+                  ? "Transcribing…"
+                  : voicePhase === "speaking"
+                    ? "Speaking…"
+                    : "Voice mode ready"}
+            </span>
+            {interimSpeech && <span className="comp-voice-dock-interim clip">{interimSpeech}</span>}
+          </div>
+          <button
+            type="button"
+            className="comp-voice-dock-quit"
+            onClick={quitVoiceMode}
+            title="Quit voice mode (Esc)"
+            aria-label="Quit voice mode"
+            data-testid="comp-voice-quit-btn"
+          >
+            <X size={14} aria-hidden />
+            <span>Quit</span>
+          </button>
         </div>
       )}
       {autocompleteItems.length > 0 && (
@@ -1874,26 +2087,46 @@ export function AssistantWorkspace({
         </div>
 
         <div className="comp-composer-send">
-          {activeSession?.status === "running" && draft.trim() ? (
-            <button
-              type="submit"
-              className="comp-send-btn"
-              title="Ask without interrupting (Enter). /steer to redirect it."
-              aria-label="Ask the running job"
-              data-testid="comp-ask-btn"
-            >
-              <ArrowUp size={15} />
-            </button>
-          ) : activeSession?.status === "running" ? (
-            <button
-              type="button"
-              className="comp-send-btn is-stop"
-              onClick={() => void stopSession()}
-              title="Stop current computer task"
-              aria-label="Stop current computer task"
-            >
-              <Square size={12} fill="currentColor" />
-            </button>
+          {activeSession?.status === "running" ? (
+            <>
+              {draft.trim() && (
+                <>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={() => {
+                      const clean = draft.trim();
+                      if (!clean) return;
+                      setDraft("");
+                      void steerJob(clean);
+                    }}
+                    title="Redirect the running task with this instruction"
+                    aria-label="Steer the running job"
+                    data-testid="comp-steer-btn"
+                  >
+                    Steer
+                  </button>
+                  <button
+                    type="submit"
+                    className="comp-send-btn"
+                    title="Talk to the bot without stopping it (Enter)"
+                    aria-label="Ask the running job"
+                    data-testid="comp-ask-btn"
+                  >
+                    <ArrowUp size={15} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="comp-send-btn is-stop"
+                onClick={() => void stopSession()}
+                title="Stop current computer task"
+                aria-label="Stop current computer task"
+              >
+                <Square size={12} fill="currentColor" />
+              </button>
+            </>
           ) : (
             <button
               type="submit"
@@ -1930,6 +2163,44 @@ export function AssistantWorkspace({
               </button>
             )}
             <div className="bot-chat-identity">
+              <BotAvatar
+                avatar={activeBot?.avatar}
+                model3d={(activeBot?.model_3d || (currentBotId === "taskmaster-pa" ? "chad" : "lumi")) as BotModel3D}
+                colors={{
+                  ...(activeBot?.colors ??
+                    DEFAULT_MODEL_COLORS[(activeBot?.model_3d || (currentBotId === "taskmaster-pa" ? "chad" : "lumi")) as BotModel3D] ??
+                    DEFAULT_MODEL_COLORS.chad),
+                  bg: "transparent",
+                }}
+                name={activeBot?.name || "Taskmaster"}
+                size={30}
+                isMainPa={currentBotId === "taskmaster-pa"}
+                interactive
+                mood={
+                  (voicePhase === "speaking" ||
+                  (activeSession?.status === "running" && Boolean(activeSession.stream_text?.trim())) ||
+                  Boolean(pendingAside)
+                    ? "speaking"
+                    : voicePhase === "listening"
+                      ? "listening"
+                      : activeSession?.status === "running"
+                        ? "thinking"
+                        : activeSession?.status === "needs_human"
+                          ? "listening"
+                          : activeSession?.status === "failed"
+                            ? "error"
+                            : activeSession?.status === "done"
+                              ? "done"
+                              : "idle") as BotMood
+                }
+                audioLevel={
+                  voicePhase === "speaking" || voicePhase === "listening"
+                    ? voiceAudioLevel
+                    : activeSession?.status === "running" && Boolean(activeSession.stream_text?.trim())
+                      ? 0.52
+                      : 0
+                }
+              />
               <span className="strong bot-chat-name clip" data-testid="active-bot-name">
                 {activeBot?.name || "Taskmaster"}
               </span>
@@ -2091,7 +2362,57 @@ export function AssistantWorkspace({
           <div className="comp-hero-wrap">
             <div className="comp-hero">
               <div className="comp-hero-identity">
+                <div
+                  className={`bot-hero-stage is-${
+                    voicePhase === "speaking"
+                      ? "speaking"
+                      : voicePhase === "listening"
+                        ? "listening"
+                        : "idle"
+                  }`}
+                >
+                  <span
+                    className="bot-hero-ring bot-hero-ring-outer"
+                    aria-hidden
+                    style={{ transform: `scale(${1 + voiceAudioLevel * 0.18})` }}
+                  />
+                  <span
+                    className="bot-hero-ring bot-hero-ring-inner"
+                    aria-hidden
+                    style={{ transform: `scale(${1 + voiceAudioLevel * 0.1})` }}
+                  />
+                  <BotAvatar
+                    avatar={activeBot?.avatar}
+                    model3d={(activeBot?.model_3d || (currentBotId === "taskmaster-pa" ? "chad" : "lumi")) as BotModel3D}
+                    colors={{
+                      ...(activeBot?.colors ??
+                        DEFAULT_MODEL_COLORS[(activeBot?.model_3d || (currentBotId === "taskmaster-pa" ? "chad" : "lumi")) as BotModel3D] ??
+                        DEFAULT_MODEL_COLORS.chad),
+                      bg: "transparent",
+                    }}
+                    name={activeBot?.name || "Taskmaster"}
+                    size={104}
+                    isMainPa={currentBotId === "taskmaster-pa"}
+                    interactive
+                    mood={
+                      (voicePhase === "speaking"
+                        ? "speaking"
+                        : voicePhase === "listening"
+                          ? "listening"
+                          : "idle") as BotMood
+                    }
+                    audioLevel={voiceAudioLevel}
+                  />
+                </div>
                 <h1 className="comp-hero-title">Ask {activeBot?.name || "Taskmaster"}</h1>
+                {(activeBot?.tagline || caps?.chrome_extension_connected) && (
+                  <p className="comp-hero-tagline">
+                    {activeBot?.tagline ||
+                      (caps?.chrome_extension_connected
+                        ? `Chrome connected · ${caps.chrome_extension_tabs ?? 0} ${(caps.chrome_extension_tabs ?? 0) === 1 ? "tab" : "tabs"}`
+                        : "")}
+                  </p>
+                )}
               </div>
 
               <div className="comp-hero-composer">{composerElement}</div>
@@ -2101,12 +2422,14 @@ export function AssistantWorkspace({
                   <button
                     key={i}
                     type="button"
+                    className="bot-starter-card"
                     onClick={() => {
                       setDraft(current => current ? current + "\n" + task : task);
                       textareaRef.current?.focus();
                     }}
                   >
-                    {task}
+                    <span className="bot-starter-text">{task}</span>
+                    <ArrowUpRight size={14} className="bot-starter-arrow" aria-hidden />
                   </button>
                 ))}
               </div>
@@ -2116,21 +2439,42 @@ export function AssistantWorkspace({
           <>
             <div className="comp-messages" role="log" aria-live="polite">
               <div className="comp-messages-inner">
-                {visibleTurns.map((turn) => {
+                {visibleTurns.map((turn, turnIndex) => {
+                  const isLatestTurn = turnIndex === visibleTurns.length - 1;
                   const mainAgent = turn.agents.find((a) => a.id === "main") ?? turn.agents[0];
                   const specialists = turn.agents.filter((a) => a.id !== "main");
-                  const stepsOpen = Boolean(expandedSteps[turn.id]);
+                  const stepsPref = expandedSteps[turn.id];
                   const reasoningHints = buildReasoningHints(turn);
                   const latestHint = reasoningHints[reasoningHints.length - 1]
                     ?? (mainAgent?.activity?.length
                       ? humanizeActivityHint("", mainAgent.activity[mainAgent.activity.length - 1] ?? "")
                       : undefined);
-                  const hasReasoningTrail = Boolean(turn.stream_thought?.trim()) || reasoningHints.length > 0;
+                  const hasThought = Boolean(turn.stream_thought?.trim());
+                  const hasReasoningTrail = hasThought || reasoningHints.length > 0;
                   const isWorking = turn.status === "running";
+                  const isTalking =
+                    (isWorking && Boolean(turn.stream_text?.trim())) ||
+                    pendingAside?.sessionId === turn.id ||
+                    (turn.id === activeSession?.id && voicePhase === "speaking");
+                  const stepsOpen = stepsPref !== undefined ? stepsPref : (isWorking && hasReasoningTrail);
+                  const turnMood: BotMood = isTalking
+                    ? "speaking"
+                    : isWorking
+                      ? "thinking"
+                      : turn.status === "needs_human"
+                        ? "listening"
+                        : turn.status === "failed"
+                          ? "error"
+                          : "idle";
                   const isLive = isLiveJob(turn);
                   const asides = turn.job?.asides ?? [];
                   const isFailed = turn.status === "failed";
                   const isLimit = Boolean(turn.limit);
+                  const turnModel3d = (activeBot?.model_3d || (currentBotId === "taskmaster-pa" ? "chad" : "lumi")) as BotModel3D;
+                  const turnColors = {
+                    ...(activeBot?.colors ?? DEFAULT_MODEL_COLORS[turnModel3d] ?? DEFAULT_MODEL_COLORS.chad),
+                    bg: "transparent",
+                  };
 
                   return (
                     <div key={turn.id} ref={turn.id === sessionId ? linkedTurn : null} className="comp-turn">
@@ -2153,7 +2497,30 @@ export function AssistantWorkspace({
                       <div className="comp-msg-bot-row">
                         <div className="comp-msg-bot">
                           <div className="comp-bot-meta">
+                            <BotAvatar
+                              avatar={turn.bot_avatar || activeBot?.avatar}
+                              model3d={turnModel3d}
+                              colors={turnColors}
+                              name={turn.bot_name || activeBot?.name || "Taskmaster"}
+                              size={isWorking || isTalking ? 30 : 24}
+                              isMainPa={(turn.bot_id || currentBotId) === "taskmaster-pa"}
+                              interactive={isLatestTurn || isWorking || isTalking}
+                              flat={!isLatestTurn && !isWorking && !isTalking}
+                              mood={turnMood}
+                              audioLevel={
+                                turn.id === activeSession?.id && (voicePhase === "speaking" || voicePhase === "listening")
+                                  ? Math.max(0.28, voiceAudioLevel)
+                                  : isTalking
+                                    ? 0.58
+                                    : 0
+                              }
+                            />
                             <span className="comp-bot-author">{turn.bot_name || "Taskmaster"}</span>
+                            {isTalking ? (
+                              <span className="muted small" data-testid="comp-bot-talking">Talking…</span>
+                            ) : isWorking ? (
+                              <span className="muted small" data-testid="comp-bot-thinking-badge">Thinking…</span>
+                            ) : null}
                             {isFailed && (
                               <span className={`comp-status-tag comp-status-${turn.status}`}>failed</span>
                             )}
@@ -2173,7 +2540,7 @@ export function AssistantWorkspace({
                             />
                           )}
 
-                          {asides.length > 0 && (
+                          {(asides.length > 0 || (turn.job?.steers?.length ?? 0) > 0 || pendingAside?.sessionId === turn.id) && (
                             <div className="job-asides" data-testid="bot-job-asides">
                               {asides.map((a) => (
                                 <div key={`${a.ts}-${a.question}`} className="job-aside">
@@ -2181,34 +2548,57 @@ export function AssistantWorkspace({
                                   <div className="job-aside-a">{a.answer}</div>
                                 </div>
                               ))}
+                              {(turn.job?.steers ?? []).map((st, idx) => (
+                                <div key={`steer-${st.ts}-${idx}`} className="job-aside">
+                                  <div className="job-aside-q">Steer: {st.text}</div>
+                                  <div className="job-aside-a muted small">
+                                    {st.state === "queued" ? "Queued for next step" : st.state}
+                                  </div>
+                                </div>
+                              ))}
+                              {pendingAside?.sessionId === turn.id && (
+                                <div className="job-aside" data-testid="bot-job-aside-pending">
+                                  <div className="job-aside-q">{pendingAside.question}</div>
+                                  <div className="job-aside-a muted small">Replying…</div>
+                                </div>
+                              )}
                             </div>
                           )}
 
 
-                          {hasReasoningTrail && !isLive && (
+                          {(hasReasoningTrail || isWorking) && (
                             <details
-                              className={`comp-reasoning-drop ${turn.stream_thought?.trim() ? "comp-thought-stream" : ""}`}
+                              className={`comp-reasoning-drop ${hasThought ? "comp-thought-stream" : ""} ${isWorking ? "is-live" : ""}`}
                               data-testid="comp-reasoning-trail"
                               open={stepsOpen}
                               onToggle={(e) => {
                                 const isOpen = (e.currentTarget as HTMLDetailsElement).open;
                                 setExpandedSteps((prev) =>
-                                  Boolean(prev[turn.id]) === isOpen ? prev : { ...prev, [turn.id]: isOpen },
+                                  prev[turn.id] === isOpen ? prev : { ...prev, [turn.id]: isOpen },
                                 );
                               }}
                             >
                               <summary className="comp-reasoning-summary">
                                 <ChevronRight size={13} className="comp-reasoning-chev" aria-hidden />
                                 <span className="comp-reasoning-label">
-                                  {isWorking ? (turn.stream_thought?.trim() ? "Thinking stream…" : "Thinking") : "Reasoning"}
+                                  {isWorking
+                                    ? hasThought
+                                      ? "Thinking"
+                                      : "Thinking…"
+                                    : reasoningHints.length > 0
+                                      ? `Reasoning · ${reasoningHints.length} ${reasoningHints.length === 1 ? "step" : "steps"}`
+                                      : "Reasoning"}
                                 </span>
                                 {latestHint && (
                                   <span className="comp-reasoning-preview clip">{latestHint}</span>
                                 )}
                               </summary>
                               <div className="comp-reasoning-box">
-                                {turn.stream_thought?.trim() && (
-                                  <div className="comp-thought-body">{turn.stream_thought.trim()}</div>
+                                {hasThought && (
+                                  <div className="comp-thought-body">
+                                    {turn.stream_thought?.trim()}
+                                    {isWorking && <span className="comp-stream-caret" aria-hidden />}
+                                  </div>
                                 )}
                                 {reasoningHints.length > 0 && (
                                   <ul className="comp-trail-list">
@@ -2216,6 +2606,11 @@ export function AssistantWorkspace({
                                       <li key={`${idx}-${hint}`}>{hint}</li>
                                     ))}
                                   </ul>
+                                )}
+                                {!hasThought && reasoningHints.length === 0 && isWorking && (
+                                  <div className="comp-thinking-status muted small">
+                                    Waiting for model response…
+                                  </div>
                                 )}
                               </div>
                             </details>
@@ -3024,6 +3419,16 @@ export function AssistantWorkspace({
                   <details className="comp-drawer-section routine-options">
                     <summary>Desktop tools</summary>
                     <div className="stack small" style={{ gap: 6, marginTop: 8 }}>
+                      <div className="row between gap">
+                        <span className="muted">Chrome extension</span>
+                        <span className="mono">
+                          {caps.chrome_extension_connected
+                            ? caps.chrome_extension_paused
+                              ? `paused · ${caps.chrome_extension_tabs ?? 0} tabs`
+                              : `connected · ${caps.chrome_extension_tabs ?? 0} tabs`
+                            : "not connected"}
+                        </span>
+                      </div>
                       <div className="row between gap">
                         <span className="muted">Screen capture</span>
                         <span className="mono">{caps.screenshot_backend ?? "not installed"}</span>

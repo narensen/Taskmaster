@@ -37,7 +37,8 @@ test("bots recover from a blocked request and search the whole directory, includ
   await expect(custom).toContainText("Waiting for you");
   await expect(custom).toHaveAttribute("href", "/bots?bot=scout&session=waiting");
   await expect(custom.getByText("Waiting for you")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  await expect(directory.locator("canvas, .bot-avatar, [style*='--bot-glow']")).toHaveCount(0);
+  await expect(directory.locator("[style*='--bot-glow']")).toHaveCount(0);
+  await expect(directory.locator(".bot-avatar").first()).toBeVisible();
 
   const search = directory.getByRole("searchbox");
   await search.fill("no such bot");
@@ -210,7 +211,8 @@ test("one tools panel fits a narrow phone and restores the chat draft and keyboa
   await message.fill("Keep this draft");
   await chat.getByRole("group", { name: "Suggested tasks" }).getByRole("button").first().click();
   await expect(message).toHaveValue(/^Keep this draft\n.+/);
-  await expect(chat.locator(".bot-avatar, canvas, [style*='--bot-glow']")).toHaveCount(0);
+  await expect(chat.locator("[style*='--bot-glow']")).toHaveCount(0);
+  await expect(chat.locator(".bot-avatar").first()).toBeVisible();
   await expect(chat.locator("header").getByText(/^(Memory|Canvas|Screen|Routines)$/)).toHaveCount(0);
   await tools.click();
   const picker = chat.getByRole("combobox", { name: "Bot tool" });

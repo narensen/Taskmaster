@@ -3793,6 +3793,51 @@ pub(super) async fn voice_status() -> Reply {
     ok(json!({ "voice": voice }))
 }
 
+/// `POST /api/voice/install` — install faster-whisper + kokoro-onnx into ~/.taskmaster/voice-venv in the background.
+pub(super) async fn voice_install() -> Reply {
+    let install = crate::voice::start_local_install();
+    ok(json!({ "install": install }))
+}
+
+/// `GET /api/dexter/status` — report whether SteelmanLabs Dexter-1 0.8B local motor server is installed & running.
+pub(super) async fn dexter_status() -> Reply {
+    let dexter = tokio::task::spawn_blocking(crate::dexter::status)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "dexter": dexter }))
+}
+
+/// `POST /api/dexter/install` — clone & install Steelman-Labs/dexter into ~/.taskmaster/dexter in the background.
+pub(super) async fn dexter_install() -> Reply {
+    let install = crate::dexter::start_local_install();
+    ok(json!({ "install": install }))
+}
+
+/// `POST /api/dexter/start` — start the local Dexter-1 GPU/CPU motor server if installed.
+pub(super) async fn dexter_start() -> Reply {
+    let res = tokio::task::spawn_blocking(|| {
+        crate::dexter::ensure_server_running()?;
+        Ok::<_, anyhow::Error>(crate::dexter::status())
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match res {
+        Ok(dexter) => ok(json!({ "dexter": dexter })),
+        Err(e) => Err(fail(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+    }
+}
+
+/// `POST /api/dexter/stop` — stop the managed local Dexter-1 server and free GPU VRAM.
+pub(super) async fn dexter_stop() -> Reply {
+    let stopped = tokio::task::spawn_blocking(crate::dexter::stop_server)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let dexter = tokio::task::spawn_blocking(crate::dexter::status)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "stopped": stopped, "dexter": dexter }))
+}
+
 /// `POST /api/voice/route` — shared spoken-turn router (ask / steer / cancel / barge-in / send guard).
 pub(super) async fn voice_route(Json(input): Json<crate::voice::SpokenTurnInput>) -> Reply {
     ok(json!(crate::voice::classify_spoken_turn(&input)))

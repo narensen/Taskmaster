@@ -2288,6 +2288,8 @@ export interface ComputerSettings {
   voice_cloud_fallback?: boolean;
   voice_endpoint_ms?: number;
   voice_wake_word?: string;
+  fast_chat_enabled?: boolean;
+  fast_chat_model?: string;
 }
 
 export interface SavedMacro {
@@ -2441,6 +2443,57 @@ export function searchWeb(q: string, endpoint: string) {
   return call<{ endpoint: string; results: SearchHit[] }>("GET", `/api/search?${params}`);
 }
 
+export interface ChromeExtensionTab {
+  id: number;
+  window_id: number;
+  title: string;
+  url: string;
+  active: boolean;
+  status: string;
+  incognito: boolean;
+}
+
+export interface ChromeExtensionConfig {
+  enabled: boolean;
+  paused: boolean;
+  confirm_sensitive_actions: boolean;
+  blocked_domains: string[];
+  confirm_domains: string[];
+}
+
+export interface ChromeExtensionStatus {
+  connected: boolean;
+  enabled: boolean;
+  paused: boolean;
+  session_id: string | null;
+  extension_version: string | null;
+  browser_name: string | null;
+  connected_at: string | null;
+  last_seen_at: string | null;
+  active_tab_id: number | null;
+  tab_count: number;
+  tabs: ChromeExtensionTab[];
+  config: ChromeExtensionConfig;
+  has_screenshot: boolean;
+  last_screenshot_at: string | null;
+}
+
+export interface ChromeExtensionResponse {
+  status: ChromeExtensionStatus;
+  install_path: string | null;
+}
+
+export interface ChromeExtensionFrame {
+  mime: string;
+  data_base64: string;
+  tab_id?: number | null;
+  url?: string;
+  title?: string;
+  width?: number | null;
+  height?: number | null;
+  captured_at?: string;
+}
+
 export const api = {
   health: () => call<Health>("GET", "/api/health"),
   pair: (code: string, label?: string, kind?: DeviceKind) => call<{ token: string }>("POST", "/api/pair", { code, label: label ?? "", kind: kind ?? "" }),
@@ -2454,6 +2507,16 @@ export const api = {
   revokeDevice: (id: string) => call<{ ok: boolean }>("POST", `/api/devices/${enc(id)}/revoke`, {}),
   mintAgent: (label: string, scopes?: string[]) =>
     call<{ token: string; id: string; mcp_url: string }>("POST", "/api/devices/agent", { label, scopes: scopes ?? [] }),
+  extensionStatus: () => call<ChromeExtensionResponse>("GET", "/api/extension/status"),
+  extensionConfig: (patch: Partial<ChromeExtensionConfig>) =>
+    call<{ config: ChromeExtensionConfig; status: ChromeExtensionStatus }>("POST", "/api/extension/config", patch),
+  extensionCommand: (method: string, params: Record<string, unknown> = {}, timeout_ms?: number) =>
+    call<{ ok: boolean; result: unknown }>("POST", "/api/extension/command", { method, params, timeout_ms }),
+  extensionScreen: (fresh = false) =>
+    call<{ ok: boolean; frame: ChromeExtensionFrame; stale?: boolean; warning?: string }>(
+      "GET",
+      fresh ? "/api/extension/screen?fresh=1" : "/api/extension/screen",
+    ),
 
   runs: () => call<{ runs: RunSummary[]; seq?: number }>("GET", "/api/runs").then((r) => r.runs),
   runsDelta: (since?: number) =>
@@ -3700,6 +3763,8 @@ export const api = {
 
   discoverHosts: () => call<{ hosts: DiscoveredHost[] }>("GET", "/api/hosts/discover").then((r) => r.hosts),
   voiceStatus: () => call<{ voice: VoiceStatusView }>("GET", "/api/voice/status", undefined, 15_000).then((r) => r.voice),
+  installLocalVoice: () =>
+    call<{ install: VoiceInstallStatusView }>("POST", "/api/voice/install", undefined, 15_000).then((r) => r.install),
   routeVoiceTurn: (body: Record<string, unknown>) =>
     call<{ action: string; payload: string; spoken_prompt?: string | null; progress_only: boolean }>(
       "POST",
@@ -3939,6 +4004,9 @@ export interface ComputerCapabilities {
   window_backend: string | null;
   clipboard_backend: string | null;
   install_hint: string | null;
+  chrome_extension_connected?: boolean;
+  chrome_extension_paused?: boolean;
+  chrome_extension_tabs?: number;
 }
 
 export interface ComputerLimit {
@@ -4581,6 +4649,11 @@ export interface VoiceLatencySummaryView {
   last_turn?: VoiceLatencyRecordView | null;
 }
 
+export interface VoiceInstallStatusView {
+  state: "idle" | "installing" | "ready" | "failed" | string;
+  message?: string | null;
+}
+
 export interface VoiceStatusView {
   engine: string | null;
   model: string | null;
@@ -4598,6 +4671,7 @@ export interface VoiceStatusView {
   cuda?: boolean;
   cloud_fallback_configured?: boolean;
   latency?: VoiceLatencySummaryView;
+  install?: VoiceInstallStatusView;
 }
 
 export interface SimulatorListPayload {

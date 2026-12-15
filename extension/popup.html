@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Taskmaster Browser Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="head">
+        <div class="brand">
+          <img src="icons/icon-32.png" alt="" width="20" height="20" />
+          <h1>Taskmaster</h1>
+        </div>
+        <span id="status-text" class="status-text">Checking...</span>
+      </header>
+
+      <section id="paired-section" class="block" hidden>
+        <div class="row-actions">
+          <button id="pause-btn" type="button" class="btn primary">Pause bot control</button>
+          <button id="reconnect-btn" type="button" class="btn">Reconnect</button>
+          <button id="disconnect-btn" type="button" class="btn">Disconnect</button>
+        </div>
+
+        <div class="meta-line">
+          <span class="muted">Daemon</span>
+          <code id="daemon-display"></code>
+        </div>
+
+        <div class="subhead">Open tabs (<span id="tab-count">0</span>)</div>
+        <ul id="tab-list" class="tab-list"></ul>
+
+        <details class="guard-details">
+          <summary>Safety &amp; blocked domains</summary>
+          <label class="check-row">
+            <input id="confirm-sensitive" type="checkbox" checked />
+            <span>Ask before checkout, send, publish, or delete</span>
+          </label>
+          <label class="field-label" for="blocked-domains">Blocked domains (one per line)</label>
+          <textarea id="blocked-domains" rows="3" placeholder="bank.example.com"></textarea>
+          <button id="save-guard-btn" type="button" class="btn">Save rules</button>
+        </details>
+      </section>
+
+      <section id="pair-section" class="block">
+        <p class="hint">
+          Open Taskmaster → Connect → Chrome Extension, generate a pairing link or code, and paste it below.
+        </p>
+        <label class="field-label" for="daemon-url">Daemon URL</label>
+        <input id="daemon-url" type="url" value="http://127.0.0.1:4310" placeholder="http://127.0.0.1:4310" />
+
+        <label class="field-label" for="credential">Pairing code, pairing link, or token</label>
+        <input id="credential" type="password" placeholder="Paste pairing link or code" autocomplete="off" />
+
+        <button id="connect-btn" type="button" class="btn primary full">Connect to Taskmaster</button>
+      </section>
+
+      <p id="feedback" class="feedback" hidden></p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

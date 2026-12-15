@@ -57,6 +57,22 @@ pub struct VoiceLatencySummary {
     pub last_turn: Option<VoiceLatencyRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceInstallStatus {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl Default for VoiceInstallStatus {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            message: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceStatus {
     pub engine: Option<String>,
@@ -75,6 +91,7 @@ pub struct VoiceStatus {
     pub cuda: bool,
     pub cloud_fallback_configured: bool,
     pub latency: VoiceLatencySummary,
+    pub install: VoiceInstallStatus,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -97,8 +114,180 @@ struct WorkerProc {
 static STT_WORKER: OnceLock<Mutex<Option<WorkerProc>>> = OnceLock::new();
 static TTS_WORKER: OnceLock<Mutex<Option<WorkerProc>>> = OnceLock::new();
 static PROBE_CACHE: OnceLock<Mutex<Option<(Instant, ResidentProbe)>>> = OnceLock::new();
-static VOICE_PYTHON: OnceLock<PathBuf> = OnceLock::new();
+static INSTALL_STATE: OnceLock<Mutex<VoiceInstallStatus>> = OnceLock::new();
 static WARMUP_TRIGGERED: AtomicBool = AtomicBool::new(false);
+
+fn install_slot() -> &'static Mutex<VoiceInstallStatus> {
+    INSTALL_STATE.get_or_init(|| Mutex::new(VoiceInstallStatus::default()))
+}
+
+pub fn install_status() -> VoiceInstallStatus {
+    install_slot().lock().unwrap().clone()
+}
+
+fn set_install_status(state: &str, message: Option<String>) {
+    let mut guard = install_slot().lock().unwrap();
+    guard.state = state.to_string();
+    guard.message = message;
+}
+
+fn reset_voice_workers() {
+    for is_tts in [false, true] {
+        let mut guard = worker_slot(is_tts).lock().unwrap();
+        if let Some(mut proc_ref) = guard.take() {
+            let _ = proc_ref.child.kill();
+            let _ = proc_ref.child.wait();
+        }
+    }
+    if let Some(cache) = PROBE_CACHE.get() {
+        *cache.lock().unwrap() = None;
+    }
+    WARMUP_TRIGGERED.store(false, Ordering::Relaxed);
+}
+
+pub fn start_local_install() -> VoiceInstallStatus {
+    {
+        let mut guard = install_slot().lock().unwrap();
+        if guard.state == "installing" {
+            return guard.clone();
+        }
+        guard.state = "installing".to_string();
+        guard.message = Some("Creating ~/.taskmaster/voice-venv and installing faster-whisper + kokoro-onnx…".to_string());
+    }
+    std::thread::spawn(|| {
+        let Some(home) = crate::settings::home_dir() else {
+            set_install_status("failed", Some("Could not determine home directory".to_string()));
+            return;
+        };
+        let venv_dir = home.join(".taskmaster").join("voice-venv");
+        let venv_python = venv_dir.join("bin").join("python");
+        let venv_pip = venv_dir.join("bin").join("pip");
+        let has_uv = crate::computer_use::has_bin("uv");
+
+        if !venv_python.is_file() {
+            if let Some(parent) = venv_dir.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let out = if has_uv {
+                Command::new("uv")
+                    .args(["venv", &venv_dir.to_string_lossy()])
+                    .output()
+            } else {
+                Command::new("python3")
+                    .args(["-m", "venv", &venv_dir.to_string_lossy()])
+                    .output()
+            };
+            match out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    set_install_status(
+                        "failed",
+                        Some(if err.is_empty() {
+                            "python3 -m venv failed (install python3-venv or uv)".to_string()
+                        } else {
+                            err
+                        }),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    set_install_status("failed", Some(format!("python3 not found: {e}")));
+                    return;
+                }
+            }
+        }
+
+        set_install_status(
+            "installing",
+            Some("Installing faster-whisper, kokoro-onnx, soundfile, numpy…".to_string()),
+        );
+        let pip_out = if has_uv {
+            Command::new("uv")
+                .args([
+                    "pip",
+                    "install",
+                    "--python",
+                    &venv_python.to_string_lossy(),
+                    "faster-whisper",
+                    "kokoro-onnx",
+                    "soundfile",
+                    "numpy",
+                ])
+                .output()
+        } else {
+            Command::new(&venv_pip)
+                .args([
+                    "install",
+                    "--no-input",
+                    "faster-whisper",
+                    "kokoro-onnx",
+                    "soundfile",
+                    "numpy",
+                ])
+                .output()
+        };
+        match pip_out {
+            Ok(o) if o.status.success() => {
+                // Download Kokoro-82M ONNX weights if missing so local TTS works immediately.
+                let kokoro_dir = models_dir()
+                    .parent()
+                    .map(|p| p.join("kokoro"))
+                    .unwrap_or_else(|| home.join(".local/share/taskmaster/models/kokoro"));
+                let _ = std::fs::create_dir_all(&kokoro_dir);
+                let onnx_path = kokoro_dir.join("kokoro-v1.0.int8.onnx");
+                let voices_path = kokoro_dir.join("voices-v1.0.bin");
+                if crate::computer_use::has_bin("curl") {
+                    if !onnx_path.is_file() {
+                        set_install_status(
+                            "installing",
+                            Some("Downloading Kokoro TTS model (88 MB)…".to_string()),
+                        );
+                        let _ = Command::new("curl")
+                            .args([
+                                "-fsSL",
+                                "-o",
+                                &onnx_path.to_string_lossy(),
+                                "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx",
+                            ])
+                            .status();
+                    }
+                    if !voices_path.is_file() {
+                        let _ = Command::new("curl")
+                            .args([
+                                "-fsSL",
+                                "-o",
+                                &voices_path.to_string_lossy(),
+                                "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+                            ])
+                            .status();
+                    }
+                }
+                reset_voice_workers();
+                let _ = probe_resident_cached();
+                set_install_status(
+                    "ready",
+                    Some("Local voice installed in ~/.taskmaster/voice-venv".to_string()),
+                );
+            }
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let tail = err
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("pip install failed")
+                    .trim()
+                    .to_string();
+                set_install_status("failed", Some(tail));
+            }
+            Err(e) => {
+                set_install_status("failed", Some(format!("pip failed to start: {e}")));
+            }
+        }
+    });
+    install_status()
+}
 
 fn worker_slot(is_tts: bool) -> &'static Mutex<Option<WorkerProc>> {
     if is_tts {
@@ -108,26 +297,22 @@ fn worker_slot(is_tts: bool) -> &'static Mutex<Option<WorkerProc>> {
     }
 }
 
-fn resolve_voice_python() -> &'static Path {
-    VOICE_PYTHON
-        .get_or_init(|| {
-            if let Ok(custom) = std::env::var("TM_VOICE_PYTHON") {
-                let trimmed = custom.trim();
-                if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-                    return PathBuf::from(trimmed);
-                }
+fn resolve_voice_python() -> PathBuf {
+    if let Ok(custom) = std::env::var("TM_VOICE_PYTHON") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(home) = crate::settings::home_dir() {
+        for rel in [".taskmaster/voice-venv/bin/python", ".taskmaster/doc-venv/bin/python"] {
+            let cand = home.join(rel);
+            if cand.is_file() {
+                return cand;
             }
-            if let Some(home) = crate::settings::home_dir() {
-                for rel in [".taskmaster/voice-venv/bin/python", ".taskmaster/doc-venv/bin/python"] {
-                    let cand = home.join(rel);
-                    if cand.is_file() {
-                        return cand;
-                    }
-                }
-            }
-            PathBuf::from("python3")
-        })
-        .as_path()
+        }
+    }
+    PathBuf::from("python3")
 }
 
 fn spawn_speech_worker() -> anyhow::Result<WorkerProc> {
@@ -320,6 +505,7 @@ pub fn status() -> VoiceStatus {
         cuda: probe.cuda,
         cloud_fallback_configured,
         latency: summarize_latency_file(&latency_log_path()),
+        install: install_status(),
     }
 }
 

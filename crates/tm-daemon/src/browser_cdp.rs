@@ -21,6 +21,10 @@ use serde_json::{Value, json};
 use tm_dictionary::{Extension, Grant};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::chrome_extension::{
+    BrowserActionConfirmer, ChromeExtensionHub, enrich_challenge_handoff,
+    sensitive_browser_action_reason,
+};
 use crate::virtual_desktop::VIRTUAL_CDP_PORT;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1011,13 +1015,16 @@ fn render_extract_page_js(mode: &str, selector: Option<&str>, max_chars: u64) ->
     ))
 }
 
-/// MCP Extension providing native Chrome CDP DOM tools for Virtual Computer and coding runs.
+/// MCP Extension providing native Chrome DOM tools via the Taskmaster Chrome Extension
+/// (when connected to the user's real Chrome) or Chrome CDP (for Virtual Computer & coding runs).
 pub struct BrowserCdpTools {
     port: u16,
     active_tab_id: Mutex<Option<String>>,
     pool: tokio::sync::Mutex<Option<PooledCdp>>,
     recording: Mutex<Option<(PathBuf, tokio::task::AbortHandle)>>,
     coding_run_enabled: bool,
+    extension: Arc<ChromeExtensionHub>,
+    confirmer: Option<BrowserActionConfirmer>,
 }
 
 impl BrowserCdpTools {
@@ -1028,6 +1035,20 @@ impl BrowserCdpTools {
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
             coding_run_enabled: false,
+            extension: ChromeExtensionHub::global(),
+            confirmer: None,
+        })
+    }
+
+    pub fn with_confirmer(confirmer: Option<BrowserActionConfirmer>) -> Arc<Self> {
+        Arc::new(Self {
+            port: VIRTUAL_CDP_PORT,
+            active_tab_id: Mutex::new(None),
+            pool: tokio::sync::Mutex::new(None),
+            recording: Mutex::new(None),
+            coding_run_enabled: false,
+            extension: ChromeExtensionHub::global(),
+            confirmer,
         })
     }
 
@@ -1038,6 +1059,8 @@ impl BrowserCdpTools {
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
             coding_run_enabled: enabled,
+            extension: ChromeExtensionHub::global(),
+            confirmer: None,
         })
     }
 
@@ -1048,7 +1071,61 @@ impl BrowserCdpTools {
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
             coding_run_enabled: false,
+            extension: ChromeExtensionHub::in_memory(),
+            confirmer: None,
         })
+    }
+
+    pub fn with_extension_hub(
+        port: u16,
+        extension: Arc<ChromeExtensionHub>,
+        confirmer: Option<BrowserActionConfirmer>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            port,
+            active_tab_id: Mutex::new(None),
+            pool: tokio::sync::Mutex::new(None),
+            recording: Mutex::new(None),
+            coding_run_enabled: false,
+            extension,
+            confirmer,
+        })
+    }
+
+    /// Prefer the connected Chrome Extension for real-browser bot sessions whenever we are not
+    /// explicitly driving an isolated Virtual Computer display (or when Virtual CDP is absent).
+    fn should_use_extension(&self) -> bool {
+        if self.coding_run_enabled {
+            return false;
+        }
+        if !self.extension.is_ready() {
+            return false;
+        }
+        crate::virtual_desktop::active_virtual_display().is_none() || !is_cdp_reachable(self.port)
+    }
+
+    async fn confirm_if_sensitive(
+        &self,
+        agent_page: &str,
+        action: &str,
+        target_hint: &str,
+    ) -> anyhow::Result<()> {
+        let tab_url = self.extension.active_tab_url().unwrap_or_default();
+        if !tab_url.is_empty() {
+            let _ = self.extension.check_url_policy(&tab_url)?;
+        }
+        let Some(reason) = sensitive_browser_action_reason(&self.extension, action, target_hint, &tab_url) else {
+            return Ok(());
+        };
+        let Some(confirmer) = &self.confirmer else {
+            return Ok(());
+        };
+        let summary = format!("{action}: {}", if target_hint.trim().is_empty() { "(active element)" } else { target_hint.trim() });
+        let approved = (confirmer)(agent_page.to_string(), reason.clone(), summary, tab_url).await?;
+        if !approved {
+            bail!("User declined sensitive browser action ({reason})");
+        }
+        Ok(())
     }
 
     async fn invalidate_pool(&self) {
@@ -1367,6 +1444,16 @@ impl BrowserCdpTools {
     }
 
     async fn handle_dom(&self, args: &Value) -> anyhow::Result<Value> {
+        if self.should_use_extension() {
+            if let Some(url) = self.extension.active_tab_url() {
+                let _ = self.extension.check_url_policy(&url)?;
+            }
+            let res = self.extension.call("page.dom", args.clone(), None).await?;
+            return Ok(enrich_challenge_handoff(json!({
+                "backend": "chrome_extension",
+                "dom": res,
+            })));
+        }
         let target = self.resolve_active_target_async().await?;
         let mut page = self.acquire_page(&target, false).await?;
         let snap = match Self::exec_dom_on_page(&mut page, args).await {
@@ -1386,7 +1473,17 @@ impl BrowserCdpTools {
         Ok(out)
     }
 
-    async fn handle_click(&self, args: &Value) -> anyhow::Result<Value> {
+    async fn handle_click(&self, grant_page: &str, args: &Value) -> anyhow::Result<Value> {
+        if self.should_use_extension() {
+            let hint = args
+                .get("text")
+                .or_else(|| args.get("selector"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            self.confirm_if_sensitive(grant_page, "click", hint).await?;
+            let res = self.extension.call("page.click", args.clone(), None).await?;
+            return Ok(enrich_challenge_handoff(res));
+        }
         let target = self.resolve_active_target_async().await?;
         let mut page = self.acquire_page(&target, false).await?;
         let loc = match Self::exec_click_on_page(&mut page, &target.title, args).await {
@@ -1415,7 +1512,26 @@ impl BrowserCdpTools {
         Ok(out)
     }
 
-    async fn handle_fill(&self, args: &Value) -> anyhow::Result<Value> {
+    async fn handle_fill(&self, grant_page: &str, args: &Value) -> anyhow::Result<Value> {
+        if self.should_use_extension() {
+            let submit = args
+                .get("submit")
+                .or_else(|| args.get("press_enter"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let hint = args
+                .get("label")
+                .or_else(|| args.get("selector"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if submit {
+                self.confirm_if_sensitive(grant_page, "fill+submit", hint).await?;
+            } else if let Some(url) = self.extension.active_tab_url() {
+                let _ = self.extension.check_url_policy(&url)?;
+            }
+            let res = self.extension.call("page.fill", args.clone(), None).await?;
+            return Ok(enrich_challenge_handoff(res));
+        }
         let target = self.resolve_active_target_async().await?;
         let mut page = self.acquire_page(&target, false).await?;
         let mut out = match Self::exec_fill_on_page(&mut page, &target.title, args).await {
@@ -1438,7 +1554,7 @@ impl BrowserCdpTools {
         Ok(out)
     }
 
-    async fn handle_batch(&self, args: &Value) -> anyhow::Result<Value> {
+    async fn handle_batch(&self, grant_page: &str, args: &Value) -> anyhow::Result<Value> {
         let steps = args
             .get("steps")
             .and_then(Value::as_array)
@@ -1448,6 +1564,25 @@ impl BrowserCdpTools {
         }
         if steps.len() > 12 {
             bail!("browser_batch accepts at most 12 steps (got {})", steps.len());
+        }
+        if self.should_use_extension() {
+            for step in steps {
+                let act = step.get("action").and_then(Value::as_str).unwrap_or("");
+                if matches!(act, "open" | "navigate")
+                    && let Some(u) = step.get("url").and_then(Value::as_str)
+                {
+                    let _ = self.extension.check_url_policy(u)?;
+                }
+                if act == "click" {
+                    let hint = step.get("text").or_else(|| step.get("selector")).and_then(Value::as_str).unwrap_or("");
+                    self.confirm_if_sensitive(grant_page, "click", hint).await?;
+                } else if act == "fill" && step.get("submit").and_then(Value::as_bool) == Some(true) {
+                    let hint = step.get("label").or_else(|| step.get("selector")).and_then(Value::as_str).unwrap_or("");
+                    self.confirm_if_sensitive(grant_page, "fill+submit", hint).await?;
+                }
+            }
+            let res = self.extension.call("page.batch", args.clone(), Some(25_000)).await?;
+            return Ok(enrich_challenge_handoff(res));
         }
 
         let first_act = steps[0]
@@ -1632,6 +1767,13 @@ impl BrowserCdpTools {
     }
 
     async fn handle_eval(&self, args: &Value) -> anyhow::Result<Value> {
+        if self.should_use_extension() {
+            if let Some(url) = self.extension.active_tab_url() {
+                let _ = self.extension.check_url_policy(&url)?;
+            }
+            let res = self.extension.call("page.eval", args.clone(), None).await?;
+            return Ok(res);
+        }
         let target = self.resolve_active_target_async().await?;
         let js = args
             .get("js")
@@ -1668,7 +1810,7 @@ impl BrowserCdpTools {
 
     /// Public entry point so `computer_access` macros can replay a `browser_batch` directly.
     pub(crate) async fn run_batch(&self, args: &Value) -> anyhow::Result<Value> {
-        self.handle_batch(args).await
+        self.handle_batch("macro", args).await
     }
 
     async fn handle_upload(&self, args: &Value) -> anyhow::Result<Value> {
@@ -1686,6 +1828,85 @@ impl BrowserCdpTools {
         let idx = args.get("idx").and_then(Value::as_u64);
         let selector = args.get("selector").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let label = args.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+
+        if self.should_use_extension() {
+            if let Some(url) = self.extension.active_tab_url() {
+                let _ = self.extension.check_url_policy(&url)?;
+            }
+            const MAX_EXT_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+            let mut total_bytes: u64 = 0;
+            let mut files_payload = Vec::with_capacity(resolved_paths.len());
+            for rp in &resolved_paths {
+                let file_path = std::path::Path::new(rp);
+                let meta = std::fs::metadata(file_path)
+                    .with_context(|| format!("cannot read upload file `{}`", file_path.display()))?;
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > MAX_EXT_UPLOAD_BYTES {
+                    bail!(
+                        "upload payload exceeds Chrome extension limit ({total_bytes} bytes; max 25 MB)"
+                    );
+                }
+                let bytes = std::fs::read(file_path)
+                    .with_context(|| format!("failed reading `{}`", file_path.display()))?;
+                let filename = file_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("upload.bin")
+                    .to_string();
+                let ext = file_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mime = match ext.as_str() {
+                    "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    "pdf" => "application/pdf",
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    "gif" => "image/gif",
+                    "mp4" => "video/mp4",
+                    "mp3" => "audio/mpeg",
+                    "wav" => "audio/wav",
+                    "csv" => "text/csv",
+                    "json" => "application/json",
+                    "txt" | "md" => "text/plain",
+                    "zip" => "application/zip",
+                    _ => "application/octet-stream",
+                };
+                let data_base64 = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &bytes,
+                );
+                files_payload.push(json!({
+                    "filename": filename,
+                    "mime": mime,
+                    "data_base64": data_base64,
+                }));
+            }
+            let mut rpc_args = json!({
+                "files": files_payload,
+                "dom_after": args.get("dom_after").and_then(Value::as_bool).unwrap_or(true),
+                "wait_ms": args.get("wait_ms").and_then(Value::as_u64).unwrap_or(300),
+            });
+            if let Some(sel) = selector {
+                rpc_args["selector"] = json!(sel);
+            }
+            if let Some(tid) = args.get("tab_id") {
+                rpc_args["tab_id"] = tid.clone();
+            }
+            if let Some(drop_flag) = args.get("drop").and_then(Value::as_bool) {
+                rpc_args["drop"] = json!(drop_flag);
+            }
+            let res = self
+                .extension
+                .call("page.upload", rpc_args, Some(25_000))
+                .await?;
+            crate::computer_use::mark_capture_stale();
+            return Ok(enrich_challenge_handoff(res));
+        }
 
         let target = self.resolve_active_target_async().await?;
         let mut page = self.acquire_page(&target, false).await?;
@@ -1755,6 +1976,22 @@ impl BrowserCdpTools {
                 "count": files.len(),
                 "files": files,
             }));
+        }
+
+        if self.should_use_extension() {
+            if let Some(url) = self.extension.active_tab_url() {
+                let _ = self.extension.check_url_policy(&url)?;
+            }
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(15_000)
+                .clamp(2_000, 60_000);
+            let res = self
+                .extension
+                .call("page.download", args.clone(), Some(timeout_ms + 5_000))
+                .await?;
+            return Ok(res);
         }
 
         let target = self.resolve_active_target_async().await?;
@@ -1845,6 +2082,13 @@ impl BrowserCdpTools {
     }
 
     async fn handle_extract(&self, args: &Value) -> anyhow::Result<Value> {
+        if self.should_use_extension() {
+            if let Some(url) = self.extension.active_tab_url() {
+                let _ = self.extension.check_url_policy(&url)?;
+            }
+            let res = self.extension.call("page.read", args.clone(), None).await?;
+            return Ok(enrich_challenge_handoff(res));
+        }
         let mode = args.get("mode").and_then(Value::as_str).unwrap_or("markdown");
         let selector = args.get("selector").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(10_000).clamp(500, 24_000);
@@ -1876,6 +2120,23 @@ impl BrowserCdpTools {
             .unwrap_or("list")
             .trim()
             .to_ascii_lowercase();
+        if self.should_use_extension() {
+            if matches!(action.as_str(), "open" | "navigate")
+                && let Some(u) = args.get("url").and_then(Value::as_str)
+            {
+                let _ = self.extension.check_url_policy(u)?;
+            }
+            let method = match action.as_str() {
+                "list" => "tabs.list",
+                "open" => "tabs.open",
+                "navigate" => "tabs.navigate",
+                "switch" => "tabs.switch",
+                "close" => "tabs.close",
+                other => bail!("browser_tabs action must be list|open|navigate|switch|close, got `{other}`"),
+            };
+            let res = self.extension.call(method, args.clone(), None).await?;
+            return Ok(res);
+        }
         let port = self.port;
         match action.as_str() {
             "list" => {
@@ -2227,6 +2488,76 @@ impl BrowserCdpTools {
         Ok(count)
     }
 
+    async fn handle_screenshot(&self, args: &Value) -> anyhow::Result<Value> {
+        if self.should_use_extension() {
+            if let Some(url) = self.extension.active_tab_url() {
+                let _ = self.extension.check_url_policy(&url)?;
+            }
+            let res = self.extension.call("tabs.screenshot", args.clone(), Some(10_000)).await?;
+            return Ok(json!({
+                "ok": true,
+                "backend": "chrome_extension",
+                "tab_id": res.get("tab_id"),
+                "url": res.get("url"),
+                "title": res.get("title"),
+                "mime": res.get("mime").and_then(Value::as_str).unwrap_or("image/jpeg"),
+                "width": res.get("width"),
+                "height": res.get("height"),
+                "captured_bytes": res.get("data_base64").and_then(Value::as_str).map(|s| s.len()).unwrap_or(0),
+            }));
+        }
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let shot = page
+            .call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": 70 }))
+            .await?;
+        self.release_page(&target, page).await;
+        let data = shot.get("data").and_then(Value::as_str).unwrap_or("");
+        Ok(json!({
+            "ok": true,
+            "backend": "cdp",
+            "tab_id": target.id,
+            "url": target.url,
+            "title": target.title,
+            "mime": "image/jpeg",
+            "captured_bytes": data.len(),
+        }))
+    }
+
+    async fn handle_wait(&self, args: &Value) -> anyhow::Result<Value> {
+        if self.should_use_extension() {
+            let res = self.extension.call("page.wait", args.clone(), Some(20_000)).await?;
+            return Ok(enrich_challenge_handoff(res));
+        }
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(0).min(8000);
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000).min(15_000);
+        if let Some(needle) = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let needle_json = serde_json::to_string(&needle.to_ascii_lowercase())?;
+            let expr = format!(
+                "(function(){{ return (document.body && document.body.innerText || '').toLowerCase().includes({needle_json}); }})()"
+            );
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let mut found = false;
+            while Instant::now() < deadline {
+                if page.eval_json(&expr).await.ok().and_then(|v| v.as_bool()) == Some(true) {
+                    found = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(180)).await;
+            }
+            self.release_page(&target, page).await;
+            return Ok(json!({ "ok": found, "matched_text": needle, "timed_out": !found }));
+        }
+        page.wait_dom_settled(timeout_ms.min(4000), 150).await;
+        self.release_page(&target, page).await;
+        Ok(json!({ "ok": true, "settled": true }))
+    }
+
     async fn handle_record(&self, args: &Value) -> anyhow::Result<Value> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         match action {
@@ -2317,7 +2648,10 @@ impl Extension for BrowserCdpTools {
             {
                 return Vec::new();
             }
-        } else if crate::virtual_desktop::active_virtual_display().is_none() && !is_cdp_reachable(self.port) {
+        } else if !self.extension.is_connected()
+            && crate::virtual_desktop::active_virtual_display().is_none()
+            && !is_cdp_reachable(self.port)
+        {
             return Vec::new();
         }
         let click_name = if self.coding_run_enabled { "browser_cdp_click" } else { "browser_click" };
@@ -2485,6 +2819,29 @@ impl Extension for BrowserCdpTools {
                     }
                 }
             }),
+            json!({
+                "name": "browser_screenshot",
+                "description": "Capture a fresh screenshot of the active Chrome tab (via the Chrome Extension or CDP) and cache it for desktop and phone live preview.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "format": { "type": "string", "enum": ["jpeg", "png"] },
+                        "quality": { "type": "integer", "description": "JPEG quality 30-95 (default 70)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "browser_wait",
+                "description": "Wait for visible text to appear, a URL change, or DOM mutations to settle in the active Chrome tab.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string", "description": "Wait until this text appears on the page" },
+                        "ms": { "type": "integer", "description": "Optional fixed wait in milliseconds (0-8000)" },
+                        "timeout_ms": { "type": "integer", "description": "Max milliseconds to wait (default 5000, max 15000)" }
+                    }
+                }
+            }),
         ]
     }
 
@@ -2498,15 +2855,17 @@ impl Extension for BrowserCdpTools {
         let stripped = tm_dictionary::strip_dict_prefix(name);
         let res = match stripped {
             "browser_dom" => self.handle_dom(args).await,
-            "browser_click" | "browser_cdp_click" => self.handle_click(args).await,
-            "browser_fill" => self.handle_fill(args).await,
-            "browser_batch" => self.handle_batch(args).await,
+            "browser_click" | "browser_cdp_click" => self.handle_click(&grant.page, args).await,
+            "browser_fill" => self.handle_fill(&grant.page, args).await,
+            "browser_batch" => self.handle_batch(&grant.page, args).await,
             "browser_eval" => self.handle_eval(args).await,
             "browser_tabs" => self.handle_tabs(args).await,
             "browser_upload" => self.handle_upload(args).await,
             "browser_download" => self.handle_download(args).await,
             "browser_extract" => self.handle_extract(args).await,
             "browser_record" => self.handle_record(args).await,
+            "browser_screenshot" => self.handle_screenshot(args).await,
+            "browser_wait" => self.handle_wait(args).await,
             _ => return None,
         };
         Some(match res {
@@ -2549,6 +2908,8 @@ mod tests {
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
             coding_run_enabled: true,
+            extension: ChromeExtensionHub::in_memory(),
+            confirmer: None,
         });
 
         let planner = Grant { run: "r".into(), page: "master".into(), unit: String::new() };
@@ -2556,8 +2917,8 @@ mod tests {
         let reviewer = Grant { run: "r".into(), page: "reviewer".into(), unit: String::new() };
         let verifier = Grant { run: "r".into(), page: "verifier".into(), unit: String::new() };
 
-        assert_eq!(tools.tools(&planner).len(), 10);
-        assert_eq!(tools.tools(&worker).len(), 10);
+        assert_eq!(tools.tools(&planner).len(), 12);
+        assert_eq!(tools.tools(&worker).len(), 12);
         assert!(tools.tools(&reviewer).is_empty());
         assert!(tools.tools(&verifier).is_empty());
 
@@ -2632,5 +2993,90 @@ mod tests {
             let uniq: std::collections::HashSet<&str> = names.iter().copied().collect();
             assert_eq!(uniq.len(), names.len(), "CDP tool list must contain unique names");
         }
+    }
+
+    #[tokio::test]
+    async fn connected_chrome_extension_routes_browser_tools_and_enforces_confirmer() {
+        let hub = ChromeExtensionHub::in_memory();
+        let mut guard = hub.attach_stream("0.1.0".into(), "Chrome".into());
+        let sess_id = guard.session_id.clone();
+        hub.handle_hello(crate::chrome_extension::ExtensionHello {
+            session_id: sess_id.clone(),
+            version: "0.1.0".into(),
+            browser: "Chrome".into(),
+            paused: Some(false),
+            active_tab_id: Some(7),
+            tabs: vec![crate::chrome_extension::ExtensionTab {
+                id: 7,
+                window_id: 1,
+                title: "Shop".into(),
+                url: "https://shop.example.com/cart".into(),
+                active: true,
+                status: "complete".into(),
+                incognito: false,
+            }],
+        })
+        .unwrap();
+
+        let denied_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let denied_flag = Arc::clone(&denied_calls);
+        let confirmer: BrowserActionConfirmer = Arc::new(move |_page, _reason, _summary, _url| {
+            let count = denied_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(count > 0) })
+        });
+
+        let tools = BrowserCdpTools::with_extension_hub(19229, Arc::clone(&hub), Some(confirmer));
+        let grant = Grant { run: "s1".into(), page: "coordinator".into(), unit: String::new() };
+        // Even with unreachable CDP port 19229 and no Virtual Desktop, connected extension exposes all 12 tools.
+        assert_eq!(tools.tools(&grant).len(), 12);
+
+        // Sensitive click ("Place Order") is denied on first confirmer call before touching extension.
+        let denied = tools
+            .call(&grant, "browser_click", &json!({ "text": "Place Order" }))
+            .await
+            .expect("returns mcp reply");
+        assert_eq!(denied["isError"], true);
+        assert!(denied["content"][0]["text"].as_str().unwrap_or("").contains("declined"));
+
+        // Spawn mock extension responder for page.dom (including CAPTCHA detection) and approved click.
+        let hub_bg = Arc::clone(&hub);
+        let responder = tokio::spawn(async move {
+            for _ in 0..2 {
+                let cmd = guard.rx.recv().await.expect("command");
+                let payload = if cmd.method == "page.dom" {
+                    json!({
+                        "url": "https://shop.example.com/cart",
+                        "elements": [{ "idx": 1, "label": "Place Order" }],
+                        "challenge_detected": { "detected": true, "kind": "turnstile" }
+                    })
+                } else {
+                    json!({ "ok": true, "clicked": "Place Order" })
+                };
+                hub_bg.handle_reply(crate::chrome_extension::ExtensionReply {
+                    session_id: sess_id.clone(),
+                    id: cmd.id,
+                    ok: true,
+                    result: Some(payload),
+                    error: None,
+                });
+            }
+            guard
+        });
+
+        let dom_reply = tools.call(&grant, "browser_dom", &json!({})).await.unwrap();
+        assert_ne!(dom_reply.get("isError").and_then(Value::as_bool), Some(true));
+        let dom_text = dom_reply["content"][0]["text"].as_str().unwrap();
+        assert!(dom_text.contains("chrome_extension"), "{dom_text}");
+        assert!(dom_text.contains("human_required"), "{dom_text}");
+
+        // Second sensitive click is approved by confirmer and reaches extension.
+        let click_reply = tools
+            .call(&grant, "browser_click", &json!({ "text": "Place Order" }))
+            .await
+            .unwrap();
+        assert_ne!(click_reply.get("isError").and_then(Value::as_bool), Some(true));
+        assert_eq!(denied_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let _guard = responder.await.unwrap();
     }
 }

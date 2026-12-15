@@ -178,18 +178,31 @@ fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Lock native WebView magnification and zoom level across Linux WebKitGTK and macOS WKWebView.
+/// Lock native WebView magnification and zoom level across Linux WebKitGTK and macOS WKWebView,
+/// and enable microphone permission requests on Linux WebKitGTK so Voice Mode works in-app.
 fn lock_webview_zoom(win: &tauri::WebviewWindow) {
     #[cfg(target_os = "linux")]
     {
         let _ = win.with_webview(|wv| {
-            use webkit2gtk::WebViewExt;
+            use webkit2gtk::glib::object::ObjectExt;
+            use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
             let inner = wv.inner();
             inner.set_zoom_level(1.0);
             inner.connect_zoom_level_notify(|view| {
                 if (view.zoom_level() - 1.0).abs() > 0.001 {
                     view.set_zoom_level(1.0);
                 }
+            });
+            if let Some(settings) = inner.settings() {
+                settings.set_enable_media_stream(true);
+                settings.set_enable_webaudio(true);
+            }
+            inner.connect_permission_request(|_view, req| {
+                if req.is::<UserMediaPermissionRequest>() {
+                    req.allow();
+                    return true;
+                }
+                false
             });
         });
     }
@@ -214,7 +227,7 @@ fn open_route_in_main(app: &tauri::AppHandle, route: &str) -> Result<(), String>
         let _ = win.set_focus();
         let target = if route.starts_with('/') { route.to_string() } else { format!("/{route}") };
         let route_json = serde_json::to_string(&target).map_err(|e| e.to_string())?;
-        let _ = win.eval(&format!(
+        let _ = win.eval(format!(
             "window.history.pushState(null,'',{route_json});window.dispatchEvent(new PopStateEvent('popstate'));"
         ));
     }

@@ -27248,8 +27248,8 @@ a,
    & independent desktop bottom terminal drawer
    ========================================================================== */
 .shell:is(.theme-light, .theme-dark) .side {
-  padding: 10px 10px;
-  gap: 8px;
+  padding: 6px 10px;
+  gap: 4px;
 }
 .shell .side > .side-search .palette-hint {
   border: 0;
@@ -27275,8 +27275,8 @@ a,
   color: var(--ink);
 }
 .shell .side > .nav.destinations {
-  gap: 2px;
-  padding: 4px 0 10px;
+  gap: 0;
+  padding: 2px 0 6px;
   border: 0;
   border-bottom: 1px solid var(--line);
   background: transparent;
@@ -27285,6 +27285,7 @@ a,
 }
 .shell .side > .nav.destinations a,
 .shell.theme-dark .side > .nav.destinations a {
+  height: 29px;
   border: 0;
   border-radius: 0;
   background: transparent !important;
@@ -27413,4 +27414,90 @@ a,
   color: var(--ink);
   border-color: var(--ink);
   font-weight: 600;
+}
+@media (max-width: 900px) {
+  .shell .side > .nav.destinations a,
+  .shell.theme-dark .side > .nav.destinations a {
+    height: 40px;
+  }
+}
+
+/* Live bot thinking section & talking avatar polish */
+.comp-bot-page .comp-bot-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.comp-reasoning-drop.is-live {
+  border-color: var(--line-strong);
+}
+
+.comp-reasoning-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.comp-thinking-status {
+  padding: 2px 0;
+  color: var(--muted);
+}
+
+.job-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Flat monochrome ADE Studio collapsible group in left sidebar */
+.nav-ade-group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.nav-ade-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 29px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.nav-ade-toggle:hover,
+.nav-ade-toggle.on {
+  color: var(--ink);
+}
+
+.nav-ade-toggle:focus-visible {
+  outline: 1px solid var(--ink);
+  outline-offset: -1px;
+}
+
+.nav-ade-items {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 16px;
+}
+
+@media (max-width: 900px) {
+  .nav-ade-toggle {
+    min-height: 40px;
+  }
 }

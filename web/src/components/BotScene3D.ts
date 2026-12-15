@@ -28,9 +28,15 @@ interface BotSlot {
   config: BotRenderConfig;
   visible: boolean;
   hovered: boolean;
+  dragging: boolean;
   yaw: number;
   pitch: number;
   roll: number;
+  orbitYaw: number;
+  orbitPitch: number;
+  orbitVelY: number;
+  orbitVelX: number;
+  spin360: number;
   eyeX: number;
   eyeY: number;
   hoverAmount: number;
@@ -42,6 +48,8 @@ interface BotSlot {
   nextBlinkAt: number;
   lastRenderAt: number;
   lastKey: string;
+  cachedRect: DOMRect | null;
+  rectMeasuredAt: number;
 }
 
 interface RigHandle {
@@ -495,9 +503,10 @@ function createCloud(radius = 0.72): THREE.Shape {
 }
 
 /**
- * True articulated 3D sculpted bust rendering of Taskmaster's actual `/icon.png` emblem.
- * Separates the toga shoulders from the head+laurel crown along the natural collar contour
- * so the head pivots smoothly on its neck joint to turn and look directly at the cursor.
+ * Redesigned 360° Sculpted Monochrome Taskmaster Medallion & Articulated Bust.
+ * Features a solid machined obsidian coin core with dual brushed-silver bevel rims,
+ * fine architectural inner dial rings, a subtle tilted 3D gyro halo, and high-relief
+ * sculpted front (articulated cursor-tracking bust) + brushed-platinum rear emblem.
  */
 function buildTaskmasterIconRelief(colors: BotColors, relief: ReliefMaps | null): RigHandle {
   const root = new THREE.Group();
@@ -507,94 +516,133 @@ function buildTaskmasterIconRelief(colors: BotColors, relief: ReliefMaps | null)
   let headGroup: THREE.Group | undefined;
   let headPivot: THREE.Vector3 | undefined;
 
-  if (relief) {
-    const tint = new THREE.Color(colors.primary || "#F2F2F6");
-    const backTint = new THREE.Color(colors.secondary || "#18181E");
-    const roughness = colors.finish === "metallic" ? 0.22 : 0.32;
-    const metalness = colors.finish === "metallic" ? 0.58 : 0.16;
+  const tint = new THREE.Color(colors.primary || "#F2F2F6");
+  const obsidianMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color("#111116"),
+    roughness: 0.34,
+    metalness: 0.62,
+  });
+  const silverRimMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color("#DCDCE4"),
+    roughness: 0.22,
+    metalness: 0.86,
+  });
+  const dialRingMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color("#82828E"),
+    roughness: 0.3,
+    metalness: 0.76,
+  });
 
-    // 1. Grounded Toga Shoulders & Brooch Base
-    const shouldersMat = new THREE.MeshPhysicalMaterial({
+  // Solid machined 3D medallion core (optimized segment count for silky 60fps across all GPUs)
+  const coreDisc = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 0.16, 36), obsidianMat);
+  coreDisc.rotation.x = Math.PI / 2;
+  body.add(coreDisc);
+
+  // Front & rear brushed-silver bevel rims + milled equatorial accent ring
+  const frontRim = new THREE.Mesh(new THREE.TorusGeometry(0.955, 0.036, 10, 40), silverRimMat);
+  frontRim.position.z = 0.076;
+  body.add(frontRim);
+
+  const rearRim = new THREE.Mesh(new THREE.TorusGeometry(0.955, 0.036, 10, 40), silverRimMat);
+  rearRim.position.z = -0.076;
+  body.add(rearRim);
+
+  const edgeRing = new THREE.Mesh(new THREE.TorusGeometry(0.968, 0.012, 8, 40), dialRingMat);
+  body.add(edgeRing);
+
+  // Subtle recessed architectural dial rings on front & back faces
+  const frontDial = new THREE.Mesh(new THREE.TorusGeometry(0.83, 0.009, 8, 36), dialRingMat);
+  frontDial.position.z = 0.084;
+  body.add(frontDial);
+
+  const rearDial = new THREE.Mesh(new THREE.TorusGeometry(0.83, 0.009, 8, 36), dialRingMat);
+  rearDial.position.z = -0.084;
+  body.add(rearDial);
+
+  // Razor-thin tilted monochrome 3D orbital halo for 360° spatial depth
+  const haloMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color("#B8B8C4"),
+    roughness: 0.24,
+    metalness: 0.8,
+    transparent: true,
+    opacity: 0.42,
+  });
+  const gyroHalo = new THREE.Mesh(new THREE.TorusGeometry(1.1, 0.009, 8, 40), haloMat);
+  gyroHalo.rotation.set(0.32, -0.22, 0.15);
+  body.add(gyroHalo);
+
+  if (relief) {
+    const roughness = colors.finish === "metallic" ? 0.22 : 0.3;
+    const metalness = colors.finish === "metallic" ? 0.58 : 0.26;
+    const emblemSize = 1.56;
+
+    // 1. Front High-Relief Toga Shoulders & Brooch Base
+    const shouldersMat = new THREE.MeshStandardMaterial({
       color: tint,
       map: relief.colorTex,
       alphaMap: relief.shouldersAlphaTex,
-      alphaTest: 0.12,
+      alphaTest: 0.14,
       transparent: true,
       displacementMap: relief.dispTex,
-      displacementScale: 0.36,
-      displacementBias: -0.08,
+      displacementScale: 0.28,
+      displacementBias: -0.05,
       bumpMap: relief.dispTex,
       bumpScale: 0.08,
       roughness,
       metalness,
-      clearcoat: 0.52,
-      clearcoatRoughness: 0.22,
       side: THREE.FrontSide,
     });
-    const shouldersMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.94, 1.94, 72, 72), shouldersMat);
-    shouldersMesh.position.z = 0.055;
+    const shouldersMesh = new THREE.Mesh(new THREE.PlaneGeometry(emblemSize, emblemSize, 26, 26), shouldersMat);
+    shouldersMesh.position.z = 0.095;
     body.add(shouldersMesh);
 
-    const shouldersBackMat = new THREE.MeshStandardMaterial({
-      color: backTint,
-      alphaMap: relief.shouldersAlphaTex,
-      alphaTest: 0.16,
-      transparent: true,
-      roughness: 0.45,
-      metalness: 0.42,
-    });
-    for (let layer = 1; layer <= 4; layer++) {
-      const back = new THREE.Mesh(new THREE.PlaneGeometry(1.94, 1.94, 1, 1), shouldersBackMat);
-      back.position.z = 0.055 - layer * 0.028;
-      body.add(back);
-    }
-
-    // 2. Articulated Head, Laurel Wreath & Neck — pivots around the neck joint to look at cursor
-    headPivot = new THREE.Vector3(0.03, -0.24, -0.06);
+    // 2. Articulated Front Head, Laurel Wreath & Neck — pivots to track cursor
+    headPivot = new THREE.Vector3(0.025, -0.19, 0.04);
     headGroup = new THREE.Group();
     headGroup.position.copy(headPivot);
     body.add(headGroup);
 
-    const headMat = new THREE.MeshPhysicalMaterial({
+    const headMat = new THREE.MeshStandardMaterial({
       color: tint,
       map: relief.colorTex,
       alphaMap: relief.headAlphaTex,
-      alphaTest: 0.12,
+      alphaTest: 0.14,
       transparent: true,
       displacementMap: relief.dispTex,
-      displacementScale: 0.44,
-      displacementBias: -0.09,
+      displacementScale: 0.34,
+      displacementBias: -0.06,
       bumpMap: relief.dispTex,
       bumpScale: 0.09,
       roughness,
       metalness,
-      clearcoat: 0.62,
-      clearcoatRoughness: 0.18,
       side: THREE.FrontSide,
     });
-    const headMesh = new THREE.Mesh(new THREE.PlaneGeometry(1.94, 1.94, 92, 92), headMat);
-    headMesh.position.set(-headPivot.x, -headPivot.y, 0.02 - headPivot.z);
+    const headMesh = new THREE.Mesh(new THREE.PlaneGeometry(emblemSize, emblemSize, 32, 32), headMat);
+    headMesh.position.set(-headPivot.x, -headPivot.y, 0.098 - headPivot.z);
     headGroup.add(headMesh);
 
-    const headBackMat = new THREE.MeshStandardMaterial({
-      color: backTint,
-      alphaMap: relief.headAlphaTex,
-      alphaTest: 0.16,
-      transparent: true,
-      roughness: 0.42,
-      metalness: 0.45,
-    });
-    for (let layer = 1; layer <= 5; layer++) {
-      const back = new THREE.Mesh(new THREE.PlaneGeometry(1.94, 1.94, 1, 1), headBackMat);
-      back.position.set(-headPivot.x, -headPivot.y, 0.02 - headPivot.z - layer * 0.028);
-      headGroup.add(back);
+    // 3. Sculpted Brushed-Platinum Rear Medallion Relief (full 360° back face)
+    for (const rearAlpha of [relief.shouldersAlphaTex, relief.headAlphaTex]) {
+      const rearReliefMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color("#D6D6DF"),
+        map: relief.colorTex,
+        alphaMap: rearAlpha,
+        alphaTest: 0.14,
+        transparent: true,
+        displacementMap: relief.dispTex,
+        displacementScale: 0.22,
+        displacementBias: -0.05,
+        bumpMap: relief.dispTex,
+        bumpScale: 0.07,
+        roughness: 0.26,
+        metalness: 0.7,
+        side: THREE.FrontSide,
+      });
+      const rearRelief = new THREE.Mesh(new THREE.PlaneGeometry(emblemSize, emblemSize, 20, 20), rearReliefMat);
+      rearRelief.rotation.y = Math.PI;
+      rearRelief.position.z = -0.095;
+      body.add(rearRelief);
     }
-  } else {
-    // Brief pre-load placeholder before `/icon.png` resolves (~2ms)
-    const mat = makeCharacterMaterial(colors.primary || "#E8E8EE", "metallic");
-    const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.75, 0.14, 48), mat);
-    disc.rotation.x = Math.PI / 2;
-    body.add(disc);
   }
 
   return {
@@ -772,8 +820,10 @@ class SharedBotStage {
   private pointerX = window.innerWidth * 0.5;
   private pointerY = window.innerHeight * 0.45;
   private hasPointer = false;
+  private lastPointerAt = 0;
   private reducedMotion = false;
   private pixelBuf = 0;
+  private rectEpoch = 0;
 
   private keyLight: THREE.DirectionalLight;
 
@@ -801,6 +851,14 @@ class SharedBotStage {
       this.reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
       window.addEventListener("pointermove", this.onGlobalPointer, { passive: true });
       window.addEventListener("pointerdown", this.onGlobalPointer, { passive: true });
+      const bumpRects = () => {
+        this.rectEpoch += 1;
+      };
+      window.addEventListener("resize", bumpRects, { passive: true });
+      window.addEventListener("scroll", bumpRects, { passive: true, capture: true });
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) this.ensureTick();
+      });
       if (typeof IntersectionObserver !== "undefined") {
         this.io = new IntersectionObserver(
           (entries) => {
@@ -828,7 +886,6 @@ class SharedBotStage {
           antialias: true,
           alpha: true,
           powerPreference: "high-performance",
-          preserveDrawingBuffer: true,
         });
         this.renderer.setClearColor(0x000000, 0);
         this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -840,7 +897,7 @@ class SharedBotStage {
       }
     }
     if (px > this.pixelBuf) {
-      this.pixelBuf = Math.min(Math.max(px, 128), 720);
+      this.pixelBuf = Math.min(Math.max(px, 128), 280);
       this.renderer.setSize(this.pixelBuf, this.pixelBuf, false);
     }
     return true;
@@ -850,6 +907,8 @@ class SharedBotStage {
     this.pointerX = e.clientX;
     this.pointerY = e.clientY;
     this.hasPointer = true;
+    this.lastPointerAt = performance.now();
+    this.ensureTick();
     if (this.reducedMotion) {
       const now = performance.now();
       for (const slot of this.slots.values()) {
@@ -870,6 +929,8 @@ class SharedBotStage {
   register(canvas: HTMLCanvasElement, config: BotRenderConfig): {
     update: (next: BotRenderConfig) => void;
     setHovered: (h: boolean) => void;
+    setDragging: (d: boolean) => void;
+    drag: (dx: number, dy: number) => void;
     poke: () => void;
     dispose: () => void;
   } {
@@ -882,9 +943,15 @@ class SharedBotStage {
       config,
       visible: true,
       hovered: false,
+      dragging: false,
       yaw: 0,
       pitch: 0,
       roll: 0,
+      orbitYaw: 0,
+      orbitPitch: 0,
+      orbitVelY: 0,
+      orbitVelX: 0,
+      spin360: 0,
       eyeX: 0,
       eyeY: 0,
       hoverAmount: 0,
@@ -896,6 +963,8 @@ class SharedBotStage {
       nextBlinkAt: now + 1800 + (id % 5) * 650,
       lastRenderAt: 0,
       lastKey: configKey(config, Boolean(cachedRelief)),
+      cachedRect: null,
+      rectMeasuredAt: -1,
     };
     this.slots.set(id, slot);
     this.io?.observe(canvas);
@@ -922,8 +991,21 @@ class SharedBotStage {
       setHovered: (h: boolean) => {
         slot.hovered = h;
       },
+      setDragging: (d: boolean) => {
+        slot.dragging = d;
+      },
+      drag: (dx: number, dy: number) => {
+        const sensitivity = 0.022;
+        const stepY = dx * sensitivity;
+        const stepX = dy * sensitivity;
+        slot.orbitYaw += stepY;
+        slot.orbitPitch = clamp(slot.orbitPitch + stepX, -1.15, 1.15);
+        slot.orbitVelY = clamp(stepY, -0.32, 0.32);
+        slot.orbitVelX = clamp(stepX, -0.22, 0.22);
+      },
       poke: () => {
         slot.pokeImpulse = 1;
+        slot.spin360 += Math.PI * 2;
       },
       dispose: () => {
         this.io?.unobserve(canvas);
@@ -1017,33 +1099,66 @@ class SharedBotStage {
     ctx.restore();
   }
 
-  private renderSlotOnce(slot: BotSlot, now: number, force = false) {
+  private getSlotRect(slot: BotSlot): DOMRect {
+    if (!slot.cachedRect || slot.rectMeasuredAt !== this.rectEpoch) {
+      slot.cachedRect = slot.canvas.getBoundingClientRect();
+      slot.rectMeasuredAt = this.rectEpoch;
+    }
+    return slot.cachedRect;
+  }
+
+  private isSlotActive(slot: BotSlot): boolean {
+    const mood = slot.config.mood ?? "idle";
+    return (
+      slot.dragging ||
+      slot.hovered ||
+      mood !== "idle" ||
+      slot.pokeImpulse > 0 ||
+      slot.errorImpulse > 0 ||
+      Math.abs(slot.spin360) > 0.005 ||
+      Math.abs(slot.orbitVelY) > 0.0008 ||
+      Math.abs(slot.orbitVelX) > 0.0008
+    );
+  }
+
+  private renderSlotOnce(slot: BotSlot, now: number, force = false): boolean {
     const { canvas, config } = slot;
     const mood = config.mood ?? "idle";
-    const isTinyIdle = config.size <= 56 && mood === "idle" && !slot.hovered && slot.pokeImpulse <= 0 && slot.errorImpulse <= 0;
-    const minIntervalMs = force ? 0 : isTinyIdle ? 80 : mood === "idle" && !slot.hovered && slot.pokeImpulse <= 0 ? 40 : 0;
-    if (minIntervalMs > 0 && slot.lastRenderAt > 0 && now - slot.lastRenderAt < minIntervalMs) {
-      return;
+    const active = this.isSlotActive(slot);
+    const pointerRecent = this.hasPointer && now - this.lastPointerAt < 650;
+    // Small idle chrome/sidebar avatars sleep completely once painted until hovered, clicked, or pointer moves.
+    if (!force && !active && config.size <= 44 && !pointerRecent && slot.lastRenderAt > 0) {
+      return false;
     }
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0) return;
+    const minIntervalMs = force || active
+      ? 0
+      : config.size <= 44
+        ? 75
+        : pointerRecent
+          ? 42
+          : 90;
+    if (minIntervalMs > 0 && slot.lastRenderAt > 0 && now - slot.lastRenderAt < minIntervalMs) {
+      return false;
+    }
+    const rect = this.getSlotRect(slot);
+    if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0) return false;
     slot.lastRenderAt = now;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const px = Math.min(Math.max(Math.round(config.size * dpr), 48), 720);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const px = Math.min(Math.max(Math.round(config.size * dpr), 48), 280);
     if (canvas.width !== px || canvas.height !== px) {
       canvas.width = px;
       canvas.height = px;
     }
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!ctx) return false;
 
-    this.stepPhysics(slot, now);
+    this.stepPhysics(slot, now, rect);
     this.drawBackdrop(ctx, px, px, slot);
 
     if (!this.ensureRenderer(px) || !this.renderer) {
       this.drawFallback25D(ctx, px, px, slot);
-      return;
+      return true;
     }
 
     const rig = this.getOrBuildRig(config);
@@ -1051,51 +1166,80 @@ class SharedBotStage {
     const reduced = this.reducedMotion;
     const speechAmp =
       mood === "speaking"
-        ? Math.max(slot.audioLevel, reduced ? 0 : 0.28 + Math.sin(phase * 11) * 0.16)
+        ? Math.max(
+            slot.audioLevel,
+            reduced ? 0 : 0.34 + Math.sin(phase * 10.5) * 0.18 + Math.sin(phase * 6.2) * 0.1,
+          )
         : mood === "listening"
-          ? slot.audioLevel * 0.55
+          ? Math.max(slot.audioLevel * 0.65, reduced ? 0 : 0.12 + Math.sin(phase * 4.2) * 0.06)
           : 0;
 
     const bob = reduced
       ? 0
-      : mood === "done"
-        ? Math.abs(Math.sin(phase * 3.8)) * 0.08
-        : Math.sin(phase * (mood === "thinking" ? 2.4 : 1.6)) * 0.032;
+      : mood === "speaking"
+        ? Math.abs(Math.sin(phase * 6.4)) * (0.048 + speechAmp * 0.04)
+        : mood === "thinking"
+          ? Math.sin(phase * 2.2) * 0.052
+          : mood === "done"
+            ? Math.abs(Math.sin(phase * 3.8)) * 0.08
+            : Math.sin(phase * 1.6) * 0.032;
     const pokeLift = slot.pokeImpulse > 0 ? Math.sin(slot.pokeImpulse * Math.PI) * 0.16 : 0;
     const pokeSpin = slot.pokeImpulse > 0 ? Math.sin(slot.pokeImpulse * Math.PI * 2) * 0.22 : 0;
 
-    rig.root.position.set(0, bob + pokeLift, slot.hoverAmount * 0.14);
-    rig.root.scale.setScalar(1 + slot.hoverAmount * 0.06 + speechAmp * 0.065);
+    // Expressive talking & thinking motion overlays
+    const talkNod = !reduced && mood === "speaking" ? Math.sin(phase * 9.2) * 0.13 + speechAmp * 0.09 : 0;
+    const talkSway = !reduced && mood === "speaking" ? Math.sin(phase * 3.4) * 0.24 : 0;
+    const thinkSway = !reduced && mood === "thinking" ? Math.sin(phase * 1.55) * 0.32 : 0;
+    const thinkTilt = !reduced && mood === "thinking" ? Math.cos(phase * 1.25) * 0.11 : 0;
+
+    rig.root.position.set(0, bob + pokeLift, slot.hoverAmount * 0.14 + (mood === "speaking" ? speechAmp * 0.08 : 0));
+    rig.root.scale.setScalar(1 + slot.hoverAmount * 0.06 + speechAmp * 0.1);
 
     if (rig.isRelief) {
+      const frontFacing = Math.max(0, Math.cos(slot.orbitYaw));
       if (rig.headGroup && rig.headPivot) {
-        // Shoulders stay grounded with smooth natural follow so collar seam never opens
-        rig.body.rotation.y = clamp(slot.yaw * 0.3, -0.22, 0.22) + pokeSpin * 0.35;
-        rig.body.rotation.x = clamp(slot.pitch * 0.22, -0.16, 0.16);
-        rig.body.rotation.z = slot.roll * 0.22;
+        // Full 360° interactive rotation on the sculpted bust, with lively talking/thinking motion + articulated neck tracking
+        rig.body.rotation.y = slot.orbitYaw + clamp(slot.yaw * 0.38, -0.28, 0.28) + talkSway * 0.55 + thinkSway * 0.65;
+        rig.body.rotation.x = clamp(slot.orbitPitch + clamp(slot.pitch * 0.26, -0.2, 0.2) + talkNod * 0.45, -1.15, 1.15);
+        rig.body.rotation.z = slot.roll * 0.22 + thinkTilt * 0.4;
 
-        // Articulated head turns expressively on the neck pivot to look straight at the cursor
-        const idleLookY = reduced || this.hasPointer ? 0 : Math.sin(phase * 0.85) * 0.07;
-        const idleLookX = reduced || this.hasPointer ? 0 : Math.sin(phase * 0.6) * 0.03;
-        rig.headGroup.rotation.y = clamp(slot.yaw * 0.8 + idleLookY, -0.46, 0.46) + pokeSpin * 0.75;
-        rig.headGroup.rotation.x = clamp(slot.pitch * 0.62 + idleLookX, -0.34, 0.34);
-        rig.headGroup.rotation.z = clamp(slot.roll * 0.55 - slot.yaw * 0.08, -0.16, 0.16);
+        const idleLookY = reduced || this.hasPointer || slot.dragging ? 0 : Math.sin(phase * 0.85) * 0.08;
+        const idleLookX = reduced || this.hasPointer || slot.dragging ? 0 : Math.sin(phase * 0.6) * 0.035;
+        rig.headGroup.rotation.y =
+          (clamp(slot.yaw * 0.82 + idleLookY, -0.48, 0.48) + talkSway * 0.75 + thinkSway * 0.5 + pokeSpin * 0.35) *
+          frontFacing;
+        rig.headGroup.rotation.x =
+          (clamp(slot.pitch * 0.64 + idleLookX, -0.36, 0.36) + talkNod * 0.95) * frontFacing;
+        rig.headGroup.rotation.z =
+          (clamp(slot.roll * 0.55 - slot.yaw * 0.08, -0.16, 0.16) + thinkTilt * 0.65) * frontFacing;
         rig.headGroup.position.set(
-          rig.headPivot.x + clamp(slot.yaw * 0.035, -0.03, 0.03),
-          rig.headPivot.y + clamp(-slot.pitch * 0.025, -0.025, 0.025) + (reduced ? 0 : Math.sin(phase * 1.4) * 0.008),
+          rig.headPivot.x + clamp(slot.yaw * 0.035, -0.03, 0.03) * frontFacing,
+          rig.headPivot.y +
+            clamp(-slot.pitch * 0.025, -0.025, 0.025) * frontFacing +
+            (reduced ? 0 : Math.sin(phase * (mood === "speaking" ? 7.5 : 1.4)) * (mood === "speaking" ? 0.018 : 0.008)),
           rig.headPivot.z,
         );
       } else {
-        rig.body.rotation.y = clamp(slot.yaw * 0.72, -0.46, 0.46) + pokeSpin;
-        rig.body.rotation.x = clamp(slot.pitch * 0.55, -0.34, 0.34);
-        rig.body.rotation.z = slot.roll * 0.5;
+        rig.body.rotation.y = slot.orbitYaw + clamp(slot.yaw * 0.72, -0.46, 0.46) + talkSway + thinkSway;
+        rig.body.rotation.x = clamp(slot.orbitPitch + clamp(slot.pitch * 0.55, -0.34, 0.34) + talkNod, -1.15, 1.15);
+        rig.body.rotation.z = slot.roll * 0.5 + thinkTilt;
       }
-      // Sweep studio key light subtly toward pointer so marble planes catch live highlights
-      this.keyLight.position.set(2.4 + slot.yaw * 2.4, 3.4 - slot.pitch * 1.8, 4.6);
+      // Sweep studio key light dynamically across the 360° planes (active shimmer when thinking or speaking)
+      const lightAngle = slot.orbitYaw * 0.5 + (!reduced && (mood === "thinking" || mood === "speaking") ? phase * 1.4 : 0);
+      this.keyLight.position.set(
+        2.6 * Math.cos(lightAngle) + slot.yaw * 2.4,
+        3.4 - slot.pitch * 1.8 + (mood === "speaking" ? speechAmp * 0.8 : 0),
+        4.6,
+      );
     } else {
-      rig.body.rotation.y = slot.yaw * 0.68 + pokeSpin;
-      rig.body.rotation.x = slot.pitch * 0.52;
-      this.keyLight.position.set(2.8, 3.8, 4.6);
+      rig.body.rotation.y = slot.orbitYaw + slot.yaw * 0.72 + talkSway + thinkSway + pokeSpin * 0.35;
+      rig.body.rotation.x = clamp(slot.orbitPitch + slot.pitch * 0.52 + talkNod, -1.1, 1.1);
+      rig.body.rotation.z = thinkTilt * 0.8;
+      this.keyLight.position.set(
+        2.8 + (!reduced && (mood === "thinking" || mood === "speaking") ? Math.sin(phase * 1.8) * 1.6 : 0),
+        3.8,
+        4.6,
+      );
     }
 
     if (rig.eyeGroup) {
@@ -1122,16 +1266,16 @@ class SharedBotStage {
     this.scene.remove(rig.root);
 
     ctx.drawImage(this.renderer.domElement, 0, 0, px, px, 0, 0, px, px);
+    return true;
   }
 
-  private stepPhysics(slot: BotSlot, now: number) {
+  private stepPhysics(slot: BotSlot, now: number, rect: DOMRect) {
     let targetYaw = 0;
     let targetPitch = 0;
     let moodRoll = 0;
     const mood = slot.config.mood ?? "idle";
 
     if (slot.config.interactive !== false && (this.hasPointer || slot.hovered)) {
-      const rect = slot.canvas.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         const cx = rect.left + rect.width * 0.5;
         const cy = rect.top + rect.height * 0.5;
@@ -1163,6 +1307,29 @@ class SharedBotStage {
     const lerp = this.reducedMotion ? 1 : 0.14;
     slot.yaw += (targetYaw - slot.yaw) * lerp;
     slot.pitch += (targetPitch - slot.pitch) * lerp;
+
+    // 360° interactive orbit physics: smooth inertial coasting + full 2π poke spin
+    if (!slot.dragging) {
+      if (Math.abs(slot.spin360) > 0.005) {
+        const step = this.reducedMotion ? slot.spin360 : slot.spin360 * 0.14;
+        slot.orbitYaw += step;
+        slot.spin360 -= step;
+      }
+      if (Math.abs(slot.orbitVelY) > 0.0008 || Math.abs(slot.orbitVelX) > 0.0008) {
+        slot.orbitYaw += slot.orbitVelY;
+        slot.orbitPitch = clamp(slot.orbitPitch + slot.orbitVelX, -1.15, 1.15);
+        slot.orbitVelY *= 0.93;
+        slot.orbitVelX *= 0.9;
+      } else if (!this.reducedMotion) {
+        // Gently spring pitch back toward level while keeping full 360° yaw settled cleanly to nearest front face
+        slot.orbitPitch *= 0.95;
+        const nearestTurn = Math.round(slot.orbitYaw / (Math.PI * 2)) * Math.PI * 2;
+        const delta = nearestTurn - slot.orbitYaw;
+        if (Math.abs(delta) > 0.002) {
+          slot.orbitYaw += delta * 0.025;
+        }
+      }
+    }
     slot.roll += (-slot.yaw * 0.12 + moodRoll - slot.roll) * lerp;
     slot.eyeX += (clamp(targetYaw * 0.22, -0.14, 0.14) - slot.eyeX) * 0.22;
     slot.eyeY += (clamp(-targetPitch * 0.18, -0.11, 0.11) - slot.eyeY) * 0.22;
@@ -1190,13 +1357,22 @@ class SharedBotStage {
   }
 
   private ensureTick() {
-    if (this.raf !== null || this.reducedMotion) return;
+    if (this.raf !== null || this.reducedMotion || (typeof document !== "undefined" && document.hidden)) return;
     const loop = (now: number) => {
+      if (typeof document !== "undefined" && document.hidden) {
+        this.raf = null;
+        return;
+      }
       let anyVisible = false;
+      let idleRenderedThisFrame = 0;
       for (const slot of this.slots.values()) {
-        if (slot.visible) {
-          anyVisible = true;
-          this.renderSlotOnce(slot, now, false);
+        if (!slot.visible) continue;
+        anyVisible = true;
+        const active = this.isSlotActive(slot);
+        // Spread idle multi-canvas paints to at most 1 per frame so main thread never spikes.
+        if (!active && idleRenderedThisFrame >= 1) continue;
+        if (this.renderSlotOnce(slot, now, false) && !active) {
+          idleRenderedThisFrame += 1;
         }
       }
       if (this.slots.size > 0 && anyVisible) {

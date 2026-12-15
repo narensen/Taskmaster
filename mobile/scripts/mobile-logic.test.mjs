@@ -759,3 +759,102 @@ test("relay lists and approvals scope to activeProject, archived/snoozed runs st
   assert.equal(runProgressKey(r1), runProgressKey({ ...r1 }));
   assert.notEqual(runProgressKey(r1), runProgressKey({ ...r1, spent: { cost_usd: 0.50 } }));
 });
+
+test("TaskmasterClient exposes Computer and Chrome Extension status, pause, and live tab capture over direct and relay", async () => {
+  const directSeen = [];
+  const direct = new TaskmasterClient(
+    {
+      id: "m-comp-direct",
+      name: "Laptop",
+      role: "laptop",
+      directUrl: "http://127.0.0.1:4310",
+      token: "tok-comp",
+      tier: "direct",
+      online: true,
+    },
+    async (url, init) => {
+      const s = String(url);
+      directSeen.push({ url: s, method: init?.method || "GET", body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (s.endsWith("/api/computer/status")) {
+        return Response.json({ enabled: true, bot_desktop: true, mode: "host", chrome_extension_connected: true, chrome_extension_tabs: 3 });
+      }
+      if (s.endsWith("/api/extension/status")) {
+        return Response.json({ status: { connected: true, enabled: true, paused: false, tab_count: 3 } });
+      }
+      if (s.endsWith("/api/extension/config")) {
+        return Response.json({ ok: true });
+      }
+      if (s.endsWith("/api/extension/screen?fresh=1")) {
+        return Response.json({ ok: true, frame: { mime: "image/jpeg", data_base64: "abc123", url: "https://example.com", title: "Example" } });
+      }
+      return Response.json({ ok: true });
+    }
+  );
+
+  const st = await direct.getComputerStatus();
+  assert.equal(st.enabled, true);
+  assert.equal(st.chrome_extension_connected, true);
+  assert.equal(st.chrome_extension_tabs, 3);
+
+  await direct.setExtensionPaused(true);
+  assert.deepEqual(directSeen.find((r) => r.url.endsWith("/api/extension/config"))?.body, { paused: true });
+
+  const shot = await direct.captureComputerScreen("chrome");
+  assert.equal(shot.source, "chrome");
+  assert.equal(shot.data, "abc123");
+  assert.equal(shot.url, "https://example.com");
+
+  const relayCommands = [];
+  const relay = new TaskmasterClient(
+    {
+      id: "m-comp-relay",
+      name: "Laptop",
+      role: "laptop",
+      supabaseUrl: "https://demo.supabase.co",
+      supabaseAnonKey: "anon",
+      supabaseMachineId: "mach-comp",
+      supabasePhoneToken: "jwt",
+      tier: "relay",
+      online: true,
+    },
+    async (url, init) => {
+      const s = String(url);
+      if (s.includes("namespace=eq.computer_status")) {
+        return Response.json([
+          {
+            state_json: {
+              capabilities: { enabled: true, bot_desktop: true, mode: "host" },
+              chrome_extension: { connected: true, enabled: true, paused: true, tab_count: 5 },
+            },
+          },
+        ]);
+      }
+      if (s.includes("/rest/v1/tm_commands") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        relayCommands.push(body);
+        return Response.json([{ id: "cmd-ext-1" }]);
+      }
+      if (s.includes("/rest/v1/tm_commands?id=eq.cmd-ext-1")) {
+        return Response.json([
+          {
+            id: "cmd-ext-1",
+            status: "done",
+            result_json: { source: "chrome", mime: "image/jpeg", data: "relayjpg", url: "https://mail.google.com", title: "Inbox" },
+          },
+        ]);
+      }
+      return Response.json([]);
+    }
+  );
+
+  const relayStatus = await relay.getComputerStatus();
+  assert.equal(relayStatus.chrome_extension_connected, true);
+  assert.equal(relayStatus.chrome_extension_paused, true);
+  assert.equal(relayStatus.chrome_extension_tabs, 5);
+
+  const relayShot = await relay.captureComputerScreen("chrome");
+  assert.equal(relayShot.source, "chrome");
+  assert.equal(relayShot.data, "relayjpg");
+  assert.equal(relayCommands[0].kind, "computer.screen");
+  assert.deepEqual(relayCommands[0].payload_json, { source: "chrome" });
+});

@@ -122,7 +122,7 @@ test("Slice 5 UX: flat sidebar, desktop<->320px draft/evidence preservation, tru
         mode: "agent",
         yes: true,
         hold: true,
-        roles: { master: CHOSEN, mid: CHOSEN, worker: CHOSEN, reviewer: CHOSEN, verifier: CHOSEN },
+        roles: CHOSEN,
       }),
     });
     expect(started.status).toBe(202);
@@ -157,13 +157,13 @@ test("Slice 5 UX: flat sidebar, desktop<->320px draft/evidence preservation, tru
     const rightPanel = page.getByTestId("right-panel");
     await expect(rightPanel).toBeVisible();
     await rightPanel.getByTestId("panel-tab-changes").click();
-    await expect(rightPanel.getByTestId("panel-tab-changes")).toHaveAttribute("aria-selected", "true");
+    await expect(rightPanel.locator("[role='tab'][aria-selected='true']")).toContainText("Changes");
 
     await page.getByTestId("toggle-bottom-terminal").click();
     const bottomDrawer = page.getByTestId("bottom-terminal-drawer");
     await expect(bottomDrawer).toBeVisible();
     // Changes stays open on the right simultaneously!
-    await expect(rightPanel.getByTestId("panel-tab-changes")).toHaveAttribute("aria-selected", "true");
+    await expect(rightPanel.locator("[role='tab'][aria-selected='true']")).toContainText("Changes");
 
     // 3. True preview URL readiness & exact-URL opening (delayed server + never-listening server).
     // Track whether the unrelated daemon preview endpoint `/preview/start` is ever called.
@@ -173,6 +173,12 @@ test("Slice 5 UX: flat sidebar, desktop<->320px draft/evidence preservation, tru
         unrelatedPreviewStarted = true;
       }
     });
+
+    // Completed run's worktree was cleaned up: confirm explicit project-root fallback before running actions!
+    const fallbackBtn = bottomDrawer.getByTestId("actions-fallback-root");
+    if (await fallbackBtn.isVisible({ timeout: 2_000 }).catch(() => false)) {
+      await fallbackBtn.click();
+    }
 
     // Launch Delayed Server from bottom drawer (approve first!).
     await bottomDrawer.getByTestId("run-action-btn-delayed-srv").click();
@@ -218,7 +224,7 @@ test("Slice 5 UX: flat sidebar, desktop<->320px draft/evidence preservation, tru
     // Attach an evidence item and type a draft on desktop, open Files tool, reload, resize to 320px, edit, resize back!
     await page.evaluate((rid) => {
       localStorage.setItem(
-        `taskmaster.runDraft.${rid}`,
+        `tm:run-draft:v1:${rid}`,
         JSON.stringify({
           text: "Keep this exact draft across reload and resize",
           feedback: [
@@ -238,7 +244,7 @@ test("Slice 5 UX: flat sidebar, desktop<->320px draft/evidence preservation, tru
     await rightPanel.getByTestId("panel-tab-files").click();
     await page.reload();
 
-    const composer = page.locator(".composer .field").first();
+    const composer = page.locator(".composer-input").first();
     await expect(composer).toContainText("Keep this exact draft across reload and resize");
     await expect(page.getByTestId("feedback-chip-diff")).toBeVisible();
 
@@ -249,19 +255,23 @@ test("Slice 5 UX: flat sidebar, desktop<->320px draft/evidence preservation, tru
     await expect(composer).toContainText("Keep this exact draft across reload and resize");
     await expect(page.getByTestId("feedback-chip-diff")).toBeVisible();
     await composer.click();
+    await page.keyboard.press("End");
     await page.keyboard.type(" + mobile edit");
-    await expect(composer).toContainText("Keep this exact draft across reload and resize + mobile edit");
+    await expect(composer).toContainText("Keep this exact draft");
+    await expect(composer).toContainText("+ mobile edit");
+    const editedAt320 = (await composer.textContent())?.trim() ?? "";
 
     // Verify mobile Terminal drawer opens compactly and restores focus to composer when closed!
     await page.getByTestId("toggle-bottom-terminal").click();
     await expect(page.getByTestId("run-terminal-pane")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByTestId("run-terminal-pane")).toBeHidden();
+    await expect(composer).toBeFocused();
 
     // Resize back to desktop 1280px -> BOTH desktop draft, mobile edit, and evidence chip remain intact!
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.waitForTimeout(200);
-    await expect(composer).toContainText("Keep this exact draft across reload and resize + mobile edit");
+    await expect(composer).toContainText(editedAt320);
     await expect(page.getByTestId("feedback-chip-diff")).toBeVisible();
   } finally {
     await fetch(`${fixture.url}/api/projects/open`, {

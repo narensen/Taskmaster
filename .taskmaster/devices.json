@@ -1,0 +1,145 @@
+[
+  {
+    "hash": "8eea645167a8c629178d39a9e7376fd25f61cb7d3325d7cc2b061d4bcc7f0a50",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T03:18:38Z",
+    "last_seen": "2026-12-15T03:18:38Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "d1e94aa695d5ec8c5dad2d4a0c2923fd2e3ce921e49abe8f5f674f423a83014b",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T03:19:31Z",
+    "last_seen": "2026-12-15T03:19:31Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "d661f7de347c7e8e84953a0bf5569e80477540f95ff40b23ce434938ff588111",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T03:21:10Z",
+    "last_seen": "2026-12-15T03:21:10Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "a5c5ae14266201bbc6657feb9c8bce41e20dadde18f4dc97074d8c6530e51ca8",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T03:50:53Z",
+    "last_seen": "2026-12-15T03:50:53Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "af8315c5252d8353224b2d9998bec77fcaec0f36b85d2f9a68a5a9f7e1671a15",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T03:54:37Z",
+    "last_seen": "2026-12-15T03:54:37Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "fe62618ce57ca880abe3df9b6c3c6b3f525fef1027cede120afa5f0c54ec42a2",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T04:27:24Z",
+    "last_seen": "2026-12-15T04:27:24Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "d85f6b7e63137ad59267723d9002a0922835bf87ae4d8c0e28fcc0a8953467de",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T10:21:48Z",
+    "last_seen": "2026-12-15T10:21:48Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "220634e4d83bee13db4d8779938c4c6133596875a9d788ac7db9dc0b8e087a0b",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T10:25:28Z",
+    "last_seen": "2026-12-15T10:25:28Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "93b91e94e48dfed0946b44051b43fb2345747eda69453360bf25833665aec7ad",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T10:27:49Z",
+    "last_seen": "2026-12-15T10:27:49Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "412bed2d483b2a4ae9c892fadf622a10078e76ad39ceb90edb2938c8dea37a9d",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T10:28:21Z",
+    "last_seen": "2026-12-15T10:28:21Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  },
+  {
+    "hash": "ef80d858c78ccee0e43f99a98119d04e8bf9392e6cb69c2055c6934ce229af31",
+    "label": "Browser",
+    "kind": "browser",
+    "created": "2026-12-15T10:36:42Z",
+    "last_seen": "2026-12-15T10:36:42Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
+  }
+]

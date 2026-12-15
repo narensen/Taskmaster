@@ -76,6 +76,8 @@ export interface Prefs {
   fontScale: FontScalePref;
   /** Show Personal Assistant, Bots, Routines, and Floating Orb controls in the shell. */
   showBots: boolean;
+  /** Show Coding Runs navigation items (Home, Reviews, Files, Knowledge) alongside Bots & Computer. */
+  showCoding: boolean;
   /** Dark surface tone: pure monochrome obsidian (#070709) or softer charcoal slate (#111216). */
   surfaceTone: SurfaceTone;
   /** Workspace complexity preset: full Studio vs streamlined Builder/Focused view. */
@@ -116,6 +118,7 @@ const DEFAULTS: Prefs = {
   diffStyle: "unified",
   fontScale: 14,
   showBots: true,
+  showCoding: false,
   surfaceTone: "obsidian",
   workspaceMode: "studio",
   locale: "en",

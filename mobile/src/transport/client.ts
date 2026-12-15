@@ -8,9 +8,12 @@ import type {
   BotMessageRow,
   BotPage,
   BotSummary,
+  ChromeExtensionStatusSummary,
+  ComputerScreenSnapshot,
+  ComputerSessionSummary,
+  ComputerStatusSummary,
   ConnectorStatus,
   BotTask,
-  ComputerSessionSummary,
   IssueSummary,
   MachineProfile,
   MobileRoutineSummary,
@@ -967,6 +970,16 @@ export class TaskmasterClient {
             text: a.answer,
           });
         }
+        for (const st of s.job?.steers ?? []) {
+          rows.push({
+            message_key: `${s.id}:steer:${st.ts}`,
+            seq: seq++,
+            bot_id: botId,
+            session_id: s.id,
+            role: "steer",
+            text: st.text,
+          });
+        }
         if (s.final_reply?.trim()) {
           rows.push({
             message_key: `${s.id}:reply`,
@@ -1363,6 +1376,129 @@ export class TaskmasterClient {
         controller.abort();
       },
     };
+  }
+
+  async getComputerStatus(): Promise<ComputerStatusSummary> {
+    return this.withAutoFallback(
+      async () => {
+        const [caps, ext] = await Promise.all([
+          this.directJson<ComputerStatusSummary>("/api/computer/status"),
+          this.directJson<{ status: ChromeExtensionStatusSummary }>("/api/extension/status").catch(() => null),
+        ]);
+        return {
+          ...caps,
+          chrome_extension: ext?.status ?? null,
+          chrome_extension_connected: ext?.status?.connected ?? caps.chrome_extension_connected ?? false,
+          chrome_extension_paused: ext?.status?.paused ?? caps.chrome_extension_paused ?? false,
+          chrome_extension_tabs: ext?.status?.tab_count ?? caps.chrome_extension_tabs ?? 0,
+        };
+      },
+      async () => {
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const res = await this.fetchImpl(
+          `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
+            this.machine.supabaseMachineId!
+          )}&namespace=eq.computer_status&select=state_json`,
+          { headers: this.supabaseRestHeaders() }
+        );
+        if (res.ok) {
+          const rows = (await res.json()) as Array<{
+            state_json?: {
+              capabilities?: ComputerStatusSummary;
+              chrome_extension?: ChromeExtensionStatusSummary;
+            };
+          }>;
+          const row = rows[0]?.state_json;
+          if (row?.capabilities) {
+            return {
+              ...row.capabilities,
+              chrome_extension: row.chrome_extension ?? null,
+              chrome_extension_connected: row.chrome_extension?.connected ?? row.capabilities.chrome_extension_connected ?? false,
+              chrome_extension_paused: row.chrome_extension?.paused ?? row.capabilities.chrome_extension_paused ?? false,
+              chrome_extension_tabs: row.chrome_extension?.tab_count ?? row.capabilities.chrome_extension_tabs ?? 0,
+            };
+          }
+        }
+        const live = await this.sendRelayCommand<{
+          capabilities: ComputerStatusSummary;
+          chrome_extension?: ChromeExtensionStatusSummary;
+        }>("computer.status");
+        return {
+          ...live.capabilities,
+          chrome_extension: live.chrome_extension ?? null,
+        };
+      }
+    );
+  }
+
+  async setComputerEnabled(enabled: boolean): Promise<void> {
+    await this.withAutoFallback(
+      () => this.directJson("/api/computer/toggle", { method: "POST", body: { enabled } }),
+      () => this.sendRelayCommand("computer.toggle", { enabled })
+    );
+  }
+
+  async setComputerMode(mode: "host" | "virtual"): Promise<void> {
+    await this.withAutoFallback(
+      () => this.directJson("/api/computer/mode", { method: "POST", body: { mode } }),
+      () => this.sendRelayCommand("computer.mode", { mode })
+    );
+  }
+
+  async setExtensionPaused(paused: boolean): Promise<void> {
+    await this.withAutoFallback(
+      () => this.directJson("/api/extension/config", { method: "POST", body: { paused } }),
+      () => this.sendRelayCommand("extension.pause", { paused })
+    );
+  }
+
+  async captureComputerScreen(source: "desktop" | "chrome" = "desktop"): Promise<ComputerScreenSnapshot> {
+    return this.withAutoFallback<ComputerScreenSnapshot>(
+      async () => {
+        if (source === "chrome") {
+          const res = await this.directJson<{
+            frame?: { mime?: string; data_base64?: string; url?: string; title?: string };
+            stale?: boolean;
+          }>("/api/extension/screen?fresh=1");
+          return {
+            source: "chrome",
+            mime: res.frame?.mime ?? "image/jpeg",
+            data: res.frame?.data_base64 ?? null,
+            url: res.frame?.url ?? null,
+            title: res.frame?.title ?? null,
+            stale: res.stale,
+          };
+        }
+        const res = await this.directJson<{ mime?: string; data?: string; unchanged?: boolean }>(
+          "/api/computer/screen",
+          { method: "POST", body: { compact: true } }
+        );
+        return {
+          source: "desktop",
+          mime: res.mime ?? "image/jpeg",
+          data: res.data ?? null,
+          unchanged: res.unchanged,
+        };
+      },
+      async () => {
+        const res = await this.sendRelayCommand<{
+          source?: string;
+          mime?: string;
+          data?: string;
+          url?: string;
+          title?: string;
+          unchanged?: boolean;
+        }>("computer.screen", { source }, 20000);
+        return {
+          source: res.source === "chrome" ? "chrome" : "desktop",
+          mime: res.mime ?? "image/jpeg",
+          data: res.data ?? null,
+          url: res.url ?? null,
+          title: res.title ?? null,
+          unchanged: res.unchanged,
+        };
+      }
+    );
   }
 
   private openSupabaseRealtime(runId: string, handlers: StreamHandlers): StreamSubscription {

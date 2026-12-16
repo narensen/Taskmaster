@@ -1055,6 +1055,7 @@ pub async fn supabase_disconnect(
     let status = app
         .supabase
         .disconnect(clear)
+        .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     ok(json!(status))
 }

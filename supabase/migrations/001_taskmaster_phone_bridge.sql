@@ -44,6 +44,10 @@ create table if not exists public.tm_pairing_offers (
   created_at timestamptz not null default now()
 );
 
+-- Older offers lack a recipient and must be regenerated.
+alter table public.tm_pairing_offers add column if not exists
+  intended_user_id uuid references auth.users(id) on delete cascade;
+
 -- 4. Active and recent runs synced from each laptop daemon
 create table if not exists public.tm_runs (
   machine_id text not null references public.tm_machines(id) on delete cascade,
@@ -153,7 +157,7 @@ as $$
   );
 $$;
 
--- RPC: allow any signed-in phone user to redeem a daemon-generated one-time pairing code.
+-- RPC: allow only the intended phone account to redeem a daemon-generated one-time pairing code.
 create or replace function public.claim_phone_pairing(
   p_machine_id text,
   p_code text,
@@ -180,6 +184,7 @@ begin
         used_by = v_uid
   where code_hash = v_hash
     and machine_id = p_machine_id
+    and intended_user_id = v_uid
     and used_at is null
     and expires_at > now();
 
@@ -188,14 +193,13 @@ begin
   end if;
 
   v_label := left(coalesce(nullif(trim(p_label), ''), 'Phone'), 60);
-  v_phone_id := 'ph-' || substr(replace(v_uid::text, '-', ''), 1, 12);
-
-  insert into public.tm_paired_phones (id, machine_id, user_id, label, created_at, last_seen_at, revoked_at)
-  values (v_phone_id, p_machine_id, v_uid, v_label, now(), now(), null)
-  on conflict (machine_id, user_id) do update
-    set label = excluded.label,
-        last_seen_at = now(),
-        revoked_at = null;
+  update public.tm_paired_phones
+    set label = v_label, last_seen_at = now(), revoked_at = null
+    where machine_id = p_machine_id and user_id = v_uid and revoked_at is not null
+    returning id into v_phone_id;
+  if not found then
+    raise exception 'no pending phone for this account';
+  end if;
 
   return jsonb_build_object(
     'ok', true,

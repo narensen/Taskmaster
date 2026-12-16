@@ -253,13 +253,14 @@ pub fn normalize_url(raw: &str) -> anyhow::Result<String> {
     if trimmed.len() > 300 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         bail!("Supabase URL contains invalid characters or is too long");
     }
-    let valid_scheme = trimmed.starts_with("https://")
-        || trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost");
-    if !valid_scheme {
-        bail!("Supabase URL must start with https://");
+    let url = url::Url::parse(trimmed).context("Invalid Supabase project URL")?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || (local && url.scheme() == "http"))
+        || url.path() != "/" || url.query().is_some() || url.fragment().is_some()
+        || !url.username().is_empty() || url.password().is_some() || trimmed.contains('\\') {
+        bail!("Enter the HTTPS project origin without credentials, paths or query parameters.");
     }
-    Ok(trimmed.to_string())
+    Ok(url.origin().ascii_serialization())
 }
 
 /// Hash a one-time pairing code cleanly with lowercase SHA-256 hex (matches SQL `claim_phone_pairing`).
@@ -270,7 +271,7 @@ pub fn hash_pairing_code(code: &str) -> String {
         .collect()
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -278,10 +279,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let tmp = path.with_extension("tmp");
+        let tmp = path.with_extension(format!("{}.tmp", random_hex(8)?));
         let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o600)
             .open(&tmp)?;
@@ -488,13 +488,21 @@ impl SupabaseBridge {
         app: &Arc<App>,
         params: SupabaseConfigureParams,
     ) -> anyhow::Result<SupabaseStatus> {
+        let guard = self.sync_lock.lock().await;
         let mut cfg = self.config();
         cfg.ensure_identity()?;
+        let previous_url = cfg.url.clone();
         if let Some(url) = params.url {
             cfg.url = normalize_url(&url)?;
         }
+        if previous_url != cfg.url && self.load_secret().is_some() && !params.clear_secret {
+            bail!("Remove the saved relay key before changing projects.");
+        }
         if let Some(pk) = params.publishable_key {
             let clean = pk.trim();
+            if clean.starts_with("sb_secret_") || clean.starts_with("eyJ") {
+                bail!("Use a publishable key, never a secret or service role token.");
+            }
             if clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
                 bail!("Publishable key cannot contain whitespace");
             }
@@ -530,7 +538,10 @@ impl SupabaseBridge {
 
         *self.schema_verified_at.lock().unwrap() = None;
         *self.cached_client.lock().unwrap() = None;
-        if cfg.enabled && !cfg.url.is_empty() && self.load_secret().is_some() {
+        *self.runtime.lock().unwrap() = ProbeState::default();
+        *self.last_screen_hash.lock().unwrap() = None;
+        drop(guard);
+        if cfg.enabled && !cfg.url.is_empty() && !cfg.publishable_key.is_empty() && self.load_secret().is_some() {
             let _ = self.sync_once(app).await;
             self.wake.notify_one();
         } else {
@@ -542,7 +553,8 @@ impl SupabaseBridge {
     }
 
     /// Disable the relay (and optionally clear the stored secret key).
-    pub fn disconnect(&self, clear_secret: bool) -> anyhow::Result<SupabaseStatus> {
+    pub async fn disconnect(&self, clear_secret: bool) -> anyhow::Result<SupabaseStatus> {
+        let _guard = self.sync_lock.lock().await;
         let mut cfg = self.config();
         cfg.enabled = false;
         self.save_config(&cfg)?;
@@ -619,7 +631,7 @@ impl SupabaseBridge {
         let Some(secret) = self.load_secret() else {
             return false;
         };
-        if !cfg.enabled || cfg.url.is_empty() {
+        if !cfg.enabled || cfg.url.is_empty() || cfg.publishable_key.is_empty() {
             return false;
         }
 
@@ -670,10 +682,12 @@ impl SupabaseBridge {
         // 2. Pull pending phone commands immediately and execute locally.
         let cmd_client = client.clone();
         let mid = cfg.machine_id.clone();
-        let commands = tokio::task::spawn_blocking(move || cmd_client.fetch_pending_commands(&mid))
-            .await
-            .unwrap_or(Ok(Vec::new()))
-            .unwrap_or_default();
+        let Ok(Ok(commands)) = tokio::task::spawn_blocking(move || cmd_client.fetch_pending_commands(&mid)).await else {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.online = false;
+            rt.last_error = Some("Could not read phone commands. Check relay permissions and sync again.".into());
+            return false;
+        };
 
         for cmd in commands {
             let claim_client = client.clone();
@@ -711,11 +725,16 @@ impl SupabaseBridge {
 
         // 3. Collect local daemon state & push to Supabase
         let prev_hash = self.last_screen_hash.lock().unwrap().clone();
-        let snap = collect_snapshot(app, &cfg, prev_hash.as_deref()).await;
-        let has_active = snap.has_active_work;
-        if let Some((ref hash, _, _)) = snap.screen_upload {
-            *self.last_screen_hash.lock().unwrap() = Some(hash.clone());
+        let mut snap = collect_snapshot(app, &cfg, prev_hash.as_deref()).await;
+        if !bucket_ready {
+            snap.screen_upload = None;
+            for field in ["screen_path", "screen_hash", "screen_updated_at"] {
+                snap.computer_row[field] = Value::Null;
+            }
+            *self.last_screen_hash.lock().unwrap() = None;
         }
+        let has_active = snap.has_active_work;
+        let uploaded_hash = snap.screen_upload.as_ref().map(|(hash, _, _)| hash.clone());
 
         let push_client = client.clone();
         let mid_push = cfg.machine_id.clone();
@@ -725,19 +744,21 @@ impl SupabaseBridge {
 
         let list_client = client;
         let mid_list = cfg.machine_id.clone();
-        let phones = tokio::task::spawn_blocking(move || list_client.list_phones(&mid_list))
-            .await
-            .unwrap_or(Ok(Vec::new()))
-            .unwrap_or_default();
+        let phones = tokio::task::spawn_blocking(move || list_client.list_phones(&mid_list)).await;
 
         let mut rt = self.runtime.lock().unwrap();
         rt.schema_ready = true;
         rt.missing_tables.clear();
         rt.bucket_ready = bucket_ready;
-        rt.paired_phones = phones;
+        if let Ok(Ok(phones)) = phones {
+            rt.paired_phones = phones;
+        }
         match push_res {
             Ok(()) => {
                 rt.online = true;
+                if let Some(hash) = uploaded_hash {
+                    *self.last_screen_hash.lock().unwrap() = Some(hash);
+                }
                 rt.last_sync_at = Some(rfc3339_now());
                 rt.last_error = None;
             }
@@ -756,8 +777,13 @@ impl SupabaseBridge {
         label: &str,
         ttl_secs: u64,
     ) -> anyhow::Result<PairPhoneResult> {
+        let _guard = self.sync_lock.lock().await;
         let mut cfg = self.config();
         cfg.ensure_identity()?;
+        let state = self.runtime.lock().unwrap().clone();
+        if !cfg.enabled || !state.online || !state.schema_ready || state.last_error.is_some() {
+            bail!("Connect and sync the relay before pairing a phone.");
+        }
         if cfg.url.is_empty() || cfg.publishable_key.is_empty() {
             bail!("Configure Supabase URL and Publishable Key first");
         }
@@ -776,7 +802,7 @@ impl SupabaseBridge {
         } else {
             clean_label.trim().to_string()
         };
-        let code = random_hex(4)?.to_ascii_uppercase();
+        let code = random_hex(16)?.to_ascii_uppercase();
         let email = format!("{phone_id}@device.taskmaster.local");
         let password = random_hex(20)?;
         let expires_at = rfc3339_after(Duration::from_secs(ttl_secs.clamp(60, 86_400)));
@@ -828,7 +854,8 @@ impl SupabaseBridge {
                     "user_id": user_id,
                     "label": label_clone,
                     "created_at": rfc3339_now(),
-                    "revoked_at": Value::Null,
+                    // Inactive until the account redeems its offer.
+                    "revoked_at": rfc3339_now(),
                 })],
             )?;
             client.upsert_rows(
@@ -836,6 +863,7 @@ impl SupabaseBridge {
                 "code_hash",
                 &[json!({
                     "code_hash": code_hash,
+                    "intended_user_id": user_id,
                     "machine_id": cfg_clone.machine_id,
                     "label": label_clone,
                     "expires_at": expires_clone,
@@ -888,6 +916,11 @@ impl SupabaseBridge {
 
     /// Revoke a paired phone immediately in both RLS table and Supabase Auth.
     pub async fn revoke_phone(&self, phone_id: &str) -> anyhow::Result<bool> {
+        let _guard = self.sync_lock.lock().await;
+        let phone_id = phone_id.trim();
+        if phone_id.is_empty() || !phone_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            bail!("Invalid phone id");
+        }
         let cfg = self.config();
         let secret = self
             .load_secret()
@@ -897,7 +930,7 @@ impl SupabaseBridge {
         }
         let client = SupabaseClient::new(cfg.url.clone(), secret, HTTP_TIMEOUT);
         let mid = cfg.machine_id.clone();
-        let pid = phone_id.trim().to_string();
+        let pid = phone_id.to_string();
         let found = tokio::task::spawn_blocking(move || client.revoke_phone(&mid, &pid))
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))??;
@@ -921,7 +954,7 @@ impl SupabaseClient {
         Self {
             base: base.trim_end_matches('/').to_string(),
             secret,
-            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+            agent: ureq::AgentBuilder::new().redirects(0).timeout(timeout).build(),
         }
     }
 
@@ -941,7 +974,8 @@ impl SupabaseClient {
         };
         match resp {
             Ok(r) => {
-                let text = r.into_string().unwrap_or_default();
+                if !(200..300).contains(&r.status()) { bail!("Unexpected relay redirect."); }
+                let text = r.into_string().context("Could not read relay response")?;
                 if text.trim().is_empty() {
                     Ok(Value::Null)
                 } else {
@@ -970,6 +1004,9 @@ impl SupabaseClient {
                 missing.push((*table).to_string());
             }
         }
+        if doc.pointer("/definitions/tm_pairing_offers/properties/intended_user_id").is_none() {
+            missing.push("tm_pairing_offers.intended_user_id".into());
+        }
         let schema_ready = missing.is_empty();
         let bucket_ready = self.ensure_bucket().is_ok();
         Ok((schema_ready, missing, bucket_ready))
@@ -978,7 +1015,14 @@ impl SupabaseClient {
     fn ensure_bucket(&self) -> anyhow::Result<()> {
         let path = format!("/storage/v1/bucket/{SCREENS_BUCKET}");
         match self.req("GET", &path).call() {
-            Ok(_) => Ok(()),
+            Ok(r) if r.status() == 200 => {
+                let bucket: Value = serde_json::from_str(&r.into_string()?)?;
+                if bucket["public"] != false {
+                    bail!("Screen storage must be private");
+                }
+                Ok(())
+            }
+            Ok(_) => bail!("Unexpected bucket response"),
             Err(ureq::Error::Status(400 | 404, _)) => {
                 let body = json!({
                     "id": SCREENS_BUCKET,
@@ -1014,7 +1058,8 @@ impl SupabaseClient {
             .set("x-upsert", "true")
             .send_bytes(bytes)
         {
-            Ok(_) => Ok(()),
+            Ok(r) if (200..300).contains(&r.status()) => Ok(()),
+            Ok(_) => bail!("Unexpected screen upload response"),
             Err(ureq::Error::Status(code, r)) => {
                 let msg = r.into_string().unwrap_or_default();
                 bail!("{}", redact_text(&format!("screen upload HTTP {code}: {msg}")));
@@ -2572,6 +2617,10 @@ mod tests {
             normalize_url("https://demo-project.supabase.co/").unwrap(),
             "https://demo-project.supabase.co"
         );
+        for bad in ["http://localhost.example", "http://127.0.0.10", "https://user@example.org", "https://example.org/rest", "https://example.org?key=x"] {
+            assert!(normalize_url(bad).is_err());
+        }
+        assert_eq!(normalize_url("http://localhost:54321").unwrap(), "http://localhost:54321");
         assert!(normalize_url("ftp://bad.example.com").is_err());
         assert!(normalize_url("https://has spaces.supabase.co").is_err());
 
@@ -2583,6 +2632,12 @@ mod tests {
             cfg.sql_editor_url().as_deref(),
             Some("https://supabase.com/dashboard/project/demo-project/sql/new")
         );
+    }
+
+    #[tokio::test]
+    async fn paused_relay_refuses_phone_credentials() {
+        let bridge = SupabaseBridge::new(None);
+        assert!(bridge.pair_phone("Phone", 600).await.unwrap_err().to_string().contains("Connect and sync"));
     }
 
     #[test]

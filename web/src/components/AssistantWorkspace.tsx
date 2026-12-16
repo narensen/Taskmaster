@@ -2020,7 +2020,7 @@ export function AssistantWorkspace({
           attachedDocs.length > 0
             ? "Describe how to edit or reformat the attached file(s)…"
             : activeSession?.status === "running"
-              ? "Ask how it's going. It keeps working. /steer to redirect"
+              ? "Ask for an update…"
               : "Write a message or type / for commands"
         }
         aria-label="Bot message"

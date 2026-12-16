@@ -150,6 +150,7 @@ test("a running bot job is one card: ask without interrupting, steer, stop", asy
 
   await expect(card.locator(".job-goal")).toContainText(session.task);
   await page.setViewportSize({ width: 360, height: 740 });
+  await expect(card.locator(".job-screen")).toHaveCount(0);
   expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   if (shotsDir) await page.screenshot({ path: join(shotsDir, "mobile-progress.png") });
   await page.getByTestId("bot-job-thumb").click();

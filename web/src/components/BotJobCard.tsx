@@ -28,7 +28,8 @@ export function BotJobCard({
 }) {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [open, setOpen] = useState(false);
-  const [screenOpen, setScreenOpen] = useState(false);
+  const [inlinePreview, setScreenOpen] = useState(false);
+  const screenOpen = inlinePreview && !onInspect;
   const [steering, setSteering] = useState(false);
   const [steerText, setSteerText] = useState("");
   const [busy, setBusy] = useState(false);

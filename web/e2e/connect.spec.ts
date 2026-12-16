@@ -133,3 +133,61 @@ test("device shortcuts reveal advanced settings without discarding pairing input
   await expect(label).toHaveValue("Reading room");
   await expect(label).toBeInViewport();
 });
+
+test("relay guides SQL setup, blocks stale pairing and removes a saved key explicitly", async ({ page, open }) => {
+  const relay = { enabled: true, configured: true, url: "https://demo.supabase.co", machine_name: "Laptop",
+    publishable_key: "sb_publishable_example", has_secret_key: true, online: true, schema_ready: false,
+    last_error: "Migration required", missing_tables: ["tm_runs"], paired_phones: [], bucket_ready: true };
+  await page.route("**/api/connect/supabase", r => r.fulfill({ json: relay }));
+  await page.route("**/api/connect/supabase/sync", r => {
+    Object.assign(relay, { schema_ready: true, missing_tables: [], last_error: null });
+    return r.fulfill({ json: relay });
+  });
+  await page.route("**/api/connect/supabase/pair", r => r.fulfill({ json: {
+    supabase_url: relay.url, pair_fragment: "#pair=test", expires_at: new Date(Date.now() + 60000).toISOString(),
+  } }));
+  const cleared: boolean[] = [];
+  await page.route("**/api/connect/supabase/disconnect", r => {
+    const clear = r.request().postDataJSON().clear_secret;
+    cleared.push(clear);
+    Object.assign(relay, { enabled: false, has_secret_key: !clear, online: false });
+    return r.fulfill({ json: relay });
+  });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await open("/connect#cloud-supabase");
+  const state = page.getByTestId("supabase-state");
+  await expect(state).toHaveAttribute("data-state", "sql");
+  await expect(page.getByTestId("supabase-pair-btn")).toHaveCount(0);
+  await page.getByRole("button", { name: "Sync now", exact: true }).click();
+  await expect(state).toHaveAttribute("data-state", "connected");
+  await page.getByTestId("supabase-pair-btn").click();
+  await expect(page.getByText("Hide pairing link")).toBeVisible();
+  expect(await page.locator(".connect-page").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.getByRole("button", { name: "Pause relay" }).click();
+  await expect(state).toHaveAttribute("data-state", "paused");
+  await expect(page.getByText("Hide pairing link")).toHaveCount(0);
+  await expect(page.getByTestId("supabase-pair-btn")).toHaveCount(0);
+  await page.getByTestId("supabase-url").fill("https://other.supabase.co");
+  await expect(page.getByTestId("supabase-save")).toBeDisabled();
+  await page.getByText("Remove saved key…").click();
+  expect(cleared).toEqual([false]);
+  await page.getByRole("button", { name: "Remove key", exact: true }).click();
+  await expect(state).toHaveAttribute("data-state", "sync-off");
+  expect(cleared).toEqual([false, true]);
+});
+
+test("T3 Code distinguishes a listening endpoint from successful discovery", async ({ page, open }) => {
+  let tools: string[] = [];
+  await page.route("**/api/t3-code/status", r => r.fulfill({ json: { t3_code: {
+    endpoint: "http://127.0.0.1:3773/mcp", mcp_reachable: true, discovered_tools: tools, configured: true,
+  } } }));
+  await page.route("**/api/t3-code/sync", r => {
+    tools = ["t3_thread_launch", "t3_thread_read"];
+    return r.fulfill({ json: {} });
+  });
+  await open("/connect#t3-code");
+  const panel = page.locator("#t3-code");
+  await expect(panel).toContainText("Needs sync");
+  await panel.getByRole("button", { name: "Sync", exact: true }).click();
+  await expect(panel).toContainText("2 tools");
+});

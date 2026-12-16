@@ -104,7 +104,7 @@ function CopyButton({ text, what, testId }: { text: string; what: string; testId
   );
 }
 
-function Card({ id, icon, title, note, children }: { id: string; icon: ReactNode; title: string; note?: ReactNode; children: ReactNode }) {
+function Card({ id, icon, title, note, children, status }: { status?: string; id: string; icon: ReactNode; title: string; note?: ReactNode; children: ReactNode }) {
   const advanced = ["cloud-supabase", "machines", "agents", "t3-code"].includes(id);
   const heading = <h2 className="section-title connect-title" id={`h-${id}`}>{icon}{title}</h2>;
   const description = note && <p className="muted small">{note}</p>;
@@ -113,7 +113,7 @@ function Card({ id, icon, title, note, children }: { id: string; icon: ReactNode
     <section className="settings-section connect-card" id={id} tabIndex={-1} aria-labelledby={`h-${id}`}>
       {advanced ? (
         <details className="device-disclosure">
-          <summary>{heading}<ChevronDown size={16} aria-hidden /></summary>
+          <summary>{heading}{status && <span className="device-summary">{status}</span>}<ChevronDown size={16} aria-hidden /></summary>
           {description}
           {body}
         </details>
@@ -797,6 +797,16 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
   const [phoneLabel, setPhoneLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [pairing, setPairing] = useState<SupabasePairResult | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  useEffect(() => {
+    if (!pairing) return;
+    if (!s?.enabled || pairing.supabase_url !== s.url || pairing.machine_id !== s.machine_id) {
+      setPairing(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setPairing(null), Math.max(0, Date.parse(pairing.expires_at) - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [pairing, s?.enabled, s?.url, s?.machine_id]);
   const [error, setError] = useState<unknown>(null);
 
   useEffect(() => {
@@ -811,12 +821,13 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
     setBusy(true);
     setError(null);
     try {
+      setPairing(null);
       const updated = await api.configureSupabase({
         url: url.trim(),
         publishable_key: pubKey.trim(),
         secret_key: secretKey.trim() || undefined,
         machine_name: machineName.trim() || undefined,
-        enabled: true,
+        enabled: Boolean(secretKey.trim() || s?.has_secret_key),
       });
       status.setData(updated);
       setSecretKey("");
@@ -824,9 +835,9 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
         "Supabase relay saved",
         !updated.has_secret_key
           ? "Sync is off until you add a Secret Key."
-          : updated.schema_ready
+          : updated.schema_ready && updated.online && !updated.last_error
             ? "Relay is synced and ready."
-            : "Run the setup SQL once in Supabase.",
+            : "Check the relay status for the next step.",
       );
     } catch (err) {
       setError(err);
@@ -851,8 +862,8 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
       const updated = await api.syncSupabase();
       status.setData(updated);
       toast(
-        "Supabase synced",
-        !updated.has_secret_key ? "Sync is off until you add a Secret Key." : updated.online ? "Machine snapshot updated." : "The relay is not connected.",
+        updated.online && updated.schema_ready && !updated.last_error ? "Supabase synced" : "Sync incomplete",
+        !updated.has_secret_key ? "Sync is off until you add a Secret Key." : updated.online && updated.schema_ready && !updated.last_error ? "Machine snapshot updated." : "The relay is not connected.",
       );
     } catch (err) {
       setError(err);
@@ -861,13 +872,16 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
     }
   };
 
-  const disconnect = async () => {
+  const disconnect = async (clear = false) => {
     setBusy(true);
     setError(null);
     try {
-      const updated = await api.disconnectSupabase(false);
+      setPairing(null);
+      const updated = await api.disconnectSupabase(clear);
+      setConfirmClear(false);
+      setSecretKey("");
       status.setData(updated);
-      toast("Supabase relay paused");
+      toast(clear ? "Relay paused and saved key removed" : "Supabase relay paused");
     } catch (err) {
       setError(err);
     } finally {
@@ -890,32 +904,81 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
   };
 
   const origin = relayOrigin(routes);
-  const phonePairUrl = pairing ? `${origin}/phone${pairing.pair_fragment}` : "";
-  const phoneCanOpen = !isLoopback(origin);
+  const phoneBase = isLoopback(origin) ? "taskmaster://pair" : `${origin}/phone`;
+  const phonePairUrl = pairing ? phoneBase + pairing.pair_fragment : "";
   const relayTouched = Boolean(s && (s.enabled || s.url.trim() || s.publishable_key.trim() || s.configured));
-  const relayState = !s
-    ? null
-    : !s.has_secret_key
-      ? (relayTouched ? "sync-off" : null)
-      : s.last_error
-        ? "error"
-        : !s.schema_ready
-          ? "sql"
-          : s.online
-            ? "connected"
-            : s.enabled
-              ? "waiting"
-              : "paused";
+  const changedProject = Boolean(s?.has_secret_key && url.trim().replace(/\/+$/, "") !== s.url);
+  const invalidPublicKey = /^(sb_secret_|eyJ)/.test(pubKey.trim());
+  const relayState = !s ? null
+    : !s.has_secret_key ? (relayTouched ? "sync-off" : null)
+    : !s.enabled ? "paused"
+    : !s.schema_ready && s.missing_tables.length ? "sql"
+    : s.last_error ? "error"
+    : s.online && s.schema_ready ? "connected" : "waiting";
+  const relayLabel = status.error ? "Unavailable" : !s ? "Checking…"
+    : relayState === "connected" ? "Connected"
+    : relayState === "paused" ? "Paused"
+    : relayState === "sql" ? "Setup SQL needed"
+    : relayState === "error" ? "Sync failed"
+    : relayState === "waiting" ? "Waiting for sync"
+    : relayState === "sync-off" ? "Key required" : "Set up";
 
   return (
     <Card
       id="cloud-supabase"
       icon={<Cloud size={15} aria-hidden />}
       title="Cloud relay (Supabase)"
-      note="Use Supabase for phone access over the internet. Keep Taskmaster running on this computer."
+      status={relayLabel}
+      note="Sync runs, screen previews and phone commands through your Supabase project. Keep this computer running."
     >
       <Problem error={status.error && "Couldn’t load relay settings."} onRetry={status.reload} />
-      <form className="connect-form connect-stack" onSubmit={(e) => void save(e)}>
+      {s && relayState && (
+        <div className={`relay-state relay-${relayState}`} data-testid="supabase-state" data-state={relayState}>
+          <p className="relay-state-line">
+            <strong>
+              {relayState === "connected" && "Connected"}
+              {relayState === "waiting" && "Waiting"}
+              {relayState === "error" && "Error"}
+              {relayState === "sql" && "Setup SQL needed"}
+              {relayState === "sync-off" && "Sync is off"}
+              {relayState === "paused" && "Relay paused"}
+            </strong>
+            {s.machine_name ? <span> · {s.machine_name}</span> : null}
+          </p>
+          {relayState === "sync-off" && (
+            <p className="small">The Secret Key is empty, so this laptop does not sync runs, screens, or phone commands. Paste a Secret Key and choose Connect Supabase.</p>
+          )}
+          {relayState === "waiting" && (
+            <p className="small">The project is saved. The relay is waiting for the first successful sync.</p>
+          )}
+          {relayState === "connected" && (
+            <p className="small">Last sync {s.last_sync_at ? new Date(s.last_sync_at).toLocaleString() : "confirmed"} · {s.paired_phones.length} paired · {s.bucket_ready ? "Screen storage ready" : "Screen sync off. Check that taskmaster-screens is private and accessible."}</p>
+          )}
+          {relayState === "error" && (
+            <p className="small connect-warn">The relay couldn’t connect. Check the project URL, keys and database permissions, then sync again.</p>
+          )}
+          {relayState === "sql" && (
+            <p className="small">
+              Run the latest setup SQL in the Supabase SQL Editor, then select Sync now.
+            </p>
+          )}
+          {relayState === "paused" && <p className="small">The relay is paused. Connect Supabase to turn sync back on.</p>}
+          {(relayState === "sql" || relayState === "connected" || relayState === "waiting" || relayState === "error") && (
+            <div className="row gap wrap">
+              <button type="button" className="ghost small" onClick={() => void copySql()} data-testid="supabase-copy-sql">
+                <Copy size={13} aria-hidden /> Copy setup SQL
+              </button>
+              {s.sql_editor_url && (
+                <a className="ghost small row gap" href={s.sql_editor_url} target="_blank" rel="noreferrer">
+                  SQL Editor <ExternalLink size={12} aria-hidden />
+                </a>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <form className="connect-form connect-stack relay-settings" onSubmit={(e) => void save(e)}>
         <label className="connect-field">
           <span>Project URL</span>
           <input
@@ -928,8 +991,9 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
           />
         </label>
         <label className="connect-field">
-          <span>Publishable Key</span>
+          <span>Publishable key</span>
           <input
+            type="password"
             value={pubKey}
             onChange={(e) => setPubKey(e.target.value)}
             placeholder="sb_publishable_…"
@@ -951,7 +1015,7 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
           />
         </label>
         <label className="connect-field">
-          <span>Laptop Name</span>
+          <span>Computer name</span>
           <input
             value={machineName}
             onChange={(e) => setMachineName(e.target.value)}
@@ -961,8 +1025,8 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
           />
         </label>
         <div className="connect-stack-actions">
-          <button type="submit" className="primary" disabled={busy || !url.trim() || !pubKey.trim()} data-testid="supabase-save">
-            {busy ? "Saving…" : "Connect Supabase"}
+          <button type="submit" className="primary" disabled={busy || !s || changedProject || invalidPublicKey || !url.trim() || !pubKey.trim()} data-testid="supabase-save">
+            {busy ? "Updating…" : !s?.has_secret_key && !secretKey.trim() ? "Save setup" : s?.enabled ? "Save and sync" : "Connect Supabase"}
           </button>
           {s?.enabled && (
             <>
@@ -979,53 +1043,16 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
 
       <Problem error={error && "Couldn’t update the relay. Check the project details and try again."} />
 
-      {s && relayState && (
-        <div className={`relay-state relay-${relayState}`} data-testid="supabase-state" data-state={relayState}>
-          <p className="relay-state-line">
-            <strong>
-              {relayState === "connected" && "Connected"}
-              {relayState === "waiting" && "Waiting"}
-              {relayState === "error" && "Error"}
-              {relayState === "sql" && "Setup SQL needed"}
-              {relayState === "sync-off" && "Sync is off"}
-              {relayState === "paused" && "Relay paused"}
-            </strong>
-            {s.machine_name ? <span> · {s.machine_name}</span> : null}
-          </p>
-          {relayState === "sync-off" && (
-            <p className="small">The Secret Key is empty, so this laptop does not sync runs, screens, or phone commands. Paste a Secret Key and choose Connect Supabase.</p>
-          )}
-          {relayState === "waiting" && (
-            <p className="small">The project is saved. The relay is waiting for the first successful sync.</p>
-          )}
-          {relayState === "connected" && (
-            <p className="small">This laptop is syncing with Supabase. Paired phones can read its rows.</p>
-          )}
-          {relayState === "error" && (
-            <p className="small connect-warn">The relay couldn’t connect. Check the Project URL and keys, then try Connect Supabase again.</p>
-          )}
-          {relayState === "sql" && (
-            <p className="small">
-              Setup SQL needed{s.missing_tables.length ? ` (${s.missing_tables.length} tables)` : ""}. Copy it into the Supabase SQL Editor once.
-            </p>
-          )}
-          {relayState === "paused" && <p className="small">The relay is paused. Connect Supabase to turn sync back on.</p>}
-          {(relayState === "sql" || relayState === "connected" || relayState === "waiting" || relayState === "error") && (
-            <div className="row gap wrap">
-              <button type="button" className="ghost small" onClick={() => void copySql()} data-testid="supabase-copy-sql">
-                <Copy size={13} aria-hidden /> Copy setup SQL
-              </button>
-              {s.sql_editor_url && (
-                <a className="ghost small row gap" href={s.sql_editor_url} target="_blank" rel="noreferrer">
-                  SQL Editor <ExternalLink size={12} aria-hidden />
-                </a>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {s?.schema_ready && s.enabled && (
+      {invalidPublicKey && <p role="alert">Use the sb_publishable_ key here. Keep the secret key in its own field.</p>}
+      {changedProject && <p role="alert">Remove the saved key before switching projects. Then enter both keys for the new project.</p>}
+      {s?.has_secret_key && <div className="row gap wrap relay-clear">
+        {confirmClear ? <>
+          <span>Pause sync and remove this computer’s stored key? Cloud data stays in Supabase.</span>
+          <button disabled={busy} onClick={() => void disconnect(true)}>Remove key</button>
+          <button className="ghost" onClick={() => setConfirmClear(false)}>Cancel</button>
+        </> : <button className="ghost small" onClick={() => setConfirmClear(true)}>Remove saved key…</button>}
+      </div>}
+      {s && relayState === "connected" && !status.error && (
         <div className="connect-sub" style={{ marginTop: 14 }}>
           <div className="connect-subhead">Pair a cloud phone</div>
           <div className="connect-form">
@@ -1038,25 +1065,24 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
                 maxLength={60}
               />
             </label>
-            <button type="button" className="primary small" disabled={busy} onClick={() => void makePhone()} data-testid="supabase-pair-btn">
-              Make phone credential
+            <button type="button" className="primary small" disabled={busy || changedProject} onClick={() => void makePhone()} data-testid="supabase-pair-btn">
+              Create pairing QR
             </button>
           </div>
-          {pairing && (
+          <p className="small">Scan the QR in Taskmaster Mobile to connect through Supabase.</p>
+          {pairing && !changedProject && (
             <div className="connect-offer" style={{ marginTop: 10 }}>
               <QrCode value={phonePairUrl} label="QR code to pair phone via Supabase" />
               <div className="connect-offer-side">
                 <div className="connect-cmd-row">
-                  <code className="mono clip">{`${origin}/phone#pair=…`}</code>
+                  <code className="mono clip">{`${phoneBase}#pair=…`}</code>
                   <CopyButton text={phonePairUrl} what="Phone pair link" />
                 </div>
                 <p className="muted small">
-                  One-time code <code className="mono">{pairing.code}</code> · Phone user <code className="mono">{pairing.email}</code>
+                  Pair by {new Date(pairing.expires_at).toLocaleTimeString()}.
                 </p>
-                <p className="muted small">The link’s password stays in the QR and the copied link. It is not shown here.</p>
-                {!phoneCanOpen && (
-                  <p className="small connect-warn">This QR uses this computer’s address. Turn on local network or Tailscale above, then make the phone credential again, so the phone can open it.</p>
-                )}
+                <p className="muted small">Keep the QR and link private. Both contain the phone password.</p>
+                <button className="ghost small" onClick={() => setPairing(null)}>Hide pairing link</button>
               </div>
             </div>
           )}
@@ -1524,7 +1550,8 @@ function T3CodeCard() {
       await status.reload();
       toast("T3 Code MCP saved");
     } catch (e) {
-      toast("Could not save T3 Code MCP", e instanceof Error ? e.message : String(e));
+      await status.reload();
+      toast("Could not verify the T3 Code connection", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -1537,16 +1564,18 @@ function T3CodeCard() {
       await status.reload();
       toast("T3 Code MCP synced");
     } catch (e) {
+      await status.reload();
       toast("Could not sync T3 Code MCP", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
   };
 
-  const summaryLine = !info
+  const summaryLine = status.error ? "Unable to check T3 Code" : !info
     ? "Checking T3 Code…"
+    : info.mcp_reachable && !info.discovered_tools.length ? "Endpoint reachable. Sync to verify the token and discover tools."
     : info.mcp_reachable
-      ? `MCP live${info.t3_app_version ? ` · v${info.t3_app_version}` : ""} · ${info.discovered_tools.length} tools · ${info.configured ? "token saved" : "no token"}`
+      ? `Endpoint reachable${info.t3_app_version ? ` · v${info.t3_app_version}` : ""} · ${info.discovered_tools.length} tools · ${info.configured ? "token saved" : "no token"}`
       : info.installed
         ? `Installed${info.t3_app_version ? ` · v${info.t3_app_version}` : ""} · MCP not running`
         : "Not detected on this computer";
@@ -1556,7 +1585,8 @@ function T3CodeCard() {
       id="t3-code"
       icon={<Plug size={15} strokeWidth={1.7} aria-hidden />}
       title="T3 Code MCP"
-      note="Let Taskmaster bots launch coding threads in your local T3 Code app from desktop, voice, or phone."
+      status={status.error ? "Unavailable" : !info ? "Checking…" : !info.mcp_reachable ? "Offline" : info.discovered_tools.length ? "Reachable" : "Needs sync"}
+      note="Only bots with coding access can use these tools. Review each prompt before it runs. Use a local endpoint or HTTPS."
     >
       <div className="stack" style={{ gap: 10 }}>
         <div className="row between gap wrap" style={{ alignItems: "center" }}>

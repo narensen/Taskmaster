@@ -281,3 +281,25 @@
 .shell .connect-page .connect-device-name .muted { font-weight: 400; }
 .shell .connect-page .connect-device-main { min-width: 0; }
 .shell .connect-page .device-sections .connect-field > span { font-size: 13px; }
+
+.device-summary { margin-left: auto; padding-inline: 12px; font-size: 14px; color: var(--muted); text-align: right; }
+.shell .device-sections .relay-settings {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0,1fr));
+  max-width: none;
+  gap: 16px;
+  margin-top: 18px;
+}
+.relay-settings .connect-stack-actions { grid-column: 1 / -1; }
+.shell .device-sections .relay-state { margin-top: 0; padding: 14px 16px; background: var(--bg-hover); border: none; border-left: 2px solid var(--ink); line-height: 1.5; }
+.shell .device-sections .relay-clear { margin-top: 10px; }
+.shell .device-sections :is(#cloud-supabase,#t3-code) :is(input,button) { min-height: 40px; min-width: 0; box-shadow: none; }
+.shell .device-sections :is(#cloud-supabase,#t3-code) input { width: 100%; }
+@container (max-width: 580px) {
+  .shell .device-sections .relay-settings { grid-template-columns: minmax(0,1fr); }
+  .device-disclosure summary { gap: 8px; }
+  .device-disclosure summary svg { flex: none; }
+  .device-summary { font-size: 13px; padding: 0; }
+  .shell .device-sections :is(#cloud-supabase,#t3-code) :is(input,button) { min-height: 44px; }
+  .shell .device-sections #t3-code .connect-form > * { flex: 1 1 100%; }
+}

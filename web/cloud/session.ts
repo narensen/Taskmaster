@@ -1,4 +1,4 @@
-import { parsePairingUri, supabaseAuthHeaders } from "../../mobile/src/store/machineLogic";
+import { parsePairingUri } from "../../mobile/src/store/machineLogic";
 import { TaskmasterClient } from "../../mobile/src/transport/client";
 import type { MachineProfile } from "../../mobile/src/types";
 
@@ -55,24 +55,4 @@ export function parseLink(value: string) {
     profile,
     credentials: { email: data.email, password: data.password, code: data.code, label: "Taskmaster Web" },
   };
-}
-
-export async function heartbeat(client: TaskmasterClient) {
-  const p = client.profile;
-  const response = await fetch(
-    p.supabaseUrl +
-      "/rest/v1/tm_machines?id=eq." +
-      encodeURIComponent(p.id) +
-      "&select=online,last_seen_at,name",
-    {
-      headers: supabaseAuthHeaders(p.supabaseAnonKey!, p.supabasePhoneToken),
-      signal: AbortSignal.timeout(10000),
-      redirect: "error",
-      cache: "no-store",
-    },
-  );
-  if (!response.ok) throw Error("Unable to verify relay access. Reconnect or pair again.");
-  const [machine] = await response.json();
-  if (!machine) throw Error("Access was revoked. Pair again from Devices.");
-  return machine.online && Date.now() - Date.parse(machine.last_seen_at) < 90000;
 }

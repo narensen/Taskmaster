@@ -650,6 +650,53 @@ export class TaskmasterClient {
     return supabaseAuthHeaders(this.machine.supabaseAnonKey!, this.machine.supabasePhoneToken);
   }
 
+  /**
+   * Read the heartbeat, sessions and bot roster in one PostgREST request.
+   * One open page × one poll every 12 s. Only the `bots` key of the roster
+   * snapshot is selected, so cards, pages and tasks stay on the server.
+   */
+  async cloudWorkspace() {
+    const machine = this.machine.supabaseMachineId;
+    if (!machine || !this.machine.supabaseUrl) throw new Error("Pair this browser first.");
+    const query = new URLSearchParams({
+      id: "eq." + machine,
+      select: "name,project,online,last_seen_at,tm_computer_state(updated_at,sessions_json),tm_cloud_state(namespace,updated_at,bots:state_json->bots)",
+      "tm_cloud_state.namespace": "eq.bots",
+    });
+    const response = await this.fetchImpl(
+      normalizeBaseUrl(this.machine.supabaseUrl) + "/rest/v1/tm_machines?" + query,
+      { headers: await this.supabaseRestHeaders() }
+    );
+    if (!response.ok) throw new Error("Could not sync this computer. Check Cloud relay in Devices.");
+    type Computer = { updated_at: string; sessions_json: ComputerSessionSummary[] };
+    const [row] = await response.json() as Array<{
+      name: string; project: string; online: boolean; last_seen_at: string;
+      tm_computer_state: Computer | Computer[] | null;
+      tm_cloud_state: { updated_at: string; bots?: BotSummary[] | null }[] | null;
+    }>;
+    if (!row) throw new Error("Access was revoked. Pair again from Devices.");
+    const state = Array.isArray(row.tm_computer_state) ? row.tm_computer_state[0] : row.tm_computer_state;
+    const directory = row.tm_cloud_state?.[0];
+    // The heartbeat row is written first. A later table can fail to sync, so the
+    // data is only as fresh as its oldest synced part. A namespace that does not
+    // exist yet (older daemon) is left out rather than reported as "never".
+    const stamps = [row.last_seen_at, state?.updated_at, directory?.updated_at]
+      .map((value) => Date.parse(value || ""))
+      .filter(Number.isFinite);
+    const synced = stamps.length ? Math.min(...stamps) : NaN;
+    const seen = Date.parse(row.last_seen_at);
+    return {
+      name: row.name,
+      project: row.project,
+      seen: Number.isFinite(seen) ? seen : null,
+      synced: Number.isFinite(synced) ? synced : null,
+      online: row.online && Date.now() - seen < 90000,
+      current: Number.isFinite(synced) && Date.now() - synced < 90000,
+      sessions: state?.sessions_json ?? [],
+      bots: directory?.bots ?? [],
+    };
+  }
+
   async listBots(): Promise<BotSummary[]> {
     type Directory = { bots?: BotSummary[]; connectors?: ConnectorStatus[] };
     const directory = await this.withAutoFallback<Directory>(

@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { resolve } from "node:path";
 
-test("claim a phone, send one task, reconnect, and handle revocation", async ({ page }) => {
+test("claim a phone, browse bots, send a task, reconnect, and handle revocation", async ({ page }) => {
   const origin = process.env.CLOUD_TEST_ORIGIN || "https://phone.test";
   if (!process.env.CLOUD_TEST_ORIGIN) {
     await page.route(origin + "/**", (route) => {
@@ -14,6 +14,16 @@ test("claim a phone, send one task, reconnect, and handle revocation", async ({ 
     posts = 0,
     revoked = false,
     offline = false;
+  const now = () => new Date().toISOString();
+  const session = (id: string, task: string, status: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    bot_id: "tester",
+    bot_name: "Scout",
+    task,
+    status,
+    created_at: Date.now() / 1000 - 60,
+    ...extra,
+  });
   await page.route("https://fixture.supabase.co/**", (route) => {
     const req = route.request();
     const path = new URL(req.url()).pathname.split("/").pop();
@@ -26,9 +36,44 @@ test("claim a phone, send one task, reconnect, and handle revocation", async ({ 
       claims++;
       return json({ ok: true });
     }
-    if (path === "tm_machines")
-      return json(revoked ? [] : [{ online: true, last_seen_at: new Date(offline ? 0 : Date.now()).toISOString() }]);
-    if (path === "tm_cloud_state") return json([{ state_json: { bots: [{ id: "tester", name: "Scout" }] } }]);
+    if (path === "tm_machines") {
+      if (revoked) return json([]);
+      const stamp = offline ? new Date(0).toISOString() : now();
+      return json([
+        {
+          name: "Laptop",
+          project: "/work",
+          online: !offline,
+          last_seen_at: stamp,
+          tm_computer_state: [
+            {
+              updated_at: stamp,
+              sessions_json: [
+                session("wait-1", "Renew the domain", "needs_human", {
+                  handoff: {
+                    id: "h1",
+                    category: "question",
+                    reason: "Which card should I use?",
+                    instructions: "Reply with a card.",
+                  },
+                }),
+                session("done-1", "Book the room", "done", { final_reply: "Room booked for Thursday." }),
+              ],
+            },
+          ],
+          tm_cloud_state: [
+            {
+              namespace: "bots",
+              updated_at: stamp,
+              bots: [
+                { id: "taskmaster-pa", name: "Taskmaster", tagline: "Your main assistant" },
+                { id: "tester", name: "Scout", tagline: "Checks fixtures" },
+              ],
+            },
+          ],
+        },
+      ]);
+    }
     if (path === "tm_commands" && req.method() === "POST") {
       posts++;
       expect(req.postDataJSON()).toMatchObject({
@@ -38,7 +83,11 @@ test("claim a phone, send one task, reconnect, and handle revocation", async ({ 
       });
       return json([{ id: "one" }]);
     }
-    if (path === "tm_commands") return json([{ status: "done", result_json: { id: "job" } }]);
+    if (path === "tm_commands")
+      return json([{ status: "done", result_json: { id: "job", task: "Check fixture", status: "running", created_at: Date.now() / 1000 } }]);
+    if (path === "tm_runs") return json([]);
+    if (path === "tm_interactions") return json([]);
+    if (path === "tm_cloud_state") return json([]);
     return json([]);
   });
   const fragment = Buffer.from(
@@ -56,29 +105,45 @@ test("claim a phone, send one task, reconnect, and handle revocation", async ({ 
   await expect(page.getByText("Connect to Laptop?")).toBeVisible();
   expect(page.url()).toBe(origin + "/");
   await page.getByText("Connect this phone").click();
-  await page.getByText("Scout", { exact: true }).click();
+  // The directory reuses the main app's bots screen: main assistant first, then bots.
+  await expect(page.getByRole("button", { name: "Chat with Taskmaster" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Chat with Scout" })).toContainText("Waiting for you");
+  // History keeps earlier conversations out of the bots home. Inbox surfaces handoffs.
+  await page.getByRole("button", { name: /Inbox$/ }).click();
+  await expect(page.getByText("Which card should I use?")).toBeVisible();
+  await page.getByRole("button", { name: /History$/ }).click();
+  await expect(page.getByRole("heading", { name: "History", exact: true })).toBeVisible();
+  await expect(page.getByText("Book the room")).toBeVisible();
+  await page.getByRole("searchbox", { name: "Search history" }).fill("domain");
+  await expect(page.getByText("Renew the domain")).toBeVisible();
+  await expect(page.getByText("Book the room")).toHaveCount(0);
+
+  // Chat with Scout, send a task, and keep the draft once it starts.
+  await page.getByRole("button", { name: /Bots$/ }).click();
+  await page.getByRole("button", { name: "Chat with Scout" }).click();
   await page.getByLabel("Task", { exact: true }).fill("Check fixture");
   await page.getByLabel("Send task").click();
   await expect(page.getByText("Task started")).toBeVisible();
   expect(posts).toBe(1);
+  await expect(page.getByText("Check fixture").first()).toBeVisible();
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain("private-pass");
   await page.reload();
-  await expect(page.getByText("Scout", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Chat with Scout" })).toBeVisible();
   expect(claims).toBe(1);
-  for (const tab of ["Runs", "Inbox", "Routines", "Bots"]) {
-    await page.getByRole("button", { name: tab, exact: true }).click();
+  for (const tab of ["Inbox", "History", "Routines", "Bots"]) {
+    await page.getByRole("button", { name: new RegExp(tab + "$") }).click();
     await expect(page.getByRole("heading", { name: tab, exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
   offline = true;
   await page.getByLabel("Refresh").click();
-  await expect(page.getByText(/Computer offline/)).toBeVisible();
-  await page.getByText("Scout", { exact: true }).click();
+  await expect(page.getByText(/Laptop is offline/)).toBeVisible();
+  await page.getByRole("button", { name: "Chat with Scout" }).click();
   await page.getByLabel("Task", { exact: true }).fill("Wait until online");
   await expect(page.getByLabel("Send task")).toBeDisabled();
   expect(posts).toBe(1);
   revoked = true;
   await page.getByLabel("Refresh").click();
   await expect(page.getByText(/Access was revoked/)).toBeVisible();
-  await expect(page.getByText("Scout", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Chat with Scout" })).toHaveCount(0);
 });

@@ -1,37 +1,41 @@
-import { useEffect, useState, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import {
-  ArrowUp,
-  Bot,
-  ChevronRight,
-  Clock3,
-  Inbox,
-  ListChecks,
-  LogOut,
-  Monitor,
-  RefreshCw,
-} from "lucide-react";
-import type {
-  ApprovalItem,
-  BotSummary,
-  ComputerSessionSummary,
-  MachineProfile,
-  MobileRoutineSummary,
-  RunSummary,
-} from "../../mobile/src/types";
-import { clientFor, forget, heartbeat, parseLink, restore } from "./session";
+import { Bot, ChevronRight, Clock3, History as HistoryIcon, Inbox, LogOut, RefreshCw, Search } from "lucide-react";
+import type { ApprovalItem, ComputerSessionSummary, MachineProfile, MobileRoutineSummary, RunSummary } from "../../mobile/src/types";
+import type { TaskmasterClient } from "../../mobile/src/transport/client";
+import { BotAvatar } from "../src/components/BotAvatar";
+import { clientFor, forget, parseLink, restore } from "./session";
+import { Avatar, Directory, type Portrait } from "./Directory";
+import { Chat } from "./Chat";
+import { MAIN_BOT, ago, botOf, sessionLabel, statusWord, threadOf, waiting } from "./model";
 import "@fontsource-variable/geist";
 import "./style.css";
 
-const tabs = { Bots: Bot, Runs: ListChecks, Inbox, Routines: Clock3 };
+const tabs = { Bots: Bot, Inbox, History: HistoryIcon, Routines: Clock3 };
 type Tab = keyof typeof tabs;
+type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>>;
 const message = (e: unknown) => (e instanceof Error ? e.message : "Connection failed.");
-const brand = (
-  <div className="brand">
-    <img src="/icon.png" alt="" />
-    Taskmaster
-  </div>
-);
+const Mark = ({ size = 28 }: { size?: number }) => <BotAvatar name="Taskmaster" isMainPa flat size={size} interactive={false} />;
+
+/** Follow the phone's light or dark setting, like the main app's two themes. */
+function useScheme() {
+  const query = "(prefers-color-scheme: dark)";
+  const [dark, setDark] = useState(() => matchMedia(query).matches);
+  useEffect(() => {
+    const m = matchMedia(query);
+    const on = () => setDark(m.matches);
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, []);
+  useEffect(() => {
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#131316" : "#ffffff");
+  }, [dark]);
+  return dark ? "theme-dark" : "theme-light";
+}
+
+function Shell({ children }: { children: ReactNode }) {
+  return <div className={"shell cloud " + useScheme()}>{children}</div>;
+}
 
 function Pair({ initial }: { initial: string }) {
   const [link, setLink] = useState(initial);
@@ -50,20 +54,23 @@ function Pair({ initial }: { initial: string }) {
     }
   }
   return (
-    <main className="pair">
-      {brand}
+    <main className="cloud-pair">
+      <div className="cloud-brand">
+        <Mark size={32} />
+        Taskmaster
+      </div>
       <section>
-        <h1>{pair ? "Connect to " + pair.profile.name + "?" : "Bring your bots with you"}</h1>
+        <h1>{pair ? "Connect to " + pair.profile.name + "?" : "Your bots, on your phone"}</h1>
         {pair ? (
           <p>
-            Only connect to a computer you trust. This browser will stay signed in to{" "}
-            {new URL(pair.profile.supabaseUrl!).hostname}.
+            Only connect to a computer you trust. This browser stays signed in to{" "}
+            <b>{new URL(pair.profile.supabaseUrl!).hostname}</b>.
           </p>
         ) : (
           <>
             <p>
-              On your computer, open <b>Devices → Cloud relay</b>. Create a pairing QR and scan it with your
-              phone camera, or paste the private link here.
+              On your computer, open <b>Devices → Cloud relay</b> and create a pairing QR. Scan it with your phone camera,
+              or paste the private link here.
             </p>
             <label>
               Pairing link
@@ -78,15 +85,16 @@ function Pair({ initial }: { initial: string }) {
                 }}
               />
             </label>
-            {link && <p role="alert">Use a Supabase cloud pairing link from Devices.</p>}
+            {link && !pair && <p role="alert">Use a Supabase cloud pairing link from Devices.</p>}
           </>
         )}
         {error && <p role="alert">{error}</p>}
-        <button className="primary" disabled={!pair || busy} onClick={connect}>
+        <button className="cloud-primary" disabled={!pair || busy} onClick={connect}>
           {busy ? "Connecting…" : "Connect this phone"} <ChevronRight size={18} />
         </button>
         {pair && (
           <button
+            className="cloud-ghost"
             disabled={busy}
             onClick={() => {
               setLink("");
@@ -97,68 +105,158 @@ function Pair({ initial }: { initial: string }) {
           </button>
         )}
       </section>
-      <small>Keep your computer awake and Taskmaster running.</small>
+      <small>Keep your computer awake with Taskmaster running.</small>
     </main>
+  );
+}
+
+function SessionRow({ s, bot, open }: { s: ComputerSessionSummary; bot: Portrait; open: () => void }) {
+  return (
+    <li>
+      <button className="cloud-row" onClick={open}>
+        <Avatar bot={bot} size={36} flat />
+        <span className="cloud-row-copy">
+          <strong>{s.task}</strong>
+          <small>
+            {bot.name} · <span data-status={waiting(s) ? "waiting" : s.status}>{sessionLabel(s)}</span>
+          </small>
+        </span>
+        <ChevronRight size={17} aria-hidden />
+      </button>
+    </li>
+  );
+}
+
+const filters = ["All", "Working", "Waiting", "Done", "Failed"] as const;
+function History({
+  sessions,
+  runs,
+  portrait,
+  open,
+  cancel,
+  disabled,
+}: {
+  sessions: ComputerSessionSummary[];
+  runs: RunSummary[];
+  portrait: (id: string) => Portrait;
+  open: (s: ComputerSessionSummary) => void;
+  cancel: (r: RunSummary) => void;
+  disabled: boolean;
+}) {
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<(typeof filters)[number]>("All");
+  const needle = query.trim().toLowerCase();
+  const shown = sessions.filter((s) => {
+    const word = statusWord(s);
+    if (filter === "Working" && word !== "Working") return false;
+    if (filter === "Waiting" && !waiting(s)) return false;
+    if (filter === "Done" && s.status !== "done") return false;
+    if (filter === "Failed" && s.status !== "failed") return false;
+    if (!needle) return true;
+    return [s.task, s.bot_name, portrait(botOf(s)).name, s.final_reply, s.error]
+      .some((t) => t?.toLowerCase().includes(needle));
+  });
+  return (
+    <>
+      <label className="cloud-search">
+        <Search size={16} aria-hidden />
+        <input type="search" aria-label="Search history" placeholder="Search tasks and replies" value={query} onChange={(e) => setQuery(e.target.value)} />
+      </label>
+      <div className="cloud-filters" role="group" aria-label="Filter history">
+        {filters.map((f) => (
+          <button key={f} className="cloud-chip" aria-pressed={f === filter} onClick={() => setFilter(f)}>
+            {f}
+          </button>
+        ))}
+      </div>
+      {shown.length ? (
+        <ul className="cloud-list">
+          {shown.map((s) => (
+            <SessionRow key={s.id} s={s} bot={portrait(botOf(s))} open={() => open(s)} />
+          ))}
+        </ul>
+      ) : (
+        <p className="cloud-empty">{sessions.length ? "No tasks match." : "No bot tasks yet."}</p>
+      )}
+      {runs.length > 0 && (
+        <>
+          <h2 className="cloud-section">Project runs</h2>
+          <ul className="cloud-list">
+            {runs.map((r) => (
+              <li key={r.id} className="cloud-card">
+                <small>
+                  {r.phase} · {r.state}
+                </small>
+                <strong>{r.prompt_head || r.id}</strong>
+                {r.state_reason && <p>{r.state_reason}</p>}
+                {r.active && (
+                  <button className="cloud-ghost" disabled={disabled} onClick={() => cancel(r)}>
+                    Cancel run
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </>
   );
 }
 
 function Workspace({ profile }: { profile: MachineProfile }) {
   const [client] = useState(() => clientFor(profile));
   const [tab, setTab] = useState<Tab>("Bots");
-  const [bots, setBots] = useState<BotSummary[]>([]);
-  const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
+  const [snap, setSnap] = useState<Snapshot>();
   const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [inbox, setInbox] = useState<ApprovalItem[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [routines, setRoutines] = useState<MobileRoutineSummary[]>([]);
-  const [bot, select] = useState("");
-  const [task, setTask] = useState("");
-  const [screen, setScreen] = useState("");
-  const [online, setOnline] = useState<boolean>();
+  // Chat: the open bot and which conversation. null = its latest, "" = a new one.
+  const [chat, setChat] = useState<{ bot: string; focus: string | null }>();
+  const [started, setStarted] = useState<ComputerSessionSummary[]>([]);
   const [error, setError] = useState("");
+  const [revoked, setRevoked] = useState(false);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
+  const [, tick] = useState(0);
   const pending = useRef(false);
+
   useEffect(() => {
     let live = true;
     let loading = false;
-    // One visible tab × one bounded snapshot per refresh, never a request per row.
+    // One visible page × at most two requests every 12 s, never one per row.
     async function load() {
       if (loading || document.hidden) return;
       loading = true;
       try {
-        const rows = await client.listComputerSessions();
-        const awake = await heartbeat(client);
+        const next = await client.cloudWorkspace();
         if (!live) return;
-        setOnline(awake);
-        setSessions(rows);
-        if (tab === "Bots") {
-          const list = await client.listBots();
-          if (live) setBots(list);
-        }
-        if (tab === "Runs") {
+        setSnap(next);
+        setError("");
+        setRevoked(false);
+        if (tab === "History") {
           const list = await client.listRuns();
           if (live) setRuns(list);
         }
         if (tab === "Inbox") {
           const list = await client.listApprovals();
-          if (live) setInbox(list);
+          if (live) setApprovals(list);
         }
         if (tab === "Routines") {
           const list = await client.listRoutines();
           if (live) setRoutines(list);
         }
-        if (live) setError("");
       } catch (e) {
-        if (live) {
-          setError(message(e));
-          setOnline(undefined);
-          setScreen("");
-          setSessions([]);
-          setBots([]);
+        if (!live) return;
+        const text = message(e);
+        setError(text);
+        if (/revoked/i.test(text)) {
+          setRevoked(true);
+          setSnap(undefined);
           setRuns([]);
-          setInbox([]);
+          setApprovals([]);
           setRoutines([]);
+          setChat(undefined);
         }
       } finally {
         loading = false;
@@ -166,283 +264,239 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     }
     void load();
     const timer = setInterval(load, 12000);
+    // Relative times ("2 min ago") stay honest between polls.
+    const clock = setInterval(() => tick((n) => n + 1), 30000);
     document.addEventListener("visibilitychange", load);
     return () => {
       live = false;
       clearInterval(timer);
+      clearInterval(clock);
       document.removeEventListener("visibilitychange", load);
     };
   }, [client, tab, revision]);
-  async function act(fn: () => Promise<unknown>, success: string) {
-    if (pending.current || !online) return;
-    pending.current = true;
-    setBusy(true);
-    setNotice("");
-    try {
-      await fn();
-      setNotice(success);
-      refresh((n) => n + 1);
-    } catch (e) {
-      setNotice(message(e) + " Check activity before retrying.");
-    } finally {
-      pending.current = false;
-      setBusy(false);
+
+  const online = Boolean(snap?.online) && !error;
+  const act = useCallback(
+    async (fn: () => Promise<unknown>, success: string) => {
+      if (pending.current || !online) return false;
+      pending.current = true;
+      setBusy(true);
+      setNotice("");
+      try {
+        await fn();
+        setNotice(success);
+        refresh((n) => n + 1);
+        return true;
+      } catch (e) {
+        setNotice(message(e) + " Check the task before retrying.");
+        return false;
+      } finally {
+        pending.current = false;
+        setBusy(false);
+      }
+    },
+    [online],
+  );
+
+  // Locally started tasks show at once and give way to the synced copy.
+  const sessions = useMemo(() => {
+    const synced = snap?.sessions ?? [];
+    const ids = new Set(synced.map((s) => s.id));
+    return [...started.filter((s) => !ids.has(s.id)), ...synced];
+  }, [snap, started]);
+  useEffect(() => {
+    const ids = new Set((snap?.sessions ?? []).map((s) => s.id));
+    setStarted((list) => (list.some((s) => ids.has(s.id)) ? list.filter((s) => !ids.has(s.id)) : list));
+  }, [snap]);
+
+  // The synced roster is authoritative. If an older host has not synced it yet,
+  // keep every conversation reachable from the bots recently seen in sessions.
+  const bots = useMemo(() => {
+    const synced = (snap?.bots ?? []) as Portrait[];
+    if (synced.length) return synced;
+    const seen = new Map<string, Portrait>();
+    for (const s of sessions) {
+      const id = botOf(s);
+      if (!seen.has(id)) seen.set(id, { id, name: s.bot_name || (id === MAIN_BOT ? "Taskmaster" : "Bot") });
     }
+    return [...seen.values()];
+  }, [snap, sessions]);
+  const portrait = useCallback(
+    (id: string): Portrait => bots.find((b) => b.id === id) ?? { id, name: id === MAIN_BOT ? "Taskmaster" : "Bot" },
+    [bots],
+  );
+  const needsYou = sessions.filter(waiting);
+  const inboxCount = needsYou.length + approvals.length;
+
+  const openBot = (bot: string, focus: string | null = null) => {
+    setTab("Bots");
+    setChat({ bot, focus });
+    setNotice("");
+    window.scrollTo(0, 0);
+  };
+  let thread: ComputerSessionSummary[] = [];
+  if (chat && chat.focus !== "") {
+    const id = chat.focus ?? sessions.find((s) => botOf(s) === chat.bot)?.id;
+    if (id) thread = threadOf(sessions, id);
   }
-  const disabled = !online || busy;
-  const active = bots.find((b) => b.id === bot);
-  const waiting = sessions.filter((s) => s.handoff);
-  const visible = tab === "Inbox" ? waiting : sessions.filter((s) => !bot || s.bot_id === bot);
-  function showTask(s: ComputerSessionSummary) {
-    return (
-      <article key={s.id}>
-        <small>
-          {s.bot_name} · {s.status.replaceAll("_", " ")} · {new Date(s.created_at * 1000).toLocaleString()}
-        </small>
-        <h3>{s.task}</h3>
-        {s.job?.status_line && <p>{s.job.status_line}</p>}
-        {s.final_reply && <p>{s.final_reply}</p>}
-        {s.error && <p role="alert">{s.error}</p>}
-        {s.handoff && (
-          <>
-            <b>{s.handoff.reason}</b>
-            <p>{s.handoff.instructions}</p>
-            {s.handoff.category === "secret" ? (
-              <p>Enter secrets on your computer.</p>
-            ) : (
-              <div className="actions">
-                {s.handoff.options?.length ? (
-                  s.handoff.options.map((option) => (
-                    <button
-                      disabled={disabled}
-                      key={option}
-                      onClick={() => act(() => client.resumeComputerSession(s.id, option), "Reply sent")}
-                    >
-                      {option}
-                    </button>
-                  ))
-                ) : (
-                  <button
-                    disabled={disabled}
-                    onClick={() => {
-                      const reply = prompt(s.handoff!.reason);
-                      if (reply?.trim())
-                        void act(() => client.resumeComputerSession(s.id, reply), "Reply sent");
-                    }}
-                  >
-                    Reply
-                  </button>
-                )}
-              </div>
-            )}
-          </>
-        )}
-        {s.status === "running" && (
-          <div className="actions">
-            <button
-              disabled={disabled}
-              onClick={() => {
-                const text = prompt("What should change?");
-                if (text?.trim()) void act(() => client.steerComputerSession(s.id, text), "Guidance sent");
-              }}
-            >
-              Steer
-            </button>
-            <button
-              disabled={disabled}
-              onClick={() => {
-                if (confirm("Stop this bot task?"))
-                  void act(() => client.cancelComputerSession(s.id), "Stop requested");
-              }}
-            >
-              Stop
-            </button>
-          </div>
-        )}
-      </article>
-    );
+
+  const name = snap?.name || profile.name;
+  let status = "Connecting…";
+  if (revoked) status = "Access revoked";
+  else if (error) status = "Disconnected";
+  else if (snap && !snap.online) status = "Offline";
+  else if (snap && !snap.current) status = "Synced " + ago(snap.synced);
+  else if (snap) status = "Live";
+
+  let banner = "";
+  if (snap && !error) {
+    if (!snap.online)
+      banner = name + " is offline. Showing what it last sent " + ago(snap.seen) + ". Wake it to send tasks.";
+    else if (!snap.current)
+      banner =
+        name + " is online, but its bots haven’t synced since " + ago(snap.synced) +
+        ". On the computer, open Devices → Cloud relay and choose Sync now.";
   }
+
   return (
-    <main>
-      <header>
-        {brand}
-        <button aria-label="Refresh" onClick={() => refresh((n) => n + 1)}>
+    <main className={"cloud-app" + (chat && tab === "Bots" ? " is-chat" : "")}>
+      <header className="cloud-top">
+        <div className="cloud-brand">
+          <Mark />
+          <h1>{tab}</h1>
+        </div>
+        <span className="cloud-status" data-state={revoked || error ? "error" : snap?.online ? (snap.current ? "live" : "stale") : "off"}>
+          <i aria-hidden />
+          {status}
+        </span>
+        <button className="cloud-icon" aria-label="Refresh" onClick={() => refresh((n) => n + 1)}>
           <RefreshCw size={17} />
         </button>
         <button
+          className="cloud-icon"
           aria-label="Forget computer"
           onClick={() => {
-            if (confirm("Remove this computer from this browser? To revoke access, use Devices on your PC."))
-              forget();
+            if (confirm("Remove " + name + " from this browser? To revoke access, use Devices on the computer.")) forget();
           }}
         >
           <LogOut size={17} />
         </button>
       </header>
-      <div className="status">
-        <i className={online ? "online" : ""} />
-        {profile.name} ·{" "}
-        {error
-          ? "Disconnected"
-          : online === undefined
-            ? "Connecting…"
-            : online
-              ? "Cloud relay"
-              : "Computer offline"}
-      </div>
-      {online === false && <p>Showing the last sync. Wake your computer to send commands.</p>}
-      {error && <p role="alert">{error}</p>}
-      <h1>{active?.name || tab}</h1>
+
+      {error && (
+        <p className="cloud-banner" role="alert" data-tone="error">
+          {error}
+        </p>
+      )}
+      {banner && <p className="cloud-banner">{banner}</p>}
       {notice && (
-        <button className="notice" role="status" onClick={() => setNotice("")}>
+        <button className="cloud-toast" role="status" onClick={() => setNotice("")}>
           {notice}
         </button>
       )}
-      {busy && <p role="status">Waiting for your computer…</p>}
-      {tab === "Bots" && (
-        <>
-          {active ? (
-            <>
-              <button
-                onClick={() => {
-                  select("");
-                  setTask("");
-                }}
-              >
-                ← All bots
-              </button>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (task.trim())
-                    void act(async () => {
-                      await client.startComputerSession({ task: task.trim(), bot_id: bot });
-                      setTask("");
-                    }, "Task started");
-                }}
-              >
-                <textarea
-                  placeholder={"Ask " + active.name}
-                  aria-label="Task"
-                  value={task}
-                  disabled={busy}
-                  onChange={(e) => setTask(e.target.value)}
-                />
-                <button className="primary" disabled={disabled || !task.trim()} aria-label="Send task">
-                  <ArrowUp />
-                </button>
-              </form>
-            </>
-          ) : (
-            bots.map((b) => (
-              <button className="row" key={b.id} onClick={() => select(b.id)}>
-                {b.avatar && /^\/(bots\/[\w-]+|icon)\.png$/.test(b.avatar) ? (
-                  <img src={b.avatar} alt="" />
-                ) : (
-                  <span className="avatar">{b.name.slice(0, 1)}</span>
-                )}
-                <span>
-                  <b>{b.name}</b>
-                  <small>{b.tagline}</small>
-                </span>
-                <ChevronRight size={18} />
-              </button>
-            ))
-          )}
-          <h2>Recent activity</h2>
-          {online !== undefined && !visible.length && <p>No recent tasks.</p>}
-          {visible.map(showTask)}
-        </>
+
+      {!snap && !error && <p className="cloud-empty">Connecting to {name}…</p>}
+
+      {snap && tab === "Bots" &&
+        (chat ? (
+          <Chat
+            key={chat.bot}
+            bot={portrait(chat.bot)}
+            thread={thread}
+            client={client}
+            act={act}
+            online={online}
+            busy={busy}
+            back={() => setChat(undefined)}
+            fresh={() => setChat({ bot: chat.bot, focus: "" })}
+            started={(s) => {
+              setStarted((list) => [s, ...list]);
+              setChat({ bot: chat.bot, focus: s.id });
+            }}
+          />
+        ) : (
+          <Directory bots={bots} sessions={sessions} open={(id) => openBot(id)} />
+        ))}
+
+      {snap && tab === "History" && (
+        <History
+          sessions={sessions}
+          runs={runs}
+          portrait={portrait}
+          open={(s) => openBot(botOf(s), s.id)}
+          disabled={!online || busy}
+          cancel={(r) => {
+            if (confirm("Cancel this run?")) void act(() => client.cancelRun(r.id), "Cancellation requested");
+          }}
+        />
       )}
-      {tab === "Inbox" && (
+
+      {snap && tab === "Inbox" && (
         <>
-          {waiting.map(showTask)}
-          {!waiting.length && !inbox.length && online !== undefined && <p>Nothing needs your approval.</p>}
-          {inbox.map((a) => (
-            <article key={a.id}>
-              <h3>{a.tool}</h3>
-              <p>{a.reason}</p>
-              <pre>{a.command || a.paths?.join("\n")}</pre>
-              <div className="actions">
-                {(["allow", "deny"] as const).map((d) => (
-                  <button
-                    disabled={disabled}
-                    key={d}
-                    onClick={() => act(() => client.decideApproval(a.id, d), "Decision sent")}
-                  >
-                    {d === "allow" ? "Allow" : "Deny"}
+          {!needsYou.length && !approvals.length && <p className="cloud-empty">Nothing needs you right now.</p>}
+          {needsYou.length > 0 && (
+            <ul className="cloud-list">
+              {needsYou.map((s) => (
+                <li key={s.id} className="cloud-card">
+                  <small>
+                    {portrait(botOf(s)).name} · {ago(s.created_at * 1000)}
+                  </small>
+                  <strong>{s.handoff?.reason}</strong>
+                  <p>{s.task}</p>
+                  <button className="cloud-primary" onClick={() => openBot(botOf(s), s.id)}>
+                    Open conversation <ChevronRight size={16} />
                   </button>
-                ))}
-              </div>
-            </article>
-          ))}
-        </>
-      )}
-      {tab === "Runs" && (
-        <>
-          <button
-            disabled={disabled}
-            onClick={() =>
-              act(async () => {
-                const shot = await client.captureComputerScreen();
-                if (!shot.data || !/^image\/(jpeg|png|webp)$/.test(shot.mime))
-                  throw Error("No screen available.");
-                setScreen("data:" + shot.mime + ";base64," + shot.data);
-              }, "Screen captured")
-            }
-          >
-            <Monitor size={16} /> Capture screen
-          </button>
-          {screen && (
-            <button className="screen" onClick={() => setScreen("")}>
-              <img alt="Computer screen, tap to dismiss" src={screen} />
-            </button>
+                </li>
+              ))}
+            </ul>
           )}
-          {sessions.map(showTask)}
-          <h2>Project runs</h2>
-          {!runs.length && online !== undefined && <p>No project runs.</p>}
-          {runs.map((r) => (
-            <article key={r.id}>
-              <small>
-                {r.phase} · {r.state}
-              </small>
-              <h3>{r.prompt_head || r.id}</h3>
-              <p>{r.state_reason}</p>
-              {r.active && (
-                <button
-                  disabled={disabled}
-                  onClick={() => {
-                    if (confirm("Cancel this run?"))
-                      void act(() => client.cancelRun(r.id), "Cancellation requested");
-                  }}
-                >
-                  Cancel run
-                </button>
-              )}
-            </article>
-          ))}
+          {approvals.length > 0 && (
+            <>
+              <h2 className="cloud-section">Approvals</h2>
+              <ul className="cloud-list">
+                {approvals.map((a) => (
+                  <li key={a.id} className="cloud-card">
+                    <small>Tool · {a.tool}</small>
+                    <strong>{a.reason}</strong>
+                    {(a.command || a.paths?.length) && <pre>{a.command || a.paths?.join("\n")}</pre>}
+                    <div className="cloud-actions">
+                      <button className="cloud-primary" disabled={!online || busy} onClick={() => void act(() => client.decideApproval(a.id, "allow"), "Allowed")}>
+                        Allow
+                      </button>
+                      <button className="cloud-ghost" disabled={!online || busy} onClick={() => void act(() => client.decideApproval(a.id, "deny"), "Denied")}>
+                        Deny
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
         </>
       )}
-      {tab === "Routines" && (
+
+      {snap && tab === "Routines" && (
         <>
-          {!routines.length && online !== undefined && <p>No routines yet.</p>}
-          {routines.map((r) => (
-            <article key={r.id}>
-              <h3>{r.name}</h3>
-              <p>
-                {r.enabled ? r.schedule || r.kind : "Paused"} · {r.run_count} runs
-              </p>
-              <button
-                disabled={disabled}
-                onClick={() => act(() => client.runRoutine(r.id), "Routine started")}
-              >
-                Run now
-              </button>
-            </article>
-          ))}
+          {!routines.length && <p className="cloud-empty">No routines yet. Create them in Taskmaster on your computer.</p>}
+          <ul className="cloud-list">
+            {routines.map((r) => (
+              <li key={r.id} className="cloud-card cloud-routine">
+                <span>
+                  <strong>{r.name}</strong>
+                  <small>
+                    {r.enabled ? r.schedule || r.kind : "Paused"} · {r.run_count} {r.run_count === 1 ? "run" : "runs"}
+                  </small>
+                </span>
+                <button className="cloud-ghost" disabled={!online || busy} onClick={() => void act(() => client.runRoutine(r.id), "Routine started")}>
+                  Run now
+                </button>
+              </li>
+            ))}
+          </ul>
         </>
       )}
-      <nav>
+
+      <nav className="cloud-nav">
         {(Object.keys(tabs) as Tab[]).map((t) => {
           const Icon = tabs[t];
           return (
@@ -451,14 +505,15 @@ function Workspace({ profile }: { profile: MachineProfile }) {
               aria-current={t === tab ? "page" : undefined}
               onClick={() => {
                 setTab(t);
-                select("");
-                setTask("");
-                setScreen("");
+                setChat(undefined);
                 setNotice("");
                 window.scrollTo(0, 0);
               }}
             >
-              <Icon size={20} />
+              <span className="cloud-nav-icon">
+                <Icon size={20} />
+                {t === "Inbox" && inboxCount > 0 && <b aria-label={inboxCount + " waiting"}>{inboxCount}</b>}
+              </span>
               {t}
             </button>
           );
@@ -472,6 +527,6 @@ let initial = location.hash.startsWith("#pair=") ? location.href : "";
 if (location.hash) history.replaceState(null, "", location.pathname);
 const saved = restore();
 createRoot(document.getElementById("root")!).render(
-  saved && !initial ? <Workspace profile={saved} /> : <Pair initial={initial} />,
+  <Shell>{saved && !initial ? <Workspace profile={saved} /> : <Pair initial={initial} />}</Shell>,
 );
 initial = "";

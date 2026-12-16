@@ -7,6 +7,7 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { api, ApiError, type EditorInfo } from "./api";
 import { emit, openMenu, toast, type MenuItem } from "./overlay";
+import { downloadPath, mobileDownloads, openLinkedFile } from "./fileLinks";
 import { prefs } from "./prefs";
 
 export interface PathRef {
@@ -299,6 +300,7 @@ async function runOpen(body: { path: string; run?: string; line?: number; column
 }
 
 export async function openFile(full: string, ref: PathRef, editor?: string, reveal = false) {
+  if (!editor && !reveal && mobileDownloads()) return downloadPath(full);
   await runOpen(
     {
       path: full,
@@ -332,7 +334,7 @@ export function pathMenu(full: string, ref: PathRef): MenuItem[] {
   const { list } = editors();
   const installed = list.filter((e) => e.installed && e.id !== "files");
   return [
-    { label: "Open", hint: "click", run: () => void openFile(full, ref) },
+    { label: mobileDownloads() ? "Download" : "Open", hint: "click", run: () => void openFile(full, ref) },
     {
       label: "Open with",
       items: installed.length
@@ -383,9 +385,7 @@ export const PathWord = memo(function PathWord({ text, refd }: { text: string; r
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          void api.openComputerFile(refd.raw + suffix).catch((err) => {
-            toast("Could not open path", err instanceof Error ? err.message : String(err), 3500);
-          });
+          openLinkedFile(refd.raw + suffix);
         }}
       >
         {text}
@@ -428,9 +428,7 @@ export function ExternalLink({ href, children }: { href: string; children?: Reac
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          void api.openComputerFile(href).catch((err) => {
-            toast("Could not open path", err instanceof Error ? err.message : String(err), 3500);
-          });
+          openLinkedFile(href);
         }}
       >
         {children ?? href.replace(/^file:\/\//, "")}

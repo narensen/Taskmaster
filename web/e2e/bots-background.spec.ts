@@ -312,3 +312,33 @@ test("saved results live in Pages without a duplicate chat card", async ({ open,
   await expect(page.getByTestId("bot-card-r1")).toHaveCount(0);
   await expect(page.locator(".comp-messages").getByText(result.title)).toBeVisible();
 });
+
+test("phone taps download bot file links while desktop clicks use the host", async ({ open, page }) => {
+  const session = {
+    id: "comp-job-file", bot_id: "taskmaster-pa", bot_name: "Taskmaster", bot_avatar: "/icon.png",
+    task: "Show the readme", harness: "agy", status: "done", created_at: Math.floor(Date.now() / 1000),
+    agents: [], steps: [], final_reply: "[Project readme](README.md:1)", parent_session_id: null,
+  };
+  await page.route("**/api/computer/sessions**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/computer/sessions") return route.fulfill({ json: { sessions: [session] } });
+    if (path.endsWith(session.id)) return route.fulfill({ json: session });
+    return route.continue();
+  });
+  let opens = 0;
+  await page.route("**/api/computer/open-file", route => {
+    opens++;
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open("/bots?bot=taskmaster-pa&session=comp-job-file");
+  const link = page.getByRole("link", { name: "Project readme" }).first();
+  await expect(link).toBeVisible();
+  const [file] = await Promise.all([page.waitForEvent("download", { timeout: 5000 }), link.click()]);
+  expect(file.suggestedFilename()).toBe("README.md");
+  expect(readFileSync(await file.path(), "utf8").trim()).toBe("# e2e");
+  expect(opens).toBe(0);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await link.click();
+  await expect.poll(() => opens).toBe(1);
+});

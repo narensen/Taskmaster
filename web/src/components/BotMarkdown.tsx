@@ -1,15 +1,7 @@
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Check, Copy, Eye } from "lucide-react";
-import { api } from "../api";
-import { toast } from "../overlay";
+import { openLinkedFile as openLocalFile } from "../fileLinks";
 import { languageOf, tokenize, type ThemedToken } from "../files/highlight";
-
-function openLocalFile(href: string) {
-  void api.openComputerFile(href).catch((err) => {
-    const msg = err instanceof Error ? err.message : String(err);
-    toast("Could not open path", msg, 3500);
-  });
-}
 
 function decodeFileLabel(href: string): string {
   try {

@@ -128,7 +128,7 @@ export function DocPreviewCard({
             )}
             <button
               type="button"
-              className="ghost small"
+              className="ghost small comp-doc-desktop-open"
               disabled={opening}
               onClick={() => void openLocal()}
               title="Open file in your desktop app (LibreOffice)"

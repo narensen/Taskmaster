@@ -9,6 +9,7 @@ import {
   type BotUpsertPayload,
   type ColorThemePreset,
 } from "../api";
+import { BotAvatar } from "./BotAvatar";
 import { toast } from "../overlay";
 import { keys, refreshProvider, useProviders } from "../query";
 import "../pages/Bots.css";
@@ -19,7 +20,6 @@ interface BotEditorProps {
   bots?: Bot[];
   initialInstructions?: string;
   capabilities?: BotCapabilityMeta[];
-  // AssistantWorkspace still provides the legacy appearance presets.
   avatars?: AvatarPreset[];
   colorPresets?: ColorThemePreset[];
   onClose: () => void;
@@ -42,7 +42,7 @@ function toggle(items: string[], id: string) {
 const voices = ["alloy", "nova", "echo", "onyx"];
 
 function BotEditor({
-  bot, bots, initialInstructions, capabilities = [], onClose, onSaved, onDeleted,
+  bot, bots, initialInstructions, avatars = [], capabilities = [], onClose, onSaved, onDeleted,
 }: BotEditorProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const nameField = useRef<HTMLInputElement>(null);
@@ -178,6 +178,29 @@ function BotEditor({
             />
           </label>
           {duplicate && <p id="bot-name-error" role="alert">A bot already has this name. Choose a different name.</p>}
+          {avatars.length > 0 && (
+            <div className="portrait-picker" role="group" aria-label="Bot appearance">
+              <span>Avatar</span>
+              <div>
+                {avatars.map(preset => (
+                  <button
+                    type="button"
+                    key={preset.id}
+                    title={preset.label}
+                    aria-label={preset.label}
+                    aria-pressed={(patch.model_3d ?? bot?.model_3d ?? "lumi") === preset.model_3d}
+                    onClick={() => update({
+                      avatar: preset.path,
+                      model_3d: preset.model_3d,
+                      colors: preset.default_colors,
+                    })}
+                  >
+                    <BotAvatar flat model3d={preset.model_3d} name={preset.label} size={30} colors={preset.default_colors} />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           <label>
             Instructions
             <textarea

@@ -1041,7 +1041,6 @@ function SideBots({
                 size={28}
                 isMainPa={b.id === "taskmaster-pa"}
                 interactive
-                monochrome
                 mood={st === "needs_human" ? "listening" : st === "running" ? "thinking" : "idle"}
               />
               <span className="side-bot-row-name clip">{b.name}</span>

@@ -68,63 +68,137 @@
 }
 .bot-roster-count, .bot-directory-activity { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 .bot-directory-notice { padding: 22px 0; }
-.bot-directory-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
-.bot-directory-row { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+.bot-directory-list, .bot-ideas > div {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 24px 16px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.bot-directory-row {
+  position: relative;
+  min-width: 0;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+}
 .bot-directory-chat {
   flex: 1;
-  min-width: 0;
   display: flex;
+  flex-direction: column;
+  gap: 14px;
   align-items: center;
-  gap: 18px;
-  padding: 22px 12px 22px 4px;
-  color: var(--ink);
+  padding: 18px 12px 8px;
+  text-align: center;
   text-decoration: none;
+  border-radius: inherit;
+  color: inherit;
 }
-.bot-card-avatar-stage { flex: none; }
-.bot-directory-copy {
-  flex: 1;
-  min-width: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 170px;
-  gap: 4px 20px;
-  align-items: center;
-}
-.bot-card-title-row { min-width: 0; }
-.bot-card-title-row strong { font-size: 17px; letter-spacing: -.02em; overflow-wrap: anywhere; }
-.bot-card-arrow { flex: none; opacity: 0; }
-.bot-directory-chat:is(:hover,:focus-visible) .bot-card-arrow { opacity: 1; }
+.bot-directory-copy { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
+.bot-card-title-row { justify-content: center; }
+.bot-card-title-row strong { font-size: 20px; letter-spacing: -.03em; overflow-wrap: anywhere; line-height: 1.2; }
+.bot-directory-activity { order: 1; justify-content: center; min-height: 20px; }
+.bot-directory-activity[data-live=true] { color: inherit; font-weight: 600; }
 .bot-card-detail {
-  grid-column: 1;
-  color: var(--muted);
   margin: 0;
   line-height: 1.45;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.bot-directory-activity { grid-area: 1 / 2 / 3 / 3; }
-.bot-directory-activity[data-live=true] { color: var(--ink); font-weight: 600; }
-.bot-directory-actions { gap: 0; }
-.shell .bot-directory-actions .bot-card-action-btn {
-  width: 40px;
-  height: 40px;
-  justify-content: center;
   color: var(--muted);
-  border-radius: 8px;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
+.bot-card-avatar-stage { flex: none; display: grid; place-items: center; }
+.bot-directory-actions { gap: 0; justify-content: center; padding-bottom: 8px; }
+.shell .bot-directory-actions .bot-card-action-btn {
+  width: 42px;
+  height: 42px;
+  justify-content: center;
+  color: inherit;
+  border-radius: 50%;
+  background: transparent;
+  border: none;
+}
+.bot-open-chat { display: none; }
 .bot-directory-row:hover, .bot-voice-launch:hover,
-.shell .bot-directory-actions .bot-card-action-btn:hover { background: var(--bg-hover); color: var(--ink); }
+.shell .bot-ideas button:hover { background: var(--bg-hover); }
+.shell .bot-directory-actions .bot-card-action-btn:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+
+/* The built-in assistant reverses the page's ink and paper. */
+.bot-directory-row[data-bot-id="taskmaster-pa"] {
+  grid-column: 1 / -1;
+  background: #fafafa;
+  color: #101010;
+  --muted: #545454;
+  --ink: #101010;
+}
+.theme-light .bot-directory-row[data-bot-id="taskmaster-pa"] {
+  background: #101010;
+  color: #fafafa;
+  --muted: #bdbdbd;
+  --ink: #fafafa;
+}
+.bot-directory-row[data-bot-id="taskmaster-pa"] .bot-directory-chat {
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  padding: 28px 6%;
+  text-align: left;
+}
+.bot-directory-row[data-bot-id="taskmaster-pa"] .bot-directory-copy { align-items: flex-start; align-self: stretch; justify-content: flex-end; }
+.bot-directory-row[data-bot-id="taskmaster-pa"] strong { font-size: clamp(26px, 4cqi, 36px); }
+.bot-directory-row[data-bot-id="taskmaster-pa"] .bot-directory-actions {
+  position: absolute;
+  left: calc(6% + 138px);
+  bottom: 26px;
+  padding: 0;
+}
+.bot-directory-row[data-bot-id="taskmaster-pa"] .bot-open-chat {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: #101010;
+  color: white;
+  border-radius: 9px;
+  padding: 0 16px;
+  min-height: 40px;
+  font-weight: 550;
+  margin-top: 16px;
+  order: 2;
+}
+.theme-light .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-open-chat { background: white; color: #101010; }
+.bot-ideas { margin-top: 40px; }
+.bot-ideas h2 { font-size: 19px; letter-spacing: -.02em; margin: 0 0 14px; }
+.bot-ideas > div { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.shell .bot-ideas button {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 16px 4px;
+  background: transparent;
+  border: 0;
+  border-radius: 12px;
+  color: var(--ink);
+  white-space: normal;
+}
+.bot-ideas button > span:last-child { display: flex; align-items: center; gap: 6px; }
 @container (max-width: 620px) {
-  .bot-directory-copy { grid-template-columns: minmax(0, 1fr); }
-  .bot-directory-activity { grid-area: 3 / 1; }
-  .bot-directory-chat { gap: 10px; padding: 16px 4px 16px 0; }
-  .bot-card-title-row strong { font-size: 15px; }
-  .bot-card-arrow, .bot-voice-launch span { display: none; }
+  .bot-directory-list, .bot-ideas > div { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 6px; }
+  .bot-directory-chat { padding: 10px 4px 0; gap: 8px; }
+  .bot-card-title-row strong { font-size: 17px; }
+  .bot-voice-launch span { display: none; }
   .bot-directory-create { padding: 12px; }
   .bot-directory-search input { font-size: 16px; }
-  .bot-directory-actions { flex-direction: column; }
   .bot-voice-launch, .shell .bot-directory-actions .bot-card-action-btn { width: 44px; height: 44px; justify-content: center; }
+  .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-directory-chat { padding: 22px 16px; align-items: flex-start; }
+  .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-directory-actions { left: 146px; bottom: 20px; }
+  .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-card-avatar-stage { width: 26cqi; }
+  .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-avatar { width: 26cqi !important; height: 26cqi !important; }
+  .bot-directory-row[data-bot-id="taskmaster-pa"] canvas { max-width: 100%; max-height: 100%; }
+  .bot-ideas { margin-top: 28px; }
 }
+
 .bot-editor {
   padding: 0;
   width: min(496px, 100vw - 24px);
@@ -582,3 +656,51 @@
   border-color: color-mix(in srgb, var(--ink) 46%, transparent);
 }
 .shell .bots-chat-shell .comp-bot-page .comp-status-tag { background: none; border: 0; padding: 0; color: var(--muted); }
+
+.portrait-picker > div { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.shell .portrait-picker button {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+}
+.shell .portrait-picker button:hover { background: var(--bg-hover); }
+.shell .portrait-picker button[aria-pressed=true] { border-color: var(--ink); }
+
+@media (max-height: 610px) and (max-width: 700px) {
+  .shell .route > .page.bot-directory { padding-top: 10px; }
+  .shell .route > .page.bot-directory > header.bot-directory-hero { margin-bottom: 10px; }
+  .bot-directory-list { grid-template-columns: 1fr; gap: 8px; }
+  .bot-directory-row, .bot-directory-row[data-bot-id="taskmaster-pa"] {
+    flex-direction: row;
+    align-items: center;
+  }
+  .bot-directory-row .bot-directory-chat,
+  .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-directory-chat {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    min-width: 0;
+    gap: 8px;
+    padding: 12px 6px;
+    text-align: left;
+  }
+  .bot-directory-row .bot-directory-copy { align-items: flex-start; gap: 2px; }
+  .bot-directory-row .bot-card-title-row { max-width: 100%; }
+  .bot-directory-row .bot-card-title-row strong {
+    font-size: 15px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .bot-directory-row .bot-card-detail, .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-open-chat { display: none; }
+  .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-directory-actions { position: static; }
+  .bot-directory-row .bot-directory-actions { padding: 0; }
+  .bot-directory-list .bot-directory-row .bot-card-avatar-stage,
+  .bot-directory-list .bot-directory-row .bot-avatar,
+  .bot-directory-list .bot-directory-row canvas { width: 44px !important; height: 44px !important; }
+}

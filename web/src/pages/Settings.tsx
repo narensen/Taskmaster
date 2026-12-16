@@ -1114,7 +1114,7 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Theme" note="Dark is the default. Dark stays strictly monochrome; Light uses warm editorial paper.">
+      <Section title="Theme" note="Dark is the default. Bots keep their colors in both themes.">
         <div className="seg" role="radiogroup" aria-label="Theme">
           {(["dark", "light"] as const).map((t) => (
             <button key={t} role="radio" aria-checked={p.theme === t} className={p.theme === t ? "on" : ""} onClick={() => setPrefs({ theme: t })}>

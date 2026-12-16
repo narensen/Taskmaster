@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Activity, ArrowUpRight, CirclePause, MessageCircleQuestion, Mic, Plus, Pencil, Search } from "lucide-react";
 import { api, type Bot, type ComputerSessionSummary } from "../api";
 import { isLiveJob } from "../botJob";
-import { BotAvatar, DEFAULT_MODEL_COLORS, toMonochromeColors } from "../components/BotAvatar";
+import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
 import type { BotModel3D, BotMood } from "../components/BotScene3D";
 import { BotEditorModal } from "../components/BotEditorModal";
 import { ago } from "../format";
@@ -15,18 +15,22 @@ import "./Bots.css";
 const BOT_BLUEPRINTS = [
   {
     label: "Research analyst",
+    model: "nova",
     prompt: "Create a Research Analyst bot that browses portals, maps patents and founders, and compiles structured tables.",
   },
   {
     label: "Inbox triager",
+    model: "pip",
     prompt: "Create an Inbox Triager bot that watches important messages, summarizes urgent threads, and drafts replies for my approval.",
   },
   {
     label: "Meeting brief",
+    model: "hex",
     prompt: "Create a Meeting Brief bot that prepares talking points before calls and turns notes into clear follow-up tasks.",
   },
   {
     label: "Web operator",
+    model: "lumi",
     prompt: "Create a Web Operator bot that uses my Chrome tabs to fill forms, gather data across pages, and verify results.",
   },
 ] as const;
@@ -100,7 +104,7 @@ function moodForSession(session?: ComputerSessionSummary): BotMood {
   }
 }
 
-function BotRow({ bot, session, status, onEdit }: {
+function BotPortrait({ bot, session, status, onEdit }: {
   bot: Bot;
   session?: ComputerSessionSummary;
   status: string;
@@ -117,7 +121,7 @@ function BotRow({ bot, session, status, onEdit }: {
   const isPa = bot.id === "taskmaster-pa";
   const model3d = (bot.model_3d || (isPa ? "chad" : "lumi")) as BotModel3D;
   const modelColors = DEFAULT_MODEL_COLORS[model3d] ?? DEFAULT_MODEL_COLORS.lumi;
-  const colors = toMonochromeColors({ ...modelColors, ...bot.colors });
+  const colors = { ...modelColors, ...bot.colors };
   return (
     <li className="bot-directory-row" data-bot-id={bot.id}>
       <Link
@@ -133,23 +137,22 @@ function BotRow({ bot, session, status, onEdit }: {
             model3d={model3d}
             colors={{ ...colors, bg: "transparent" }}
             name={bot.name}
-            size={52}
+            size={isPa ? 156 : 116}
             isMainPa={isPa}
             interactive
-            monochrome
             mood={moodForSession(session)}
           />
         </div>
         <div className="bot-directory-copy">
           <div className="bot-card-title-row">
             <strong>{bot.name}</strong>
-            <ArrowUpRight size={14} className="bot-card-arrow" aria-hidden />
           </div>
           <span className="bot-directory-activity" id={`bot-activity-${bot.id}`} data-live={live}>
             {StatusIcon && <StatusIcon size={16} aria-hidden />}
             {status}
           </span>
-          {detail && <p className="bot-card-detail">{detail}</p>}
+          {detail && <p className="bot-card-detail" title={detail}>{detail}</p>}
+          <span className="bot-open-chat">Open chat <ArrowUpRight size={15} aria-hidden /></span>
         </div>
       </Link>
       <div className="bot-directory-actions">
@@ -242,6 +245,13 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
 
   const totalBots = data?.bots.length ?? 0;
 
+  function chooseIdea(description: string) {
+    setPrompt(description);
+    setCreationError("");
+    setExpanded(true);
+    promptRef.current?.focus();
+  }
+
   return (
     <div className="page bot-directory" data-testid="bots-page">
       <header className="bot-directory-hero">
@@ -288,11 +298,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
                   type="button"
                   className="bot-blueprint-btn"
                   disabled={creating}
-                  onClick={() => {
-                    setPrompt(bp.prompt);
-                    setCreationError("");
-                    promptRef.current?.focus();
-                  }}
+                  onClick={() => chooseIdea(bp.prompt)}
                 >
                   {bp.label}
                 </button>
@@ -318,7 +324,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
       )}
 
       <section className="bot-directory-roster" aria-label="Your bots">
-        <div className="bot-directory-roster-head">
+        {(totalBots > 1 || query) && <div className="bot-directory-roster-head">
           <label className="bot-directory-search">
             <Search size={16} aria-hidden />
             <input type="search" value={query} onChange={event => setQuery(event.target.value)}
@@ -327,7 +333,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
           {data && <span className="bot-roster-count" role="status">
             {query.trim() ? `${matches.length} shown` : `${totalBots} ${totalBots === 1 ? "bot" : "bots"}`}
           </span>}
-        </div>
+        </div>}
       {isPending && <Loading label="Loading bots" />}
       {error && (
         <div role="alert" className="bot-directory-notice">
@@ -364,7 +370,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
             const session = activity.error ? undefined : sessions.get(bot.id);
             const status = activity.error ? "" : activity.isPending ? "Checking activity…" : activityLabel(bot, session);
             return (
-              <BotRow
+              <BotPortrait
                 key={bot.id}
                 bot={bot}
                 session={session}
@@ -376,12 +382,26 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
         </ul>
       )}
       </section>
+      {!expanded && !query && data && !error && totalBots <= 1 && !prompt && (
+        <section className="bot-ideas" aria-label="Bot ideas">
+          <h2>Start from an idea</h2>
+          <div>
+            {BOT_BLUEPRINTS.map(bp => (
+              <button type="button" key={bp.label} onClick={() => chooseIdea(bp.prompt)}>
+                <BotAvatar name={bp.label} model3d={bp.model} size={88} />
+                <span>{bp.label} <Plus size={14} aria-hidden /></span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
       </div>
 
       <BotEditorModal
         open={editor !== undefined}
         bot={editor ?? null}
         bots={data?.bots}
+        avatars={data?.avatars}
         capabilities={data?.capabilities}
         initialInstructions={prompt}
         onClose={() => setEditor(undefined)}

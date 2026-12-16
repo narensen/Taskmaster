@@ -108,15 +108,19 @@ test("manual setup requires a unique name and starts with no grants", async ({ o
   await expect(dialog.getByRole("alert")).toContainText("Choose a different name");
   await expect(dialog.getByTestId("bot-save-btn")).toBeDisabled();
   await name.fill("Manual helper");
+  await dialog.getByRole("button", { name: "Star", exact: true }).click();
   await dialog.getByTestId("bot-instructions-input").fill("Keep it short.");
   const saved = page.waitForResponse((response) =>
     response.url().endsWith("/api/bots") && response.request().method() === "POST");
   await dialog.getByTestId("bot-save-btn").click();
   const { bot } = await (await saved).json();
+  expect(bot.model_3d).toBe("nova");
+  expect(bot.colors.primary).toBe("#9364FF");
   expect(bot.capabilities).toEqual([]);
   expect(bot.custom_mcps).toEqual([]);
   await expect(page.getByTestId(`bot-roster-${bot.id}`)).toContainText("Manual helper");
   await directory.getByRole("button", { name: "Edit Manual helper" }).click();
+  await expect(dialog.getByRole("button", { name: "Star", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(dialog.getByTestId("bot-instructions-input")).toHaveValue("Keep it short.");
   await dialog.getByRole("button", { name: "Delete" }).click();
   await dialog.getByRole("button", { name: "Delete bot" }).click();

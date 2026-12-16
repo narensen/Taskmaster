@@ -27588,3 +27588,59 @@ a,
 @keyframes brand-attention {
   50% { transform: translateY(-2px) rotate(6deg); }
 }
+
+.goal-result {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 0;
+  border-block: 1px solid var(--line);
+  margin-block: 12px;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.goal-result svg { flex: none; margin-top: 2px; }
+.goal-result p { margin: 2px 0 0; color: var(--muted); }
+.shell .comp-fullscreen-backdrop { background: var(--bg); }
+.screen-error { margin: 8px 12px; }
+.screen-view-options { display: flex; align-items: center; justify-content: space-between; padding: 4px 12px; }
+.shell .comp-fullscreen-stage.is-zoomed {
+  overflow: auto;
+  align-items: safe center;
+  justify-content: flex-start;
+  overscroll-behavior: contain;
+}
+.shell .comp-fullscreen-stage.is-zoomed img {
+  flex: none;
+  width: max(200%, 960px);
+  max-width: none;
+  max-height: none;
+}
+.shell .job-thumb img, .shell .job-screen img { filter: none; }
+@media (max-width: 760px), (max-height: 520px) {
+  .shell .comp-fullscreen-backdrop {
+    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+    overflow: hidden;
+  }
+  .shell .comp-fullscreen-bar { flex-wrap: wrap; padding: 6px 10px; gap: 4px; }
+  .shell .comp-fullscreen-bar > .row { flex-wrap: wrap; min-width: 0; }
+  .shell .comp-fullscreen-bar .clip { display: none; }
+  .shell .comp-fullscreen-stage { padding: 4px; }
+  .shell .comp-fullscreen-stage img { width: 100%; cursor: default; }
+  .shell .comp-fullscreen-foot { max-height: 34dvh; overflow-y: auto; padding: 6px 10px; }
+  .shell .comp-fullscreen-foot .row, .shell .comp-handoff-card .row { flex-wrap: wrap; }
+  .shell .comp-fullscreen-foot input, .shell .comp-handoff-row input { min-width: 0; font-size: 16px; }
+  .shell .comp-fullscreen-backdrop :is(button, .comp-live-check) { min-height: 40px; }
+  .shell .comp-fullscreen-kbd { min-width: 0; }
+  .shell .comp-fullscreen-foot:empty { display: none; }
+  .shell .comp-handoff-card { overflow-wrap: anywhere; min-width: 0; }
+}
+.job-goal { padding: 10px 12px; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+.job-goal p { color: var(--muted); margin: 4px 0 0; }
+.shell .comp-fullscreen-stage img[title="View only"] { cursor: default; }
+.goal-result button { margin-top: 8px; }
+@media (orientation: landscape) {
+  .shell .comp-fullscreen-stage:not(.is-zoomed) img { width: auto; }
+}

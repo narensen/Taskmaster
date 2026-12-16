@@ -239,7 +239,7 @@ function SettingsForm({ compact, onSaved, initial, reload }: SettingsProps & { i
           <div className="row between gap small">
             <div>
               <div className="small strong">Strict completion verification</div>
-              <div className="small muted">Reject replies that claim completion without tool actions or visual/DOM proof</div>
+              <div className="small muted">Check action results, retry unfinished work and ask for help before marking a goal complete.</div>
             </div>
             <Switch
               on={form.strict_verification}

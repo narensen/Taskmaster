@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { test, expect, CHOSEN } from "./fixtures";
 
 // A run's own permission mode and goal, chosen in the composer (A3, A4).
@@ -228,7 +229,7 @@ test("global popup notifies for Computer clarification questions and Computer pr
     route.fulfill({
       json: {
         mime: "image/png",
-        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        data: readFileSync(new URL("./assets/job-screen.png", import.meta.url)).toString("base64"),
         info: "Virtual 1280x720",
         hash: "h1",
         unchanged: false,
@@ -244,4 +245,18 @@ test("global popup notifies for Computer clarification questions and Computer pr
   await expect(fsDialog).toContainText("Virtual Desktop (:99)");
   await page.keyboard.press("Escape");
   await expect(fsDialog).toHaveCount(0);
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.getByRole("button", { name: "Close drawer" }).click();
+  const view = page.getByRole("button", { name: "View computer screen" });
+  await expect(view).toBeInViewport();
+  await view.click();
+  const preview = fsDialog.getByRole("img", { name: "Full screen virtual desktop" });
+  await expect(preview).toBeInViewport();
+  await expect(fsDialog.getByLabel("Tap to control")).not.toBeChecked();
+  await fsDialog.getByRole("button", { name: "Zoom in" }).click();
+  await expect.poll(async () => (await preview.boundingBox())?.width).toBeGreaterThan(360);
+  await fsDialog.getByRole("button", { name: "Fit screen" }).click();
+  await expect(fsDialog.getByRole("button", { name: "Exit full screen" })).toBeInViewport();
+  await fsDialog.getByRole("button", { name: "Exit full screen" }).click();
+  await expect(view).toBeFocused();
 });

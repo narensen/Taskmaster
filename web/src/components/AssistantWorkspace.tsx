@@ -29,6 +29,7 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Activity,
   Monitor,
   MousePointer2,
   PanelRight,
@@ -356,6 +357,16 @@ export function AssistantWorkspace({
   const [activeRoutineCount, setActiveRoutineCount] = useState(0);
   const [compSettings, setCompSettings] = useState<ComputerSettings | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  const [savedFrame, setSavedFrame] = useState<typeof screen>(null);
+  const previewFrame = savedFrame ?? screen;
+  const inspectFrame = (frame: NonNullable<typeof screen>) => {
+    setSavedFrame(frame);
+    setFullscreen(true);
+  };
+  const [screenZoom, setScreenZoom] = useState(false);
+  const [tapControl, setTapControl] = useState(false);
+  const [screenError, setScreenError] = useState("");
+  const exitPreview = useRef<HTMLButtonElement>(null);
   const [attachedDocs, setAttachedDocs] = useState<DocArtifact[]>([]);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [bots, setBots] = useState<Bot[]>([]);
@@ -1098,6 +1109,8 @@ export function AssistantWorkspace({
             cur.steps.length === next.steps.length &&
             (cur.stream_text?.length ?? 0) === (next.stream_text?.length ?? 0) &&
             (cur.stream_thought?.length ?? 0) === (next.stream_thought?.length ?? 0) &&
+            cur.verification?.note === next.verification?.note &&
+            cur.handoff?.id === next.handoff?.id &&
             cur.final_reply === next.final_reply
           ) {
             return prev;
@@ -1124,16 +1137,26 @@ export function AssistantWorkspace({
 
   useEffect(() => {
     if (!fullscreen) return;
+    const previous = document.activeElement;
+    exitPreview.current?.focus();
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") setFullscreen(false);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      setSavedFrame(null);
+      setScreenZoom(false);
+      setTapControl(false);
+      if (previous instanceof HTMLElement) previous.focus();
+    };
   }, [fullscreen]);
 
   useEffect(() => {
-    const viewingScreen = fullscreen || (drawerOpen && drawerTab === "screen");
-    if (!isVirtual || !viewingScreen || !liveFeed || !desktopOn) return;
+    const viewingScreen = !savedFrame && (fullscreen || (drawerOpen && drawerTab === "screen"));
+    if (!isVirtual || !viewingScreen || !liveFeed || !showDesktopChrome) return;
+    let disposed = false;
+    lastMonitorHash.current = undefined;
     let busy = false;
     const intervalMs = inSandbox ? 900 : 2000;
     const tick = () => {
@@ -1142,21 +1165,28 @@ export function AssistantWorkspace({
       void api
         .computerScreen({ compact: true, since_hash: lastMonitorHash.current })
         .then((res) => {
+          if (disposed) return;
+          setScreenError("");
           if (res.hash) lastMonitorHash.current = res.hash;
           if (!res.unchanged && res.data) {
             setScreen({ mime: res.mime, data: res.data, info: res.info });
           } else if (res.info) {
             setScreen((prev) => (prev ? { ...prev, info: res.info } : prev));
           }
-        }, () => {})
+        }, () => {
+          if (!disposed) setScreenError("Live view interrupted. Retrying…");
+        })
         .finally(() => {
           busy = false;
         });
     };
     tick();
     const timer = window.setInterval(tick, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [isVirtual, drawerOpen, drawerTab, fullscreen, liveFeed, desktopOn, inSandbox]);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [isVirtual, drawerOpen, drawerTab, fullscreen, liveFeed, showDesktopChrome, inSandbox, currentBotId, savedFrame]);
 
   useEffect(() => {
     if (visibleTurns.length > 0) {
@@ -1330,6 +1360,7 @@ export function AssistantWorkspace({
 
   const capture = async (openDrawer = true) => {
     setCapturing(true);
+    setScreenError("");
     setError(null);
     try {
       const shot = await api.computerScreen({ compact: true });
@@ -1337,6 +1368,7 @@ export function AssistantWorkspace({
       if (shot.data) setScreen({ mime: shot.mime, data: shot.data, info: shot.info });
       if (openDrawer) openTool("screen");
     } catch (err) {
+      setScreenError("Couldn’t capture the screen. Check computer access and try again.");
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setCapturing(false);
@@ -1388,6 +1420,7 @@ export function AssistantWorkspace({
   };
 
   const onScreenClick = async (e: MouseEvent<HTMLImageElement>) => {
+    if (!showDesktopChrome) return;
     const img = e.currentTarget;
     const rect = img.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
@@ -2148,7 +2181,7 @@ export function AssistantWorkspace({
       className={`comp-bot-page mode-bots ${inSandbox ? "comp-bot-live" : ""}`}
       data-testid="bots-chat-page"
     >
-      <div className="comp-chat-main" inert={narrow && drawerOpen}>
+      <div className="comp-chat-main" inert={fullscreen || (narrow && drawerOpen)}>
         <header className="comp-chat-head mode-bots">
           <div className="comp-head-left row gap">
             {onBackToBots && (
@@ -2289,6 +2322,19 @@ export function AssistantWorkspace({
               </button>
             )}
 
+            {showDesktopChrome && (
+              <button
+                className="comp-head-pill"
+                type="button"
+                aria-label="View computer screen"
+                onClick={() => {
+                  setFullscreen(true);
+                  if (!isVirtual || !liveFeed) void capture(false);
+                }}
+              >
+                <Monitor size={16} aria-hidden /> Screen
+              </button>
+            )}
             <button
               type="button"
               ref={toolsButton}
@@ -2470,6 +2516,8 @@ export function AssistantWorkspace({
                   const asides = turn.job?.asides ?? [];
                   const isFailed = turn.status === "failed";
                   const isLimit = Boolean(turn.limit);
+                  const goalFailed = isFailed && !isLimit && turn.verification?.verified === false &&
+                    turn.error?.startsWith("Goal unverified.");
                   const turnModel3d = (activeBot?.model_3d || (currentBotId === "taskmaster-pa" ? "chad" : "lumi")) as BotModel3D;
                   const turnColors = {
                     ...(activeBot?.colors ?? DEFAULT_MODEL_COLORS[turnModel3d] ?? DEFAULT_MODEL_COLORS.chad),
@@ -2516,12 +2564,14 @@ export function AssistantWorkspace({
                               }
                             />
                             <span className="comp-bot-author">{turn.bot_name || "Taskmaster"}</span>
-                            {isTalking ? (
+                            {isWorking && turn.verification?.verified === false ? (
+                              <span className="muted small">Verifying…</span>
+                            ) : isTalking ? (
                               <span className="muted small" data-testid="comp-bot-talking">Talking…</span>
                             ) : isWorking ? (
                               <span className="muted small" data-testid="comp-bot-thinking-badge">Thinking…</span>
                             ) : null}
-                            {isFailed && (
+                            {isFailed && !turn.verification && (
                               <span className={`comp-status-tag comp-status-${turn.status}`}>failed</span>
                             )}
                           </div>
@@ -2529,6 +2579,7 @@ export function AssistantWorkspace({
                           {isLive && !turn.is_inline && (turn.id === activeSession?.id || turn.status === "paused") && (
                             <BotJobCard
                               turn={turn}
+                              onInspect={narrow ? inspectFrame : undefined}
                               onSteer={steerJob}
                               onStop={stopSession}
                               voiceStateLine={formatVoiceStateLine(voicePhase, voiceCloudFallback)}
@@ -2650,22 +2701,21 @@ export function AssistantWorkspace({
                             </div>
                           )}
 
-                          {turn.latest_screen && !isLive && (
+                          {turn.latest_screen && (!isLive || turn.is_inline) && (
                             <button
                               type="button"
                               className="comp-inline-shot"
                               onClick={() => {
-                                if (turn.latest_screen) setScreen(turn.latest_screen);
-                                openTool("screen");
+                                if (turn.latest_screen) inspectFrame(turn.latest_screen);
                               }}
-                              title="Open in Live Screen drawer"
+                              title="Inspect computer screen"
                             >
                               <img
                                 src={`data:${turn.latest_screen.mime};base64,${turn.latest_screen.data}`}
                                 alt="Captured desktop frame"
                               />
                               <span className="comp-inline-shot-cap mono small">
-                                {turn.latest_screen.info} · Click to inspect
+                                {turn.latest_screen.info} · View capture
                               </span>
                             </button>
                           )}
@@ -2725,7 +2775,7 @@ export function AssistantWorkspace({
                                   }
                                 />
                                 <button type="submit" className="primary small" disabled={resuming}>
-                                  <Play size={11} /> {resuming ? "Sending…" : turn.handoff.category === "secret" ? "Save Secret" : "Done"}
+                                  <Play size={11} /> {resuming ? "Sending…" : turn.handoff.category === "secret" ? "Save Secret" : turn.verification?.verified === false ? "Check again" : "Done"}
                                 </button>
                               </div>
                             </form>
@@ -2753,6 +2803,27 @@ export function AssistantWorkspace({
                             </div>
                           )}
 
+                          {turn.verification && !isLimit && !turn.handoff &&
+                            (!turn.verification.verified || turn.verification.action_count > 0 ||
+                              turn.verification.note !== "Completed without desktop mutations.") && (
+                            <div className="goal-result" role="status" data-testid="goal-result">
+                              {isWorking ? <Activity size={17} /> : turn.verification.verified
+                                ? <CheckCircle2 size={17} /> : <ShieldAlert size={17} />}
+                              <div>
+                                <strong>{isWorking ? "Checking the outcome" : turn.verification.verified
+                                  ? "Bot’s completion check" : "Goal not verified"}</strong>
+                                <p>{turn.verification.note}</p>
+                                {goalFailed && turn.id === activeSession?.id && (
+                                  <button type="button" className="btn small" onClick={() => {
+                                    setDraft(current => current || `${turn.task}\nCheck the current state first and skip completed actions. `);
+                                    textareaRef.current?.focus();
+                                  }}>
+                                    Continue with details
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          )}
                           {turn.final_reply && (
                             <div className="comp-bot-reply">
                               <BotMarkdown text={turn.final_reply} />
@@ -2760,7 +2831,7 @@ export function AssistantWorkspace({
                           )}
 
                           {turn.task.startsWith("[SCHEDULED ") &&
-                            turn.status !== "running" &&
+                            turn.status === "done" && turn.verification?.verified !== false &&
                             turn.id === activeSession?.id && (
                               <div className="comp-routine-followup row gap small">
                                 <span className="muted small">Routine finished — finished your part?</span>
@@ -2800,7 +2871,7 @@ export function AssistantWorkspace({
                                   {copiedTurnId === turn.id ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
                                 </button>
                               )}
-                              {!isFailed && (
+                              {turn.status === "done" && (
                                 <button
                                   type="button"
                                   className="comp-info-btn"
@@ -2859,7 +2930,7 @@ export function AssistantWorkspace({
                             </div>
                           )}
 
-                          {isFailed && (turn.limit || turn.error) && (
+                          {isFailed && !goalFailed && (turn.limit || turn.error) && (
                             <div className="comp-limit-card">
                               <div className="comp-limit-text">
                                 <AlertCircle size={14} aria-hidden />
@@ -2988,6 +3059,7 @@ export function AssistantWorkspace({
         <aside
           className={`comp-drawer ${isVirtual && drawerTab === "screen" ? "is-virtual" : ""}`}
           aria-label="Bot tools"
+          inert={fullscreen}
           id="bot-tools"
           onKeyDown={event => {
             if (event.key === "Escape" && !event.defaultPrevented && !fullscreen) {
@@ -3227,10 +3299,10 @@ export function AssistantWorkspace({
                       <img
                         src={`data:${screen.mime};base64,${screen.data}`}
                         alt={isVirtual ? "Virtual computer desktop" : "Local desktop screen"}
-                        title="Click to interact · double-click for full screen"
+                        title={narrow ? "Tap to enlarge" : "Click to interact · double-click for full screen"}
                         decoding="sync"
                         draggable={false}
-                        onClick={(e) => void onScreenClick(e)}
+                        onClick={(e) => narrow ? setFullscreen(true) : void onScreenClick(e)}
                         onDoubleClick={() => setFullscreen(true)}
                       />
                       <button
@@ -3244,7 +3316,7 @@ export function AssistantWorkspace({
                       </button>
                     </div>
                     <div className="small muted mono">
-                      {isVirtual
+                      {narrow ? "Tap to enlarge" : isVirtual
                         ? `Isolated ${caps?.virtual_desktop?.display ?? ":99"} · click to interact · double-click for full screen`
                         : `${screen.info} · click image to click screen`}
                     </div>
@@ -3513,19 +3585,20 @@ export function AssistantWorkspace({
         <div
           className="comp-fullscreen-backdrop"
           role="dialog"
-          aria-label="Full screen virtual desktop"
+          aria-modal="true"
+          aria-label={savedFrame ? "Captured computer screen" : isVirtual ? "Full screen virtual desktop" : "Full screen local desktop"}
           data-testid="computer-fullscreen-dialog"
         >
           <div className="comp-fullscreen-bar">
             <div className="row gap small">
               <Monitor size={14} aria-hidden />
               <span className="strong">
-                {isVirtual ? `Virtual Desktop (${caps?.virtual_desktop?.display ?? ":99"})` : "Desktop Screen"}
+                {savedFrame ? "Captured screen" : isVirtual ? `Virtual Desktop (${caps?.virtual_desktop?.display ?? ":99"})` : "Desktop Screen"}
               </span>
-              {screen?.info && <span className="mono muted clip">{screen.info}</span>}
+              {previewFrame?.info && <span className="mono muted clip">{previewFrame.info}</span>}
             </div>
             <div className="row gap small">
-              {isVirtual && (
+              {!savedFrame && isVirtual && (
                 <label className="comp-live-check small muted" title="Auto-refresh virtual screen">
                   <input
                     type="checkbox"
@@ -3535,40 +3608,54 @@ export function AssistantWorkspace({
                   <span>Live</span>
                 </label>
               )}
-              <button
+              {!savedFrame && <button
                 type="button"
                 className="ghost small"
-                disabled={!desktopOn || capturing}
+                disabled={!showDesktopChrome || capturing}
                 onClick={() => void capture(false)}
               >
                 <Camera size={12} /> {capturing ? "Capturing…" : "Capture"}
-              </button>
+              </button>}
               <button
                 type="button"
                 className="small"
+                ref={exitPreview}
+                aria-label="Exit full screen"
                 onClick={() => setFullscreen(false)}
               >
-                <Minimize2 size={12} /> Exit full screen
+                <Minimize2 size={14} /> {narrow ? "Close" : "Exit full screen"}
               </button>
             </div>
           </div>
 
-          <div className="comp-fullscreen-stage">
-            {screen ? (
+          {!savedFrame && screenError && <p className="screen-error" role="alert">{screenError}</p>}
+          {narrow && previewFrame && (
+            <div className="screen-view-options">
+              <button type="button" aria-pressed={screenZoom} onClick={() => setScreenZoom(v => !v)}>
+                {screenZoom ? "Fit screen" : "Zoom in"}
+              </button>
+              {!savedFrame && showDesktopChrome && <label className="comp-live-check">
+                <input type="checkbox" checked={tapControl} onChange={e => setTapControl(e.target.checked)} />
+                Tap to control
+              </label>}
+            </div>
+          )}
+          <div className={`comp-fullscreen-stage${narrow && screenZoom ? " is-zoomed" : ""}`}>
+            {previewFrame ? (
               <img
-                src={`data:${screen.mime};base64,${screen.data}`}
-                alt={isVirtual ? "Full screen virtual desktop" : "Full screen local desktop"}
-                title="Click anywhere on the screen to click there directly"
+                src={`data:${previewFrame.mime};base64,${previewFrame.data}`}
+                alt={savedFrame ? "Saved desktop capture" : isVirtual ? "Full screen virtual desktop" : "Full screen local desktop"}
+                title={savedFrame || (narrow && !tapControl) ? "View only" : "Click to interact"}
                 decoding="sync"
                 draggable={false}
-                onClick={(e) => void onScreenClick(e)}
+                onClick={!savedFrame && showDesktopChrome && (!narrow || tapControl) ? (e) => void onScreenClick(e) : undefined}
               />
             ) : (
-              <div className="small muted">Waiting for screen capture…</div>
+              !screenError && <div className="small muted">Waiting for screen capture…</div>
             )}
           </div>
 
-          {(isVirtual || activeSession?.handoff) && (
+          {!savedFrame && (isVirtual || activeSession?.handoff) && (
             <div className="comp-fullscreen-foot">
               {activeSession?.handoff && (
                 <form className="comp-fullscreen-handoff" onSubmit={(e) => void resumeHandoff(e)}>
@@ -3601,7 +3688,7 @@ export function AssistantWorkspace({
                   </div>
                 </form>
               )}
-              {isVirtual && (
+              {isVirtual && showDesktopChrome && (!narrow || tapControl) && (
                 <form className="comp-fullscreen-kbd" onSubmit={(e) => void sendVirtualText(e)}>
                   <input
                     className="grow"

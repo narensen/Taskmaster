@@ -130,7 +130,7 @@ async function waitForBotSession(
   daemon: { url: string; token: string },
   botId: string,
   expectedCount: number,
-  expectedStatus: "done" | "failed",
+  expectedStatus: "done" | "failed" | "needs_human",
   deadlineMs = 15_000,
   excludeIds: string[] = [],
 ): Promise<{ id: string; status: string; final_reply: string; error?: string | null; parent_session_id?: string | null }> {
@@ -251,6 +251,23 @@ test("Real daemon bot completes two turns with context carryover and survives re
     await expect(page.locator(".comp-messages")).toContainText("Alpha reply: acknowledged codename ZEBRA-42.");
     await expect(page.locator(".comp-messages")).toContainText("What codename did I give you earlier?");
     await expect(page.locator(".comp-messages")).toContainText("Beta reply: codename was ZEBRA-42 from turn one.");
+
+    // A confident reply without any tool calls must never finish an action.
+    const before = provider.requests.length;
+    await input.fill("Open the calendar and check my meetings");
+    await page.locator(".comp-send-btn").click();
+    const blocked = await waitForBotSession(daemon, botId, 3, "needs_human", 15_000, [turn1.id, turn2.id]);
+    expect(provider.requests.length - before).toBe(2);
+    expect(blocked.final_reply).toBe("");
+    await expect(page.locator(".comp-handoff-card")).toContainText("No successful action");
+    await daemonJson(daemon, `/api/computer/sessions/${blocked.id}/resume`, {
+      method: "POST", body: JSON.stringify({ note: "Calendar is now available." }),
+    });
+    await expect(page.getByTestId("goal-result").last()).toContainText("Goal not verified", { timeout: 10_000 });
+    await page.getByRole("button", { name: "Continue with details" }).click();
+    await expect(input).toHaveValue(/Check the current state first/);
+    expect(provider.requests.length - before).toBe(3);
+    expect(JSON.stringify(provider.requests.at(-1)?.body.messages)).toContain("Calendar is now available.");
   } finally {
     if (botId) {
       await daemonJson(daemon, `/api/bots/${encodeURIComponent(botId)}/delete`, { method: "POST", body: "{}" }).catch(() => {});

@@ -146,6 +146,15 @@ test("a running bot job is one card: ask without interrupting, steer, stop", asy
   await page.getByTestId("bot-job-thumb").click();
   if (shotsDir) await card.screenshot({ path: join(shotsDir, "3-job-card-expanded.png") });
 
+  await expect(card.locator(".job-goal")).toContainText(session.task);
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.getByTestId("bot-job-thumb").click();
+  const capture = page.getByRole("dialog", { name: "Captured computer screen" });
+  await expect(capture.getByRole("img", { name: "Saved desktop capture" })).toBeInViewport();
+  await expect(capture.getByLabel("Tap to control")).toHaveCount(0);
+  await capture.getByRole("button", { name: "Exit full screen" }).click();
+  await page.setViewportSize({ width: 1360, height: 860 });
+
   // Steer is its own action and keeps the run going.
   await page.getByTestId("bot-job-steer").click();
   await page.getByTestId("bot-job-steer-input").fill("Put them in Downloads/IPR");
@@ -262,4 +271,21 @@ test("quota-paused bot job shows paused status, resume, and switch provider acti
   await expect(page.getByTestId("bot-job-switch")).toBeVisible();
   await page.getByTestId("bot-job-resume").click();
   await expect.poll(() => resumed).toBe(true);
+});
+
+test("completed jobs show the observed outcome in the conversation", async ({ open, page }) => {
+  const session = {
+    id: "comp-job-verified", bot_id: "taskmaster-pa", bot_name: "Taskmaster", bot_avatar: "/icon.png",
+    task: "Download the report", harness: "agy", status: "done", created_at: Math.floor(Date.now() / 1000),
+    agents: [], steps: [], final_reply: "Downloaded the report.", parent_session_id: null,
+    verification: { verified: true, action_count: 1, mutating_actions: 1, note: "report.pdf opened with all 8 pages." },
+  };
+  await page.route("**/api/computer/sessions**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/computer/sessions") return route.fulfill({ json: { sessions: [session] } });
+    if (path.endsWith(session.id)) return route.fulfill({ json: session });
+    return route.continue();
+  });
+  await open("/bots?bot=taskmaster-pa&session=comp-job-verified");
+  await expect(page.getByTestId("goal-result")).toContainText(session.verification.note);
 });

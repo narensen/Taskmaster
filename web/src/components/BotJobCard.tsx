@@ -12,12 +12,14 @@ import { jobStatusLine, latestMilestone } from "../botJob";
 export function BotJobCard({
   turn,
   onSteer,
+  onInspect,
   onStop,
   onResume,
   onSwitchProvider,
   voiceStateLine,
 }: {
   turn: ComputerSession;
+  onInspect?: (screen: NonNullable<ComputerSession["latest_screen"]>) => void;
   onSteer: (text: string) => Promise<void>;
   onStop: () => Promise<void>;
   onResume?: () => Promise<void>;
@@ -91,7 +93,7 @@ export function BotJobCard({
           <button
             type="button"
             className="job-thumb"
-            onClick={() => setScreenOpen((v) => !v)}
+            onClick={() => onInspect && screen ? onInspect(screen) : setScreenOpen((v) => !v)}
             title={screenOpen ? "Hide screen" : "Show screen"}
             aria-label={screenOpen ? "Hide screen" : "Show screen"}
             data-testid="bot-job-thumb"
@@ -110,6 +112,7 @@ export function BotJobCard({
 
       {open && (
         <div className="job-details-body">
+          <div className="job-goal"><strong>Goal</strong><p>{turn.task}</p></div>
           {turn.stream_thought?.trim() && (
             <div className="comp-thought-body small" data-testid="bot-job-thought">
               {turn.stream_thought.trim()}

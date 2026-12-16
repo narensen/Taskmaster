@@ -34,14 +34,15 @@ export function BotJobCard({
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    if (turn.status !== "running") return;
     const t = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => window.clearInterval(t);
-  }, []);
+  }, [turn.status]);
 
   const waiting = turn.status === "needs_human";
   const paused = turn.status === "paused";
   const milestones = turn.job?.milestones ?? [];
-  const queued = (turn.job?.steers ?? []).filter((s) => s.state === "queued");
+  const queued = turn.job?.steers?.findLast(s => s.state === "queued");
   const screen = turn.latest_screen;
   const screenSrc = screen ? `data:${screen.mime};base64,${screen.data}` : null;
 
@@ -79,7 +80,7 @@ export function BotJobCard({
               {jobStatusLine(turn, now)}
             </span>
             <span className="job-milestone clip" data-testid="bot-job-milestone">
-              {latestMilestone(turn)}
+              {waiting ? "Your input is needed" : paused ? "Run paused" : latestMilestone(turn)}
             </span>
             {voiceStateLine && (
               <span className="job-voice-line clip" data-testid="bot-job-voice-state">
@@ -98,14 +99,14 @@ export function BotJobCard({
             aria-label={screenOpen ? "Hide screen" : "Show screen"}
             data-testid="bot-job-thumb"
           >
-            <img src={screenSrc} alt="Live screen" />
+            <img src={screenSrc} alt="Latest screen capture" />
           </button>
         )}
       </div>
 
       {screenOpen && screenSrc && (
         <div className="job-screen">
-          <img src={screenSrc} alt="Live screen, larger" />
+          <img src={screenSrc} alt="Enlarged screen capture" />
           {screen?.info && <div className="job-screen-cap small mono">{screen.info}</div>}
         </div>
       )}
@@ -133,7 +134,7 @@ export function BotJobCard({
             {milestones.length === 0 &&
               turn.steps.slice(-8).map((st, idx) => (
                 <li key={`step-${idx}`} className="job-ms job-ms-progress">
-                  <span className="job-ms-time mono">#{idx + 1}</span>
+                  <span className="job-ms-time mono">#{st.seq}</span>
                   <span>{st.summary || st.tool}</span>
                 </li>
               ))}
@@ -141,9 +142,9 @@ export function BotJobCard({
         </div>
       )}
 
-      {queued.length > 0 && (
+      {queued && (
         <div className="job-queued small" data-testid="bot-job-queued">
-          Steer goes in with the next step: {queued[queued.length - 1]?.text}
+          Steer goes in with the next step: {queued.text}
         </div>
       )}
 

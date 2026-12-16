@@ -121,6 +121,8 @@ test("a running bot job is one card: ask without interrupting, steer, stop", asy
   await open("/computer");
   const card = page.getByTestId("bot-job-card");
   await expect(card).toBeVisible();
+  await expect(page.getByTestId("comp-reasoning-trail")).toHaveCount(0);
+  await expect(page.getByTestId("comp-bot-thinking-badge")).toHaveCount(0);
   await expect(page.getByTestId("bot-job-status")).toContainText(/Working for \d+m \d+s, 18 actions/);
   await expect(page.getByTestId("bot-job-milestone")).toHaveText("Downloading 5 PDFs");
   await expect(page.getByTestId("bot-job-thumb")).toBeVisible();
@@ -148,6 +150,8 @@ test("a running bot job is one card: ask without interrupting, steer, stop", asy
 
   await expect(card.locator(".job-goal")).toContainText(session.task);
   await page.setViewportSize({ width: 360, height: 740 });
+  expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  if (shotsDir) await page.screenshot({ path: join(shotsDir, "mobile-progress.png") });
   await page.getByTestId("bot-job-thumb").click();
   const capture = page.getByRole("dialog", { name: "Captured computer screen" });
   await expect(capture.getByRole("img", { name: "Saved desktop capture" })).toBeInViewport();
@@ -292,4 +296,18 @@ test("completed jobs show the observed outcome in the conversation", async ({ op
   await page.getByText("Review tool activity (1)").click();
   await expect(page.locator(".run-evidence li")).toContainText("browser download");
   await expect(page.locator(".run-evidence li")).toContainText("Result received");
+});
+
+test("saved results live in Pages without a duplicate chat card", async ({ open, page }) => {
+  const result = { id: "report", title: "Candidate shortlist", summary: "Four candidates", markdown: "Report", citations: [], bot_id: "taskmaster-pa", created_at: 123 };
+  await page.route("**/api/bots/taskmaster-pa/cards", route => route.fulfill({ json: {
+    cards: [{ id: "r1", kind: "result", status: "open", payload: { page_id: result.id, title: result.title } }],
+  } }));
+  await page.route("**/api/bots/taskmaster-pa/pages", route => route.fulfill({ json: { pages: [result] } }));
+  await open("/computer");
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.getByLabel("Bot tool", { exact: true }).selectOption("pages");
+  await page.getByTestId("bot-pages-list").getByText(result.title).click();
+  await expect(page.getByTestId("bot-card-r1")).toHaveCount(0);
+  await expect(page.locator(".comp-messages").getByText(result.title)).toBeVisible();
 });

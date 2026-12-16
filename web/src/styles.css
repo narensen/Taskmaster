@@ -27651,3 +27651,58 @@ a,
 .run-evidence li { border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 9px 0; }
 .run-evidence time { color: var(--muted); font-variant-numeric: tabular-nums; }
 .run-evidence strong { font-weight: 500; margin-left: auto; }
+
+/* One activity disclosure per running turn. */
+.shell .bot-avatar.is-chad-pa:is(.bot-avatar-flat, [data-model-3d]) {
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 0;
+  filter: none;
+}
+.shell .job-card {
+  container-type: inline-size;
+  width: 100%;
+  max-width: none;
+  margin: 4px 0 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+.shell .job-card-main { gap: 18px; padding: 6px 0; }
+.shell .job-card .job-card-toggle { padding: 8px 0; gap: 12px; min-height: 52px; }
+.shell .job-card-lines { gap: 5px; align-items: flex-start; }
+.shell .job-card .job-milestone {
+  order: -1;
+  font-size: 17px;
+  line-height: 1.4;
+  letter-spacing: -.02em;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.shell .job-status-line { font-size: 14px; font-weight: 400; color: var(--muted); text-align: left; line-height: 1.45; }
+.shell .job-card .job-thumb { width: 138px; height: 78px; padding: 0; border-radius: 9px; border: 1px solid var(--line); }
+.shell .job-card .job-thumb img { object-fit: contain; }
+.shell .job-card-actions { border: 0; padding: 2px 0 8px 12px; gap: 6px; flex-wrap: wrap; }
+.shell .job-card .job-action { min-height: 36px; padding: 6px 10px; font-size: 14px; color: var(--ink); }
+.job-card .job-steer-form { min-width: 0; }
+.job-card .job-goal { padding: 10px 0 10px 20px; }
+.shell .job-milestones { padding: 0 0 0 20px; gap: 0; font-size: 14px; line-height: 1.5; }
+.shell .job-ms { position: relative; border-left: 1px solid var(--line); padding: 0 0 15px 16px; overflow-wrap: anywhere; }
+.shell .job-ms::before { content: ""; position: absolute; top: 7px; left: -4px; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.shell .job-ms:last-child::before { background: var(--ink); }
+.shell .job-ms-time { font-size: 12px; min-width: 68px; }
+@container (max-width: 460px) {
+  .shell .job-card-main { gap: 8px; }
+  .shell .job-card .job-thumb { width: 84px; height: 54px; }
+  .shell .job-card .job-milestone { font-size: 16px; }
+  .shell .job-card .job-action { min-height: 44px; }
+  .shell .job-card .job-steer-form { flex-basis: 100%; }
+  .shell .job-card .job-steer-form input { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .job-card-glyph.is-live { animation: none; }
+}

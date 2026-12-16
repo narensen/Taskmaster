@@ -350,6 +350,10 @@ export function AssistantWorkspace({
   const [botTasks, setBotTasks] = useState<BotTask[]>([]);
   const [watchRuns, setWatchRuns] = useState<WatchRun[]>([]);
   const [openPage, setOpenPage] = useState<BotPage | null>(null);
+  const reader = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (openPage) reader.current?.scrollIntoView({ block: "start" });
+  }, [openPage]);
   const [notedLines, setNotedLines] = useState<string[]>([]);
   const [cardBusy, setCardBusy] = useState(false);
   const lastReadbackAtRef = useRef<number | null>(null);
@@ -466,12 +470,7 @@ export function AssistantWorkspace({
       (r) => {
         if (botWorkSeqRef.current !== seq || currentBotIdRef.current !== targetBotId) return;
         setBotCards(
-          r.cards.filter(
-            (c) =>
-              c.status === "open" ||
-              c.kind === "result" ||
-              c.kind === "team",
-          ),
+          r.cards.filter(c => c.kind !== "result" && (c.status === "open" || c.kind === "team")),
         );
       },
       () => {},
@@ -1043,7 +1042,7 @@ export function AssistantWorkspace({
           if (streamRaf === null) {
             streamRaf = window.requestAnimationFrame(flushStreamBatch);
           }
-          if (effCard) {
+          if (effCard && effCard.kind !== "result") {
             setBotCards((prev) => [...prev.filter((x) => x.id !== effCard.id), effCard]);
             if (effCard.kind === "draft" && shouldSpeak) {
               lastReadbackAtRef.current = Date.now();
@@ -1200,13 +1199,14 @@ export function AssistantWorkspace({
   const latestStepCount = activeSession?.steps?.length ?? 0;
   const latestActivityCount = activeSession?.agents?.[0]?.activity?.length ?? 0;
   useEffect(() => {
+    if (openPage) return;
     if (linkedTurn.current && sessionId !== latestTurn?.id) {
       if (!openedLink.current) linkedTurn.current.scrollIntoView({ block: "start" });
       openedLink.current = true;
       return;
     }
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [visibleTurns.length, latestStepCount, latestActivityCount, activeSession?.status, activeSession?.id, latestTurn?.id, sessionId]);
+  }, [visibleTurns.length, latestStepCount, latestActivityCount, activeSession?.status, activeSession?.id, latestTurn?.id, sessionId, openPage]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -2248,7 +2248,7 @@ export function AssistantWorkspace({
                 {activeBot?.name || "Taskmaster"}
               </span>
             </div>
-            {inSandbox && activeSession && (
+            {inSandbox && activeSession?.is_inline && (
               <span className="comp-live-status small" role="status" aria-live="polite" data-testid="bot-live-status">
                 {jobStatusLine(activeSession, Math.floor(Date.now() / 1000))}
               </span>
@@ -2414,7 +2414,7 @@ export function AssistantWorkspace({
           </div>
         )}
 
-        {visibleTurns.length === 0 ? (
+        {visibleTurns.length === 0 && !openPage ? (
           <div className="comp-hero-wrap">
             <div className="comp-hero">
               <div className="comp-hero-identity">
@@ -2500,8 +2500,12 @@ export function AssistantWorkspace({
                   const mainAgent = turn.agents.find((a) => a.id === "main") ?? turn.agents[0];
                   const specialists = turn.agents.filter((a) => a.id !== "main");
                   const stepsPref = expandedSteps[turn.id];
-                  const reasoningHints = buildReasoningHints(turn);
-                  const latestHint = reasoningHints[reasoningHints.length - 1]
+                  const isLive = isLiveJob(turn);
+                  const showProgress = isLive && !turn.is_inline && (turn.id === activeSession?.id || turn.status === "paused");
+                  // Stream updates × visible turns. The live timeline already has
+                  // milestones, so skip scanning its steps for a hidden second list.
+                  const reasoningHints = showProgress ? [] : buildReasoningHints(turn);
+                  const latestHint = showProgress ? undefined : reasoningHints[reasoningHints.length - 1]
                     ?? (mainAgent?.activity?.length
                       ? humanizeActivityHint("", mainAgent.activity[mainAgent.activity.length - 1] ?? "")
                       : undefined);
@@ -2522,7 +2526,6 @@ export function AssistantWorkspace({
                         : turn.status === "failed"
                           ? "error"
                           : "idle";
-                  const isLive = isLiveJob(turn);
                   const asides = turn.job?.asides ?? [];
                   const isFailed = turn.status === "failed";
                   const isLimit = Boolean(turn.limit);
@@ -2578,7 +2581,7 @@ export function AssistantWorkspace({
                               <span className="muted small">Verifying…</span>
                             ) : isTalking ? (
                               <span className="muted small" data-testid="comp-bot-talking">Talking…</span>
-                            ) : isWorking ? (
+                            ) : isWorking && !showProgress ? (
                               <span className="muted small" data-testid="comp-bot-thinking-badge">Thinking…</span>
                             ) : null}
                             {isFailed && !turn.verification && (
@@ -2586,7 +2589,7 @@ export function AssistantWorkspace({
                             )}
                           </div>
 
-                          {isLive && !turn.is_inline && (turn.id === activeSession?.id || turn.status === "paused") && (
+                          {showProgress && (
                             <BotJobCard
                               turn={turn}
                               onInspect={narrow ? inspectFrame : undefined}
@@ -2627,7 +2630,7 @@ export function AssistantWorkspace({
                           )}
 
 
-                          {(hasReasoningTrail || isWorking) && (
+                          {!showProgress && (hasReasoningTrail || isWorking) && (
                             <details
                               className={`comp-reasoning-drop ${hasThought ? "comp-thought-stream" : ""} ${isWorking ? "is-live" : ""}`}
                               data-testid="comp-reasoning-trail"
@@ -2994,7 +2997,7 @@ export function AssistantWorkspace({
                     ))}
                   </div>
                 )}
-                {openPage && <PageView page={openPage} onClose={() => setOpenPage(null)} />}
+                {openPage && <div ref={reader}><PageView page={openPage} onClose={() => setOpenPage(null)} /></div>}
                 {botCards.length > 0 && (
                   <div className="bot-card-stack" data-testid="bot-card-stack">
                     {botCards.map((c) => (
@@ -3037,17 +3040,6 @@ export function AssistantWorkspace({
                             toast("Couldn’t confirm delivery. Check the conversation before trying again.");
                           } finally {
                             setCardBusy(false);
-                          }
-                        }}
-                        onOpenPage={(pageId) => {
-                          const existing = botPages.find((p) => p.id === pageId);
-                          if (existing) {
-                            setOpenPage(existing);
-                          } else {
-                            void api.botPage(currentBotId, pageId).then(
-                              (res) => setOpenPage(res.page),
-                              (err) => toast("Could not open Page", err instanceof Error ? err.message : String(err)),
-                            );
                           }
                         }}
                         onOpenConnectors={() => navigate("/connectors")}
@@ -3169,7 +3161,7 @@ export function AssistantWorkspace({
                       key={pg.id}
                       type="button"
                       className="bot-card-row"
-                      onClick={() => setOpenPage(pg)}
+                      onClick={() => { setOpenPage(pg); closeTools(); }}
                     >
                       <div className="stack" style={{ textAlign: "left" }}>
                         <span className="strong small">{pg.title}</span>

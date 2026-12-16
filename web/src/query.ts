@@ -132,6 +132,12 @@ type SessionsResponse = Awaited<ReturnType<typeof api.computerSessions>>;
 let sessionsInFlight: Promise<SessionsResponse> | null = null;
 let sessionsCached: { at: number; data: SessionsResponse } | null = null;
 
+/** A changed handoff invalidates earlier snapshots, including any pending read. */
+export function invalidateComputerSessions() {
+  sessionsCached = null;
+  sessionsInFlight = null;
+}
+
 /** Coalesce simultaneous `/api/computer/sessions` fetches across sidebar and handoff polling. */
 export function fetchComputerSessions(force = false): Promise<SessionsResponse> {
   const now = Date.now();
@@ -144,7 +150,7 @@ export function fetchComputerSessions(force = false): Promise<SessionsResponse> 
   const req = api
     .computerSessions()
     .then((res) => {
-      sessionsCached = { at: Date.now(), data: res };
+      if (sessionsInFlight === req) sessionsCached = { at: Date.now(), data: res };
       return res;
     })
     .finally(() => {

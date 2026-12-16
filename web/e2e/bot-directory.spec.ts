@@ -256,3 +256,50 @@ test("Taskmaster reacts to hover, keeps drag separate from chat and respects red
   await logo.click();
   await expect(page.getByTestId("active-bot-name")).toHaveText("Taskmaster");
 });
+
+test("run history searches outcomes and Inbox replies only to the selected older run", async ({ open, page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  const base = { bot_id: scout.id, bot_name: scout.name, agents: [], steps: [], step_count: 0, final_reply: "" };
+  const waiting = { ...base, id: "waiting", created_at: 10, task: "Check the schedule", status: "needs_human",
+    status_line: "Waiting on you: Which calendar?",
+    handoff: { id: "cal", category: "clarification", reason: "Which calendar?", instructions: "Pick a calendar." } };
+  const sessions = [
+    { ...base, id: "finished", created_at: 30, status: "done", task: "Download the report",
+      verification: { verified: true, action_count: 1, note: "Opened budget.pdf" } },
+    { ...base, id: "missing", created_at: 20, status: "failed", task: "Submit ticket",
+      error: "Goal unverified. Missing receipt", verification: { verified: false, note: "Missing receipt" } },
+    waiting,
+  ];
+  await page.route("**/api/bots", route => route.fulfill({ json: roster }));
+  await page.route("**/api/computer/sessions", route => route.fulfill({ json: { sessions } }));
+  await page.route("**/api/computer/sessions/*", route =>
+    route.fulfill({ json: sessions.find(s => route.request().url().endsWith("/" + s.id)) }));
+  await page.route("**/api/computer/sessions/waiting/stream*", route =>
+    route.fulfill({ contentType: "text/event-stream", body: ": keepalive\n\n" }));
+  let answered = "";
+  await page.route("**/api/computer/sessions/*/resume", route => {
+    answered = new URL(route.request().url()).pathname + " " + route.request().postDataJSON().note;
+    return route.fulfill({ json: { ...waiting, status: "done", handoff: null } });
+  });
+  await open("/bots");
+  await page.getByRole("link", { name: "Run history" }).click();
+  const history = page.getByRole("region", { name: "Run history" });
+  await expect(history.getByRole("link")).toHaveCount(3);
+  await history.getByLabel("Search runs").fill("budget.pdf");
+  await expect(history.getByRole("link")).toHaveCount(1);
+  await expect(history.getByRole("link")).toContainText("Download the report");
+  await history.getByLabel("Run status").selectOption("Unverified");
+  await history.getByRole("button", { name: "Clear filters" }).click();
+  await history.getByLabel("Run status").selectOption("Unverified");
+  await expect(history.getByRole("link")).toContainText("Missing receipt");
+  expect(await history.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.getByRole("link", { name: "1 needs you" }).click();
+  const inbox = page.locator(".page.inbox");
+  await expect(inbox.getByText("No decisions waiting")).toHaveCount(0);
+  await inbox.getByRole("link", { name: /Which calendar/ }).click();
+  const form = page.locator(".comp-handoff-card");
+  await form.getByRole("textbox").fill("Work");
+  await form.getByRole("button", { name: "Done" }).click();
+  await expect.poll(() => answered).toBe("/api/computer/sessions/waiting/resume Work");
+  await expect(form).toHaveCount(0);
+});

@@ -277,7 +277,8 @@ test("completed jobs show the observed outcome in the conversation", async ({ op
   const session = {
     id: "comp-job-verified", bot_id: "taskmaster-pa", bot_name: "Taskmaster", bot_avatar: "/icon.png",
     task: "Download the report", harness: "agy", status: "done", created_at: Math.floor(Date.now() / 1000),
-    agents: [], steps: [], final_reply: "Downloaded the report.", parent_session_id: null,
+    agents: [], steps: [{ seq: 1, ts: Math.floor(Date.now() / 1000), tool: "taskmaster__browser_download",
+      agent: "Main Agent", ok: true, result_received: true, summary: "Download report" }], final_reply: "Downloaded the report.", parent_session_id: null,
     verification: { verified: true, action_count: 1, mutating_actions: 1, note: "report.pdf opened with all 8 pages." },
   };
   await page.route("**/api/computer/sessions**", route => {
@@ -288,4 +289,7 @@ test("completed jobs show the observed outcome in the conversation", async ({ op
   });
   await open("/bots?bot=taskmaster-pa&session=comp-job-verified");
   await expect(page.getByTestId("goal-result")).toContainText(session.verification.note);
+  await page.getByText("Review tool activity (1)").click();
+  await expect(page.locator(".run-evidence li")).toContainText("browser download");
+  await expect(page.locator(".run-evidence li")).toContainText("Result received");
 });

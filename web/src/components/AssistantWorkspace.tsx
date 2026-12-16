@@ -87,7 +87,7 @@ import { classifySpokenTurn, formatVoiceStateLine, matchWakeWord } from "../voic
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
-import { refreshProvider, useProviders, useSettings } from "../query";
+import { invalidateComputerSessions, refreshProvider, useProviders, useSettings } from "../query";
 import { offeredModel, startingChoice, suggestLineup } from "../rolechoice";
 import { navigate } from "../router";
 import { useNarrow } from "../shell/useNarrow";
@@ -323,7 +323,7 @@ export function AssistantWorkspace({
   const [turns, setTurns] = useState<ComputerSession[]>([]);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
-  const [handoffNote, setHandoffNote] = useState("");
+  const [handoffNotes, setHandoffNotes] = useState<Record<string, string>>({});
   const [resuming, setResuming] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const narrow = useNarrow();
@@ -521,7 +521,10 @@ export function AssistantWorkspace({
     () => turns.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId),
     [turns, currentBotId],
   );
-  const activeSession = visibleTurns.length > 0 ? visibleTurns[visibleTurns.length - 1] : null;
+  const latestTurn = visibleTurns.at(-1);
+  // Only one live subscription, even when reviewing a previous request.
+  const linkedLive = sessionId && visibleTurns.find(t => t.id === sessionId && isLiveJob(t));
+  const activeSession = linkedLive || latestTurn || null;
   const inSandbox =
     activeSession?.status === "running" ||
     activeSession?.status === "needs_human" ||
@@ -1197,13 +1200,13 @@ export function AssistantWorkspace({
   const latestStepCount = activeSession?.steps?.length ?? 0;
   const latestActivityCount = activeSession?.agents?.[0]?.activity?.length ?? 0;
   useEffect(() => {
-    if (linkedTurn.current && sessionId !== activeSession?.id) {
+    if (linkedTurn.current && sessionId !== latestTurn?.id) {
       if (!openedLink.current) linkedTurn.current.scrollIntoView({ block: "start" });
       openedLink.current = true;
       return;
     }
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [visibleTurns.length, latestStepCount, latestActivityCount, activeSession?.status, activeSession?.id, sessionId]);
+  }, [visibleTurns.length, latestStepCount, latestActivityCount, activeSession?.status, activeSession?.id, latestTurn?.id, sessionId]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -1796,19 +1799,25 @@ export function AssistantWorkspace({
     }
   };
 
-  const resumeHandoff = async (e?: FormEvent, replyOverride?: string) => {
+  const resumeHandoff = async (turn: ComputerSession, e?: FormEvent, replyOverride?: string) => {
     e?.preventDefault();
-    if (!activeSession) return;
-    const noteText = replyOverride !== undefined ? replyOverride : handoffNote.trim();
+    const request = turn.handoff;
+    if (!request || resuming) return;
+    const noteText = replyOverride ?? handoffNotes[request.id]?.trim();
     setResuming(true);
     setError(null);
     try {
       const next = await api.resumeComputerSession(
-        activeSession.id,
+        turn.id,
         noteText || undefined,
       );
       setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
-      if (replyOverride === undefined) setHandoffNote("");
+      invalidateComputerSessions();
+      setHandoffNotes(prev => {
+        const notes = { ...prev };
+        delete notes[request.id];
+        return notes;
+      });
       toast(`Reply sent to ${activeBot?.name || "bot"}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1845,23 +1854,24 @@ export function AssistantWorkspace({
   };
 
   /** Steer the running job: the instruction reaches the worker with its next step. */
-  const steerJob = async (text: string) => {
-    if (!activeSession) return;
+  const steerJob = async (text: string, target = activeSession) => {
+    if (!target) return;
     try {
-      const res = await api.steerComputerSession(activeSession.id, text);
+      const res = await api.steerComputerSession(target.id, text);
       toast(res.outcome === "resumed" ? "Sent, and it picked back up" : "Steer sent", text);
-      const updated = await api.getComputerSession(activeSession.id);
+      const updated = await api.getComputerSession(target.id);
       setTurns((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const stopSession = async () => {
-    if (!activeSession) return;
-    await api.cancelComputerSession(activeSession.id);
-    const updated = await api.getComputerSession(activeSession.id);
+  const stopSession = async (target = activeSession) => {
+    if (!target) return;
+    await api.cancelComputerSession(target.id);
+    const updated = await api.getComputerSession(target.id);
     setTurns((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    invalidateComputerSessions();
     loadSessions();
   };
 
@@ -2580,8 +2590,8 @@ export function AssistantWorkspace({
                             <BotJobCard
                               turn={turn}
                               onInspect={narrow ? inspectFrame : undefined}
-                              onSteer={steerJob}
-                              onStop={stopSession}
+                              onSteer={text => steerJob(text, turn)}
+                              onStop={() => stopSession(turn)}
                               voiceStateLine={formatVoiceStateLine(voicePhase, voiceCloudFallback)}
                               onResume={async () => {
                                 const next = await api.resumeComputerSession(turn.id);
@@ -2723,7 +2733,7 @@ export function AssistantWorkspace({
                           {turn.handoff && (
                             <form
                               className="comp-handoff-card"
-                              onSubmit={(e) => void resumeHandoff(e)}
+                              onSubmit={(e) => void resumeHandoff(turn, e)}
                             >
                               <div className="row between">
                                 <div className="row gap small">
@@ -2753,7 +2763,7 @@ export function AssistantWorkspace({
                                         type="button"
                                         className={`small comp-handoff-opt ${opt.toLowerCase() === "yes" ? "primary" : ""}`}
                                         disabled={resuming}
-                                        onClick={() => void resumeHandoff(undefined, opt)}
+                                        onClick={() => void resumeHandoff(turn, undefined, opt)}
                                       >
                                         {opt}
                                       </button>
@@ -2766,8 +2776,8 @@ export function AssistantWorkspace({
                                   className="grow"
                                   type={turn.handoff.category === "secret" ? "password" : "text"}
                                   autoComplete="off"
-                                  value={handoffNote}
-                                  onChange={(e) => setHandoffNote(e.target.value)}
+                                  value={handoffNotes[turn.handoff.id] ?? ""}
+                                  onChange={e => setHandoffNotes({ ...handoffNotes, [turn.handoff!.id]: e.target.value })}
                                   placeholder={
                                     turn.handoff.category === "secret"
                                       ? "Enter secret value (stored encrypted in OS Keychain)…"
@@ -2813,7 +2823,8 @@ export function AssistantWorkspace({
                                 <strong>{isWorking ? "Checking the outcome" : turn.verification.verified
                                   ? "Bot’s completion check" : "Goal not verified"}</strong>
                                 <p>{turn.verification.note}</p>
-                                {goalFailed && turn.id === activeSession?.id && (
+                                {!isLive && turn.steps.length > 0 && <RunEvidence steps={turn.steps} />}
+                                {goalFailed && !inSandbox && (
                                   <button type="button" className="btn small" onClick={() => {
                                     setDraft(current => current || `${turn.task}\nCheck the current state first and skip completed actions. `);
                                     textareaRef.current?.focus();
@@ -3658,7 +3669,7 @@ export function AssistantWorkspace({
           {!savedFrame && (isVirtual || activeSession?.handoff) && (
             <div className="comp-fullscreen-foot">
               {activeSession?.handoff && (
-                <form className="comp-fullscreen-handoff" onSubmit={(e) => void resumeHandoff(e)}>
+                <form className="comp-fullscreen-handoff" onSubmit={(e) => void resumeHandoff(activeSession, e)}>
                   <div className="row gap small">
                     <Hand size={13} aria-hidden />
                     <span className="strong">{activeSession.handoff.reason}</span>
@@ -3671,15 +3682,17 @@ export function AssistantWorkspace({
                         type="button"
                         className="small comp-handoff-opt"
                         disabled={resuming}
-                        onClick={() => void resumeHandoff(undefined, opt)}
+                        onClick={() => void resumeHandoff(activeSession, undefined, opt)}
                       >
                         {opt}
                       </button>
                     ))}
                     <input
                       className="grow"
-                      value={handoffNote}
-                      onChange={(e) => setHandoffNote(e.target.value)}
+                      value={handoffNotes[activeSession.handoff.id] ?? ""}
+                      onChange={e => setHandoffNotes({ ...handoffNotes, [activeSession.handoff!.id]: e.target.value })}
+                      type={activeSession.handoff.category === "secret" ? "password" : "text"}
+                      autoComplete="off"
                       placeholder="Reply or add note…"
                     />
                     <button type="submit" className="primary small" disabled={resuming}>
@@ -3732,5 +3745,28 @@ export function AssistantWorkspace({
         }}
       />
     </div>
+  );
+}
+
+
+// Mount tool rows only for an expanded, settled run (at most 80 retained steps).
+function RunEvidence({ steps }: { steps: ComputerSession["steps"] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="run-evidence" onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary>Review tool activity ({steps.length})</summary>
+      {open && <ol>
+        {steps.map(step => {
+          const time = new Date(step.ts * 1000);
+          return (
+            <li key={step.seq}>
+              <time dateTime={time.toISOString()}>{time.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
+              <span>{step.tool.replace(/^(?:mcp__)?taskmaster__?/, "").replaceAll("_", " ")}</span>
+              <strong>{!step.ok ? "Failed" : step.result_received ? "Result received" : "No recorded result"}</strong>
+            </li>
+          );
+        })}
+      </ol>}
+    </details>
   );
 }

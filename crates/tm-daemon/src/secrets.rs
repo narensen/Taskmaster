@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -147,6 +148,44 @@ fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     }
 }
 
+const KEYRING_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Run a keyring CLI and give up if it waits on a locked session or a prompt.
+/// Headless machines often have `secret-tool` with no secret service, and that
+/// process can sit forever on the request thread. Callers then use the file fallback.
+fn keyring_output(program: &str, args: &[&str], stdin_bytes: Option<&[u8]>) -> Option<std::process::Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(bytes) = stdin_bytes
+        && let Some(mut input) = child.stdin.take()
+    {
+        use std::io::Write;
+        let _ = input.write_all(bytes);
+    }
+    let deadline = Instant::now() + KEYRING_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 impl SecretVault for OsKeychain {
     fn backend_name(&self) -> &'static str {
         if Self::has_secret_tool() {
@@ -160,33 +199,26 @@ impl SecretVault for OsKeychain {
 
     fn set(&self, service: &str, account: &str, secret: &str) -> anyhow::Result<()> {
         register_secret(secret);
-        if Self::has_secret_tool() {
-            let child = Command::new("secret-tool")
-                .args(["store", "--label", &format!("Taskmaster {service}:{account}"), "service", service, "account", account])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            if let Ok(mut child) = child {
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(secret.as_bytes());
-                }
-                if child.wait().is_ok_and(|s| s.success()) {
-                    return Ok(());
-                }
-            }
+        let label = format!("Taskmaster {service}:{account}");
+        if Self::has_secret_tool()
+            && keyring_output(
+                "secret-tool",
+                &["store", "--label", &label, "service", service, "account", account],
+                Some(secret.as_bytes()),
+            )
+            .is_some_and(|out| out.status.success())
+        {
+            return Ok(());
         }
-        if Self::has_macos_security() {
-            let ok = Command::new("security")
-                .args(["add-generic-password", "-U", "-s", service, "-a", account, "-w", secret])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if ok {
-                return Ok(());
-            }
+        if Self::has_macos_security()
+            && keyring_output(
+                "security",
+                &["add-generic-password", "-U", "-s", service, "-a", account, "-w", secret],
+                None,
+            )
+            .is_some_and(|out| out.status.success())
+        {
+            return Ok(());
         }
         let mut map = self.load_fallback();
         map.insert(format!("{service}:{account}"), secret.to_string());
@@ -195,9 +227,7 @@ impl SecretVault for OsKeychain {
 
     fn get(&self, service: &str, account: &str) -> anyhow::Result<Option<String>> {
         if Self::has_secret_tool()
-            && let Ok(out) = Command::new("secret-tool")
-                .args(["lookup", "service", service, "account", account])
-                .output()
+            && let Some(out) = keyring_output("secret-tool", &["lookup", "service", service, "account", account], None)
             && out.status.success()
         {
             let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -207,9 +237,7 @@ impl SecretVault for OsKeychain {
             }
         }
         if Self::has_macos_security()
-            && let Ok(out) = Command::new("security")
-                .args(["find-generic-password", "-w", "-s", service, "-a", account])
-                .output()
+            && let Some(out) = keyring_output("security", &["find-generic-password", "-w", "-s", service, "-a", account], None)
             && out.status.success()
         {
             let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -228,14 +256,10 @@ impl SecretVault for OsKeychain {
 
     fn delete(&self, service: &str, account: &str) -> anyhow::Result<()> {
         if Self::has_secret_tool() {
-            let _ = Command::new("secret-tool")
-                .args(["clear", "service", service, "account", account])
-                .status();
+            let _ = keyring_output("secret-tool", &["clear", "service", service, "account", account], None);
         }
         if Self::has_macos_security() {
-            let _ = Command::new("security")
-                .args(["delete-generic-password", "-s", service, "-a", account])
-                .status();
+            let _ = keyring_output("security", &["delete-generic-password", "-s", service, "-a", account], None);
         }
         let mut map = self.load_fallback();
         if map.remove(&format!("{service}:{account}")).is_some() {

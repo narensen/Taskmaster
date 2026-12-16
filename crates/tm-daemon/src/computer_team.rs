@@ -698,6 +698,8 @@ pub struct ComputerSessionSummary {
     pub status_line: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_milestone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<ComputerVerification>,
 }
 
 struct SteerLaunchCtx {
@@ -937,6 +939,9 @@ impl ComputerTeamManager {
                     error: s.error.clone(),
                     status_line: compute_status_line(s),
                     latest_milestone: s.job.latest_milestone().map(|m| m.text.clone()),
+                    // Six list refreshes/minute × retained sessions. Reuse the saved
+                    // check in O(1) per row without loading steps or screenshots.
+                    verification: s.verification.clone(),
                 })
             })
             .collect()
@@ -6753,6 +6758,20 @@ for line in sys.stdin:
         assert_eq!(mgr.steer("s-secret", "hunter2".into()), SteerOutcome::Rejected);
         assert!(mgr.get("s-secret").unwrap().job.steers.is_empty());
         worker.abort();
+    }
+
+    #[tokio::test]
+    async fn session_list_preserves_the_goal_check_for_review() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let _worker = running_job(&mgr, "review");
+        assert!(mgr.list()[0].verification.is_none());
+        mgr.update_session("review", |s| {
+            s.status = "failed".into();
+            s.verification = Some(goal_check("Open the calendar", &[]));
+        });
+        let check = mgr.list().remove(0).verification.unwrap();
+        assert!(!check.verified);
+        assert_eq!(check.note, "No successful action was recorded for this request.");
     }
 
     #[tokio::test]

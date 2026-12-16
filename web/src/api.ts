@@ -4049,6 +4049,7 @@ export interface ComputerLimit {
 }
 
 export interface ComputerSessionSummary {
+  verification?: ComputerVerification | null;
   id: string;
   bot_id?: string;
   bot_name?: string;
@@ -4112,6 +4113,7 @@ export interface ComputerSession {
     tool: string;
     summary: string;
     ok: boolean;
+    result_received?: boolean;
   }[];
   handoff: {
     id: string;

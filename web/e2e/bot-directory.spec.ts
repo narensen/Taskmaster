@@ -244,6 +244,7 @@ test("Taskmaster reacts to hover, keeps drag separate from chat and respects red
 
   const logo = page.getByTestId("chat-bot-taskmaster-pa").locator("canvas");
   await expect(logo).toHaveAttribute("data-bot-slot-id", /\d+/);
+  if (process.env.SHOTS_DIR) await page.screenshot({ path: process.env.SHOTS_DIR + "/directory.png" });
   await logo.hover();
   const box = (await logo.boundingBox())!;
   await page.mouse.down();

@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { prefs, subscribePrefs } from "../prefs";
 import type { BotColors } from "../api";
 
@@ -59,246 +60,11 @@ interface BotSlot {
 interface RigHandle {
   root: THREE.Group;
   body: THREE.Group;
-  headGroup?: THREE.Group;
-  headPivot?: THREE.Vector3;
   eyeGroup?: THREE.Group;
   blinkTargets: THREE.Object3D[];
   baseEyeZ: number;
   baseEyeY: number;
-  isRelief?: boolean;
   dispose: () => void;
-}
-
-interface ReliefMaps {
-  colorTex: THREE.CanvasTexture;
-  headAlphaTex: THREE.CanvasTexture;
-  shouldersAlphaTex: THREE.CanvasTexture;
-  dispTex: THREE.CanvasTexture;
-}
-
-let cachedRelief: ReliefMaps | null = null;
-let reliefLoading = false;
-const reliefWaiters = new Set<() => void>();
-
-/**
- * Loads `/icon.png` once and converts it into a clean alpha-masked 3D bas-relief
- * texture set using exterior BFS flood-fill (preserving interior sculpted shadows!)
- * plus multi-pass smoothed depth relief so the laurel wreath, facial planes, and
- * toga folds extrude accurately in true 3D.
- */
-function ensureIconRelief(onReady: () => void): ReliefMaps | null {
-  if (cachedRelief) return cachedRelief;
-  reliefWaiters.add(onReady);
-  if (reliefLoading || typeof document === "undefined") return null;
-  reliefLoading = true;
-
-  const img = new Image();
-  img.crossOrigin = "anonymous";
-  img.onload = () => {
-    try {
-      const S = 256;
-      const srcCanvas = document.createElement("canvas");
-      srcCanvas.width = S;
-      srcCanvas.height = S;
-      const sctx = srcCanvas.getContext("2d");
-      if (!sctx) return;
-      sctx.fillStyle = "#000000";
-      sctx.fillRect(0, 0, S, S);
-      // Slight inner padding so 3D displacement near edges never clips
-      const pad = 14;
-      sctx.drawImage(img, pad, pad, S - pad * 2, S - pad * 2);
-      const raw = sctx.getImageData(0, 0, S, S).data;
-
-      // Exterior BFS flood-fill from image borders through dark pixels
-      const N = S * S;
-      const outside = new Uint8Array(N);
-      const queue = new Int32Array(N);
-      let head = 0;
-      let tail = 0;
-      const pushIfDark = (idx: number) => {
-        if (outside[idx]) return;
-        const p = idx * 4;
-        const lum = (raw[p]! + raw[p + 1]! + raw[p + 2]!) / 3;
-        if (lum < 26) {
-          outside[idx] = 1;
-          queue[tail++] = idx;
-        }
-      };
-      for (let x = 0; x < S; x++) {
-        pushIfDark(x);
-        pushIfDark((S - 1) * S + x);
-      }
-      for (let y = 0; y < S; y++) {
-        pushIfDark(y * S);
-        pushIfDark(y * S + (S - 1));
-      }
-      while (head < tail) {
-        const cur = queue[head++]!;
-        const x = cur % S;
-        const y = (cur - x) / S;
-        if (x > 0) pushIfDark(cur - 1);
-        if (x + 1 < S) pushIfDark(cur + 1);
-        if (y > 0) pushIfDark(cur - S);
-        if (y + 1 < S) pushIfDark(cur + S);
-      }
-
-      // Build crisp interior-preserved color map + separated Head & Shoulders alpha masks
-      // + anatomical 3D cranial/chest volume displacement map so the Taskmaster head genuinely
-      // turns and looks toward the cursor while the toga shoulders stay grounded.
-      const colorCanvas = document.createElement("canvas");
-      colorCanvas.width = S;
-      colorCanvas.height = S;
-      const cctx = colorCanvas.getContext("2d")!;
-      const cImg = cctx.createImageData(S, S);
-
-      const headAlphaCanvas = document.createElement("canvas");
-      headAlphaCanvas.width = S;
-      headAlphaCanvas.height = S;
-      const hactx = headAlphaCanvas.getContext("2d")!;
-      const haImg = hactx.createImageData(S, S);
-
-      const shouldersAlphaCanvas = document.createElement("canvas");
-      shouldersAlphaCanvas.width = S;
-      shouldersAlphaCanvas.height = S;
-      const shactx = shouldersAlphaCanvas.getContext("2d")!;
-      const shaImg = shactx.createImageData(S, S);
-
-      const rawDispCanvas = document.createElement("canvas");
-      rawDispCanvas.width = S;
-      rawDispCanvas.height = S;
-      const rctx = rawDispCanvas.getContext("2d")!;
-      const dImg = rctx.createImageData(S, S);
-
-      const smoothstep = (edge0: number, edge1: number, val: number) => {
-        const t = clamp((val - edge0) / (edge1 - edge0), 0, 1);
-        return t * t * (3 - 2 * t);
-      };
-
-      for (let i = 0; i < N; i++) {
-        const p = i * 4;
-        const x = i % S;
-        const y = (i - x) / S;
-        const u = x / S;
-        const v = y / S;
-        const lum = (raw[p]! + raw[p + 1]! + raw[p + 2]!) / 3;
-        const isOut = outside[i] === 1;
-
-        if (isOut) {
-          cImg.data[p] = 28;
-          cImg.data[p + 1] = 28;
-          cImg.data[p + 2] = 28;
-          cImg.data[p + 3] = 255;
-
-          haImg.data[p] = 0;
-          haImg.data[p + 1] = 0;
-          haImg.data[p + 2] = 0;
-          haImg.data[p + 3] = 255;
-
-          shaImg.data[p] = 0;
-          shaImg.data[p + 1] = 0;
-          shaImg.data[p + 2] = 0;
-          shaImg.data[p + 3] = 255;
-
-          dImg.data[p] = 0;
-          dImg.data[p + 1] = 0;
-          dImg.data[p + 2] = 0;
-          dImg.data[p + 3] = 255;
-        } else {
-          // Carved obsidian-graphite interior recesses + crisp sculpted alabaster highlights
-          const shade = Math.round(30 + (lum / 255) * 225);
-          cImg.data[p] = shade;
-          cImg.data[p + 1] = shade;
-          cImg.data[p + 2] = shade;
-          cImg.data[p + 3] = 255;
-
-          // Natural diagonal toga collar contour separating Head+Laurel+Neck from Shoulders+Brooch
-          const collarV =
-            u < 0.48
-              ? 0.638 - 0.09 * Math.max(0, (0.48 - u) / 0.24)
-              : 0.638 - 0.095 * Math.min(1, (u - 0.48) / 0.24);
-
-          // Head mask extends slightly behind collar with soft feather so neck turns cleanly inside toga
-          const headWeight = 1 - smoothstep(collarV - 0.008, collarV + 0.045, v);
-          const shWeight = smoothstep(collarV - 0.028, collarV + 0.008, v);
-          const hAlpha = Math.round(headWeight * 255);
-          const sAlpha = Math.round(shWeight * 255);
-
-          haImg.data[p] = hAlpha;
-          haImg.data[p + 1] = hAlpha;
-          haImg.data[p + 2] = hAlpha;
-          haImg.data[p + 3] = 255;
-
-          shaImg.data[p] = sAlpha;
-          shaImg.data[p + 1] = sAlpha;
-          shaImg.data[p + 2] = sAlpha;
-          shaImg.data[p + 3] = 255;
-
-          // Anatomical 3D cranial + facial dome blended with woodcut relief so turning reveals genuine volume
-          const hdx = (u - 0.54) / 0.3;
-          const hdy = (v - 0.34) / 0.29;
-          const headDome = Math.max(0, 1 - (hdx * hdx + hdy * hdy));
-          const sdx = (u - 0.48) / 0.44;
-          const sdy = (v - 0.75) / 0.24;
-          const chestDome = Math.max(0, 1 - (sdx * sdx + sdy * sdy));
-          const dome = Math.max(Math.sqrt(headDome), Math.sqrt(chestDome) * 0.85);
-          const hVal = Math.round(clamp(58 + dome * 108 + (lum / 255) * 89, 0, 255));
-
-          dImg.data[p] = hVal;
-          dImg.data[p + 1] = hVal;
-          dImg.data[p + 2] = hVal;
-          dImg.data[p + 3] = 255;
-        }
-      }
-      cctx.putImageData(cImg, 0, 0);
-      hactx.putImageData(haImg, 0, 0);
-      shactx.putImageData(shaImg, 0, 0);
-      rctx.putImageData(dImg, 0, 0);
-
-      // Smooth displacement map with gentle multi-radius blur for rounded marble relief
-      const dispCanvas = document.createElement("canvas");
-      dispCanvas.width = S;
-      dispCanvas.height = S;
-      const dctx = dispCanvas.getContext("2d")!;
-      dctx.fillStyle = "#000000";
-      dctx.fillRect(0, 0, S, S);
-      dctx.filter = "blur(5px)";
-      dctx.globalAlpha = 0.65;
-      dctx.drawImage(rawDispCanvas, 0, 0);
-      dctx.filter = "blur(1.6px)";
-      dctx.globalAlpha = 0.55;
-      dctx.drawImage(rawDispCanvas, 0, 0);
-      dctx.filter = "none";
-      dctx.globalAlpha = 1;
-
-      const featherMask = (src: HTMLCanvasElement) => {
-        const out = document.createElement("canvas");
-        out.width = S;
-        out.height = S;
-        const octx = out.getContext("2d")!;
-        octx.fillStyle = "#000000";
-        octx.fillRect(0, 0, S, S);
-        octx.filter = "blur(0.7px)";
-        octx.drawImage(src, 0, 0);
-        return new THREE.CanvasTexture(out);
-      };
-
-      const colorTex = new THREE.CanvasTexture(colorCanvas);
-      colorTex.colorSpace = THREE.SRGBColorSpace;
-      colorTex.anisotropy = 4;
-
-      const headAlphaTex = featherMask(headAlphaCanvas);
-      const shouldersAlphaTex = featherMask(shouldersAlphaCanvas);
-      const dispTex = new THREE.CanvasTexture(dispCanvas);
-
-      cachedRelief = { colorTex, headAlphaTex, shouldersAlphaTex, dispTex };
-      for (const cb of reliefWaiters) cb();
-      reliefWaiters.clear();
-    } catch {
-      // Fallback safely handled by renderer
-    }
-  };
-  img.src = "/icon.png";
-  return null;
 }
 
 export function inferModel3D(model3d?: string | null, avatarHint?: string | null): BotModel3D {
@@ -328,9 +94,9 @@ export function inferModel3D(model3d?: string | null, avatarHint?: string | null
   return "milo";
 }
 
-function configKey(c: BotRenderConfig, reliefReady: boolean): string {
+function configKey(c: BotRenderConfig): string {
   const col = c.colors;
-  return `${c.model3d}|${col.primary}|${col.secondary}|${col.accent}|${col.eyes}|${col.bg}|${col.finish}|${c.monochrome ? "mono" : "color"}|${c.model3d === "chad" ? (reliefReady ? "1" : "0") : "0"}`;
+  return `${c.model3d}|${col.primary}|${col.secondary}|${col.accent}|${col.eyes}|${col.bg}|${col.finish}|${c.monochrome ? "mono" : "color"}`;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -385,13 +151,13 @@ function makeCharacterMaterial(hex: string, finish: string): THREE.MeshPhysicalM
   });
 }
 
-function makeDispose(root: THREE.Group, skipTextures = false): () => void {
+function makeDispose(root: THREE.Group): () => void {
   return () => {
     root.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         obj.geometry.dispose();
         const disposeMat = (m: THREE.Material) => {
-          if (!skipTextures && "map" in m && m.map instanceof THREE.Texture) {
+          if ("map" in m && m.map instanceof THREE.Texture) {
             m.map.dispose();
           }
           m.dispose();
@@ -507,160 +273,29 @@ function createCloud(radius = 0.72): THREE.Shape {
   return s;
 }
 
-/**
- * Redesigned 360° Sculpted Monochrome Taskmaster Medallion & Articulated Bust.
- * Features a solid machined obsidian coin core with dual brushed-silver bevel rims,
- * fine architectural inner dial rings, a subtle tilted 3D gyro halo, and high-relief
- * sculpted front (articulated cursor-tracking bust) + brushed-platinum rear emblem.
- */
-function buildTaskmasterIconRelief(colors: BotColors, relief: ReliefMaps | null): RigHandle {
+/** A soft T with a recessed visor. Geometry is shared across all visible sizes. */
+function buildTaskmasterMark(monochrome = false): RigHandle {
   const root = new THREE.Group();
   const body = new THREE.Group();
+  const eyeGroup = new THREE.Group();
+  const shell = makeCharacterMaterial(monochrome ? "#EEEEEE" : "#FF692C", "satin");
+  const visor = new THREE.MeshStandardMaterial({ color: "#14131A", roughness: 0.4 });
+  const ivory = new THREE.MeshBasicMaterial({ color: "#FFFDF5" });
   root.add(body);
-
-  let headGroup: THREE.Group | undefined;
-  let headPivot: THREE.Vector3 | undefined;
-
-  const tint = new THREE.Color(colors.primary || "#F2F2F2");
-  const obsidianMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color("#111111"),
-    roughness: 0.34,
-    metalness: 0.62,
+  const stem = new THREE.Mesh(new RoundedBoxGeometry(0.78, 1.24, 0.68, 4, 0.27), shell);
+  stem.position.y = -0.26;
+  const crown = new THREE.Mesh(new RoundedBoxGeometry(1.83, 0.94, 0.78, 5, 0.34), shell);
+  crown.position.y = 0.36;
+  const face = new THREE.Mesh(new RoundedBoxGeometry(1.22, 0.59, 0.22, 4, 0.11), visor);
+  face.position.set(0, 0.35, 0.33);
+  body.add(stem, crown, face, eyeGroup);
+  const blinkTargets = [-0.22, 0.22].map(x => {
+    const eye = new THREE.Mesh(new THREE.CapsuleGeometry(0.073, 0.14, 5, 12), ivory);
+    eye.position.x = x;
+    eyeGroup.add(eye);
+    return eye;
   });
-  const silverRimMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color("#DCDCDC"),
-    roughness: 0.22,
-    metalness: 0.86,
-  });
-  const dialRingMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color("#828282"),
-    roughness: 0.3,
-    metalness: 0.76,
-  });
-
-  // Solid machined 3D medallion core (optimized segment count for silky 60fps across all GPUs)
-  const coreDisc = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.95, 0.16, 36), obsidianMat);
-  coreDisc.rotation.x = Math.PI / 2;
-  body.add(coreDisc);
-
-  // Front & rear brushed-silver bevel rims + milled equatorial accent ring
-  const frontRim = new THREE.Mesh(new THREE.TorusGeometry(0.955, 0.036, 10, 40), silverRimMat);
-  frontRim.position.z = 0.076;
-  body.add(frontRim);
-
-  const rearRim = new THREE.Mesh(new THREE.TorusGeometry(0.955, 0.036, 10, 40), silverRimMat);
-  rearRim.position.z = -0.076;
-  body.add(rearRim);
-
-  const edgeRing = new THREE.Mesh(new THREE.TorusGeometry(0.968, 0.012, 8, 40), dialRingMat);
-  body.add(edgeRing);
-
-  // Subtle recessed architectural dial rings on front & back faces
-  const frontDial = new THREE.Mesh(new THREE.TorusGeometry(0.83, 0.009, 8, 36), dialRingMat);
-  frontDial.position.z = 0.084;
-  body.add(frontDial);
-
-  const rearDial = new THREE.Mesh(new THREE.TorusGeometry(0.83, 0.009, 8, 36), dialRingMat);
-  rearDial.position.z = -0.084;
-  body.add(rearDial);
-
-  // Razor-thin tilted monochrome 3D orbital halo for 360° spatial depth
-  const haloMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color("#B8B8B8"),
-    roughness: 0.24,
-    metalness: 0.8,
-    transparent: true,
-    opacity: 0.42,
-  });
-  const gyroHalo = new THREE.Mesh(new THREE.TorusGeometry(1.1, 0.009, 8, 40), haloMat);
-  gyroHalo.rotation.set(0.32, -0.22, 0.15);
-  body.add(gyroHalo);
-
-  if (relief) {
-    const roughness = colors.finish === "metallic" ? 0.22 : 0.3;
-    const metalness = colors.finish === "metallic" ? 0.58 : 0.26;
-    const emblemSize = 1.56;
-
-    // 1. Front High-Relief Toga Shoulders & Brooch Base
-    const shouldersMat = new THREE.MeshStandardMaterial({
-      color: tint,
-      map: relief.colorTex,
-      alphaMap: relief.shouldersAlphaTex,
-      alphaTest: 0.14,
-      transparent: true,
-      displacementMap: relief.dispTex,
-      displacementScale: 0.28,
-      displacementBias: -0.05,
-      bumpMap: relief.dispTex,
-      bumpScale: 0.08,
-      roughness,
-      metalness,
-      side: THREE.FrontSide,
-    });
-    const shouldersMesh = new THREE.Mesh(new THREE.PlaneGeometry(emblemSize, emblemSize, 26, 26), shouldersMat);
-    shouldersMesh.position.z = 0.095;
-    body.add(shouldersMesh);
-
-    // 2. Articulated Front Head, Laurel Wreath & Neck — pivots to track cursor
-    headPivot = new THREE.Vector3(0.025, -0.19, 0.04);
-    headGroup = new THREE.Group();
-    headGroup.position.copy(headPivot);
-    body.add(headGroup);
-
-    const headMat = new THREE.MeshStandardMaterial({
-      color: tint,
-      map: relief.colorTex,
-      alphaMap: relief.headAlphaTex,
-      alphaTest: 0.14,
-      transparent: true,
-      displacementMap: relief.dispTex,
-      displacementScale: 0.34,
-      displacementBias: -0.06,
-      bumpMap: relief.dispTex,
-      bumpScale: 0.09,
-      roughness,
-      metalness,
-      side: THREE.FrontSide,
-    });
-    const headMesh = new THREE.Mesh(new THREE.PlaneGeometry(emblemSize, emblemSize, 32, 32), headMat);
-    headMesh.position.set(-headPivot.x, -headPivot.y, 0.098 - headPivot.z);
-    headGroup.add(headMesh);
-
-    // 3. Sculpted Brushed-Platinum Rear Medallion Relief (full 360° back face)
-    for (const rearAlpha of [relief.shouldersAlphaTex, relief.headAlphaTex]) {
-      const rearReliefMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color("#D6D6D6"),
-        map: relief.colorTex,
-        alphaMap: rearAlpha,
-        alphaTest: 0.14,
-        transparent: true,
-        displacementMap: relief.dispTex,
-        displacementScale: 0.22,
-        displacementBias: -0.05,
-        bumpMap: relief.dispTex,
-        bumpScale: 0.07,
-        roughness: 0.26,
-        metalness: 0.7,
-        side: THREE.FrontSide,
-      });
-      const rearRelief = new THREE.Mesh(new THREE.PlaneGeometry(emblemSize, emblemSize, 20, 20), rearReliefMat);
-      rearRelief.rotation.y = Math.PI;
-      rearRelief.position.z = -0.095;
-      body.add(rearRelief);
-    }
-  }
-
-  return {
-    root,
-    body,
-    headGroup,
-    headPivot,
-    blinkTargets: [],
-    baseEyeZ: 0,
-    baseEyeY: 0,
-    isRelief: true,
-    dispose: makeDispose(root, true),
-  };
+  return { root, body, eyeGroup, blinkTargets, baseEyeY: 0.35, baseEyeZ: 0.45, dispose: makeDispose(root) };
 }
 
 /**
@@ -840,7 +475,7 @@ class SharedBotStage {
     this.camera.position.set(0, 0.02, 4.15);
     this.camera.lookAt(0, 0, 0);
 
-    // Sculpted soft studio lighting (clean highlights on satin ceramic & marble relief)
+    // Sculpted soft studio lighting (clean highlights on satin ceramic)
     this.hemi = new THREE.HemisphereLight(0xffffff, 0x262632, 1.45);
     this.scene.add(this.hemi);
 
@@ -965,15 +600,6 @@ class SharedBotStage {
     this.ensureTick();
   }
 
-  private rerenderAllChad = () => {
-    for (const slot of this.slots.values()) {
-      if (slot.config.model3d === "chad" && slot.visible) {
-        slot.lastKey = configKey(slot.config, true);
-        this.refresh(slot);
-      }
-    }
-  };
-
   register(canvas: HTMLCanvasElement, config: BotRenderConfig): {
     update: (next: BotRenderConfig) => void;
     setAudioLevel: (level: number) => void;
@@ -1012,7 +638,7 @@ class SharedBotStage {
       nextBlinkAt: now + 1800 + (id % 5) * 650,
       settleUntil: 0,
       lastRenderAt: 0,
-      lastKey: configKey(config, Boolean(cachedRelief)),
+      lastKey: configKey(config),
       cachedRect: null,
       rectMeasuredAt: -1,
     };
@@ -1023,7 +649,7 @@ class SharedBotStage {
     return {
       update: (next: BotRenderConfig) => {
         const nextMood = next.mood ?? "idle";
-        const key = configKey(next, Boolean(cachedRelief));
+        const key = configKey(next);
         if (slot.lastKey === key && slot.prevMood === nextMood && slot.config.size === next.size &&
             slot.config.interactive === next.interactive) return;
         if (!this.reducedMotion && nextMood === "error" && slot.prevMood !== "error") {
@@ -1079,8 +705,7 @@ class SharedBotStage {
   }
 
   private getOrBuildRig(config: BotRenderConfig): RigHandle {
-    const relief = config.model3d === "chad" ? ensureIconRelief(this.rerenderAllChad) : null;
-    const key = configKey(config, Boolean(relief));
+    const key = configKey(config);
     let rig = this.rigs.get(key);
     if (!rig) {
       if (this.rigs.size >= 32) {
@@ -1092,7 +717,7 @@ class SharedBotStage {
       }
       rig =
         config.model3d === "chad"
-          ? buildTaskmasterIconRelief(config.colors, relief)
+          ? buildTaskmasterMark(config.monochrome)
           : buildNicheBotToken(config.model3d, config.colors);
       this.rigs.set(key, rig);
     }
@@ -1134,6 +759,28 @@ class SharedBotStage {
     const r = Math.min(w, h) * 0.36;
 
     ctx.save();
+    if (slot.config.model3d === "chad") {
+      ctx.translate(cx, cy);
+      ctx.scale(w / 100, h / 100);
+      ctx.rotate(slot.roll);
+      ctx.fillStyle = slot.config.monochrome ? "#eeeeee" : "#ff692c";
+      ctx.beginPath();
+      ctx.roundRect(-17, -10, 34, 49, 12);
+      ctx.roundRect(-41, -37, 82, 42, 15);
+      ctx.fill();
+      ctx.fillStyle = "#14131a";
+      ctx.beginPath();
+      ctx.roundRect(-28, -30, 56, 28, 8);
+      ctx.fill();
+      ctx.fillStyle = "#fffdf5";
+      for (const x of [-10, 10]) {
+        ctx.beginPath();
+        ctx.roundRect(x - 3 + slot.eyeX * 30, -16 - 6 * slot.blinkScale + slot.eyeY * 20, 6, 12 * slot.blinkScale, 3);
+        ctx.fill();
+      }
+      ctx.restore();
+      return;
+    }
     ctx.fillStyle = c.primary || "#F4F4F4";
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
@@ -1240,52 +887,14 @@ class SharedBotStage {
     rig.root.position.set(0, bob + pokeLift, slot.hoverAmount * 0.14 + (mood === "speaking" ? speechAmp * 0.08 : 0));
     rig.root.scale.setScalar(1 + slot.hoverAmount * 0.06 + speechAmp * 0.1);
 
-    if (rig.isRelief) {
-      const frontFacing = Math.max(0, Math.cos(slot.orbitYaw));
-      if (rig.headGroup && rig.headPivot) {
-        // Full 360° interactive rotation on the sculpted bust, with lively talking/thinking motion + articulated neck tracking
-        rig.body.rotation.y = slot.orbitYaw + clamp(slot.yaw * 0.38, -0.28, 0.28) + talkSway * 0.55 + thinkSway * 0.65;
-        rig.body.rotation.x = clamp(slot.orbitPitch + clamp(slot.pitch * 0.26, -0.2, 0.2) + talkNod * 0.45, -1.15, 1.15);
-        rig.body.rotation.z = slot.roll * 0.22 + thinkTilt * 0.4;
-
-        const idleLookY = reduced || this.hasPointer || slot.dragging ? 0 : Math.sin(phase * 0.85) * 0.08;
-        const idleLookX = reduced || this.hasPointer || slot.dragging ? 0 : Math.sin(phase * 0.6) * 0.035;
-        rig.headGroup.rotation.y =
-          (clamp(slot.yaw * 0.82 + idleLookY, -0.48, 0.48) + talkSway * 0.75 + thinkSway * 0.5 + pokeSpin * 0.35) *
-          frontFacing;
-        rig.headGroup.rotation.x =
-          (clamp(slot.pitch * 0.64 + idleLookX, -0.36, 0.36) + talkNod * 0.95) * frontFacing;
-        rig.headGroup.rotation.z =
-          (clamp(slot.roll * 0.55 - slot.yaw * 0.08, -0.16, 0.16) + thinkTilt * 0.65) * frontFacing;
-        rig.headGroup.position.set(
-          rig.headPivot.x + clamp(slot.yaw * 0.035, -0.03, 0.03) * frontFacing,
-          rig.headPivot.y +
-            clamp(-slot.pitch * 0.025, -0.025, 0.025) * frontFacing +
-            (reduced ? 0 : Math.sin(phase * (mood === "speaking" ? 7.5 : 1.4)) * (mood === "speaking" ? 0.018 : 0.008)),
-          rig.headPivot.z,
-        );
-      } else {
-        rig.body.rotation.y = slot.orbitYaw + clamp(slot.yaw * 0.72, -0.46, 0.46) + talkSway + thinkSway;
-        rig.body.rotation.x = clamp(slot.orbitPitch + clamp(slot.pitch * 0.55, -0.34, 0.34) + talkNod, -1.15, 1.15);
-        rig.body.rotation.z = slot.roll * 0.5 + thinkTilt;
-      }
-      // Sweep studio key light dynamically across the 360° planes (active shimmer when thinking or speaking)
-      const lightAngle = slot.orbitYaw * 0.5 + (!reduced && (mood === "thinking" || mood === "speaking") ? phase * 1.4 : 0);
-      this.keyLight.position.set(
-        2.6 * Math.cos(lightAngle) + slot.yaw * 2.4,
-        3.4 - slot.pitch * 1.8 + (mood === "speaking" ? speechAmp * 0.8 : 0),
-        4.6,
-      );
-    } else {
-      rig.body.rotation.y = slot.orbitYaw + slot.yaw * 0.72 + talkSway + thinkSway + pokeSpin * 0.35;
-      rig.body.rotation.x = clamp(slot.orbitPitch + slot.pitch * 0.52 + talkNod, -1.1, 1.1);
-      rig.body.rotation.z = thinkTilt * 0.8;
-      this.keyLight.position.set(
-        2.8 + (!reduced && (mood === "thinking" || mood === "speaking") ? Math.sin(phase * 1.8) * 1.6 : 0),
-        3.8,
-        4.6,
-      );
-    }
+    rig.body.rotation.y = slot.orbitYaw + slot.yaw * 0.72 + talkSway + thinkSway + pokeSpin * 0.35;
+    rig.body.rotation.x = clamp(slot.orbitPitch + slot.pitch * 0.52 + talkNod, -1.1, 1.1);
+    rig.body.rotation.z = thinkTilt * 0.8;
+    this.keyLight.position.set(
+      2.8 + (!reduced && (mood === "thinking" || mood === "speaking") ? Math.sin(phase * 1.8) * 1.6 : 0),
+      3.8,
+      4.6,
+    );
 
     if (rig.eyeGroup) {
       const lookX = slot.eyeX * 1.15 + (mood === "thinking" && !reduced ? Math.sin(phase * 1.6) * 0.08 : 0);

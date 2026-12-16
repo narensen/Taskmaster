@@ -1103,6 +1103,8 @@ export function useRun(id: string): RunData {
     const after = ledgerRef.current?.entries.length;
     const res = await api.ledger(id, after);
     const prev = ledgerRef.current;
+    // A concurrent reload already appended this range. Never append it twice.
+    if (prev && prev.entries.length !== (after ?? 0)) return prev;
     let next: NonNullable<RunData["ledger"]>;
     if (prev && after !== undefined && res.after === after && (res.total_entries === undefined || res.total_entries >= after)) {
       next = res.entries.length > 0
@@ -1250,6 +1252,10 @@ export function useRun(id: string): RunData {
 
   const refollow = useCallback(() => {
     stop.current?.();
+    // One subscription × one idle event. A settled snapshot with no intervening
+    // entries needs no second detail, ledger and notes round trip.
+    const snapshot = queryClient.getQueryData<RunDetail>(keys.run(id));
+    const initial = { ...counts.current };
     stop.current = follow(
       id,
       counts.current.events,
@@ -1274,7 +1280,8 @@ export function useRun(id: string): RunData {
         },
         idle: () => {
           stop.current = null;
-          void reload();
+          if (!snapshot || snapshot.active || counts.current.events !== initial.events ||
+              counts.current.entries !== initial.entries) void reload();
         },
         lost: () => {
           stop.current = null;
@@ -1287,6 +1294,7 @@ export function useRun(id: string): RunData {
   useEffect(() => {
     let stale = false;
     counts.current = { events: 0, entries: 0 };
+    ledgerRef.current = null;
     windowStartRef.current = null;
     setError(null);
     setOlderError(null);

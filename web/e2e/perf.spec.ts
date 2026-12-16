@@ -91,6 +91,10 @@ test("home and run open stay within request, latency, transfer, and animation bu
     page.off("request", onRunReq);
     page.off("response", onRunRes);
 
+    if (process.env.PERF_REPORT) console.log({ postMs, homeRequests: homeApi.length, runApiBytes, requests: runApi.map(r => new URL(r.url).pathname) });
+    for (const suffix of ["", "/ledger", "/notes"]) {
+      expect(runApi.filter(r => new URL(r.url).pathname === "/api/runs/perf-seed" + suffix)).toHaveLength(1);
+    }
     expect(runApiBytes).toBeLessThanOrEqual(1.2 * 1024 * 1024);
     // P6: @pierre/diffs & highlights chunks must not load on initial run open (only when entering diff mode).
     expect(loadedAssets.some((a) => /diffs|pierre|highlights/i.test(a.url))).toBe(false);

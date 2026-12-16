@@ -27706,3 +27706,67 @@ a,
 @media (prefers-reduced-motion: reduce) {
   .job-card-glyph.is-live { animation: none; }
 }
+
+/* Taskmaster red is reserved for actions and selection. */
+:root, .shell.theme-light, .shell.theme-dark {
+  --brand-action: #cd2436;
+  --brand-hover: #b6192b;
+  --brand-mark: #cf2035;
+}
+:root.theme-dark, .shell.theme-dark {
+  --bg: #131316;
+  --bg-side: #0d0d10;
+  --bg-sunken: #09090c;
+  --bg-elev: #1d1d22;
+  --bg-elev-2: #26262d;
+  --bg-hover: #24242a;
+  --bg-active: #303037;
+  --ink: #f6f5f7;
+  --ink-2: #d5d4da;
+  --muted: #abaab5;
+  --line: #323239;
+  --line-strong: #53535f;
+  --brand-mark: #ff6372;
+}
+.shell.theme-dark.surface-slate {
+  --bg: #202126;
+  --bg-side: #18191e;
+  --bg-sunken: #141519;
+  --bg-elev: #292b32;
+  --bg-elev-2: #32343d;
+  --bg-hover: #343640;
+  --bg-active: #3c3e48;
+  --line: #40424c;
+}
+.shell:is(.theme-light,.theme-dark) {
+  --cta-bg: var(--brand-action);
+  --cta-ink: white;
+  --cta-hover: var(--brand-hover);
+  --accent: var(--brand-mark);
+}
+.shell:is(.theme-light,.theme-dark) .side > .nav.destinations a.on,
+.shell:is(.theme-light,.theme-dark) .side :is(.side-bot-row,.runrow).on {
+  box-shadow: inset 2px 0 var(--brand-mark) !important;
+}
+.shell:is(.theme-light,.theme-dark) .side > .nav.destinations a.on svg,
+.shell:is(.theme-light,.theme-dark) .side .side-new-run-btn:hover {
+  color: var(--brand-mark) !important;
+}
+.shell:is(.theme-light,.theme-dark) :is(button.primary,.button.primary,.composer-foot-unified .send-btn,.comp-send-btn):not(:disabled,.is-stop,.danger) {
+  background: var(--brand-action) !important;
+  border-color: transparent !important;
+  color: white !important;
+}
+.shell:is(.theme-light,.theme-dark) :is(button.primary,.button.primary,.composer-foot-unified .send-btn,.comp-send-btn):not(:disabled,.is-stop,.danger):hover {
+  background: var(--brand-hover) !important;
+}
+.shell.theme-dark .bots-chat-shell .comp-bot-page :is(.comp-chat-head,.comp-chat-main,.comp-hero-wrap) { background: var(--bg); }
+.shell.theme-dark .bots-chat-shell .comp-bot-page :is(.comp-drawer,.comp-composer-box,.comp-reasoning-card) { background: var(--bg-elev); }
+.shell.theme-dark .bots-chat-shell .comp-bot-page .comp-msg-user { background: var(--bg-elev-2); }
+.shell:is(.theme-light,.theme-dark) .bots-chat-shell .comp-bot-page .comp-composer-box:focus-within {
+  border-color: color-mix(in srgb, var(--brand-mark) 58%, var(--line));
+}
+@media (max-width: 800px), (pointer: coarse) {
+  .shell .comp-doc-desktop-open { display: none; }
+  .shell .comp-doc-dl-btn { min-height: 44px; }
+}

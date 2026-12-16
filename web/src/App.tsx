@@ -1384,9 +1384,9 @@ export function App() {
     document.documentElement.classList.toggle("theme-dark", dark);
     const scale = p.fontScale ?? 14;
     document.documentElement.style.fontSize = `${scale}px`;
-    const color = "#000000";
+    const color = dark ? (p.surfaceTone === "slate" ? "#202126" : "#131316") : "#ffffff";
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", color);
-  }, [p.theme, p.fontScale, signedIn]);
+  }, [p.theme, p.surfaceTone, p.fontScale, signedIn]);
 
   useEffect(() => {
     if (signedIn && path === "/signed-in") navigate("/", true);

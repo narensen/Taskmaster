@@ -1,3 +1,4 @@
+import { themeRgb } from "./appearance";
 import { expect, test } from "./fixtures";
 
 const ROUTES = [
@@ -17,7 +18,7 @@ const ROUTES = [
   "/not-a-real-route",
 ] as const;
 
-test("F20 guard: every primary route stays monochrome, pill-free, tile-free, and overflow-free at desktop, phone, and 320px", async ({ open, page }) => {
+test("F20 guard: every primary route uses the Taskmaster palette, pill-free, tile-free, and overflow-free at desktop, phone, and 320px", async ({ open, page }) => {
   for (const route of ROUTES) {
     await open(route);
     await page.locator(".tm-boot").waitFor({ state: "detached", timeout: 5000 }).catch(() => {});
@@ -32,7 +33,7 @@ test("F20 guard: every primary route stays monochrome, pill-free, tile-free, and
       await page.setViewportSize({ width, height });
       await page.evaluate(() => document.fonts.ready);
 
-      const report = await page.evaluate(() => {
+      const report = await page.evaluate((themeRgb) => {
         const overflow = document.documentElement.scrollWidth - window.innerWidth;
         const hues: string[] = [];
         const pills: string[] = [];
@@ -52,7 +53,7 @@ test("F20 guard: every primary route stays monochrome, pill-free, tile-free, and
           const r = Number(m[1]);
           const g = Number(m[2]);
           const b = Number(m[3]);
-          return Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b)) <= 4;
+          return themeRgb.includes([r,g,b].join(",")) || Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b)) <= 4;
         };
 
         for (const el of document.querySelectorAll("body *")) {
@@ -86,7 +87,7 @@ test("F20 guard: every primary route stays monochrome, pill-free, tile-free, and
         }
 
         return { overflow, hues, pills, tiles };
-      });
+      }, themeRgb);
 
       expect(report.overflow, `${route} @ ${width}px horizontal overflow`).toBeLessThanOrEqual(0);
       expect(report.pills, `${route} @ ${width}px boxed status pills`).toEqual([]);

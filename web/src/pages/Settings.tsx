@@ -1124,7 +1124,7 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Dark surface tone" note="Pure obsidian black or softer charcoal slate (both monochrome).">
+      <Section title="Dark surface tone" note="Choose deep black or softer slate. Both use red accents.">
         <div className="seg" role="radiogroup" aria-label="Dark surface tone" data-testid="surface-tone-picker">
           {([
             ["obsidian", "Obsidian (#070709)"],
@@ -1230,7 +1230,7 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Theme & colors" note="Customize CSS surface tokens and syntax highlighting presets (pitch-black monochrome by default).">
+      <Section title="Theme & colors" note="Customize surfaces and syntax highlighting.">
         <ThemeEditorPanel />
       </Section>
 

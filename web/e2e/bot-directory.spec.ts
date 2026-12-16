@@ -234,3 +234,25 @@ test("one tools panel fits a narrow phone and restores the chat draft and keyboa
   await tools.click();
   await expect(picker).toHaveValue("pages");
 });
+
+test("Taskmaster reacts to hover, keeps drag separate from chat and respects reduced motion", async ({ open, page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await open("/bots");
+  const brand = page.locator(".side-brand-mark");
+  await brand.hover();
+  await expect(brand).not.toHaveCSS("transform", "none");
+
+  const logo = page.getByTestId("chat-bot-taskmaster-pa").locator("canvas");
+  await expect(logo).toHaveAttribute("data-bot-slot-id", /\d+/);
+  await logo.hover();
+  const box = (await logo.boundingBox())!;
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.78, box.y + box.height / 2, { steps: 20 });
+  await page.mouse.up();
+  await expect(page).toHaveURL(/\/bots$/);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await brand.hover();
+  await expect(brand).toHaveCSS("transform", "none");
+  await logo.click();
+  await expect(page.getByTestId("active-bot-name")).toHaveText("Taskmaster");
+});

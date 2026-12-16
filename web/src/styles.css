@@ -27567,3 +27567,24 @@ a,
   border-radius: 7px;
   box-shadow: none;
 }
+
+/* Keep the navigation mark responsive without a second WebGL portrait. */
+@media (prefers-reduced-motion: no-preference) {
+  .shell:not(.no-motion) .side-brand .side-brand-mark {
+    transform-origin: 50% 70%;
+    transition: transform 180ms cubic-bezier(.2,.8,.2,1);
+  }
+  .shell:not(.no-motion) .side-brand:is(:hover, :focus-visible) .side-brand-mark {
+    transform: translateY(-1px) rotate(-9deg) scale(1.16);
+  }
+  .shell:not(.no-motion) .side-brand:active .side-brand-mark {
+    transform: scale(.91);
+    transition-duration: 65ms;
+  }
+  .shell:not(.no-motion) .side-brand-mark:is([data-mood="thinking"], [data-mood="listening"]) img {
+    animation: brand-attention 1.6s ease-in-out 2;
+  }
+}
+@keyframes brand-attention {
+  50% { transform: translateY(-2px) rotate(6deg); }
+}

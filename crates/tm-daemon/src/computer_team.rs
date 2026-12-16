@@ -441,6 +441,9 @@ fn unix_now() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputerStep {
+    /// An announced call isn't evidence until the harness returns a result.
+    #[serde(default)]
+    pub result_received: bool,
     pub seq: usize,
     pub ts: u64,
     pub agent: String,
@@ -1641,16 +1644,17 @@ impl ComputerTeamManager {
         card
     }
 
-    fn record_step(&self, session_id: &str, agent: &str, tool: &str, summary: String, ok: bool) {
+    fn record_step(&self, session_id: &str, agent: &str, tool: &str, summary: String, ok: bool) -> usize {
         let summary_for_milestone = summary.clone();
         let mut recorded_seq = 0usize;
         self.update_session(session_id, |s| {
-            let seq = s.steps.len() + 1;
+            let seq = s.steps.last().map_or(1, |step| step.seq + 1);
             recorded_seq = seq;
             if s.steps.len() >= MAX_STEPS_PER_SESSION {
                 s.steps.remove(0);
             }
             s.steps.push(ComputerStep {
+                result_received: false,
                 seq,
                 ts: unix_now(),
                 agent: agent.to_string(),
@@ -1670,6 +1674,7 @@ impl ComputerTeamManager {
             self.add_milestone(session_id, &text, "progress");
         }
         self.persist_history();
+        recorded_seq
     }
 
     fn mark_step_failed(&self, session_id: &str, seq: usize) {
@@ -2035,6 +2040,7 @@ impl ComputerTeamManager {
             && attachments.is_empty()
             && chain_depth == 0
             && is_pure_small_talk(&task)
+            && !requests_action(&task.to_ascii_lowercase())
             && !has_loopback_provider_override(harness.id())
         {
             let bot_bio = if bot.instructions.trim().is_empty() {
@@ -2462,7 +2468,7 @@ impl ComputerTeamManager {
                  For ANY website, research portal, SPA (React/Next/Angular), table/filter directory, LinkedIn, Gmail, YouTube, WhatsApp Web, or GitHub task, ALWAYS use these `browser_*` tools FIRST (~15ms per call, 100% DOM accuracy with zero OCR misses!). \
                  Open URLs with `browser_tabs(action='open', url=...)`, wait for client-side content with `browser_wait`, inspect filters/buttons/links with `browser_dom`, apply filters with `browser_click`/`browser_fill`, and extract full structured tables/pages with `browser_extract(mode='tables'|'markdown'|'links')`. \
                  NEVER waste turns using `curl` or `python3` HTTP scripts to scrape interactive JS web apps when you have live Chrome DOM tools! \
-                 For multi-step research prompts (e.g. searching a portal for patents, sectors, TRL filters, then verifying founders on LinkedIn and counting PhDs): work step by step, call `report_milestone` after each stage, combine `browser_extract`/`browser_dom` on the portal with `search_web` + signed-in Chrome tabs for founder verification, and pause via `request_human_intervention` ONLY if a login wall, 2FA, or CAPTCHA blocks you."
+                 For multi-step research prompts (e.g. searching a portal for patents, sectors, TRL filters, then verifying founders on LinkedIn and counting PhDs): work step by step, call `report_milestone` after each stage, combine `browser_extract`/`browser_dom` on the portal with `search_web` + signed-in Chrome tabs for founder verification, and ask for human help if blocked."
         } else {
             ""
         };
@@ -2690,7 +2696,7 @@ impl ComputerTeamManager {
              1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
              2. CLEAN REASONING TRAILS & ZERO TOOL LEAKS: Leave brief, plain-English hints in your reasoning about what you are checking or searching (e.g. 'Checking public web results for Campus Fund founders…', '2 profiles were not indexed — checking LinkedIn…'). NEVER expose internal tool names (`computer_act`, `search_web`, `browser_dom`, `doc_create_pptx`, `handoff_to_bot`, `read_file`) or raw coordinates in your reply. Output ONLY a crisp, helpful final answer to the user.\n\
              3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{calibration_block}{job_rules}{history_block}\n\n\
-             User request:\n{task}"
+             GOAL CHECK: Complete every part of the request. Before finishing an action, inspect the resulting state (screen, page, saved artifact, receipt or tool result). Compare it with the original goal. A click, draft, plan or screenshot alone is not proof. Finish missing work within the granted permissions. Never repeat an uncertain send, purchase, deletion or submission. If blocked or unable to verify, call `request_human_intervention` with the exact missing input or step. After you confirm the full outcome, make your last tool call `report_milestone` with text 'Verified: ' followed by the specific observable evidence, without private details. Ordinary conversation needs no checkpoint.\n\nUser request:\n{task}"
         );
 
         let turn_timeout = comp_settings.timeout_secs;
@@ -2700,8 +2706,8 @@ impl ComputerTeamManager {
         let allow_host_overlay = !has_virtual && computer_desktop_enabled;
         let has_web_cap = bot.has_capability("web");
         let has_code_cap = bot.has_capability("code");
-        let run_once = |chosen_model: Option<String>| {
-            let brief_c = brief.clone();
+        let run_once = |chosen_model: Option<String>, continuation: &str| {
+            let brief_c = format!("{brief}{continuation}");
             let scratch_c = scratch.clone();
             let project_c = project.clone();
             let mcp_url_c = mcp_url.clone();
@@ -2785,8 +2791,13 @@ impl ComputerTeamManager {
 
         let quota_cfg = crate::settings::Settings::load(&project).map(|s| s.quota).unwrap_or_default();
         let mut quota_attempt = 0u32;
+        let mut continuation = String::new();
+        let mut recovery = 0;
+        let mut checked = None;
+        // One autonomous recovery, then one recheck with the human's answer.
+        // Provider limits keep their separate retry policy.
         let (run_res, reply_text, denied_tools) = loop {
-            let (mut attempt_res, mut attempt_reply, mut attempt_denied) = run_once(model.clone()).await;
+            let (mut attempt_res, mut attempt_reply, mut attempt_denied) = run_once(model.clone(), &continuation).await;
 
             // Pillar 5: If a stale/removed model ID fails immediately (e.g. `Unknown model ID`),
             // transparently retry once with the provider's default model instead of crashing.
@@ -2811,12 +2822,23 @@ impl ComputerTeamManager {
                     }
                 });
                 forget_saved_model(harness.id(), stale);
-                let retry = run_once(None).await;
+                let retry = run_once(None, &continuation).await;
                 attempt_res = retry.0;
                 attempt_reply = retry.1;
                 attempt_denied = retry.2;
             }
 
+            if let Ok(summary) = &attempt_res {
+                self.update_session(session_id, |s| {
+                    s.input_tokens = s.input_tokens.saturating_add(summary.usage.input);
+                    s.output_tokens = s.output_tokens.saturating_add(summary.usage.output);
+                    s.cache_read_tokens = s.cache_read_tokens.saturating_add(summary.usage.cache_read);
+                    s.cache_write_tokens = s.cache_write_tokens.saturating_add(summary.usage.cache_write);
+                    if let Some(cost) = summary.cost_usd {
+                        s.cost_usd = Some(s.cost_usd.unwrap_or(0.0) + cost);
+                    }
+                });
+            }
             let transient_limit = match &attempt_res {
                 Ok(_) => reply::limit_of(&attempt_reply),
                 Err(err) => reply::limit_from_error(err),
@@ -2847,8 +2869,66 @@ impl ComputerTeamManager {
                     tokio::time::sleep(Duration::from_secs(after_secs)).await;
                     self.update_session(session_id, |s| {
                         s.status = "running".into();
+                        s.limit = None;
                     });
                     self.add_milestone(session_id, "Retrying after provider quota pause", "progress");
+                    continue;
+                }
+            } else if let Ok(summary) = &attempt_res
+                && (summary.ok || summary.denied > 0 || !attempt_denied.is_empty())
+            {
+                let Some(snapshot) = self.get(session_id) else { break (attempt_res, attempt_reply, attempt_denied) };
+                let mut check = goal_check(&snapshot.task, &snapshot.steps);
+                let lower = attempt_reply.to_lowercase();
+                if summary.denied > 0 || !attempt_denied.is_empty() {
+                    check.verified = false;
+                    check.note = "A tool was denied permission. Choose an allowed alternative or change the requested scope.".into();
+                } else if attempt_reply.trim().is_empty() {
+                    check.verified = false;
+                    check.note = "The bot stopped without reporting an outcome.".into();
+                }
+                if ["i couldn't verify", "i could not verify", "i can't verify", "i cannot verify",
+                    "unable to verify", "couldn’t verify", "couldn’t complete", "i couldn't complete",
+                    "i could not complete", "i am blocked", "i’m blocked", "i'm blocked"].iter().any(|v| lower.contains(v))
+                {
+                    check.verified = false;
+                    check.note = "The bot reported that it could not confirm completion.".into();
+                }
+                let blocked = !check.verified && comp_settings.strict_verification;
+                checked = Some(check.clone());
+                if blocked && recovery < 2 && snapshot.status == "running" {
+                    self.update_session(session_id, |s| s.verification = Some(check.clone()));
+                    self.reset_stream_text(session_id);
+                    // Never rerun a potential delivery on the strength of a missing receipt.
+                    let need_help = recovery > 0 || summary.denied > 0 || !attempt_denied.is_empty()
+                        || (requests_delivery(&snapshot.task.to_ascii_lowercase()) && check.action_count > 0);
+                    let mut answer = String::new();
+                    if need_help {
+                        let decision = self.wait_for_human(session_id, "main", HumanHandoffPrompt {
+                            agent_name: bot.name.clone(),
+                            category: "clarification".into(),
+                            reason: check.note.clone(),
+                            instructions: if requests_delivery(&snapshot.task.to_ascii_lowercase()) {
+                                "Check the destination or sent folder. Is the item already there? I’ll verify before taking any further action.".into()
+                            } else {
+                                "What can you confirm or change so I can finish? Describe what you see or provide the missing detail. I’ll check again before continuing.".into()
+                            },
+                            options: vec![],
+                        }).await;
+                        if !decision.resume {
+                            self.update_session(session_id, |s| s.handoff = None);
+                            break (attempt_res, attempt_reply, attempt_denied);
+                        }
+                        answer = decision.note.unwrap_or_default();
+                        recovery = 2;
+                    } else {
+                        recovery = 1;
+                    }
+                    self.add_milestone(session_id, "Checking the requested outcome", "progress");
+                    let trace = snapshot.steps.iter().rev().take(12).rev()
+                        .map(|st| format!("{} ({})", normalize_tool_name(&st.tool), if st.ok && st.result_received { "returned" } else { "unconfirmed" }))
+                        .collect::<Vec<_>>().join(", ");
+                    continuation = format!("\n\nContinue this same run. Verification gap: {} Recent tools: {trace}. Prior reply (unverified): {}\nHuman update: {answer}\nInspect current state first. Do not restart or repeat side effects. Complete only missing authorized work. Check each outcome and end with the required Verified: checkpoint. If still blocked ask for the specific human help needed.", check.note, attempt_reply.chars().take(1500).collect::<String>());
                     continue;
                 }
             }
@@ -2891,15 +2971,6 @@ impl ComputerTeamManager {
                 if reply::limit_of(&reply_text).is_none() {
                     live.usage.record_success(harness.id());
                 }
-                self.update_session(session_id, |s| {
-                    s.input_tokens = s.input_tokens.saturating_add(summary.usage.input);
-                    s.output_tokens = s.output_tokens.saturating_add(summary.usage.output);
-                    s.cache_read_tokens = s.cache_read_tokens.saturating_add(summary.usage.cache_read);
-                    s.cache_write_tokens = s.cache_write_tokens.saturating_add(summary.usage.cache_write);
-                    if let Some(cost) = summary.cost_usd {
-                        s.cost_usd = Some(s.cost_usd.unwrap_or(0.0) + cost);
-                    }
-                });
                 if let Some(limit) = reply::limit_of(&reply_text) {
                     let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
                     let disp = limit.disposition(quota_attempt, quota_cfg.max_wait_secs);
@@ -2943,19 +3014,20 @@ impl ComputerTeamManager {
                 } else if summary.ok && !reply_text.trim().is_empty() {
                     let trimmed = reply_text.trim().to_string();
                     self.update_session(session_id, |s| {
-                        let ver = compute_verification(&s.task, &s.steps);
-                        crate::log::note(&format!(
-                            "computer {session_id}: done ({} chars) verified={} note={}",
-                            trimmed.len(),
-                            ver.verified,
-                            ver.note
-                        ));
+                        let ver = checked.unwrap_or_else(|| goal_check(&s.task, &s.steps));
+                        let blocked = !ver.verified && comp_settings.strict_verification;
                         s.verification = Some(ver.clone());
-                        s.status = "done".into();
-                        s.final_reply = trimmed.clone();
+                        s.status = if blocked { "failed" } else { "done" }.into();
+                        s.handoff = None;
+                        if blocked {
+                            s.error = Some(format!("Goal unverified. {}", ver.note));
+                            s.stream_text.clear();
+                        } else {
+                            s.final_reply = trimmed.clone();
+                        }
                         if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
-                            main.status = "reported".into();
-                            main.report = trimmed;
+                            main.status = if blocked { "failed" } else { "reported" }.into();
+                            main.report = if blocked { ver.note.clone() } else { trimmed };
                         }
                         let step_tuples = s
                             .steps
@@ -2982,7 +3054,9 @@ impl ComputerTeamManager {
                     };
                     crate::log::note(&format!("computer {session_id}: failed — {err_msg}"));
                     self.update_session(session_id, |s| {
-                        let ver = compute_verification(&s.task, &s.steps);
+                        s.handoff = None;
+                        let mut ver = checked.unwrap_or_else(|| goal_check(&s.task, &s.steps));
+                        if ver.verified { ver.verified = false; ver.note = "The run stopped before completion.".into(); }
                         s.verification = Some(ver);
                         s.status = "failed".into();
                         s.error = Some(err_msg.clone());
@@ -4781,6 +4855,9 @@ fn dispatch_overlay_media_key(key: &str) {
 
 fn summarize_tool_call(name: &str, raw_input: &Value) -> String {
     let input_cow = unwrap_tool_input(raw_input);
+    if normalize_tool_name(name) == "report_milestone" {
+        return input_cow.get("text").and_then(Value::as_str).unwrap_or("").trim().chars().take(240).collect();
+    }
     let input = input_cow.as_ref();
     let stripped = normalize_tool_name(name);
     if stripped == "computer_act" {
@@ -5007,16 +5084,65 @@ fn is_unknown_model_error(err: &anyhow::Error) -> bool {
         || (low.contains("model") && low.contains("does not exist"))
 }
 
+fn requests_delivery(low: &str) -> bool {
+    let task = low.trim_start();
+    if ["how ", "explain ", "do not send", "don't send"].iter().any(|v| task.starts_with(v)) {
+        return false;
+    }
+    ["send ", "submit ", "post ", "message ", "dm ", "email ", "reply to ", "text "]
+        .iter().any(|v| task.starts_with(v))
+        || ["please send ", "you send ", "and send ", "then send ", "and submit ", "please submit ", "you submit "]
+            .iter().any(|v| task.contains(v))
+        || (task.contains("schedule") && task.contains("to send "))
+}
+
+fn requests_action(low: &str) -> bool {
+    let task = low.trim_start();
+    if requests_delivery(task) {
+        return true;
+    }
+    if ["how ", "what ", "explain ", "draft ", "write a reply"].iter().any(|v| task.starts_with(v)) {
+        return false;
+    }
+    let imperative = task.strip_prefix("please ").or_else(|| task.strip_prefix("can you "))
+        .or_else(|| task.strip_prefix("could you ")).unwrap_or(task);
+    ["create ", "make a file", "build ", "run ", "fix ", "research ", "verify the ", "verify my ", "check my ",
+        "look up ", "search ", "take a screenshot", "find the latest", "update my "]
+        .iter().any(|verb| imperative.starts_with(verb))
+        || task.split_whitespace().any(|word| matches!(word,
+            "open" | "click" | "schedule" | "download" | "upload" | "move" | "copy" |
+            "install" | "delete" | "rename" | "submit" | "save" | "fill" | "zip" | "unzip" | "merge"))
+}
+
+/// A screenshot alone only shows that the agent looked. Ask it to identify the
+/// observed outcome after checking the final state, with a successful tool trace.
+fn goal_check(task: &str, steps: &[ComputerStep]) -> ComputerVerification {
+    let mut check = compute_verification(task, steps);
+    if !check.verified || (check.mutating_actions == 0 && !requests_action(&task.to_ascii_lowercase())) {
+        return check;
+    }
+    let evidence = steps.iter().rev()
+        .take_while(|step| normalize_tool_name(&step.tool) == "report_milestone")
+        .filter(|step| step.ok && step.result_received && step.agent == "Main Agent")
+        .find_map(|step| step.summary.strip_prefix("Verified:").map(str::trim)
+            .filter(|text| text.split_whitespace().count() >= 2));
+    if let Some(text) = evidence {
+        check.note = text.to_string();
+    } else {
+        check.verified = false;
+        check.note = "The bot hasn’t reported what confirmed the requested outcome.".into();
+    }
+    check
+}
+
 /// Deterministic post-run audit so an agent cannot silently claim it sent a message or
 /// finished an action when it only opened a page or never verified the screen afterwards.
 fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerification {
     let low = task.to_ascii_lowercase();
-    let expects_delivery = [
-        "send ", "message ", "say ", "reply", "dm ", "text ", "post ", "submit", "comment", "email ",
-    ]
-    .iter()
-    .any(|kw| low.contains(kw));
-
+    let expects_delivery = requests_delivery(&low);
+    let mut last_action_failed = false;
+    let mut observed_action = false;
+    let mut sent = false;
     let mut action_count = 0usize;
     let mut mutating_actions = 0usize;
     let mut typed_or_sent = false;
@@ -5025,8 +5151,18 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
 
     for (idx, st) in steps.iter().enumerate() {
         let tool = normalize_tool_name(&st.tool);
+        let ok = st.ok && st.result_received;
+        if !matches!(tool, "report_milestone" | "request_human_intervention" | "request_secret" | "computer_screen" |
+            "browser_dom" | "browser_extract" | "computer_inspect_point" | "list_bots" | "connector_tools") {
+            observed_action |= ok;
+            last_action_failed = !ok;
+        }
+        if matches!(tool, "browser_dom" | "browser_extract" | "computer_screen" | "computer_inspect_point") {
+            observed_action |= ok && ["screenshot", "my screen", "check my", "verify ", "research ", "look up "]
+                .iter().any(|v| low.contains(v));
+        }
         if tool == "computer_screen" {
-            if st.ok {
+            if ok {
                 last_screen_idx = Some(idx);
             }
             continue;
@@ -5036,7 +5172,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             "doc_build_script" | "doc_create_pptx" | "doc_create_docx" | "doc_create_xlsx" | "doc_edit_pptx" | "doc_edit_docx"
         ) {
             action_count += 1;
-            if st.ok {
+            if ok {
                 mutating_actions += 1;
                 last_mut_idx = Some(idx);
                 last_screen_idx = Some(idx);
@@ -5045,7 +5181,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
         }
         if tool == "computer_pdf" {
             action_count += 1;
-            if st.ok && (st.summary.starts_with("computer_pdf split") || st.summary.starts_with("computer_pdf merge")) {
+            if ok && (st.summary.starts_with("computer_pdf split") || st.summary.starts_with("computer_pdf merge")) {
                 mutating_actions += 1;
                 last_mut_idx = Some(idx);
                 last_screen_idx = Some(idx);
@@ -5064,7 +5200,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             .any(|p| st.summary.starts_with(p));
             if mutating_sched {
                 action_count += 1;
-                if st.ok {
+                if ok {
                     mutating_actions += 1;
                     last_mut_idx = Some(idx);
                     last_screen_idx = Some(idx);
@@ -5079,7 +5215,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
         }
         if tool == "use_terminal" {
             action_count += 1;
-            if st.ok {
+            if ok {
                 mutating_actions += 1;
                 last_mut_idx = Some(idx);
                 last_screen_idx = Some(idx);
@@ -5102,7 +5238,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             let running_macro = tool == "computer_macro" && st.summary.starts_with("computer_macro run");
             if mutating_file || running_macro {
                 action_count += 1;
-                if st.ok {
+                if ok {
                     mutating_actions += 1;
                     last_mut_idx = Some(idx);
                     if mutating_file {
@@ -5113,7 +5249,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             continue;
         }
         if matches!(tool, "browser_dom" | "browser_eval" | "browser_extract" | "computer_inspect_point") {
-            if st.ok {
+            if ok {
                 last_screen_idx = Some(idx);
             }
             continue;
@@ -5124,6 +5260,8 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
         ) {
             action_count += 1;
             let low_sum = st.summary.to_ascii_lowercase();
+            sent |= ok && ((tool == "browser_click" && (low_sum.contains("send") || low_sum.contains("submit")))
+                || (tool == "browser_batch" && low_sum.contains("[send]")));
             let is_mut = match tool {
                 "browser_click" | "browser_fill" | "browser_upload" => true,
                 "browser_download" => !low_sum.contains("\"list\"") && !low_sum.contains("\"prepare\""),
@@ -5132,14 +5270,14 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
                     .any(|v| low_sum.contains(v)),
                 _ => false,
             };
-            if is_mut {
+            if is_mut && ok {
                 mutating_actions += 1;
                 last_mut_idx = Some(idx);
-                if tool == "browser_download" && st.ok {
+                if tool == "browser_download" && ok {
                     last_screen_idx = Some(idx);
                 }
             }
-            if st.ok
+            if ok
                 && (tool == "browser_fill"
                     || (tool == "browser_click" && low_sum.contains("send"))
                     || (tool == "browser_batch"
@@ -5147,7 +5285,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             {
                 typed_or_sent = true;
             }
-            if st.ok && st.summary.contains("[+dom]") {
+            if ok && st.summary.contains("[+dom]") {
                 last_screen_idx = Some(idx);
             }
             continue;
@@ -5155,17 +5293,21 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
         if tool == "computer_act" {
             action_count += 1;
             let verb = st.summary.split_whitespace().next().unwrap_or("");
-            if matches!(verb, "click" | "click_text" | "type" | "press" | "drag" | "scroll" | "batch") {
+            if ok && matches!(verb, "open_url" | "switch_app" | "click" | "click_text" | "type" | "press" | "drag" | "scroll" | "batch") {
                 mutating_actions += 1;
                 last_mut_idx = Some(idx);
             }
-            if st.ok
+            if ok
                 && (matches!(verb, "type" | "press" | "batch")
                     || (verb == "click_text" && st.summary.to_ascii_lowercase().contains("send")))
             {
                 typed_or_sent = true;
             }
-            if st.ok && st.summary.contains("[+screen]") {
+            let summary = st.summary.to_ascii_lowercase();
+            sent |= ok && ((verb == "type" && summary.ends_with("+enter"))
+                || summary.contains("+enter [+screen]") || (verb == "press" && (summary.contains("return") || summary.contains("enter")))
+                || (verb == "click_text" && (summary.contains("send") || summary.contains("submit"))));
+            if ok && st.summary.contains("[+screen]") {
                 last_screen_idx = Some(idx);
             }
         }
@@ -5177,31 +5319,19 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
         _ => false,
     };
 
-    if expects_delivery && (!typed_or_sent || mutating_actions == 0) {
-        return ComputerVerification {
-            verified: false,
-            action_count,
-            mutating_actions,
-            typed_or_sent,
-            post_action_screen,
-            note: "Unverified: task asked to send/submit, but no typing or send action was executed.".into(),
-        };
-    }
-    let expects_tool_action = [
-        "open ", "click ", "create ", "make ", "build ", "schedule ", "download ", "upload ",
-        "move ", "copy ", "zip ", "extract ", "split ", "merge ",
-    ]
-    .iter()
-    .any(|kw| low.contains(kw));
-    if load_computer_settings().strict_verification && expects_tool_action && steps.is_empty() {
-        return ComputerVerification {
-            verified: false,
-            action_count,
-            mutating_actions,
-            typed_or_sent,
-            post_action_screen,
-            note: "Unverified: task requested an action, but no computer, browser, document, or schedule tool was executed.".into(),
-        };
+    let scheduled = low.contains("schedule") && steps.iter().any(|st| st.ok && st.result_received &&
+        (st.summary.starts_with("computer_schedule schedule_once") || st.summary.starts_with("computer_schedule create_routine")));
+    let missing = if last_action_failed {
+        Some("The last action failed or returned no result.")
+    } else if expects_delivery && !sent && !scheduled {
+        Some("No send or submit action was confirmed. Check the destination before trying again.")
+    } else if requests_action(&low) && !observed_action {
+        Some("No successful action was recorded for this request.")
+    } else {
+        None
+    };
+    if let Some(note) = missing {
+        return ComputerVerification { verified: false, action_count, mutating_actions, typed_or_sent, post_action_screen, note: note.into() };
     }
     if mutating_actions > 0 && !post_action_screen {
         return ComputerVerification {
@@ -5210,13 +5340,13 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             mutating_actions,
             typed_or_sent,
             post_action_screen,
-            note: "Unverified: no screenshot was captured after the last action to confirm the result on screen.".into(),
+            note: "The final state was not checked after the last action. Inspect the screen or page.".into(),
         };
     }
     let note = if mutating_actions > 0 {
-        format!("Verified on screen after {mutating_actions} action(s).")
+        format!("Checked tool results for {mutating_actions} action(s).")
     } else if last_screen_idx.is_some() {
-        "Verified via desktop screenshot.".into()
+        "Inspected the screen or page.".into()
     } else {
         "Completed without desktop mutations.".into()
     };
@@ -5284,9 +5414,8 @@ impl SessionLogTracker {
         }
     }
 
-    fn on_call(&mut self, id: String, agent: &str, raw_tool: &str, summary: String, raw_input: Value) -> usize {
+    fn on_call(&mut self, seq: usize, id: String, agent: &str, raw_tool: &str, summary: String, raw_input: Value) {
         self.total_steps += 1;
-        let seq = self.total_steps;
         let input = unwrap_tool_input(&raw_input).into_owned();
         let tool = normalize_tool_name(raw_tool).to_string();
         let action = if tool == "computer_act" {
@@ -5327,7 +5456,6 @@ impl SessionLogTracker {
                 denied_reason: None,
             },
         );
-        seq
     }
 
     fn on_permission_denied(&mut self, agent: &str, raw_tool: &str) -> Option<usize> {
@@ -5354,8 +5482,18 @@ impl SessionLogTracker {
         let pending = self
             .pending
             .remove(id)
-            .or_else(|| self.last_pending_id.take().and_then(|k| self.pending.remove(&k)))?;
-        if self.last_pending_id.as_deref() == Some(id) {
+            .or_else(|| {
+                // Do not attach another tool's result to an outstanding action.
+                if self.pending.len() != 1 {
+                    return None;
+                }
+                let key = self.last_pending_id.as_ref()?;
+                if !id.is_empty() && !key.starts_with("step-") {
+                    return None;
+                }
+                self.pending.remove(key)
+            })?;
+        if self.pending.is_empty() || self.last_pending_id.as_deref() == Some(id) {
             self.last_pending_id = None;
         }
         let duration_ms = pending.started_at.elapsed().as_millis() as u64;
@@ -5472,8 +5610,8 @@ fn spawn_agent_event_collector(
                     let summary = summarize_tool_call(&name, &input);
                     let desktop_gui = is_host_desktop_tool(&name, &input);
                     mgr_stream.push_activity(&sid_stream, &activity_agent, summary.clone());
-                    mgr_stream.record_step(&sid_stream, &step_agent, &name, summary.clone(), true);
-                    let seq = tracker_stream.lock().unwrap().on_call(id, &step_agent, &name, summary, input);
+                    let seq = mgr_stream.record_step(&sid_stream, &step_agent, &name, summary.clone(), true);
+                    tracker_stream.lock().unwrap().on_call(seq, id, &step_agent, &name, summary, input);
                     if desktop_gui && let Some((ref ov_mgr, ref ov_id)) = host_overlay_ctx {
                         if !overlay_started {
                             let mgr_cb = Arc::clone(ov_mgr);
@@ -5508,10 +5646,16 @@ fn spawn_agent_event_collector(
                     if !snippet.is_empty() {
                         mgr_stream.push_activity(&sid_stream, &activity_agent, format!("Result: {snippet}"));
                     }
-                    if let Some((seq, ok)) = tracker_stream.lock().unwrap().on_result(&id, &out)
-                        && !ok
-                    {
-                        mgr_stream.mark_step_failed(&sid_stream, seq);
+                    if let Some((seq, ok)) = tracker_stream.lock().unwrap().on_result(&id, &out) {
+                        mgr_stream.update_session(&sid_stream, |s| {
+                            let Some(first) = s.steps.first().map(|step| step.seq) else { return };
+                            if let Some(step) = s.steps.get_mut(seq.wrapping_sub(first)) {
+                                step.result_received = !out.trim().is_empty();
+                            }
+                        });
+                        if !ok {
+                            mgr_stream.mark_step_failed(&sid_stream, seq);
+                        }
                     }
                 }
                 HarnessEvent::PermissionDecided { tool, allowed: false } => {
@@ -5556,6 +5700,10 @@ fn result_looks_failed(out: &str) -> bool {
         || (low.starts_with("computer_act(") && low.contains("failed:"))
         || (low.starts_with("computer_screen") && low.contains("failed:"))
         || low.starts_with("unknown tool:")
+        || low.starts_with(r#"{"ok":false"#)
+        || low.starts_with(r#"{"ok": false"#)
+        || low.starts_with(r#"{"success":false"#)
+        || low.starts_with(r#"{"success": false"#)
         || low.contains("refused to click")
         || low.contains("wayland remote desktop is not connected")
         || low.contains("\"iserror\":true")
@@ -5801,9 +5949,34 @@ mod tests {
     }
 
     #[test]
+    fn goal_check_requires_a_returned_action_and_an_outcome_after_it() {
+        let step = |tool: &str, summary: &str| ComputerStep {
+            result_received: true, seq: 1, ts: 0, agent: "Main Agent".into(),
+            tool: tool.into(), summary: summary.into(), ok: true,
+        };
+        let mut steps = vec![step("browser_fill", "browser_fill [+dom]")];
+        let proof = step("report_milestone", "Verified: Receipt 123 displayed");
+        steps.push(proof.clone());
+        assert!(!goal_check("Send the message", &steps).verified);
+        steps.push(step("browser_click", "browser_click Send [+dom]"));
+        assert!(!goal_check("Send the message", &steps).verified);
+        steps.push(proof);
+        assert!(goal_check("Send the message", &steps).verified);
+        steps[2].result_received = false;
+        assert!(!goal_check("Send the message", &steps).verified);
+        assert!(!goal_check("Open the calendar", &[]).verified);
+        assert!(!goal_check("Create a slide deck", &[]).verified);
+        assert!(!goal_check("Draft an email and send it", &[]).verified);
+        assert!(!goal_check("Verify the export", &[step("report_milestone", "Verified: Export complete")]).verified);
+        assert!(goal_check("Draft an email to Sam", &[]).verified);
+        assert!(goal_check("Verify this arithmetic: 2 + 2 = 4", &[]).verified);
+    }
+
+    #[test]
     fn failed_steps_do_not_count_as_verified_delivery() {
         let steps = vec![
             ComputerStep {
+                result_received: true,
                 seq: 1,
                 ts: 0,
                 agent: "Main Agent".into(),
@@ -5812,6 +5985,7 @@ mod tests {
                 ok: true,
             },
             ComputerStep {
+                result_received: true,
                 seq: 2,
                 ts: 0,
                 agent: "Main Agent".into(),
@@ -5938,6 +6112,7 @@ mod tests {
     #[test]
     fn verification_accepts_use_terminal_without_requiring_screenshot() {
         let steps = vec![ComputerStep {
+            result_received: true,
             seq: 1,
             ts: 0,
             agent: "Main Agent".into(),
@@ -5954,6 +6129,7 @@ mod tests {
     #[test]
     fn verification_accepts_self_scheduled_future_send_without_false_failure() {
         let steps = vec![ComputerStep {
+            result_received: true,
             seq: 1,
             ts: 0,
             agent: "Main Agent".into(),
@@ -5974,6 +6150,7 @@ mod tests {
     fn verification_handles_xlsx_and_computer_files_without_false_screen_failure() {
         let steps = vec![
             ComputerStep {
+                result_received: true,
                 seq: 1,
                 ts: 0,
                 agent: "Main Agent".into(),
@@ -5982,6 +6159,7 @@ mod tests {
                 ok: true,
             },
             ComputerStep {
+                result_received: true,
                 seq: 2,
                 ts: 1,
                 agent: "Main Agent".into(),
@@ -5999,6 +6177,7 @@ mod tests {
     #[test]
     fn verification_accepts_browser_batch_and_dom_after() {
         let steps = vec![ComputerStep {
+            result_received: true,
             seq: 1,
             ts: 0,
             agent: "Main Agent".into(),

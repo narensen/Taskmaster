@@ -12,7 +12,8 @@ import {
   AppWindow,
   ArrowLeft,
   ArrowUp,
-  ArrowUpRight,
+  CornerLeftUp,
+  ChevronDown,
   Camera,
   Check,
   CheckCircle2,
@@ -1875,6 +1876,12 @@ export function AssistantWorkspace({
     loadSessions();
   };
 
+  const greeting = activeBot?.greeting?.trim();
+  const tabCount = caps?.chrome_extension_tabs ?? 0;
+  const chatSubtitle = caps?.chrome_extension_connected
+    ? `Chrome connected · ${tabCount} ${tabCount === 1 ? "tab" : "tabs"}`
+    : greeting ? null : activeBot?.tagline;
+
   const composerElement = (
     <form
       className="comp-composer"
@@ -2021,58 +2028,58 @@ export function AssistantWorkspace({
             ? "Describe how to edit or reformat the attached file(s)…"
             : activeSession?.status === "running"
               ? "Ask for an update…"
-              : "Write a message or type / for commands"
+              : "Message or type / for commands"
         }
         aria-label="Bot message"
         disabled={launching}
       />
       <div className="comp-composer-bar">
+        {installedProviders.length > 0 && (
+          <div className="chat-models">
+            <SelectMenu
+              ariaLabel="Provider"
+              variant="pill"
+              value={selectedProvider}
+              icon={selectedProvider ? <ProviderLogo id={selectedProvider} size={13} /> : undefined}
+              options={installedProviders.map((p) => {
+                const st = statusById.get(p.id);
+                const note =
+                  st?.signed_in === true
+                    ? st.account
+                      ? `Signed in · ${st.account}`
+                      : "Signed in"
+                    : st?.signed_in === false
+                      ? "Not signed in"
+                      : undefined;
+                return { value: p.id, label: p.name, note };
+              })}
+              onChange={(val) => onProviderChange(val)}
+            />
+            {activeProvider && activeProvider.models.length > 0 && (
+              <>
+                <span className="muted small" aria-hidden>/</span>
+                <SelectMenu
+                  ariaLabel="Model"
+                  variant="pill"
+                  value={selectedModel}
+                  options={activeProvider.models.map((m) => ({
+                    value: m.id,
+                    label: m.name || m.id,
+                    note: m.default ? "Default" : undefined,
+                  }))}
+                  onChange={(val) => setSelectedModel(val)}
+                />
+              </>
+            )}
+          </div>
+        )}
         <div className="comp-composer-tools">
-          {installedProviders.length > 0 && (
-            <>
-              <SelectMenu
-                ariaLabel="Provider"
-                variant="pill"
-                value={selectedProvider}
-                icon={selectedProvider ? <ProviderLogo id={selectedProvider} size={13} /> : undefined}
-                options={installedProviders.map((p) => {
-                  const st = statusById.get(p.id);
-                  const note =
-                    st?.signed_in === true
-                      ? st.account
-                        ? `Signed in · ${st.account}`
-                        : "Signed in"
-                      : st?.signed_in === false
-                        ? "Not signed in"
-                        : undefined;
-                  return { value: p.id, label: p.name, note };
-                })}
-                onChange={(val) => onProviderChange(val)}
-              />
-              {activeProvider && activeProvider.models.length > 0 && (
-                <>
-                  <span className="muted small" aria-hidden>/</span>
-                  <SelectMenu
-                    ariaLabel="Model"
-                    variant="pill"
-                    value={selectedModel}
-                    options={activeProvider.models.map((m) => ({
-                      value: m.id,
-                      label: m.name || m.id,
-                      note: m.default ? "Default" : undefined,
-                    }))}
-                    onChange={(val) => setSelectedModel(val)}
-                  />
-                </>
-              )}
-            </>
-          )}
           <button
             type="button"
             className="comp-icon-btn"
             disabled={uploadingFile || launching}
             onClick={() => fileInputRef.current?.click()}
-            title="Upload .pptx, .docx, .pdf, or template to inspect & edit"
+            title="Attach a document, spreadsheet, or presentation"
             aria-label="Attach file"
           >
             <Paperclip size={14} />
@@ -2099,6 +2106,7 @@ export function AssistantWorkspace({
             onClick={toggleVoiceMode}
             title={voiceModeOn ? "Voice Mode ON (Auto-speak + VAD)" : "Enable Voice Mode"}
             aria-label="Toggle Voice Mode"
+            aria-pressed={voiceModeOn}
             data-testid="comp-voice-mode-btn"
           >
             {voiceModeOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
@@ -2448,7 +2456,7 @@ export function AssistantWorkspace({
                       bg: "transparent",
                     }}
                     name={activeBot?.name || "Taskmaster"}
-                    size={104}
+                    size={80}
                     isMainPa={currentBotId === "taskmaster-pa"}
                     interactive
                     mood={
@@ -2461,35 +2469,33 @@ export function AssistantWorkspace({
                     audioLevel={voiceAudioLevel}
                   />
                 </div>
-                <h1 className="comp-hero-title">Ask {activeBot?.name || "Taskmaster"}</h1>
-                {(activeBot?.tagline || caps?.chrome_extension_connected) && (
-                  <p className="comp-hero-tagline">
-                    {activeBot?.tagline ||
-                      (caps?.chrome_extension_connected
-                        ? `Chrome connected · ${caps.chrome_extension_tabs ?? 0} ${(caps.chrome_extension_tabs ?? 0) === 1 ? "tab" : "tabs"}`
-                        : "")}
-                  </p>
-                )}
+                <h1 className="comp-hero-title">
+                  {greeting || `Ask ${activeBot?.name || "Taskmaster"}`}
+                </h1>
+                {chatSubtitle && <p className="comp-hero-tagline">{chatSubtitle}</p>}
               </div>
 
               <div className="comp-hero-composer">{composerElement}</div>
 
-              <div className="bot-starters" role="group" aria-label="Suggested tasks">
-                {(activeBot?.starters?.length ? activeBot.starters : QUICK_TASKS).map((task, i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    className="bot-starter-card"
-                    onClick={() => {
-                      setDraft(current => current ? current + "\n" + task : task);
-                      textareaRef.current?.focus();
-                    }}
-                  >
-                    <span className="bot-starter-text">{task}</span>
-                    <ArrowUpRight size={14} className="bot-starter-arrow" aria-hidden />
-                  </button>
-                ))}
-              </div>
+              <details className="chat-suggestions" open>
+                <summary>Suggested tasks <ChevronDown size={15} aria-hidden /></summary>
+                <div className="bot-starters" role="group" aria-label="Suggested tasks">
+                  {(activeBot?.starters?.length ? activeBot.starters : QUICK_TASKS).map((task, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      className="bot-starter-card"
+                      onClick={() => {
+                        setDraft(current => current ? current + "\n" + task : task);
+                        textareaRef.current?.focus();
+                      }}
+                    >
+                      <span className="bot-starter-text">{task}</span>
+                      <CornerLeftUp size={15} className="bot-starter-arrow" aria-hidden />
+                    </button>
+                  ))}
+                </div>
+              </details>
             </div>
           </div>
         ) : (

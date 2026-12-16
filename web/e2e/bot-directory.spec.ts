@@ -208,6 +208,27 @@ test("old Computer links open the owning bot and keep an older linked request re
   await expect(page.locator(".comp-turn").last()).toContainText("Look up edition 24.");
 });
 
+test("phone chat keeps Send beside attachments and preserves drafts when hiding suggestions", async ({ page, openFixture }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await openFixture("/bots?bot=taskmaster-pa");
+  const chat = page.getByTestId("bots-chat-page");
+  const message = chat.getByLabel("Bot message");
+  const suggestions = chat.getByRole("group", { name: "Suggested tasks" });
+  await suggestions.getByRole("button").first().click();
+  await expect(message).toBeFocused();
+  const draft = await message.inputValue();
+  expect(draft.length).toBeGreaterThan(0);
+  await chat.locator("summary").filter({ hasText: "Suggested tasks" }).click();
+  await expect(suggestions).toBeHidden();
+  await expect(message).toHaveValue(draft);
+  const send = chat.getByRole("button", { name: "Send message" });
+  await expect(send).toBeEnabled();
+  const attach = await chat.getByRole("button", { name: "Attach file" }).boundingBox();
+  const submit = await send.boundingBox();
+  expect(Math.abs(attach!.y - submit!.y)).toBeLessThan(5);
+  expect(submit!.x + submit!.width).toBeLessThanOrEqual(320);
+});
+
 test("one tools panel fits a narrow phone and restores the chat draft and keyboard focus", async ({ page, open }) => {
   await page.setViewportSize({ width: 320, height: 640 });
   await open("/bots?bot=taskmaster-pa");

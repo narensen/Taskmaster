@@ -27770,3 +27770,37 @@ a,
   .shell .comp-doc-desktop-open { display: none; }
   .shell .comp-doc-dl-btn { min-height: 44px; }
 }
+
+/* Give search and workspace destinations distinct hit areas. */
+.shell .side > .side-search .palette-hint {
+  padding-inline: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-elev);
+}
+.shell .side > .side-search .palette-hint kbd { font-size: 11px; }
+.shell .side > .nav.destinations .nav-ade-toggle { box-shadow: none; }
+.shell .side > .nav.destinations .nav-ade-items a.on[aria-current="page"] {
+  background: var(--bg-active) !important;
+  border-radius: 7px;
+}
+.shell.theme-dark .side > .nav.destinations a.on[aria-current="page"] {
+  box-shadow: none !important;
+}
+.shell.theme-dark .side > .nav.destinations a.on[aria-current="page"] svg {
+  color: var(--ink) !important;
+}
+.shell.theme-dark .bot-directory-hero .bot-directory-controls button.primary:not(:disabled) {
+  background: var(--ink) !important;
+  color: var(--bg) !important;
+}
+.shell.theme-dark .bot-directory-hero .bot-directory-controls button.primary:not(:disabled):hover {
+  background: color-mix(in srgb, var(--ink) 88%, var(--bg)) !important;
+}
+@media (min-width: 901px) and (min-height: 720px) {
+  .shell .side > .side-search { margin-block: 4px; }
+  .shell:is(.theme-light,.theme-dark) .side.side-no-gallery > .nav.destinations :is(a, .nav-ade-toggle) {
+    min-height: clamp(31px, 4vh, 36px);
+    padding-inline: 10px;
+  }
+}

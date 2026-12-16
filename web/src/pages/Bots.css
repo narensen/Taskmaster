@@ -126,20 +126,23 @@
 .shell .bot-ideas button:hover { background: var(--bg-hover); }
 .shell .bot-directory-actions .bot-card-action-btn:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
 
-/* The built-in assistant reverses the page's ink and paper. */
+/* Keep the portrait texture behind the assistant, clear of text and controls. */
 .bot-directory-row[data-bot-id="taskmaster-pa"] {
   grid-column: 1 / -1;
-  background: #fafafa;
-  color: #101010;
-  --muted: #545454;
-  --ink: #101010;
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
 }
-.theme-light .bot-directory-row[data-bot-id="taskmaster-pa"] {
-  background: #101010;
-  color: #fafafa;
-  --muted: #bdbdbd;
-  --ink: #fafafa;
+.bot-directory-row[data-bot-id="taskmaster-pa"]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(circle, var(--muted) 1px, transparent 1.2px) center / 14px 14px;
+  mask-image: linear-gradient(to right, transparent 42%, black);
+  opacity: .28;
 }
+.bot-directory-row[data-bot-id="taskmaster-pa"] .bot-card-avatar-stage { position: relative; }
 .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-directory-chat {
   flex-direction: row-reverse;
   justify-content: space-between;
@@ -158,8 +161,8 @@
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  background: #101010;
-  color: white;
+  background: var(--ink);
+  color: var(--bg);
   border-radius: 9px;
   padding: 0 16px;
   min-height: 40px;
@@ -167,24 +170,33 @@
   margin-top: 16px;
   order: 2;
 }
-.theme-light .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-open-chat { background: white; color: #101010; }
-.bot-ideas { margin-top: 40px; }
+.bot-directory-chat:hover .bot-open-chat { box-shadow: 0 0 0 3px var(--line); }
+.bot-ideas { margin-top: 34px; }
 .bot-ideas h2 { font-size: 19px; letter-spacing: -.02em; margin: 0 0 14px; }
 .bot-ideas > div { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .shell .bot-ideas button {
-  display: grid;
-  justify-items: center;
-  gap: 12px;
-  padding: 16px 4px;
-  background: transparent;
-  border: 0;
-  border-radius: 12px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: clamp(12px, 2cqi, 18px);
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: 14px;
   color: var(--ink);
   white-space: normal;
+  text-align: left;
 }
-.bot-ideas button > span:last-child { display: flex; align-items: center; gap: 6px; }
+.bot-ideas .idea-add { position: absolute; top: 16px; right: 16px; color: var(--muted); }
+.bot-ideas strong { font-size: 15px; letter-spacing: -.02em; font-weight: 600; }
+.bot-ideas button > span:last-child { color: var(--muted); font-size: 13px; line-height: 1.45; }
+.shell .bot-ideas button:hover { border-color: var(--muted); }
+.bot-ideas button:hover .idea-add { color: var(--ink); }
 @container (max-width: 620px) {
   .bot-directory-list, .bot-ideas > div { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 6px; }
+  .bot-ideas > div { gap: 10px; }
   .bot-directory-chat { padding: 10px 4px 0; gap: 8px; }
   .bot-card-title-row strong { font-size: 17px; }
   .bot-voice-launch span { display: none; }

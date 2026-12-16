@@ -17,21 +17,25 @@ const BOT_BLUEPRINTS = [
   {
     label: "Research analyst",
     model: "nova",
+    summary: "Compare sources and organize findings.",
     prompt: "Create a Research Analyst bot that browses portals, maps patents and founders, and compiles structured tables.",
   },
   {
     label: "Inbox triager",
     model: "pip",
+    summary: "Flag urgent messages and draft replies.",
     prompt: "Create an Inbox Triager bot that watches important messages, summarizes urgent threads, and drafts replies for my approval.",
   },
   {
     label: "Meeting brief",
     model: "hex",
+    summary: "Prepare talking points and follow-up tasks.",
     prompt: "Create a Meeting Brief bot that prepares talking points before calls and turns notes into clear follow-up tasks.",
   },
   {
     label: "Web operator",
     model: "lumi",
+    summary: "Collect data and fill out forms in Chrome.",
     prompt: "Create a Web Operator bot that uses my Chrome tabs to fill forms, gather data across pages, and verify results.",
   },
 ] as const;
@@ -395,8 +399,10 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
           <div>
             {BOT_BLUEPRINTS.map(bp => (
               <button type="button" key={bp.label} onClick={() => chooseIdea(bp.prompt)}>
-                <BotAvatar name={bp.label} model3d={bp.model} size={88} />
-                <span>{bp.label} <Plus size={14} aria-hidden /></span>
+                <BotAvatar name={bp.label} model3d={bp.model} size={72} />
+                <Plus className="idea-add" size={16} aria-hidden />
+                <strong>{bp.label}</strong>
+                <span>{bp.summary}</span>
               </button>
             ))}
           </div>

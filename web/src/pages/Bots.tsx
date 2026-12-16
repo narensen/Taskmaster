@@ -125,7 +125,7 @@ function BotPortrait({ bot, session, status, onEdit }: {
   const modelColors = DEFAULT_MODEL_COLORS[model3d] ?? DEFAULT_MODEL_COLORS.lumi;
   const colors = { ...modelColors, ...bot.colors };
   return (
-    <li className="bot-directory-row" data-bot-id={bot.id}>
+    <li className="bot-directory-row" data-bot-id={bot.id} data-bot-hover-box>
       <Link
         className="bot-directory-chat"
         to={`/bots?${params}`}

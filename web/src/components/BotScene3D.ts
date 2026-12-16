@@ -500,6 +500,7 @@ class SharedBotStage {
         for (const slot of this.slots.values()) {
           if (reduced) {
             slot.hovered = slot.dragging = false;
+            delete slot.canvas.dataset.botHovered;
             slot.spin360 = slot.pokeImpulse = slot.errorImpulse = slot.hoverAmount = 0;
             slot.orbitYaw = slot.orbitPitch = slot.orbitVelX = slot.orbitVelY = 0;
           }
@@ -664,6 +665,8 @@ class SharedBotStage {
       setHovered: (h: boolean) => {
         if (slot.hovered === h || !slot.config.interactive || this.reducedMotion) return;
         slot.hovered = h;
+        if (h) slot.canvas.dataset.botHovered = "true";
+        else delete slot.canvas.dataset.botHovered;
         slot.cachedRect = null;
         slot.settleUntil = performance.now() + 400;
         if (h && slot.visible) this.tracking.add(slot);

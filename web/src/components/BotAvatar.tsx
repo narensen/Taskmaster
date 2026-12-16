@@ -26,6 +26,11 @@ export function preferLiteAvatars(): boolean {
   return typeof cores === "number" && cores > 0 && cores <= 2;
 }
 
+/** The card or button that encloses an avatar, so a logo reacts to its whole box. */
+function findHoverBox(el: HTMLElement): HTMLElement {
+  return el.closest<HTMLElement>("[data-bot-hover-box], a, button") ?? el;
+}
+
 export const DEFAULT_MODEL_COLORS: Record<BotModel, BotColors> = {
   chad: {
     primary: "#F2F2F6",
@@ -271,6 +276,7 @@ export function BotAvatar({
   audioLevel = 0,
   flat,
   monochrome = false,
+  hoverBox = true,
   className = "",
 }: {
   avatar?: string | null;
@@ -286,12 +292,16 @@ export function BotAvatar({
   flat?: boolean;
   /** Draw this avatar in equal-channel greys. Used on the Bots screens. */
   monochrome?: boolean;
+  /** React while the pointer is anywhere in the surrounding card or button, not only the logo. */
+  hoverBox?: boolean;
   className?: string;
 }) {
   const [lite] = useState(preferLiteAvatars);
   const useFlat = Boolean(flat) || lite;
+  const avatarRef = useRef<HTMLSpanElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctrlRef = useRef<BotController | null>(null);
+  const hoveredRef = useRef(false);
   const dragState = useRef({
     distance: 0,
     active: false,
@@ -340,6 +350,7 @@ export function BotAvatar({
       if (!alive || !canvasRef.current) return;
       ctrlRef.current = getSharedBotStage().register(canvasRef.current, latest.current);
       ctrlRef.current.setAudioLevel(level.current);
+      if (hoveredRef.current) ctrlRef.current.setHovered(true);
     });
     return () => {
       alive = false;
@@ -348,11 +359,37 @@ export function BotAvatar({
     };
   }, [useFlat]);
 
+  useEffect(() => {
+    if (useFlat || !interactive) return;
+    const el = avatarRef.current;
+    if (!el) return;
+    const target = hoverBox ? findHoverBox(el) : el;
+    const enter = () => {
+      hoveredRef.current = true;
+      ctrlRef.current?.setHovered(true);
+    };
+    const leave = () => {
+      hoveredRef.current = false;
+      ctrlRef.current?.setHovered(false);
+      if (dragState.current.active) {
+        dragState.current.active = false;
+        ctrlRef.current?.setDragging(false);
+      }
+    };
+    target.addEventListener("pointerenter", enter);
+    target.addEventListener("pointerleave", leave);
+    return () => {
+      target.removeEventListener("pointerenter", enter);
+      target.removeEventListener("pointerleave", leave);
+    };
+  }, [useFlat, interactive, hoverBox]);
+
   const radius = size >= 64 ? 18 : size >= 40 ? 12 : size >= 24 ? 8 : 6;
 
   if (useFlat) {
     return (
       <span
+        ref={avatarRef}
         className={`bot-avatar bot-avatar-flat ${isMainPa ? "is-chad-pa" : ""} ${className}`}
         style={{ width: size, height: size, borderRadius: radius }}
         title={name}
@@ -376,6 +413,7 @@ export function BotAvatar({
 
   return (
     <span
+      ref={avatarRef}
       className={`bot-avatar ${isMainPa ? "is-chad-pa" : ""} ${interactive ? "is-360" : ""} ${className}`}
       style={{
         width: size,
@@ -386,14 +424,6 @@ export function BotAvatar({
       }}
       title={interactive ? `${name} — drag to rotate 360° or click to spin` : name}
       data-model-3d={resolvedModel}
-      onPointerEnter={() => ctrlRef.current?.setHovered(true)}
-      onPointerLeave={() => {
-        ctrlRef.current?.setHovered(false);
-        if (dragState.current.active) {
-          dragState.current.active = false;
-          ctrlRef.current?.setDragging(false);
-        }
-      }}
       onPointerDown={(e) => {
         if (!interactive) return;
         dragState.current = { active: true, moved: false, distance: 0, lastX: e.clientX, lastY: e.clientY };

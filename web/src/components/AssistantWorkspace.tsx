@@ -2419,6 +2419,7 @@ export function AssistantWorkspace({
             <div className="comp-hero">
               <div className="comp-hero-identity">
                 <div
+                  data-bot-hover-box
                   className={`bot-hero-stage is-${
                     voicePhase === "speaking"
                       ? "speaking"

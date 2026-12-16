@@ -75,7 +75,7 @@ export function Directory({
           const live = recent?.status === "running";
           const main = b.id === MAIN_BOT;
           return (
-            <li className="bot-directory-row" data-bot-id={b.id} key={b.id}>
+            <li className="bot-directory-row" data-bot-id={b.id} data-bot-hover-box key={b.id}>
               <button className="bot-directory-chat" onClick={() => open(b.id)} aria-label={"Chat with " + b.name}>
                 <div className="bot-card-avatar-stage">
                   <Avatar bot={b} size={main ? 132 : 96} live={live} />

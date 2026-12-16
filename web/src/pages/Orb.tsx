@@ -478,7 +478,7 @@ export function OrbCompanion() {
       <Problem error={voiceError} onRetry={toggleMic} />
 
       <main className="orb-companion-stage">
-        <div className={`orb-presence-wrap is-${orbMood}`}>
+        <div className={`orb-presence-wrap is-${orbMood}`} data-bot-hover-box>
           <span
             className="orb-acoustic-ring orb-ring-outer"
             aria-hidden

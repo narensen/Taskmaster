@@ -1690,6 +1690,12 @@ impl Driver {
                     );
                 }
                 let plan = self.with_forecast(plan)?;
+                // A drafted plan is already on disk. A plan supplied with the run lives only
+                // in request.json unless it is written here, which is where the run view and
+                // the records API read it.
+                if !drafted {
+                    self.records.save_plan(&self.id, &plan)?;
+                }
                 self.push_event(Event::PlanReady(plan))?;
                 self.grant_pages()?;
                 Ok(Step::Continue)

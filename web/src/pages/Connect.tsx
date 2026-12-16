@@ -877,10 +877,11 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
   const origin = relayOrigin(routes);
   const phonePairUrl = pairing ? `${origin}/phone${pairing.pair_fragment}` : "";
   const phoneCanOpen = !isLoopback(origin);
+  const relayTouched = Boolean(s && (s.enabled || s.url.trim() || s.publishable_key.trim() || s.configured));
   const relayState = !s
     ? null
     : !s.has_secret_key
-      ? "sync-off"
+      ? (relayTouched ? "sync-off" : null)
       : s.last_error
         ? "error"
         : !s.schema_ready
@@ -923,7 +924,7 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
           />
         </label>
         <label className="connect-field">
-          <span>Secret Key {s?.has_secret_key ? "(saved in vault)" : "(leave empty and sync stays off)"}</span>
+          <span>Secret Key {s?.has_secret_key ? "(saved in vault)" : relayTouched ? "(leave empty and sync stays off)" : "(optional until you connect)"}</span>
           <input
             type="password"
             value={secretKey}

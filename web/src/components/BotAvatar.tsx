@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import type { BotColors } from "../api";
-import type { BotModel3D, BotMood } from "./BotScene3D";
+import type { BotController, BotModel3D, BotMood } from "./BotScene3D";
 
 type BotModel = BotModel3D;
 
@@ -268,22 +268,9 @@ export function BotAvatar({
 }) {
   const useFlat = Boolean(flat);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const ctrlRef = useRef<{
-    update: (next: {
-      model3d: BotModel;
-      colors: BotColors;
-      size: number;
-      interactive?: boolean;
-      mood?: BotMood;
-      monochrome?: boolean;
-    }) => void;
-    setHovered: (h: boolean) => void;
-    setDragging: (d: boolean) => void;
-    drag: (dx: number, dy: number) => void;
-    poke: () => void;
-    dispose: () => void;
-  } | null>(null);
-  const dragState = useRef<{ active: boolean; moved: boolean; lastX: number; lastY: number }>({
+  const ctrlRef = useRef<BotController | null>(null);
+  const dragState = useRef({
+    distance: 0,
     active: false,
     moved: false,
     lastX: 0,
@@ -308,22 +295,28 @@ export function BotAvatar({
     [monochrome, resolvedColors],
   );
 
+  // Registration can finish after the bot or voice level has changed.
+  const config = useMemo(() => ({
+    model3d: resolvedModel, colors: paint, size, interactive, mood, monochrome,
+  }), [resolvedModel, paint, size, interactive, mood, monochrome]);
+  const latest = useRef(config);
+  const level = useRef(audioLevel);
+  useEffect(() => {
+    latest.current = config;
+    ctrlRef.current?.update(config);
+  }, [config]);
+  useEffect(() => {
+    level.current = audioLevel;
+    ctrlRef.current?.setAudioLevel(audioLevel);
+  }, [audioLevel]);
+
   useEffect(() => {
     if (useFlat) return;
     let alive = true;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
     void import("./BotScene3D").then(({ getSharedBotStage }) => {
       if (!alive || !canvasRef.current) return;
-      const stage = getSharedBotStage();
-      ctrlRef.current = stage.register(canvasRef.current, {
-        model3d: resolvedModel,
-        colors: paint,
-        size,
-        interactive,
-        mood,
-        monochrome,
-      });
+      ctrlRef.current = getSharedBotStage().register(canvasRef.current, latest.current);
+      ctrlRef.current.setAudioLevel(level.current);
     });
     return () => {
       alive = false;
@@ -331,27 +324,6 @@ export function BotAvatar({
       ctrlRef.current = null;
     };
   }, [useFlat]);
-
-  useEffect(() => {
-    if (useFlat) return;
-    ctrlRef.current?.update({
-      model3d: resolvedModel,
-      colors: paint,
-      size,
-      interactive,
-      mood,
-      monochrome,
-    });
-  }, [useFlat, resolvedModel, paint, size, interactive, mood, monochrome]);
-
-  useEffect(() => {
-    if (useFlat) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    void import("./BotScene3D").then(({ setBotAudioLevel }) => {
-      setBotAudioLevel(canvas, audioLevel);
-    });
-  }, [useFlat, audioLevel]);
 
   const radius = size >= 64 ? 18 : size >= 40 ? 12 : size >= 24 ? 8 : 6;
 
@@ -363,6 +335,7 @@ export function BotAvatar({
         title={name}
         data-model={resolvedModel}
         data-render-mode="2d"
+        data-mood={mood}
         aria-label={`${name} avatar`}
       >
         {resolvedModel === "chad" ? (
@@ -403,7 +376,7 @@ export function BotAvatar({
       }}
       onPointerDown={(e) => {
         if (!interactive) return;
-        dragState.current = { active: true, moved: false, lastX: e.clientX, lastY: e.clientY };
+        dragState.current = { active: true, moved: false, distance: 0, lastX: e.clientX, lastY: e.clientY };
         ctrlRef.current?.setDragging(true);
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -415,9 +388,8 @@ export function BotAvatar({
         if (!interactive || !dragState.current.active) return;
         const dx = e.clientX - dragState.current.lastX;
         const dy = e.clientY - dragState.current.lastY;
-        if (Math.abs(dx) + Math.abs(dy) > 2) {
-          dragState.current.moved = true;
-        }
+        dragState.current.distance += Math.hypot(dx, dy);
+        if (dragState.current.distance > 4) dragState.current.moved = true;
         dragState.current.lastX = e.clientX;
         dragState.current.lastY = e.clientY;
         ctrlRef.current?.drag(dx, dy);
@@ -426,7 +398,6 @@ export function BotAvatar({
         if (!interactive) return;
         const wasMoved = dragState.current.moved;
         dragState.current.active = false;
-        dragState.current.moved = false;
         ctrlRef.current?.setDragging(false);
         try {
           e.currentTarget.releasePointerCapture(e.pointerId);
@@ -444,7 +415,8 @@ export function BotAvatar({
         ctrlRef.current?.setDragging(false);
       }}
       onClick={(e) => {
-        if (dragState.current.moved) {
+        if (dragState.current.moved && e.detail !== 0) {
+          dragState.current.moved = false;
           e.preventDefault();
           e.stopPropagation();
           return;

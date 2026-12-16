@@ -175,7 +175,7 @@ export function setPrefs(change: Partial<Prefs> | ((p: Prefs) => Partial<Prefs>)
   listeners.forEach((l) => l());
 }
 
-function subscribe(listener: () => void) {
+export function subscribePrefs(listener: () => void) {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
@@ -188,7 +188,7 @@ window.addEventListener("storage", (event) => {
 });
 
 export function usePrefs(): Prefs {
-  return useSyncExternalStore(subscribe, prefs);
+  return useSyncExternalStore(subscribePrefs, prefs);
 }
 
 export function rememberPrompt(prompt: string) {

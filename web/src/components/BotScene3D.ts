@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { prefs, subscribePrefs } from "../prefs";
 import type { BotColors } from "../api";
 
 export type BotModel3D =
@@ -48,6 +49,7 @@ interface BotSlot {
   audioLevel: number;
   blinkScale: number;
   nextBlinkAt: number;
+  settleUntil: number;
   lastRenderAt: number;
   lastKey: string;
   cachedRect: DOMRect | null;
@@ -76,7 +78,7 @@ interface ReliefMaps {
 
 let cachedRelief: ReliefMaps | null = null;
 let reliefLoading = false;
-const reliefWaiters: Array<() => void> = [];
+const reliefWaiters = new Set<() => void>();
 
 /**
  * Loads `/icon.png` once and converts it into a clean alpha-masked 3D bas-relief
@@ -86,7 +88,7 @@ const reliefWaiters: Array<() => void> = [];
  */
 function ensureIconRelief(onReady: () => void): ReliefMaps | null {
   if (cachedRelief) return cachedRelief;
-  reliefWaiters.push(onReady);
+  reliefWaiters.add(onReady);
   if (reliefLoading || typeof document === "undefined") return null;
   reliefLoading = true;
 
@@ -289,7 +291,8 @@ function ensureIconRelief(onReady: () => void): ReliefMaps | null {
       const dispTex = new THREE.CanvasTexture(dispCanvas);
 
       cachedRelief = { colorTex, headAlphaTex, shouldersAlphaTex, dispTex };
-      for (const cb of reliefWaiters.splice(0)) cb();
+      for (const cb of reliefWaiters) cb();
+      reliefWaiters.clear();
     } catch {
       // Fallback safely handled by renderer
     }
@@ -822,7 +825,9 @@ class SharedBotStage {
   private pointerX = window.innerWidth * 0.5;
   private pointerY = window.innerHeight * 0.45;
   private hasPointer = false;
-  private lastPointerAt = 0;
+  // Only live or settling portraits participate in the frame loop.
+  private moving = new Set<BotSlot>();
+  private tracking = new Set<BotSlot>();
   private reducedMotion = false;
   private pixelBuf = 0;
   private rectEpoch = 0;
@@ -852,7 +857,23 @@ class SharedBotStage {
     this.scene.add(rimLight);
 
     if (typeof window !== "undefined") {
-      this.reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+      const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+      const syncMotion = () => {
+        const reduced = media.matches || !prefs().motion;
+        if (reduced === this.reducedMotion) return;
+        this.reducedMotion = reduced;
+        for (const slot of this.slots.values()) {
+          if (reduced) {
+            slot.hovered = slot.dragging = false;
+            slot.spin360 = slot.pokeImpulse = slot.errorImpulse = slot.hoverAmount = 0;
+            slot.orbitYaw = slot.orbitPitch = slot.orbitVelX = slot.orbitVelY = 0;
+          }
+          this.refresh(slot);
+        }
+      };
+      syncMotion();
+      media.addEventListener("change", syncMotion);
+      subscribePrefs(syncMotion);
       window.addEventListener("pointermove", this.onGlobalPointer, { passive: true });
       window.addEventListener("pointerdown", this.onGlobalPointer, { passive: true });
       const bumpRects = () => {
@@ -871,7 +892,13 @@ class SharedBotStage {
               const slot = this.slots.get(id);
               if (slot) {
                 slot.visible = ent.isIntersecting;
-                if (slot.visible) this.renderSlotOnce(slot, performance.now(), true);
+                if (slot.visible) {
+                  slot.cachedRect = null;
+                  this.refresh(slot);
+                } else {
+                  this.moving.delete(slot);
+                  this.tracking.delete(slot);
+                }
               }
             }
             this.ensureTick();
@@ -911,27 +938,45 @@ class SharedBotStage {
     this.pointerX = e.clientX;
     this.pointerY = e.clientY;
     this.hasPointer = true;
-    this.lastPointerAt = performance.now();
-    this.ensureTick();
-    if (this.reducedMotion) {
-      const now = performance.now();
-      for (const slot of this.slots.values()) {
-        if (slot.visible) this.renderSlotOnce(slot, now, true);
-      }
+    // Pointer events × tracked logos, independent of the roster size.
+    if (this.reducedMotion || !this.tracking.size) return;
+    const until = performance.now() + 380;
+    for (const slot of this.tracking) {
+      slot.settleUntil = until;
+      this.moving.add(slot);
     }
+    this.ensureTick();
   };
 
+  private refresh(slot: BotSlot) {
+    if (!slot.visible) return;
+    if (slot.config.interactive && (slot.hovered || (slot.config.model3d === "chad" && slot.config.size >= 64))) {
+      this.tracking.add(slot);
+    } else {
+      this.tracking.delete(slot);
+    }
+    this.renderSlotOnce(slot, performance.now(), true);
+    this.wake(slot);
+  }
+
+  private wake(slot: BotSlot) {
+    if (!slot.visible || this.reducedMotion) return;
+    this.moving.add(slot);
+    this.ensureTick();
+  }
+
   private rerenderAllChad = () => {
-    const now = performance.now();
     for (const slot of this.slots.values()) {
       if (slot.config.model3d === "chad" && slot.visible) {
-        this.renderSlotOnce(slot, now, true);
+        slot.lastKey = configKey(slot.config, true);
+        this.refresh(slot);
       }
     }
   };
 
   register(canvas: HTMLCanvasElement, config: BotRenderConfig): {
     update: (next: BotRenderConfig) => void;
+    setAudioLevel: (level: number) => void;
     setHovered: (h: boolean) => void;
     setDragging: (d: boolean) => void;
     drag: (dx: number, dy: number) => void;
@@ -945,7 +990,7 @@ class SharedBotStage {
       id,
       canvas,
       config,
-      visible: true,
+      visible: !this.io,
       hovered: false,
       dragging: false,
       yaw: 0,
@@ -965,6 +1010,7 @@ class SharedBotStage {
       audioLevel: 0,
       blinkScale: 1,
       nextBlinkAt: now + 1800 + (id % 5) * 650,
+      settleUntil: 0,
       lastRenderAt: 0,
       lastKey: configKey(config, Boolean(cachedRelief)),
       cachedRect: null,
@@ -972,33 +1018,39 @@ class SharedBotStage {
     };
     this.slots.set(id, slot);
     this.io?.observe(canvas);
-    if (config.model3d === "chad") {
-      ensureIconRelief(this.rerenderAllChad);
-    }
-    this.renderSlotOnce(slot, now, true);
-    this.ensureTick();
+    if (!this.io) this.refresh(slot);
 
     return {
       update: (next: BotRenderConfig) => {
         const nextMood = next.mood ?? "idle";
-        if (nextMood === "error" && slot.prevMood !== "error") {
+        const key = configKey(next, Boolean(cachedRelief));
+        if (slot.lastKey === key && slot.prevMood === nextMood && slot.config.size === next.size &&
+            slot.config.interactive === next.interactive) return;
+        if (!this.reducedMotion && nextMood === "error" && slot.prevMood !== "error") {
           slot.errorImpulse = 1;
         }
         slot.prevMood = nextMood;
         slot.config = next;
-        if (next.model3d === "chad") {
-          ensureIconRelief(this.rerenderAllChad);
-        }
-        slot.lastKey = configKey(next, Boolean(cachedRelief));
-        this.renderSlotOnce(slot, performance.now(), true);
+        slot.lastKey = key;
+        this.refresh(slot);
       },
+      setAudioLevel: (level) => { slot.audioLevel = clamp(level, 0, 1); },
       setHovered: (h: boolean) => {
+        if (slot.hovered === h || !slot.config.interactive || this.reducedMotion) return;
         slot.hovered = h;
+        slot.cachedRect = null;
+        slot.settleUntil = performance.now() + 400;
+        if (h && slot.visible) this.tracking.add(slot);
+        else if (slot.config.model3d !== "chad" || slot.config.size < 64) this.tracking.delete(slot);
+        this.wake(slot);
       },
       setDragging: (d: boolean) => {
+        if (this.reducedMotion) return;
         slot.dragging = d;
+        this.wake(slot);
       },
       drag: (dx: number, dy: number) => {
+        if (this.reducedMotion) return;
         const sensitivity = 0.022;
         const stepY = dx * sensitivity;
         const stepX = dy * sensitivity;
@@ -1008,26 +1060,22 @@ class SharedBotStage {
         slot.orbitVelX = clamp(stepX, -0.22, 0.22);
       },
       poke: () => {
+        if (this.reducedMotion) return;
+        this.wake(slot);
         slot.pokeImpulse = 1;
         slot.spin360 += Math.PI * 2;
       },
       dispose: () => {
         this.io?.unobserve(canvas);
         this.slots.delete(id);
+        this.tracking.delete(slot);
+        this.moving.delete(slot);
         if (this.slots.size === 0 && this.raf !== null) {
           cancelAnimationFrame(this.raf);
           this.raf = null;
         }
       },
     };
-  }
-
-  setAudioLevel(canvas: HTMLCanvasElement, level: number) {
-    const id = Number(canvas.dataset.botSlotId);
-    const slot = this.slots.get(id);
-    if (slot) {
-      slot.audioLevel = clamp(level, 0, 1);
-    }
   }
 
   private getOrBuildRig(config: BotRenderConfig): RigHandle {
@@ -1111,39 +1159,22 @@ class SharedBotStage {
     return slot.cachedRect;
   }
 
-  private isSlotActive(slot: BotSlot): boolean {
-    const mood = slot.config.mood ?? "idle";
-    return (
-      slot.dragging ||
-      slot.hovered ||
-      mood !== "idle" ||
-      slot.pokeImpulse > 0 ||
-      slot.errorImpulse > 0 ||
-      Math.abs(slot.spin360) > 0.005 ||
-      Math.abs(slot.orbitVelY) > 0.0008 ||
-      Math.abs(slot.orbitVelX) > 0.0008
-    );
+  private isSlotActive(slot: BotSlot, now: number): boolean {
+    const mood = slot.config.mood;
+    return slot.dragging || now < slot.settleUntil ||
+      mood === "thinking" || mood === "speaking" || mood === "listening" ||
+      slot.blinkScale < 1 || slot.pokeImpulse > 0 || slot.errorImpulse > 0 || Math.abs(slot.spin360) > 0.005 ||
+      Math.abs(slot.orbitVelY) > 0.0008 || Math.abs(slot.orbitVelX) > 0.0008 ||
+      Math.abs(slot.orbitPitch) > 0.003 || Math.abs(Math.sin(slot.orbitYaw / 2)) > 0.002;
   }
 
   private renderSlotOnce(slot: BotSlot, now: number, force = false): boolean {
     const { canvas, config } = slot;
     const mood = config.mood ?? "idle";
-    const active = this.isSlotActive(slot);
-    const pointerRecent = this.hasPointer && now - this.lastPointerAt < 650;
-    // Small idle chrome/sidebar avatars sleep completely once painted until hovered, clicked, or pointer moves.
-    if (!force && !active && config.size <= 44 && !pointerRecent && slot.lastRenderAt > 0) {
-      return false;
-    }
-    const minIntervalMs = force || active
-      ? 0
-      : config.size <= 44
-        ? 75
-        : pointerRecent
-          ? 42
-          : 90;
-    if (minIntervalMs > 0 && slot.lastRenderAt > 0 && now - slot.lastRenderAt < minIntervalMs) {
-      return false;
-    }
+    // Live moods use 30 fps. Input and inertia take priority at display cadence.
+    if (!force && !slot.dragging && now >= slot.settleUntil && !slot.spin360 &&
+        (mood === "thinking" || mood === "listening" || mood === "speaking") &&
+        now - slot.lastRenderAt < 32) return false;
     const rect = this.getSlotRect(slot);
     if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0) return false;
     slot.lastRenderAt = now;
@@ -1289,7 +1320,7 @@ class SharedBotStage {
     let moodRoll = 0;
     const mood = slot.config.mood ?? "idle";
 
-    if (slot.config.interactive !== false && (this.hasPointer || slot.hovered)) {
+    if (!this.reducedMotion && this.hasPointer && this.tracking.has(slot)) {
       if (rect.width > 0 && rect.height > 0) {
         const cx = rect.left + rect.width * 0.5;
         const cy = rect.top + rect.height * 0.5;
@@ -1318,7 +1349,7 @@ class SharedBotStage {
       slot.errorImpulse = Math.max(0, slot.errorImpulse - 0.045);
     }
 
-    const lerp = this.reducedMotion ? 1 : 0.14;
+    const lerp = this.reducedMotion ? 1 : slot.hovered ? 0.32 : 0.22;
     slot.yaw += (targetYaw - slot.yaw) * lerp;
     slot.pitch += (targetPitch - slot.pitch) * lerp;
 
@@ -1328,6 +1359,7 @@ class SharedBotStage {
         const step = this.reducedMotion ? slot.spin360 : slot.spin360 * 0.14;
         slot.orbitYaw += step;
         slot.spin360 -= step;
+        if (slot.spin360 < 0.005) slot.spin360 = 0;
       }
       if (Math.abs(slot.orbitVelY) > 0.0008 || Math.abs(slot.orbitVelX) > 0.0008) {
         slot.orbitYaw += slot.orbitVelY;
@@ -1340,7 +1372,7 @@ class SharedBotStage {
         const nearestTurn = Math.round(slot.orbitYaw / (Math.PI * 2)) * Math.PI * 2;
         const delta = nearestTurn - slot.orbitYaw;
         if (Math.abs(delta) > 0.002) {
-          slot.orbitYaw += delta * 0.025;
+          slot.orbitYaw += delta * 0.09;
         }
       }
     }
@@ -1371,25 +1403,20 @@ class SharedBotStage {
   }
 
   private ensureTick() {
-    if (this.raf !== null || this.reducedMotion || (typeof document !== "undefined" && document.hidden)) return;
+    if (!this.moving.size || this.raf !== null || this.reducedMotion || (typeof document !== "undefined" && document.hidden)) return;
     const loop = (now: number) => {
       if (typeof document !== "undefined" && document.hidden) {
         this.raf = null;
         return;
       }
-      let anyVisible = false;
-      let idleRenderedThisFrame = 0;
-      for (const slot of this.slots.values()) {
-        if (!slot.visible) continue;
-        anyVisible = true;
-        const active = this.isSlotActive(slot);
-        // Spread idle multi-canvas paints to at most 1 per frame so main thread never spikes.
-        if (!active && idleRenderedThisFrame >= 1) continue;
-        if (this.renderSlotOnce(slot, now, false) && !active) {
-          idleRenderedThisFrame += 1;
+      for (const slot of this.moving) {
+        if (this.reducedMotion || !this.isSlotActive(slot, now)) {
+          this.moving.delete(slot);
+          continue;
         }
+        this.renderSlotOnce(slot, now);
       }
-      if (this.slots.size > 0 && anyVisible) {
+      if (this.moving.size) {
         this.raf = requestAnimationFrame(loop);
       } else {
         this.raf = null;
@@ -1408,6 +1435,4 @@ export function getSharedBotStage(): SharedBotStage {
   return sharedStage;
 }
 
-export function setBotAudioLevel(canvas: HTMLCanvasElement, level: number): void {
-  sharedStage?.setAudioLevel(canvas, level);
-}
+export type BotController = ReturnType<SharedBotStage["register"]>;

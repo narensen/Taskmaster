@@ -704,3 +704,48 @@
   .bot-directory-list .bot-directory-row .bot-avatar,
   .bot-directory-list .bot-directory-row canvas { width: 44px !important; height: 44px !important; }
 }
+
+.bot-views, .history-controls, .history-entry, .history-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.bot-views { border-bottom: 1px solid var(--line); margin-bottom: 18px; gap: 20px; flex-wrap: wrap; }
+.bot-views a {
+  padding: 12px 0;
+  margin-bottom: -1px;
+  color: var(--muted);
+  font-size: 14px;
+  text-decoration: none;
+  border-bottom: 2px solid transparent;
+}
+.bot-views a[aria-current] { border-color: var(--ink); color: var(--ink); font-weight: 600; }
+.bot-views a:last-child:nth-child(3) { margin-left: auto; color: var(--ink); }
+.history-controls { justify-content: space-between; }
+.history-controls .bot-directory-search { width: min(440px, 100%); min-width: 0; }
+.history-controls select { padding: 8px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink); background: var(--bg); min-height: 40px; }
+.history-entry {
+  justify-content: space-between;
+  text-decoration: none;
+  color: var(--ink);
+  padding: 18px 4px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.history-entry:hover { background: var(--bg-hover); }
+.history-entry > div { min-width: 0; flex: 1; }
+.history-entry svg { flex: none; color: var(--muted); }
+.history-meta, .bot-history > p { font-size: 13px; color: var(--muted); }
+.history-meta { flex-wrap: wrap; row-gap: 3px; }
+.history-meta strong { color: var(--ink); }
+.history-meta time { margin-left: auto; }
+.history-goal, .history-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.history-goal { font-size: 16px; margin-top: 6px; }
+.history-note { color: var(--muted); margin-top: 4px; font-size: 14px; }
+@container (max-width: 440px) {
+  .bot-views { gap: 10px; }
+  .bot-views a { font-size: 13px; }
+  .history-controls { flex-direction: column; align-items: stretch; gap: 8px; }
+  .history-controls :is(input,select) { font-size: 16px; }
+}

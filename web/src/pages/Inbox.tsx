@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, CircleCheck, ChevronDown, ScanLine, RefreshCw } from "lucide-react";
 import { api } from "../api";
+import { sessionLink, useBotActivity } from "../botActivity";
 import { ago } from "../format";
 import { BotCardView } from "../components/BotCard";
 import { Link, navigate, useSearch } from "../router";
@@ -68,6 +69,8 @@ function Review({ id, bot }: { id: string; bot: string }) {
 
 function Queue() {
   const runs = useRuns();
+  const activity = useBotActivity();
+  const handoffs = activity.data?.sessions.filter(s => s.status === "needs_human") ?? [];
   const pending = runs.runs.filter(run => groupOf(run) === "Needs you");
   const [offset, setOffset] = useState(0);
   const feed = useQuery({
@@ -86,6 +89,7 @@ function Queue() {
         <h1>Inbox</h1>
         <button type="button" className="ghost" disabled={feed.isFetching} onClick={() => {
           runs.reload();
+          void activity.refetch();
           if (offset) setOffset(0);
           else void feed.refetch();
         }}><RefreshCw size={15} /> Refresh</button>
@@ -94,6 +98,16 @@ function Queue() {
         <h2 id="pending-heading">Waiting for you</h2>
         {runs.status === "pending" && <p role="status">Checking runs…</p>}
         {runs.status === "error" && <p role="alert">Couldn’t check runs. <button onClick={runs.reload}>Retry runs</button></p>}
+        {activity.isPending && <p role="status">Checking bot runs…</p>}
+        {activity.isError && <p role="alert">Couldn’t check bot runs. <button onClick={() => void activity.refetch()}>Retry activity</button></p>}
+        {handoffs.map(s => (
+          <Link key={s.id} to={sessionLink(s)}>
+            <span><small>{s.bot_name || names.get(s.bot_id || "") || "Taskmaster"} · Needs you · {when(s.created_at)}</small>
+              <span className="inbox-preview">{s.task}</span>
+              {s.status_line && <span className="inbox-preview">{s.status_line}</span>}
+            </span><ArrowRight size={16} />
+          </Link>
+        ))}
         {pending.map(run => (
           <Link key={run.id} to={`/runs/${encodeURIComponent(run.id)}`}>
             <span><small>Run · {run.id}</small>{run.state_reason || "Review this run"}</span><ArrowRight size={16} />
@@ -101,7 +115,7 @@ function Queue() {
         ))}
         {feed.isPending && <p role="status">Checking bots…</p>}
         {feed.isError && <p role="alert">Couldn’t refresh bot requests. <button onClick={() => void feed.refetch()}>Try again</button></p>}
-        {data && !feed.isError && !data.open_count && !pending.length && runs.status === "ready" &&
+        {data && !feed.isError && !data.open_count && !pending.length && activity.isSuccess && !handoffs.length && runs.status === "ready" &&
           <div className="inbox-empty"><CircleCheck size={24} aria-hidden /><div><strong>No decisions waiting</strong><p>Run approvals, questions and drafts appear here.</p></div></div>}
         {data?.cards.map(card => (
           <Link key={card.id} to={`/inbox?${new URLSearchParams({ bot: card.bot_id, card: card.id })}`}>

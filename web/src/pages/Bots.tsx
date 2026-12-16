@@ -7,7 +7,8 @@ import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
 import type { BotModel3D, BotMood } from "../components/BotScene3D";
 import { BotEditorModal } from "../components/BotEditorModal";
 import { ago } from "../format";
-import { fetchComputerSessions } from "../query";
+import { useBotActivity, outcome } from "../botActivity";
+import { BotHistory } from "../components/BotHistory";
 import { Link, navigate, useSearch } from "../router";
 import { Loading } from "../ui";
 import "./Bots.css";
@@ -82,6 +83,7 @@ function byBot(sessions: ComputerSessionSummary[]) {
 }
 
 function activityLabel(bot: Bot, session?: ComputerSessionSummary) {
+  if (session && outcome(session) === "Unverified") return "Goal not verified";
   if (!session) return bot.onboarding?.state === "active" ? "Waiting for you" : "No runs yet";
   switch (session.status) {
     case "needs_human": return "Waiting for you";
@@ -192,13 +194,9 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
     retry: false,
     gcTime: 0,
   });
-  const activity = useQuery({
-    queryKey: ["bots", "activity"],
-    queryFn: () => fetchComputerSessions(),
-    refetchInterval: 10_000,
-    retry: false,
-    gcTime: 0,
-  });
+  const activity = useBotActivity();
+  const history = new URLSearchParams(useSearch()).get("view") === "history";
+  const waiting = useMemo(() => activity.data?.sessions.filter(s => s.status === "needs_human").length ?? 0, [activity.data]);
   const sessions = useMemo(() => byBot(activity.data?.sessions ?? []), [activity.data]);
   const matches = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -323,6 +321,15 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
         </form>
       )}
 
+      <nav className="bot-views" aria-label="Bot views">
+        <Link to="/bots" aria-current={!history ? "page" : undefined}>Directory</Link>
+        <Link to="/bots?view=history" aria-current={history ? "page" : undefined}>Run history</Link>
+        {!activity.error && waiting > 0 && <Link to="/inbox">{waiting} need{waiting === 1 ? "s" : ""} you</Link>}
+      </nav>
+      {history ? activity.isPending ? <Loading label="Loading history" /> : activity.error ?
+        <div role="alert" className="bot-directory-notice">Couldn’t load run history.
+          <button className="ghost" onClick={() => void activity.refetch()}>Retry activity</button>
+        </div> : <BotHistory sessions={activity.data.sessions} /> :
       <section className="bot-directory-roster" aria-label="Your bots">
         {(totalBots > 1 || query) && <div className="bot-directory-roster-head">
           <label className="bot-directory-search">
@@ -381,8 +388,8 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
           })}
         </ul>
       )}
-      </section>
-      {!expanded && !query && data && !error && totalBots <= 1 && !prompt && (
+      </section>}
+      {!history && !expanded && !query && data && !error && totalBots <= 1 && !prompt && (
         <section className="bot-ideas" aria-label="Bot ideas">
           <h2>Start from an idea</h2>
           <div>

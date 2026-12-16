@@ -218,7 +218,7 @@ export function Palette({ state, onClose }: { state: PaletteState; onClose: () =
             {groups.projectHits.length > 0 && (
               <Command.Group heading="Projects">
                 {groups.projectHits.map((p) => (
-                  <Command.Item key={p.path} value={`project:${p.path}`} className="pal-item" onSelect={go(() => (p.current ? navigate("/") : openProject(p.path, p.name)))}>
+                  <Command.Item key={p.path} value={`project:${p.path}`} className="pal-item" onSelect={go(() => (p.current ? navigate("/runs") : openProject(p.path, p.name)))}>
                     <Folder size={14} className="pal-ico" aria-hidden />
                     <span className="clip">{p.name}</span>
                     <span className="pal-meta">{p.current ? "open" : ""}</span>

@@ -53,7 +53,7 @@ test("home and run open stay within request, latency, transfer, and animation bu
     };
     page.on("request", onHomeReq);
     page.on("response", onHomeRes);
-    await openFixture("/");
+    await openFixture("/runs");
     await expect(page.getByText("perf-seed").first()).toBeVisible();
     await page.waitForTimeout(250);
     page.off("request", onHomeReq);

@@ -28,7 +28,15 @@ import type {
   T3ThreadSummary,
   TransportTier,
 } from "../types";
-import { normalizeBaseUrl, probeMachineTier, supabaseAuthHeaders } from "../store/machineLogic";
+import {
+  applySupabaseSession,
+  claimPhonePairing,
+  ensureSupabaseSession,
+  normalizeBaseUrl,
+  probeMachineTier,
+  signInSupabasePhone,
+  supabaseAuthHeaders,
+} from "../store/machineLogic";
 
 class DaemonError extends Error {}
 
@@ -61,12 +69,19 @@ export interface ClientTransportMeta {
 export class TaskmasterClient {
   private machine: MachineProfile;
   private fetchImpl: typeof fetch;
+  private onProfile?: (machine: MachineProfile) => void;
 
   private fetchStream: StreamFetch;
 
-  constructor(machine: MachineProfile, fetchImpl: typeof fetch = fetch, fetchStream: StreamFetch = fetchImpl) {
+  constructor(
+    machine: MachineProfile,
+    fetchImpl: typeof fetch = fetch,
+    fetchStream: StreamFetch = fetchImpl,
+    onProfile?: (machine: MachineProfile) => void
+  ) {
     this.fetchStream = fetchStream;
     this.machine = { ...machine };
+    this.onProfile = onProfile;
     this.fetchImpl = async (url, init) => {
       // Streams and host probes already own their abort signals.
       if (init?.signal) return fetchImpl(url, init);
@@ -100,6 +115,7 @@ export class TaskmasterClient {
   }
 
   async refreshTier(): Promise<MachineProfile> {
+    await this.refreshSupabaseIfNeeded();
     const probe = await probeMachineTier(this.machine, this.fetchImpl);
     this.machine = {
       ...this.machine,
@@ -110,6 +126,65 @@ export class TaskmasterClient {
       lastSeenAt: probe.online ? new Date().toISOString() : this.machine.lastSeenAt,
     };
     return this.machine;
+  }
+
+  /**
+   * Sign in with the Cloud Relay link's email and password, claim the one-time code,
+   * and keep only the resulting session. The password is not stored.
+   */
+  async pairSupabasePhone(input: {
+    email: string;
+    password: string;
+    code?: string;
+    label?: string;
+  }): Promise<MachineProfile> {
+    if (!this.machine.supabaseUrl || !this.machine.supabaseAnonKey || !this.machine.supabaseMachineId) {
+      throw new Error("Supabase Cloud Relay is not configured for this machine.");
+    }
+    const code = input.code?.trim() ?? "";
+    if (!code) {
+      throw new Error("This pairing link has no one-time code, so the phone cannot claim access.");
+    }
+    const session = await signInSupabasePhone(
+      {
+        supabaseUrl: this.machine.supabaseUrl,
+        anonKey: this.machine.supabaseAnonKey,
+        email: input.email,
+        password: input.password,
+      },
+      this.fetchImpl
+    );
+    try {
+      await claimPhonePairing(
+        {
+          supabaseUrl: this.machine.supabaseUrl,
+          anonKey: this.machine.supabaseAnonKey,
+          accessToken: session.accessToken,
+          machineId: this.machine.supabaseMachineId,
+          code,
+          label: input.label ?? "Taskmaster Mobile",
+        },
+        this.fetchImpl
+      );
+    } catch (err) {
+      throw err instanceof Error ? err : new Error("Could not claim the phone pairing.");
+    }
+    this.machine = applySupabaseSession(this.machine, session);
+    this.onProfile?.(this.machine);
+    return this.machine;
+  }
+
+  private async refreshSupabaseIfNeeded(): Promise<void> {
+    const next = await ensureSupabaseSession(this.machine, this.fetchImpl);
+    if (
+      next.supabasePhoneToken === this.machine.supabasePhoneToken &&
+      next.supabaseRefreshToken === this.machine.supabaseRefreshToken &&
+      next.supabaseTokenExpiresAt === this.machine.supabaseTokenExpiresAt
+    ) {
+      return;
+    }
+    this.machine = next;
+    this.onProfile?.(this.machine);
   }
 
   /** Exchange a one-time pairing code for a device bearer token (`POST /api/pair`). */
@@ -205,6 +280,7 @@ export class TaskmasterClient {
     if (!this.canSupabase()) {
       throw new Error("Supabase Cloud Relay is not configured for this machine.");
     }
+    await this.refreshSupabaseIfNeeded();
     const base = normalizeBaseUrl(this.machine.supabaseUrl!);
     const headers = supabaseAuthHeaders(
       this.machine.supabaseAnonKey!,
@@ -318,15 +394,9 @@ export class TaskmasterClient {
         });
         const project = this.machine.activeProject?.split(/[/\\]/).filter(Boolean).pop();
         if (project) query.set("project", `eq.${project}`);
-        const res = await this.fetchImpl(
-          `${base}/rest/v1/tm_runs?${query}`,
-          {
-            headers: {
-              apikey: this.machine.supabaseAnonKey!,
-              Authorization: `Bearer ${this.machine.supabasePhoneToken || this.machine.supabaseAnonKey!}`,
-            },
-          }
-        );
+        const res = await this.fetchImpl(`${base}/rest/v1/tm_runs?${query}`, {
+          headers: await this.supabaseRestHeaders(),
+        });
         if (!res.ok) throw new Error(`Could not load runs (${res.status}).`);
         const rows = (await res.json()) as Array<{ summary_json?: RunSummary }>;
         return rows.map((r) => r.summary_json).filter((r): r is RunSummary => Boolean(r));
@@ -345,10 +415,7 @@ export class TaskmasterClient {
         const project = this.machine.activeProject?.split(/[\/]/).filter(Boolean).pop();
         if (project) query.set("project", `eq.${project}`);
         const res = await this.fetchImpl(`${base}/rest/v1/tm_runs?${query}`, {
-          headers: {
-            apikey: this.machine.supabaseAnonKey!,
-            Authorization: `Bearer ${this.machine.supabasePhoneToken || this.machine.supabaseAnonKey!}`,
-          },
+          headers: await this.supabaseRestHeaders(),
         });
         if (!res.ok) throw new Error("Couldn’t load run details. Try again.");
         const rows = (await res.json()) as { detail_json?: RunDetail }[];
@@ -467,10 +534,7 @@ export class TaskmasterClient {
             this.machine.supabaseMachineId!
           )}&kind=eq.approval`,
           {
-            headers: {
-              apikey: this.machine.supabaseAnonKey!,
-              Authorization: `Bearer ${this.machine.supabasePhoneToken || this.machine.supabaseAnonKey!}`,
-            },
+            headers: await this.supabaseRestHeaders(),
           }
         );
         if (!res.ok) throw new Error(`Could not load approvals (${res.status}).`);
@@ -581,7 +645,8 @@ export class TaskmasterClient {
 
   // ---- Bot Sessions & Voice Sync (Voice Plan Phase 2) ----
 
-  private supabaseRestHeaders(): Record<string, string> {
+  private async supabaseRestHeaders(): Promise<Record<string, string>> {
+    await this.refreshSupabaseIfNeeded();
     return supabaseAuthHeaders(this.machine.supabaseAnonKey!, this.machine.supabasePhoneToken);
   }
 
@@ -597,7 +662,7 @@ export class TaskmasterClient {
           `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
             this.machine.supabaseMachineId!
           )}&namespace=eq.bots&select=state_json`,
-          { headers: this.supabaseRestHeaders() }
+          { headers: await this.supabaseRestHeaders() }
         );
         if (!res.ok) throw new Error(`Could not load bots (${res.status}).`);
         const rows = (await res.json()) as Array<{ state_json?: Directory }>;
@@ -753,7 +818,7 @@ export class TaskmasterClient {
         const id = encodeURIComponent(this.machine.supabaseMachineId!);
         const res = await this.fetchImpl(
           `${base}/rest/v1/tm_cloud_state?machine_id=eq.${id}&namespace=eq.computer_settings&select=state_json`,
-          { headers: this.supabaseRestHeaders() }
+          { headers: await this.supabaseRestHeaders() }
         );
         if (!res.ok) return {};
         const rows = (await res.json()) as Array<{ state_json?: { settings?: { voice_wake_word?: string; voice_send_enabled?: boolean } } }>;
@@ -773,7 +838,7 @@ export class TaskmasterClient {
         const id = encodeURIComponent(this.machine.supabaseMachineId!);
         const res = await this.fetchImpl(
           `${base}/rest/v1/tm_cloud_state?machine_id=eq.${id}&namespace=eq.routines&select=state_json`,
-          { headers: this.supabaseRestHeaders() }
+          { headers: await this.supabaseRestHeaders() }
         );
         if (!res.ok) throw new Error(`Could not load routines (${res.status}).`);
         const rows = (await res.json()) as Array<{ state_json?: { computer?: { routines?: Array<Record<string, unknown>> } } }>;
@@ -862,7 +927,7 @@ export class TaskmasterClient {
         const id = encodeURIComponent(this.machine.supabaseMachineId!);
         const res = await this.fetchImpl(
           `${base}/rest/v1/tm_cloud_state?machine_id=eq.${id}&namespace=eq.bots&select=state_json`,
-          { headers: this.supabaseRestHeaders() }
+          { headers: await this.supabaseRestHeaders() }
         );
         if (!res.ok) throw new Error("Couldn’t load the synced inbox.");
         const rows = await res.json() as Array<{ state_json?: Partial<BotInbox> }>;
@@ -896,7 +961,7 @@ export class TaskmasterClient {
           `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
             this.machine.supabaseMachineId!
           )}&namespace=eq.bots&select=state_json`,
-          { headers: this.supabaseRestHeaders() }
+          { headers: await this.supabaseRestHeaders() }
         );
         if (!res.ok) throw new Error(`Could not load bot cards (${res.status}).`);
         const rows = (await res.json()) as Array<{ state_json?: { cards?: BotCard[] } }>;
@@ -969,7 +1034,7 @@ export class TaskmasterClient {
           `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
             this.machine.supabaseMachineId!
           )}&namespace=eq.bots&select=state_json`,
-          { headers: this.supabaseRestHeaders() }
+          { headers: await this.supabaseRestHeaders() }
         );
         if (!res.ok) throw new Error(`Could not load pages (${res.status}).`);
         const rows = (await res.json()) as Array<{ state_json?: { pages?: BotPage[] } }>;
@@ -1009,7 +1074,7 @@ export class TaskmasterClient {
           `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
             this.machine.supabaseMachineId!
           )}&namespace=eq.bots&select=state_json`,
-          { headers: this.supabaseRestHeaders() }
+          { headers: await this.supabaseRestHeaders() }
         );
         if (!res.ok) throw new Error(`Could not load tasks (${res.status}).`);
         const rows = (await res.json()) as Array<{ state_json?: { tasks?: BotTask[] } }>;
@@ -1032,7 +1097,7 @@ export class TaskmasterClient {
           `${base}/rest/v1/tm_computer_state?machine_id=eq.${encodeURIComponent(
             this.machine.supabaseMachineId!
           )}&select=sessions_json`,
-          { headers: this.supabaseRestHeaders() }
+          { headers: await this.supabaseRestHeaders() }
         );
         if (!res.ok) throw new Error(`Could not load sessions (${res.status}).`);
         const rows = (await res.json()) as Array<{ sessions_json?: ComputerSessionSummary[] }>;
@@ -1119,7 +1184,7 @@ export class TaskmasterClient {
       `${base}/rest/v1/tm_bot_messages?machine_id=eq.${encodeURIComponent(
         this.machine.supabaseMachineId!
       )}&bot_id=eq.${encodeURIComponent(botId)}&seq=gt.${afterSeq}&order=seq.asc&limit=200`;
-    const res = await this.fetchImpl(q, { headers: this.supabaseRestHeaders() });
+    const res = await this.fetchImpl(q, { headers: await this.supabaseRestHeaders() });
     if (!res.ok) throw new Error(`Could not load messages (${res.status}).`);
     return ((await res.json()) as BotMessageRow[]) ?? [];
   }
@@ -1270,11 +1335,14 @@ export class TaskmasterClient {
       const topic = `realtime:public:tm_bot_messages:machine_id=eq.${this.machine.supabaseMachineId}`;
       ws.onopen = () => {
         if (closed || !ws) return;
-        ws.send(
+        void this.refreshSupabaseIfNeeded().finally(() => {
+          if (closed || !ws || ws.readyState !== 1) return;
+          ws.send(
           JSON.stringify({
             topic,
             event: "phx_join",
             payload: {
+              access_token: this.machine.supabasePhoneToken,
               config: {
                 postgres_changes: [
                   {
@@ -1294,14 +1362,15 @@ export class TaskmasterClient {
             },
             ref: "bot-sync-1",
           })
-        );
-        heartbeat = setInterval(() => {
-          if (ws && ws.readyState === 1) {
-            ws.send(
-              JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" })
-            );
-          }
-        }, 25_000);
+          );
+          heartbeat = setInterval(() => {
+            if (ws && ws.readyState === 1) {
+              ws.send(
+                JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" })
+              );
+            }
+          }, 25_000);
+        });
       };
       ws.onmessage = (msg) => {
         try {
@@ -1518,7 +1587,7 @@ export class TaskmasterClient {
           `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
             this.machine.supabaseMachineId!
           )}&namespace=eq.computer_status&select=state_json`,
-          { headers: this.supabaseRestHeaders() }
+          { headers: await this.supabaseRestHeaders() }
         );
         if (res.ok) {
           const rows = (await res.json()) as Array<{
@@ -1634,30 +1703,34 @@ export class TaskmasterClient {
       const topic = `realtime:public:tm_runs:machine_id=eq.${this.machine.supabaseMachineId}`;
       ws.onopen = () => {
         if (closed || !ws) return;
-        ws.send(
-          JSON.stringify({
-            topic,
-            event: "phx_join",
-            payload: {
-              config: {
-                postgres_changes: [
-                  {
-                    event: "*",
-                    schema: "public",
-                    table: "tm_runs",
-                    filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
-                  },
-                ],
+        void this.refreshSupabaseIfNeeded().finally(() => {
+          if (closed || !ws || ws.readyState !== 1) return;
+          ws.send(
+            JSON.stringify({
+              topic,
+              event: "phx_join",
+              payload: {
+                access_token: this.machine.supabasePhoneToken,
+                config: {
+                  postgres_changes: [
+                    {
+                      event: "*",
+                      schema: "public",
+                      table: "tm_runs",
+                      filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
+                    },
+                  ],
+                },
               },
-            },
-            ref: "1",
-          })
-        );
-        heartbeat = setInterval(() => {
-          if (ws && ws.readyState === 1) {
-            ws.send(JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" }));
-          }
-        }, 25_000);
+              ref: "1",
+            })
+          );
+          heartbeat = setInterval(() => {
+            if (ws && ws.readyState === 1) {
+              ws.send(JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" }));
+            }
+          }, 25_000);
+        });
       };
       ws.onmessage = (msg) => {
         try {

@@ -39,6 +39,15 @@ import {
   stopMobileSpeech,
 } from "../voice/localSpeech";
 
+const BOT_SHADES = ["#E4E4E4", "#C8C8C8", "#A6A6A6", "#8A8A8A", "#6E6E6E", "#525252", "#3C3C3C", "#2A2A2A"];
+
+function botShade(id: string): string {
+  if (id === "taskmaster-pa") return "#D0D0D0";
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) hash = (hash * 33 + id.charCodeAt(i)) >>> 0;
+  return BOT_SHADES[hash % BOT_SHADES.length] ?? "#A6A6A6";
+}
+
 interface BotsScreenProps {
   theme: ThemePalette;
   client: TaskmasterClient;
@@ -422,6 +431,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       ? activeSession
       : null;
 
+  const accent = botShade(activeBot.id);
+
   return (
     <View style={[styles.root, { backgroundColor: theme.bg }]}>
       {openPage ? (
@@ -429,6 +440,24 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       ) : null}
       {!openPage ? (
         <>
+          <View style={styles.hero}>
+            <View style={[styles.mark, { borderColor: theme.line, backgroundColor: theme.surfaceElevated }]}>
+              <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "700" }}>
+                {(activeBot.name || "B").slice(0, 1).toUpperCase()}
+              </Text>
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={[styles.kicker, { color: theme.muted }]}>ROSTER</Text>
+              <Text style={[styles.heroTitle, { color: theme.ink }]}>Bots</Text>
+              <Text style={{ color: theme.muted, fontSize: 13 }}>
+                {bots.length} {bots.length === 1 ? "assistant" : "assistants"}
+                {liveJob ? " · one is working" : " · ready when you are"}
+              </Text>
+            </View>
+          </View>
+          <View style={[styles.rule, { backgroundColor: theme.line }]} accessibilityElementsHidden>
+            <View style={{ width: "28%", height: 2, backgroundColor: accent }} />
+          </View>
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -436,6 +465,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
           >
             {bots.map((b) => {
               const active = b.id === activeBot.id;
+              const color = botShade(b.id);
               return (
                 <Pressable
                   key={b.id}
@@ -443,7 +473,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                   style={[
                     styles.botTab,
                     {
-                      borderColor: active ? theme.ink : theme.line,
+                      borderColor: theme.line,
+                      borderTopColor: color,
                       backgroundColor: active ? theme.surfaceElevated : theme.surface,
                     },
                   ]}
@@ -852,7 +883,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
           ) : null}
 
       {liveJob ? (
-        <View style={[styles.jobCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+        <View style={[styles.jobCard, { backgroundColor: theme.surface, borderColor: theme.line, borderLeftColor: accent, borderLeftWidth: 3 }]}>
           <Text style={[styles.jobStatus, { color: theme.ink }]}>
             {liveJob.status === "needs_human"
               ? `Waiting on you: ${liveJob.handoff?.reason || "needs input"}`
@@ -981,6 +1012,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                 {
                   backgroundColor: isUser ? theme.surfaceElevated : theme.surface,
                   borderColor: theme.line,
+                  borderLeftColor: isUser ? theme.line : accent,
+                  borderLeftWidth: 3,
                 },
               ]}
             >
@@ -1011,7 +1044,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
         }
       />
 
-      <View style={[styles.composer, { borderTopColor: theme.line, backgroundColor: theme.surface }]}>
+      <View style={[styles.composer, { borderTopColor: accent, backgroundColor: theme.surface }]}>
         <Pressable
           onPressIn={() => void handleVoiceStart()}
           onPressOut={() => void handleVoiceStop()}
@@ -1101,8 +1134,13 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
+  hero: { flexDirection: "row", alignItems: "center", paddingHorizontal: 14, paddingTop: 14, paddingBottom: 10, gap: 12 },
+  mark: { width: 44, height: 44, borderRadius: 12, borderWidth: 1, alignItems: "center", justifyContent: "center" },
+  kicker: { fontSize: 11, fontWeight: "700", letterSpacing: 1.4 },
+  heroTitle: { fontSize: 28, fontWeight: "700", letterSpacing: -0.6 },
+  rule: { height: 2, marginHorizontal: 14, marginBottom: 6, borderRadius: 1, overflow: "hidden" },
   botTabs: { paddingHorizontal: 12, paddingVertical: 8, gap: 8, flexGrow: 0 },
-  botTab: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6 },
+  botTab: { borderWidth: 1, borderTopWidth: 3, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
   jobCard: { marginHorizontal: 12, marginBottom: 8, padding: 10, borderWidth: 1, borderRadius: 8, gap: 4 },
   jobStatus: { fontSize: 13, fontWeight: "600" },
   jobMilestone: { fontSize: 12 },

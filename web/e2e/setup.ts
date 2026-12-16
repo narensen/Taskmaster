@@ -78,7 +78,9 @@ export default async function setup() {
     const fixturePath = [bins, dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter);
     const f = spawn(fixtureBin, [fixtureProject, "0", dist], {
       detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
+      // stderr is discarded, not piped. The engine logs every run on stderr, and an
+      // unread pipe fills up and blocks the process mid-plan. Startup lines are on stdout.
+      stdio: ["ignore", "pipe", "ignore"],
       env: { ...process.env, FIXTURE_DELAY_MS: "5", TASKMASTER_SKILLS: skills, HOME: join(base, "home"), PATH: fixturePath },
     });
     const said = await new Promise<string>((ok, fail) => {

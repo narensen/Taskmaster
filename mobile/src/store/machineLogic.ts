@@ -11,6 +11,20 @@ export interface ParsedPairingPayload {
   supabaseAnonKey?: string;
   supabaseMachineId?: string;
   supabasePhoneToken?: string;
+  /** Phone account email from a Cloud Relay link. Not a secret. */
+  email?: string;
+  /**
+   * One-time phone password from a Cloud Relay link.
+   * Use it only to sign in, then drop it. Never log, persist, or render it.
+   */
+  password?: string;
+}
+
+export interface SupabasePhoneSession {
+  accessToken: string;
+  refreshToken: string;
+  /** ISO timestamp. Refresh shortly before this. */
+  expiresAt: string;
 }
 
 export function isTailscaleHost(url: string): boolean {
@@ -33,10 +47,110 @@ export function normalizeBaseUrl(raw: string): string {
   return `http://${trimmed}`;
 }
 
+function strField(obj: Record<string, unknown>, key: string): string | undefined {
+  const value = obj[key];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/** Cloud Relay QR JSON uses `url` for the project and camelCase ids. A plain export uses `url` as the daemon. */
+function isRelayRecord(obj: Record<string, unknown>): boolean {
+  return (
+    typeof obj.anonKey === "string" ||
+    typeof obj.machineId === "string" ||
+    typeof obj.v === "number"
+  );
+}
+
+function payloadFromRecord(obj: Record<string, unknown>): ParsedPairingPayload {
+  const relay = isRelayRecord(obj);
+  const directRaw = relay
+    ? strField(obj, "directUrl") ?? strField(obj, "direct_url")
+    : strField(obj, "directUrl") ?? strField(obj, "direct_url") ?? strField(obj, "url");
+  const tailscaleRaw = strField(obj, "tailscaleUrl") ?? strField(obj, "tailscale_url");
+  const roleRaw = strField(obj, "role");
+  const role: MachineRole | undefined =
+    roleRaw === "oracle-vm" || roleRaw === "laptop" || roleRaw === "workstation"
+      ? roleRaw
+      : relay
+        ? "laptop"
+        : undefined;
+  const supabaseUrl =
+    strField(obj, "supabaseUrl") ??
+    strField(obj, "supabase_url") ??
+    (relay ? strField(obj, "url") : undefined);
+  return {
+    directUrl: directRaw ? normalizeBaseUrl(directRaw) : undefined,
+    tailscaleUrl: tailscaleRaw ? normalizeBaseUrl(tailscaleRaw) : undefined,
+    code: strField(obj, "code"),
+    token: strField(obj, "token"),
+    name: strField(obj, "name") ?? strField(obj, "machine_name") ?? strField(obj, "machineName"),
+    role,
+    supabaseUrl: supabaseUrl ? normalizeBaseUrl(supabaseUrl) : undefined,
+    supabaseAnonKey:
+      strField(obj, "supabaseAnonKey") ??
+      strField(obj, "supabase_anon_key") ??
+      strField(obj, "anon_key") ??
+      strField(obj, "anonKey"),
+    supabaseMachineId:
+      strField(obj, "supabaseMachineId") ?? strField(obj, "machine_id") ?? strField(obj, "machineId"),
+    supabasePhoneToken: strField(obj, "supabasePhoneToken") ?? strField(obj, "phone_token"),
+    email: strField(obj, "email"),
+    password: strField(obj, "password"),
+  };
+}
+
+/** Decode a standard or URL-safe base64 JSON blob. Returns null when it is not pairing JSON. */
+export function decodePairPayload(encoded: string): ParsedPairingPayload | null {
+  const trimmed = encoded.trim();
+  if (!trimmed) return null;
+  try {
+    const b64 = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const binary = globalThis.atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const json = new TextDecoder().decode(bytes);
+    const obj = JSON.parse(json) as unknown;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+    return payloadFromRecord(obj as Record<string, unknown>);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Replace a `#pair=` blob (it embeds the phone password) with a short marker.
+ * Leaves ordinary pairing links unchanged.
+ */
+export function redactPairingInput(raw: string): string {
+  const text = raw.trim();
+  if (/[#?&]pair=/i.test(text)) {
+    try {
+      const normalized = text.replace(/^taskmaster:\/\//i, "https://taskmaster.local/");
+      const parsed = new URL(normalized);
+      const path = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
+      return `${parsed.origin}${path}#pair=…`;
+    } catch {
+      return "Supabase pairing link";
+    }
+  }
+  if (text.startsWith("{")) {
+    try {
+      const obj = JSON.parse(text) as Record<string, unknown>;
+      if (obj && (typeof obj.password === "string" || typeof obj.anonKey === "string" || typeof obj.anon_key === "string")) {
+        return "Supabase pairing details received";
+      }
+    } catch {
+      return text;
+    }
+  }
+  return raw;
+}
+
 /**
  * Parse a Taskmaster pairing link or QR payload in any supported format:
  * - `taskmaster://pair#url=...&code=...&tailscale=...&name=...&role=oracle-vm`
  * - `http://100.x.y.z:8737/pair#code=ABCD-1234`
+ * - `http://<laptop>/phone#pair=<base64url JSON>` from Supabase Cloud Relay
  * - Raw JSON exported by `deploy/oracle-arm/setup-oracle-vm.sh` or `POST /api/connect/supabase/pair`
  */
 export function parsePairingUri(raw: string): ParsedPairingPayload | null {
@@ -45,30 +159,9 @@ export function parsePairingUri(raw: string): ParsedPairingPayload | null {
 
   if (text.startsWith("{")) {
     try {
-      const obj = JSON.parse(text) as Record<string, unknown>;
-      const str = (k: string) =>
-        typeof obj[k] === "string" && (obj[k] as string).trim()
-          ? (obj[k] as string).trim()
-          : undefined;
-      const direct = str("directUrl") ?? str("direct_url") ?? str("url");
-      const tailscale = str("tailscaleUrl") ?? str("tailscale_url");
-      const roleRaw = str("role");
-      const role: MachineRole | undefined =
-        roleRaw === "oracle-vm" || roleRaw === "laptop" || roleRaw === "workstation"
-          ? roleRaw
-          : undefined;
-      return {
-        directUrl: direct ? normalizeBaseUrl(direct) : undefined,
-        tailscaleUrl: tailscale ? normalizeBaseUrl(tailscale) : undefined,
-        code: str("code"),
-        token: str("token"),
-        name: str("name") ?? str("machine_name"),
-        role,
-        supabaseUrl: str("supabaseUrl") ?? str("supabase_url"),
-        supabaseAnonKey: str("supabaseAnonKey") ?? str("supabase_anon_key") ?? str("anon_key"),
-        supabaseMachineId: str("supabaseMachineId") ?? str("machine_id"),
-        supabasePhoneToken: str("supabasePhoneToken") ?? str("phone_token"),
-      };
+      const obj = JSON.parse(text) as unknown;
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+      return payloadFromRecord(obj as Record<string, unknown>);
     } catch {
       return null;
     }
@@ -80,25 +173,35 @@ export function parsePairingUri(raw: string): ParsedPairingPayload | null {
     const fragment = parsed.hash.replace(/^#/, "");
     const params = new URLSearchParams(fragment || parsed.search.replace(/^\?/, ""));
 
+    const pairRaw = /(?:^|&)pair=([^&]*)/.exec(fragment)?.[1];
+    let pairEncoded = "";
+    if (pairRaw) {
+      try {
+        pairEncoded = decodeURIComponent(pairRaw);
+      } catch {
+        pairEncoded = pairRaw;
+      }
+    }
+    const embedded = decodePairPayload(pairEncoded);
     const explicitUrl = params.get("url") ?? params.get("direct");
     const explicitTailscale = params.get("tailscale") ?? params.get("ts");
-    const code = params.get("code") ?? undefined;
-    const token = params.get("token") ?? undefined;
-    const name = params.get("name") ?? undefined;
+    const code = params.get("code") ?? embedded?.code ?? undefined;
+    const token = params.get("token") ?? embedded?.token ?? undefined;
+    const name = params.get("name") ?? embedded?.name ?? undefined;
     const roleParam = params.get("role");
     const role: MachineRole | undefined =
       roleParam === "oracle-vm" || roleParam === "laptop" || roleParam === "workstation"
         ? roleParam
-        : undefined;
+        : embedded?.role;
 
-    let directUrl = explicitUrl ? normalizeBaseUrl(explicitUrl) : undefined;
-    let tailscaleUrl = explicitTailscale ? normalizeBaseUrl(explicitTailscale) : undefined;
+    let directUrl = explicitUrl ? normalizeBaseUrl(explicitUrl) : embedded?.directUrl;
+    let tailscaleUrl = explicitTailscale ? normalizeBaseUrl(explicitTailscale) : embedded?.tailscaleUrl;
 
     if (!text.toLowerCase().startsWith("taskmaster://")) {
       const origin = normalizeBaseUrl(parsed.origin);
       if (isTailscaleHost(origin)) {
         tailscaleUrl = tailscaleUrl ?? origin;
-      } else {
+      } else if (!origin.endsWith(".supabase.co")) {
         directUrl = directUrl ?? origin;
       }
     }
@@ -115,13 +218,183 @@ export function parsePairingUri(raw: string): ParsedPairingPayload | null {
       token,
       name,
       role,
-      supabaseUrl: params.get("supabase_url") ?? undefined,
-      supabaseAnonKey: params.get("anon_key") ?? undefined,
-      supabaseMachineId: params.get("machine_id") ?? undefined,
-      supabasePhoneToken: params.get("phone_token") ?? undefined,
+      supabaseUrl: embedded?.supabaseUrl ?? params.get("supabase_url") ?? undefined,
+      supabaseAnonKey: embedded?.supabaseAnonKey ?? params.get("anon_key") ?? undefined,
+      supabaseMachineId: embedded?.supabaseMachineId ?? params.get("machine_id") ?? undefined,
+      supabasePhoneToken: embedded?.supabasePhoneToken ?? params.get("phone_token") ?? undefined,
+      email: embedded?.email,
+      password: embedded?.password,
     };
   } catch {
     return null;
+  }
+}
+
+const SESSION_REFRESH_SKEW_MS = 60_000;
+const refreshInflight = new Map<string, Promise<SupabasePhoneSession>>();
+
+export function supabaseSessionStale(expiresAt?: string, now = Date.now()): boolean {
+  if (!expiresAt) return true;
+  const at = Date.parse(expiresAt);
+  if (Number.isNaN(at)) return true;
+  return at - now <= SESSION_REFRESH_SKEW_MS;
+}
+
+function authErrorMessage(data: unknown, fallback: string): string {
+  if (!data || typeof data !== "object") return fallback;
+  const rec = data as Record<string, unknown>;
+  const candidate = [rec.message, rec.error_description, rec.msg, rec.error].find(
+    (value) => typeof value === "string" && value.trim().length > 0 && value.length < 180
+  );
+  if (typeof candidate !== "string") return fallback;
+  if (/eyJ[a-zA-Z0-9_-]{10,}|sb_(secret|publishable)_|bearer\s+/i.test(candidate)) return fallback;
+  return candidate;
+}
+
+async function sessionFromAuthResponse(res: Response, fallback: string): Promise<SupabasePhoneSession> {
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+  const accessToken = typeof data.access_token === "string" ? data.access_token : "";
+  const refreshToken = typeof data.refresh_token === "string" ? data.refresh_token : "";
+  if (!res.ok || !accessToken || !refreshToken) {
+    throw new Error(authErrorMessage(data, fallback));
+  }
+  const expiresIn = typeof data.expires_in === "number" && data.expires_in > 0 ? data.expires_in : 3600;
+  return {
+    accessToken,
+    refreshToken,
+    expiresAt: new Date(Date.now() + expiresIn * 1000).toISOString(),
+  };
+}
+
+/** Sign the phone in with the one-time email and password from a Cloud Relay link. */
+export async function signInSupabasePhone(
+  args: {
+    supabaseUrl: string;
+    anonKey: string;
+    email: string;
+    password: string;
+  },
+  fetchImpl: typeof fetch = fetch
+): Promise<SupabasePhoneSession> {
+  const base = normalizeBaseUrl(args.supabaseUrl);
+  const res = await fetchImpl(`${base}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: {
+      ...supabaseAuthHeaders(args.anonKey),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ email: args.email, password: args.password }),
+  });
+  return sessionFromAuthResponse(res, "Could not sign in to Supabase.");
+}
+
+/** Exchange a stored refresh token for a new access token. Shares one request per token. */
+export async function refreshSupabaseSession(
+  args: {
+    supabaseUrl: string;
+    anonKey: string;
+    refreshToken: string;
+  },
+  fetchImpl: typeof fetch = fetch
+): Promise<SupabasePhoneSession> {
+  const key = `${normalizeBaseUrl(args.supabaseUrl)}|${args.refreshToken}`;
+  const pending = refreshInflight.get(key);
+  if (pending) return pending;
+  const request = (async () => {
+    const base = normalizeBaseUrl(args.supabaseUrl);
+    const res = await fetchImpl(`${base}/auth/v1/token?grant_type=refresh_token`, {
+      method: "POST",
+      headers: {
+        ...supabaseAuthHeaders(args.anonKey),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ refresh_token: args.refreshToken }),
+    });
+    return sessionFromAuthResponse(res, "Could not refresh the Supabase session.");
+  })().finally(() => {
+    refreshInflight.delete(key);
+  });
+  refreshInflight.set(key, request);
+  return request;
+}
+
+/** Redeem the one-time code so row-level security lets this signed-in phone read the laptop. */
+export async function claimPhonePairing(
+  args: {
+    supabaseUrl: string;
+    anonKey: string;
+    accessToken: string;
+    machineId: string;
+    code: string;
+    label?: string;
+  },
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  const base = normalizeBaseUrl(args.supabaseUrl);
+  const res = await fetchImpl(`${base}/rest/v1/rpc/claim_phone_pairing`, {
+    method: "POST",
+    headers: {
+      ...supabaseAuthHeaders(args.anonKey, args.accessToken),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      p_machine_id: args.machineId,
+      p_code: args.code,
+      p_label: args.label?.trim() || "Taskmaster Mobile",
+    }),
+  });
+  if (!res.ok) {
+    let data: unknown = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    throw new Error(authErrorMessage(data, `Could not claim the phone pairing (${res.status}).`));
+  }
+}
+
+export function applySupabaseSession(
+  machine: MachineProfile,
+  session: SupabasePhoneSession
+): MachineProfile {
+  return {
+    ...machine,
+    supabasePhoneToken: session.accessToken,
+    supabaseRefreshToken: session.refreshToken,
+    supabaseTokenExpiresAt: session.expiresAt,
+  };
+}
+
+/**
+ * Refresh the phone session when the access token is missing or near expiry.
+ * Leaves the profile unchanged when there is no refresh token.
+ */
+export async function ensureSupabaseSession(
+  machine: MachineProfile,
+  fetchImpl: typeof fetch = fetch
+): Promise<MachineProfile> {
+  if (!machine.supabaseUrl || !machine.supabaseAnonKey) return machine;
+  const needsRefresh =
+    !machine.supabasePhoneToken || supabaseSessionStale(machine.supabaseTokenExpiresAt);
+  if (!needsRefresh || !machine.supabaseRefreshToken) return machine;
+  try {
+    const session = await refreshSupabaseSession(
+      {
+        supabaseUrl: machine.supabaseUrl,
+        anonKey: machine.supabaseAnonKey,
+        refreshToken: machine.supabaseRefreshToken,
+      },
+      fetchImpl
+    );
+    return applySupabaseSession(machine, session);
+  } catch {
+    return machine;
   }
 }
 
@@ -195,8 +468,11 @@ export async function probeMachineTier(
       );
       clearTimeout(timer);
       if (res.ok) {
-        const rows = (await res.json()) as Array<{ online?: boolean }>;
-        const isOnline = rows[0]?.online !== false;
+        const body = (await res.json()) as unknown;
+        const rows = Array.isArray(body) ? (body as Array<{ online?: boolean }>) : [];
+        // An empty 200 is what row-level security returns before the phone claims the laptop.
+        // That is not a connected relay.
+        const isOnline = rows.length > 0 && rows[0]?.online !== false;
         return {
           tier: isOnline ? "realtime" : "relay",
           activeEndpoint: normalizeBaseUrl(machine.supabaseUrl),

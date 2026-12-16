@@ -3311,6 +3311,10 @@ mod http {
         let planned = serde_json::to_value(plan(&[("a", &[])])).unwrap();
         client.post("/api/runs", json!({ "id": "said", "plan": planned, "yes": true })).await;
         client.settled("said", "done").await;
+        assert!(
+            read(&run_directory(&tmp.0, "said").join("plan.json")).contains("\"a\""),
+            "a supplied plan is written to plan.json, not only request.json"
+        );
 
         // Every fake agent thinks out loud before it answers: "thinking". Typed as a prefix.
         let (status, found) = client.get("/api/search/runs?q=thinki").await;

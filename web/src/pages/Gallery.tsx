@@ -446,10 +446,10 @@ export function Gallery({ currentProject = false }: { currentProject?: boolean }
           <h1 data-testid="home-heading">{cloning ? "Clone a repository" : currentProject ? "Start a new run" : "Start a new project"}</h1>
         </div>
         <nav aria-label="Project destination" className="home-mode">
-          <Link to="/" data-testid="project-mode-new" aria-current={!cloning && !currentProject ? "page" : undefined}
+          <Link to="/runs" data-testid="project-mode-new" aria-current={!cloning && !currentProject ? "page" : undefined}
             onClick={() => setCloneOpen(false)}>New project</Link>
           <button type="button" data-testid="project-mode-clone" aria-pressed={cloning}
-            onClick={() => { setCloneOpen(true); navigate("/"); }}>Clone repo</button>
+            onClick={() => { setCloneOpen(true); navigate("/runs"); }}>Clone repo</button>
           {project && <Link to="/runs/new" className="clip" data-testid="project-mode-this"
             aria-current={currentProject ? "page" : undefined} title={`Run in ${project}`}>In {project}</Link>}
         </nav>

@@ -1,4 +1,4 @@
-import { test, expect, finishedRun, lowContrast } from "./fixtures";
+import { test, expect, finishedRun, lowContrast, planForPage } from "./fixtures";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -70,7 +70,9 @@ test("Settings Web access persists provider, vaulted key, roles, allowlist and R
   await reloaded.getByTestId("web-access-save").click();
 
   // 2. RunView -> Web sources: real daemon serves /api/runs/<id>/web and plan.research
-  await finishedRun(daemon.fixture!, "web-sources-seed", "Build a small API server.");
+  // A direct plan finishes on the scripted daemon. A freeform prompt plans and builds
+  // a whole product and can still be running when this test's 90s budget runs out.
+  await finishedRun(daemon.fixture!, "web-sources-seed", planForPage("api"));
   const seedDir = join(dirname(daemon.project), "fixture/.taskmaster/runs/web-sources-seed");
   const targetDir = join(daemon.project, ".taskmaster/runs/web-sources-e2e");
   mkdirSync(targetDir, { recursive: true });

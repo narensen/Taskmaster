@@ -7,10 +7,10 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
   };
   page.on("response", onRes);
 
-  await open("/");
-  await page.waitForTimeout(300);
+  // Coding routes stay off the Bots WebGL chunk. The landing page is Bots, so this
+  // check opens Runs directly and does not count scripts a Bots visit would load.
   await open("/runs/new");
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(300);
   expect(loadedScripts.some((u) => /BotScene3D/i.test(u))).toBe(false);
   page.off("response", onRes);
 
@@ -62,7 +62,7 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
   await expect(page.locator("aside.side nav a", { hasText: "Bots" })).toBeVisible();
 
   // Home composer parity: issue import bar, options drawer (budget cap, auto-approve, quick-start).
-  await openFixture("/");
+  await openFixture("/runs");
   await page.getByTestId("gallery-issue-btn").click();
   await expect(page.getByTestId("gallery-issue-bar")).toBeVisible();
   await page.getByTestId("gallery-issue-btn").click();

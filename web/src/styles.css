@@ -27501,3 +27501,32 @@ a,
     min-height: 40px;
   }
 }
+
+/* On a desktop window the run list needs two fifths of the sidebar. Shorten the
+   destination rows so that space comes from the nav itself. The nav stays fully
+   visible, and the sidebar does not grow a second scrollbar. */
+@media (min-width: 901px) and (max-height: 980px) {
+  .shell .side {
+    gap: 2px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+  .shell .side > .side-brand-row { min-height: 30px; }
+  .shell .side > .side-search .palette-hint { height: 30px; }
+  .shell .side > .nav.destinations {
+    flex: none;
+    max-height: none;
+    overflow: visible;
+    padding: 0 0 2px;
+  }
+  .shell .side > .nav.destinations a,
+  .shell.theme-dark .side > .nav.destinations a,
+  .shell .nav-ade-toggle {
+    height: 25px;
+    min-height: 25px;
+  }
+  .shell .nav-ade-group {
+    margin-top: 2px;
+    padding-top: 2px;
+  }
+}

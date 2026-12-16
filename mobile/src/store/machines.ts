@@ -2,14 +2,20 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { MachineProfile } from "../types";
 
 export {
+  claimPhonePairing,
   detectLidCloseFailover,
+  ensureSupabaseSession,
   isTailscaleHost,
   normalizeBaseUrl,
   parsePairingUri,
   probeMachineTier,
+  redactPairingInput,
+  refreshSupabaseSession,
+  signInSupabasePhone,
   type LidCloseFailover,
   type ParsedPairingPayload,
   type ProbeResult,
+  type SupabasePhoneSession,
 } from "./machineLogic";
 
 const STORAGE_KEY = "taskmaster.mobile.machines.v1";

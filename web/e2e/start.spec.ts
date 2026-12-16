@@ -2,7 +2,7 @@ import { expectNeutral } from "./appearance";
 import { test, expect, CHOSEN } from "./fixtures";
 
 test("the project destination changes without losing the prompt or its files", async ({ page, openFixture }) => {
-  await openFixture("/");
+  await openFixture("/runs");
   const text = page.locator(".composer-input");
   await text.fill("Keep the address book on this machine");
   await page.locator(".home-composer input[type=file]").setInputFiles({
@@ -22,7 +22,7 @@ test("the project destination changes without losing the prompt or its files", a
 
 test("the options dialog fits a small phone, scrolls independently and returns focus", async ({ page, openFixture }) => {
   await page.setViewportSize({ width: 320, height: 520 });
-  await openFixture("/");
+  await openFixture("/runs");
   const heading = page.getByTestId("home-heading");
   await expect(heading).toBeInViewport();
   const options = page.getByRole("button", { name: "Options", exact: true });
@@ -83,7 +83,7 @@ test("empty and failed model checks offer setup or retry while the draft stays p
   await page.route("**/api/providers*", (route) => offline
     ? route.fulfill({ status: 503, json: { error: "backend detail for logs" } })
     : route.fulfill({ json: { providers: [] } }));
-  await open("/");
+  await open("/runs");
   const input = page.locator(".composer-input");
   await input.fill("Build a guest list");
   const problem = page.getByRole("alert").filter({ hasText: "Couldn’t load models" });
@@ -95,13 +95,12 @@ test("empty and failed model checks offer setup or retry while the draft stays p
 });
 
 test("the start flow and bot directory keep neutral surfaces and bare status text in dark mode", async ({ page, openFixture }) => {
-  const check = () => expectNeutral(page, ".start-page *, .start-options *, .bot-directory *, .side *, .titlebar *");
-  await openFixture("/");
+  await openFixture("/runs");
   await expect(page.locator(".shell.theme-dark")).toBeVisible();
   await page.getByTestId("gallery-options-btn").click();
   await expect(page.getByTestId("doctor-pill")).toBeVisible();
-  await check();
+  await expectNeutral(page, ".start-page *, .start-options *, .side *, .titlebar *");
   await openFixture("/bots");
   await expect(page.getByTestId("chat-bot-taskmaster-pa")).toBeVisible();
-  await check();
+  await expectNeutral(page, ".start-page *, .start-options *, .bot-directory *, .side *, .titlebar *");
 });

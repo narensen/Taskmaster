@@ -16,9 +16,9 @@ test("the title bar shows the project, then where you are, on the app's own surf
 });
 
 test("gallery and computer omit project crumbs and git chip, while new run keeps them", async ({ open, page }) => {
-  await open("/");
+  await open("/runs");
   const crumbs = page.getByRole("navigation", { name: "Where you are" });
-  await expect(crumbs.locator("[aria-current=page]")).toHaveText("Home");
+  await expect(crumbs.locator("[aria-current=page]")).toHaveText("Runs");
   await expect(crumbs.getByRole("link", { name: "project" })).toHaveCount(0);
   await expect(page.getByTestId("git-chip")).toHaveCount(0);
   await expect(page.locator(".runlist")).toBeVisible();
@@ -43,10 +43,20 @@ test("gallery and computer omit project crumbs and git chip, while new run keeps
   await expect(page.locator(".runlist")).toBeVisible();
 });
 
-test("a fresh install chooses no provider and opens Models & options when requested", async ({ open, page, daemon }) => {
-  const settings = await (await fetch(`${daemon.url}/api/settings`, { headers: { authorization: `Bearer ${daemon.token}` } })).json();
-  expect(settings.roles).toEqual({});
-  await open("/runs/new");
+test("a fresh install chooses no provider and opens Models & options when requested", async ({ openFixture, page, daemon }) => {
+  // The real daemon on CI has no coding CLI, so Runs shows zero-CLI setup instead of
+  // this deck. The scripted daemon has a stub CLI and can still have no role chosen.
+  const fixture = daemon.fixture!;
+  const headers = { "content-type": "application/json", authorization: `Bearer ${fixture.token}` };
+  await fetch(`${fixture.url}/api/settings`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ roles: { master: "", mid: "", worker: "", reviewer: "", verifier: "" } }),
+  });
+  const settings = await (await fetch(`${fixture.url}/api/settings`, { headers })).json();
+  const roles = (settings.roles ?? {}) as Record<string, string>;
+  for (const role of ["master", "mid", "worker", "reviewer", "verifier"]) expect(roles[role] ?? "").toBe("");
+  await openFixture("/runs/new");
   await page.getByRole("button", { name: "Choose providers" }).click();
   const deck = page.getByRole("region", { name: "Who plays each role" });
   await expect(deck).toContainText("only do this once");
@@ -201,7 +211,7 @@ test("the sidebar lists another machine's runs with its own Needs you, and an un
     },
     [fixture.url, fixture.token],
   );
-  await open("/");
+  await open("/runs");
   const there = page.getByTestId("machine").filter({ hasText: new URL(fixture.url).host });
   await expect(there.getByText("A page built on the other machine")).toBeVisible();
   await expect(there.getByTestId("machine-needs")).toHaveText(/1 needs you|\d+ need you/);
@@ -303,11 +313,11 @@ test("Main destinations, pending decisions and keyboard-accessible phone navigat
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(handoffSession) });
   });
 
-  await open("/");
+  await open("/runs");
 
   await expect(page.locator(".shell")).toHaveClass(/theme-dark/);
   const side = page.getByRole("complementary", { name: "Main" });
-  for (const name of ["Home", "Inbox", "Bots", "Routines", "Knowledge", "Models", "Connectors", "Devices", "New run"]) {
+  for (const name of ["Runs", "Inbox", "Bots", "Routines", "Knowledge", "Models", "Connectors", "Devices", "New run"]) {
     await expect(side.getByRole("link", { name, exact: true })).toBeVisible();
   }
   await expect(side.getByRole("link", { name: "Dictionary" })).toHaveCount(0);
@@ -344,7 +354,7 @@ test("Main destinations, pending decisions and keyboard-accessible phone navigat
 test("navigation fits a small phone, keeps tools reachable and leaves no history tabs", async ({ openFixture, page, daemon }) => {
   await finishedRun(daemon.fixture!, "narrow-run", "Plan this small product quickly. A bookshop.");
   await page.setViewportSize({ width: 320, height: 680 });
-  for (const [path, title] of [["/", "Home"], ["/settings", "Settings"], ["/runs/narrow-run", "narrow-run"]]) {
+  for (const [path, title] of [["/runs", "Runs"], ["/settings", "Settings"], ["/runs/narrow-run", "narrow-run"]]) {
     await openFixture(path!);
     const header = page.getByRole("banner").first();
     await expect(header.getByText(title!, { exact: true })).toBeVisible();

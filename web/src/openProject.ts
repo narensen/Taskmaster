@@ -17,7 +17,7 @@ export function openProject(path: string, name: string) {
     .openProject(path)
     .then(() => {
       projectChanged(path);
-      navigate("/");
+      navigate("/runs");
       toast(`Opened ${name}`, path, 3000);
     })
     .catch((err) => toast("The project did not open", err instanceof Error ? err.message : String(err)));

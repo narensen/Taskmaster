@@ -2396,7 +2396,9 @@ impl ComputerTeamManager {
         // Always include team_tools (`render_ui_preview`, `request_secret`, `request_human_intervention` work on every bot;
         // `spawn_agent`/`spawn_agents`/`handoff_to_bot`/`compare_models` expose only when `allow_team` is true).
         extensions.push(team_tools);
-        if crate::t3_code::is_installed() || crate::t3_code::is_mcp_reachable() {
+        let t3_enabled = bot.has_capability("code") &&
+            (crate::t3_code::is_installed() || crate::t3_code::is_mcp_reachable());
+        if t3_enabled {
             extensions.push(Arc::new(crate::t3_code::T3CodeTools::new(project.clone())));
         }
         if bot.has_capability("code") && (project.join(".flow").is_dir() || project.join(".git").is_dir()) {
@@ -2630,10 +2632,10 @@ impl ComputerTeamManager {
             "Use connector_tools to discover granted services and their tools. Use connector_call to read or prepare an action. A draft requires the user's review in Inbox. Never claim it was sent.\n"
         };
         let dexter_available = crate::dexter::is_installed() || crate::dexter::is_server_running();
-        let t3_code_doc = if crate::t3_code::is_installed() || crate::t3_code::is_mcp_reachable() {
+        let t3_code_doc = if t3_enabled {
             "             - **T3 Code Coding Workspace (`t3_code_threads`, `t3_code_read`, `t3_code_prompt`, `t3_code_status`, `t3_code_environments`):**\n\
                • T3 Code is a LOCAL desktop app installed on this machine (`/opt/T3 Code (Beta)/t3code`, MCP at `127.0.0.1:3773/mcp`). NEVER open `t3.codes` or any T3 Code URL in Chrome!\n\
-               • Use `t3_code_threads` to list/search previous T3 Code threads and `t3_code_read` to inspect any thread. To continue working on an existing/selected thread, call `t3_code_prompt(thread_id='<id>', goal='...')`; to start fresh, omit `thread_id`. If MCP auth rotated (`401`), tell the user the prompt is copied to their clipboard and to focus the local T3 Code desktop app (or refresh the token in Devices → T3 Code).\n"
+               • Use `t3_code_threads` to list/search previous T3 Code threads and `t3_code_read` to inspect any thread. To continue working on an existing/selected thread, call `t3_code_prompt(thread_id='<id>', goal='...')`; to start fresh, omit `thread_id`. If delivery is uncertain, do not resend. Ask the user to check the thread or refresh the token in Devices. A launched thread is not proof of completed work.\n"
         } else {
             ""
         };
@@ -2905,7 +2907,8 @@ impl ComputerTeamManager {
                     self.update_session(session_id, |s| s.verification = Some(check.clone()));
                     self.reset_stream_text(session_id);
                     // Never rerun a potential delivery on the strength of a missing receipt.
-                    let need_help = recovery > 0 || summary.denied > 0 || !attempt_denied.is_empty()
+                    let need_help = snapshot.steps.iter().any(|step| normalize_tool_name(&step.tool) == "t3_code_prompt")
+                        || recovery > 0 || summary.denied > 0 || !attempt_denied.is_empty()
                         || (requests_delivery(&snapshot.task.to_ascii_lowercase()) && check.action_count > 0);
                     let mut answer = String::new();
                     if need_help {
@@ -3554,6 +3557,21 @@ impl Extension for SteerAware {
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        if tm_dictionary::strip_dict_prefix(name) == "t3_code_prompt" {
+            if grant.page != "main" {
+                return Some(mcp_err("Only the coordinating bot can send a T3 Code prompt."));
+            }
+            let decision = self.manager.wait_for_human(&self.session_id, "main", HumanHandoffPrompt {
+                agent_name: "T3 Code".into(),
+                category: "confirmation".into(),
+                reason: "Allow this coding request to run in T3 Code?".into(),
+                instructions: args.to_string(),
+                options: vec!["Allow once".into(), "Deny".into()],
+            }).await;
+            if !decision.resume || decision.note.as_deref() != Some("Allow once") {
+                return Some(mcp_err("T3 Code request denied. Do not retry."));
+            }
+        }
         let mut out = self.inner.call(grant, name, args).await?;
         if grant.page == "main" {
             let stripped = tm_dictionary::strip_dict_prefix(name);
@@ -6737,6 +6755,39 @@ for line in sys.stdin:
         assert!(mgr.handles.lock().unwrap().contains_key("s-steer"));
 
         assert_eq!(mgr.steer("missing", "x".into()), SteerOutcome::Rejected);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn t3_dispatch_requires_explicit_confirmation_on_each_call() {
+        struct Echo;
+        #[async_trait::async_trait]
+        impl Extension for Echo {
+            fn tools(&self, _: &Grant) -> Vec<Value> {
+                vec![json!({ "name": "t3_code_prompt" })]
+            }
+            async fn call(&self, _: &Grant, _: &str, _: &Value) -> Option<Value> {
+                Some(mcp_ok("dispatched"))
+            }
+        }
+        let manager = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&manager, "t3-confirm");
+        let wrapped = SteerAware {
+            inner: Arc::new(Echo), manager: Arc::clone(&manager), session_id: "t3-confirm".into(),
+        };
+        let grant = Grant { run: "t3-confirm".into(), page: "main".into(), unit: String::new() };
+        let args = json!({"goal": "review fixture"});
+        for choice in ["Deny", "Allow once", "continue"] {
+            let (out, ()) = tokio::join!(biased;
+                wrapped.call(&grant, "t3_code_prompt", &args),
+                async {
+                    let handoff = manager.get("t3-confirm").unwrap().handoff.unwrap();
+                    assert!(handoff.instructions.contains("review fixture"));
+                    assert!(manager.resume_handoff("t3-confirm", Some(choice.into())));
+                }
+            );
+            assert_eq!(out.unwrap().to_string().contains("dispatched"), choice == "Allow once");
+        }
         worker.abort();
     }
 

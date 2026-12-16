@@ -114,7 +114,8 @@ pub fn load_config() -> T3CodeConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_T3_MCP_ENDPOINT.to_string());
     }
-    if cfg.authorization.as_deref().is_none_or(|s| s.trim().is_empty())
+    if cfg.endpoint == std::env::var("T3_ACP_MCP_ENDPOINT").unwrap_or_else(|_| DEFAULT_T3_MCP_ENDPOINT.into())
+        && cfg.authorization.as_deref().is_none_or(|s| s.trim().is_empty())
         && let Ok(env_auth) = std::env::var("T3_ACP_MCP_AUTHORIZATION")
         && !env_auth.trim().is_empty()
     {
@@ -123,12 +124,26 @@ pub fn load_config() -> T3CodeConfig {
     cfg
 }
 
+static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn save_config(endpoint: Option<&str>, authorization: Option<&str>) -> Result<T3CodeStatus> {
+    let _guard = CONFIG_LOCK.lock().unwrap();
     let mut cfg = load_config();
     if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        parse_host_port(ep).context("Use a local MCP URL or HTTPS, without credentials, query or fragment.")?;
+        if ep != cfg.endpoint {
+            if authorization.is_none_or(|a| a.trim().is_empty()) {
+                bail!("Provide a new token when changing the MCP endpoint.");
+            }
+            cfg.cached_tools.clear();
+            cfg.last_synced_at = None;
+        }
         cfg.endpoint = ep.to_string();
     }
     if let Some(auth) = authorization.map(str::trim) {
+        cfg.cached_tools.clear();
+        cfg.last_synced_at = None;
+        if auth.chars().any(char::is_control) { bail!("Invalid MCP authorization."); }
         if auth.is_empty() {
             cfg.authorization = None;
         } else if auth.to_ascii_lowercase().starts_with("bearer ") {
@@ -142,7 +157,7 @@ pub fn save_config(endpoint: Option<&str>, authorization: Option<&str>) -> Resul
         std::fs::create_dir_all(parent)?;
     }
     persist_config(&cfg)?;
-    let _ = sync_mcp_capabilities();
+    discover_tools()?;
     Ok(status(None))
 }
 
@@ -152,12 +167,7 @@ fn persist_config(cfg: &T3CodeConfig) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let body = serde_json::to_string_pretty(cfg)?;
-    std::fs::write(&path, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::supabase::write_private(&path, body.as_bytes())?;
     Ok(())
 }
 
@@ -231,22 +241,15 @@ pub fn is_installed() -> bool {
         .unwrap_or(false)
 }
 
-fn parse_host_port(url: &str) -> Option<(String, u16)> {
-    let stripped = url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| url.trim().strip_prefix("https://"))
-        .unwrap_or(url.trim());
-    let authority = stripped.split('/').next()?.trim();
-    if authority.is_empty() {
+fn parse_host_port(raw: &str) -> Option<(String, u16)> {
+    let url = url::Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+        || url.fragment().is_some() || raw.contains('\\') || raw.chars().any(char::is_whitespace)
+        || !(url.scheme() == "https" || (url.scheme() == "http" && matches!(host, "127.0.0.1" | "[::1]" | "localhost"))) {
         return None;
     }
-    if let Some((host, port_str)) = authority.rsplit_once(':') {
-        let port = port_str.parse::<u16>().ok()?;
-        Some((host.to_string(), port))
-    } else {
-        Some((authority.to_string(), 3773))
-    }
+    Some((host.trim_matches(['[', ']']).to_string(), url.port_or_known_default()?))
 }
 
 pub fn is_mcp_reachable() -> bool {
@@ -294,88 +297,43 @@ pub fn discover_local_projects(current_project: Option<&Path>) -> Vec<String> {
 /// Probe T3 Code's MCP server (`initialize` + `tools/list`), extract live server/protocol
 /// versions and tool names, and persist them in `~/.taskmaster/t3-code.json`.
 pub fn sync_mcp_capabilities() -> Result<T3CodeConfig> {
+    let _guard = CONFIG_LOCK.lock().unwrap();
+    discover_tools()
+}
+
+fn discover_tools() -> Result<T3CodeConfig> {
     let mut cfg = load_config();
+    parse_host_port(&cfg.endpoint).context("Invalid MCP endpoint")?;
+    cfg.cached_tools.clear();
     let live_app_version = detect_t3_app_version();
     cfg.connector_version = Some(T3_CONNECTOR_VERSION.to_string());
     if live_app_version.is_some() {
         cfg.t3_app_version = live_app_version;
     }
 
-    if is_mcp_reachable() {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(6))
-            .build();
-        let mut init_req = agent
-            .post(&cfg.endpoint)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json, text/event-stream");
-        if let Some(auth) = cfg.authorization.as_deref().filter(|s| !s.trim().is_empty()) {
-            init_req = init_req.set("Authorization", auth);
-        }
-        if let Ok(resp) = init_req.send_json(json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "taskmaster", "version": T3_CONNECTOR_VERSION }
-            }
-        })) {
-            let sid = resp.header("mcp-session-id").map(str::to_string);
-            if let Ok(text) = resp.into_string()
-                && let Ok(init_val) = parse_mcp_http_response(&text)
-            {
-                let res = init_val.get("result").unwrap_or(&init_val);
-                if let Some(pv) = res.get("protocolVersion").and_then(Value::as_str) {
-                    cfg.protocol_version = Some(pv.to_string());
-                }
-                if let Some(sv) = res
-                    .get("serverInfo")
-                    .and_then(|s| s.get("version"))
-                    .and_then(Value::as_str)
-                {
-                    cfg.mcp_server_version = Some(sv.to_string());
-                }
-            }
-            // Fetch live tool names via `tools/list` so future T3 Code updates auto-adapt.
-            let mut list_req = agent
-                .post(&cfg.endpoint)
-                .set("Content-Type", "application/json")
-                .set("Accept", "application/json, text/event-stream");
-            if let Some(auth) = cfg.authorization.as_deref().filter(|s| !s.trim().is_empty()) {
-                list_req = list_req.set("Authorization", auth);
-            }
-            if let Some(s) = sid.as_deref() {
-                list_req = list_req.set("Mcp-Session-Id", s);
-            }
-            if let Ok(lresp) = list_req.send_json(json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list",
-                "params": {}
-            })) && let Ok(ltext) = lresp.into_string()
-                && let Ok(lval) = parse_mcp_http_response(&ltext)
-                && let Some(tools) = lval
-                    .get("result")
-                    .and_then(|r| r.get("tools"))
-                    .and_then(Value::as_array)
-            {
-                cfg.cached_tools = tools
-                    .iter()
-                    .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
-                    .collect();
-            }
-        }
+    cfg.protocol_version = None;
+    cfg.mcp_server_version = None;
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(6)).build();
+    if let Ok((sid, init)) = initialize(&agent, &cfg)
+        && let Ok((_, list)) = rpc(&agent, &cfg, sid.as_deref(), 2, "tools/list", json!({}))
+        && let Some(tools) = list["tools"].as_array()
+    {
+        cfg.protocol_version = init["protocolVersion"].as_str().map(str::to_owned);
+        cfg.mcp_server_version = init["serverInfo"]["version"].as_str().map(str::to_owned);
+        cfg.cached_tools = tools.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect();
     }
-
+    if cfg.cached_tools.is_empty() {
+        cfg.last_synced_at = None;
+        persist_config(&cfg)?;
+        bail!("No tools discovered. Check the T3 Code endpoint and token, then sync again.");
+    }
     cfg.last_synced_at = Some(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
     );
-    let _ = persist_config(&cfg);
+    persist_config(&cfg)?;
     Ok(cfg)
 }
 
@@ -389,18 +347,19 @@ pub fn sync_if_version_changed() -> T3CodeConfig {
     {
         return updated;
     }
+    if needs_version_sync(&cfg, live.as_deref()) { return load_config(); }
     cfg
 }
 
 pub fn status(current_project: Option<&Path>) -> T3CodeStatus {
-    let cfg = sync_if_version_changed();
+    let cfg = load_config();
     let live_app_version = detect_t3_app_version();
     let version_synced = !needs_version_sync(&cfg, live_app_version.as_deref());
     T3CodeStatus {
         installed: is_installed(),
         mcp_reachable: is_mcp_reachable(),
         configured: cfg.authorization.as_deref().is_some_and(|s| !s.trim().is_empty()),
-        endpoint: cfg.endpoint,
+        endpoint: if parse_host_port(&cfg.endpoint).is_some() { cfg.endpoint } else { String::new() },
         connector_version: T3_CONNECTOR_VERSION.to_string(),
         t3_app_version: live_app_version.or(cfg.t3_app_version),
         mcp_server_version: cfg.mcp_server_version,
@@ -461,6 +420,7 @@ fn parse_mcp_http_response(body: &str) -> Result<Value> {
             if !payload.is_empty()
                 && payload != "[DONE]"
                 && let Ok(v) = serde_json::from_str::<Value>(payload)
+                && v.get("id").is_some()
             {
                 last_json = Some(v);
             }
@@ -469,64 +429,60 @@ fn parse_mcp_http_response(body: &str) -> Result<Value> {
     last_json.context("could not parse T3 Code MCP response as JSON or SSE")
 }
 
-/// Invoke a tool on T3 Code's Streamable HTTP MCP server (`http://127.0.0.1:3773/mcp`).
-pub fn call_t3_mcp_tool(tool_name: &str, arguments: Value) -> Result<Value> {
-    let cfg = load_config();
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .build();
-
-    let send_rpc = |session_id: Option<&str>, payload: Value| -> Result<(Option<String>, Value)> {
-        let mut req = agent
-            .post(&cfg.endpoint)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json, text/event-stream");
-        if let Some(auth) = cfg.authorization.as_deref().filter(|s| !s.trim().is_empty()) {
-            req = req.set("Authorization", auth);
-        }
-        if let Some(sid) = session_id {
-            req = req.set("Mcp-Session-Id", sid);
-        }
-        let resp = req
-            .send_json(payload)
-            .map_err(|e| anyhow::anyhow!("T3 Code MCP HTTP error: {e}"))?;
-        let next_sid = resp.header("mcp-session-id").map(str::to_string);
-        let text = resp.into_string().context("failed reading T3 Code MCP body")?;
-        let val = parse_mcp_http_response(&text)?;
-        Ok((next_sid, val))
-    };
-
-    let (sid, _) = send_rpc(
-        None,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": { "name": "taskmaster", "version": env!("CARGO_PKG_VERSION") }
-            }
-        }),
-    )?;
-
-    let (_, call_val) = send_rpc(
-        sid.as_deref(),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments,
-            }
-        }),
-    )?;
-
-    if let Some(err) = call_val.get("error") {
-        bail!("T3 Code MCP `{tool_name}` error: {err}");
+fn request(agent: &ureq::Agent, cfg: &T3CodeConfig, sid: Option<&str>) -> ureq::Request {
+    let mut req = agent.post(&cfg.endpoint)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json, text/event-stream");
+    if let Some(auth) = cfg.authorization.as_deref() {
+        req = req.set("Authorization", auth);
     }
-    Ok(call_val.get("result").cloned().unwrap_or(call_val))
+    if let Some(id) = sid {
+        req = req.set("Mcp-Session-Id", id);
+    }
+    req
+}
+
+fn rpc(agent: &ureq::Agent, cfg: &T3CodeConfig, sid: Option<&str>, id: u32, method: &str, params: Value)
+    -> Result<(Option<String>, Value)>
+{
+    let response = request(agent, cfg, sid).send_json(json!({
+        "jsonrpc": "2.0", "id": id, "method": method, "params": params
+    })).map_err(|_| anyhow::anyhow!("T3 Code request failed. Check the endpoint and token."))?;
+    if !(200..300).contains(&response.status()) { bail!("Unexpected MCP redirect."); }
+    let next = response.header("mcp-session-id").map(str::to_owned);
+    let mut val = parse_mcp_http_response(&response.into_string()?)?;
+    if val["jsonrpc"] != "2.0" || val["id"] != id || !val["result"].is_object() || val.get("error").is_some() {
+        bail!("T3 Code returned an invalid or failed MCP response.");
+    }
+    Ok((next, val["result"].take()))
+}
+
+fn initialize(agent: &ureq::Agent, cfg: &T3CodeConfig) -> Result<(Option<String>, Value)> {
+    let (sid, init) = rpc(agent, cfg, None, 1, "initialize", json!({
+        "protocolVersion": "2025-03-26", "capabilities": {},
+        "clientInfo": { "name": "taskmaster", "version": T3_CONNECTOR_VERSION }
+    }))?;
+    if init["protocolVersion"] != "2025-03-26" {
+        bail!("Unsupported MCP protocol version.");
+    }
+    let response = request(agent, cfg, sid.as_deref()).send_json(json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized"
+    })).map_err(|_| anyhow::anyhow!("Could not finish MCP initialization."))?;
+    if !(200..300).contains(&response.status()) { bail!("Unexpected MCP redirect."); }
+    Ok((sid, init))
+}
+
+pub fn call_t3_mcp_tool(tool_name: &str, arguments: Value) -> Result<Value> {
+    call_with_config(&load_config(), tool_name, arguments)
+}
+
+fn call_with_config(cfg: &T3CodeConfig, name: &str, arguments: Value) -> Result<Value> {
+    parse_host_port(&cfg.endpoint).context("Invalid MCP endpoint")?;
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(20)).build();
+    let (sid, _) = initialize(&agent, cfg)?;
+    let (_, result) = rpc(&agent, cfg, sid.as_deref(), 2, "tools/call", json!({ "name": name, "arguments": arguments }))?;
+    if result["isError"] == true || result["ok"] == false { bail!("T3 Code rejected the requested tool call."); }
+    Ok(result)
 }
 
 /// Look up T3 Code's `projectId` for a local repo path via `t3_project_list`.
@@ -554,7 +510,7 @@ fn resolve_t3_project_id(project_path: &str, environment_id: Option<&str>) -> Op
         .and_then(|c| c.get("text"))
         .and_then(Value::as_str)
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let inner = text_blob.as_ref().unwrap_or(&raw);
+    let inner = raw.get("structuredContent").or(text_blob.as_ref()).unwrap_or(&raw);
     let list = inner
         .get("projects")
         .or_else(|| inner.get("items"))
@@ -598,8 +554,7 @@ fn derive_thread_title(req: &T3PromptRequest) -> String {
     }
 }
 
-/// Dispatch a coding prompt to T3 Code (via direct MCP `t3_thread_launch`, falling back
-/// gracefully to clipboard + local desktop app handoff if MCP auth expired/isn't paired yet).
+/// Dispatch once. Never change the clipboard or replay an uncertain delivery.
 pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) -> Result<T3PromptResult> {
     let goal = req.goal.trim();
     if goal.is_empty() {
@@ -624,21 +579,7 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
             if let Some(env_id) = req.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
                 send_args["environmentId"] = json!(env_id);
             }
-            let direct_send = cfg.cached_tools.iter().any(|t| t == "t3_thread_send");
-            let mcp_res = if direct_send {
-                call_t3_mcp_tool("t3_thread_send", send_args.clone()).or_else(|_| {
-                    call_t3_mcp_tool(
-                        "tool_call",
-                        json!({ "name": "t3_thread_send", "arguments": send_args }),
-                    )
-                })
-            } else {
-                call_t3_mcp_tool(
-                    "tool_call",
-                    json!({ "name": "t3_thread_send", "arguments": send_args.clone() }),
-                )
-                .or_else(|_| call_t3_mcp_tool("t3_thread_send", send_args))
-            };
+            let mcp_res = dispatch_once(&cfg, "t3_thread_send", send_args);
             match mcp_res {
                 Ok(raw) if !raw.get("isError").and_then(Value::as_bool).unwrap_or(false) => {
                     let text_blob = raw
@@ -648,7 +589,8 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
                         .and_then(|c| c.get("text"))
                         .and_then(Value::as_str)
                         .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                    let inner = text_blob.as_ref().unwrap_or(&raw);
+                    let inner = raw.get("structuredContent").or(text_blob.as_ref()).unwrap_or(&raw);
+                    if inner["ok"] == false { bail!("T3 Code declined the coding request."); }
                     let link = inner.get("link").and_then(Value::as_str).map(str::to_string);
                     return Ok(T3PromptResult {
                         ok: true,
@@ -660,33 +602,8 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
                         note: None,
                     });
                 }
-                Ok(raw) => {
-                    return Ok(T3PromptResult {
-                        ok: false,
-                        mode: "clipboard_handoff".to_string(),
-                        crafted_prompt,
-                        thread_id: Some(tid.to_string()),
-                        link: None,
-                        raw: Some(raw),
-                        note: Some("T3 Code rejected t3_thread_send — verify the threadId and try again.".into()),
-                    });
-                }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    let _ = crate::computer_use::run_computer_action(
-                        "clipboard_write",
-                        &json!({ "text": crafted_prompt }),
-                    );
-                    return Ok(T3PromptResult {
-                        ok: false,
-                        mode: "clipboard_handoff".to_string(),
-                        crafted_prompt,
-                        thread_id: Some(tid.to_string()),
-                        link: None,
-                        raw: None,
-                        note: Some(format!("T3 Code MCP t3_thread_send failed ({msg}). Prompt copied to clipboard.")),
-                    });
-                }
+                Ok(_) => bail!("T3 Code rejected the thread update."),
+                Err(e) => return Err(e.context("Delivery unconfirmed. Check the thread before resending.")),
             }
         }
 
@@ -715,23 +632,7 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
             launch_args["modelSelection"] = json!({ "model": model });
         }
 
-        // Adapt automatically whether T3 Code exposes `t3_thread_launch` directly or via `tool_call`.
-        let direct_first = cfg.cached_tools.iter().any(|t| t == "t3_thread_launch");
-        let mcp_res = if direct_first {
-            call_t3_mcp_tool("t3_thread_launch", launch_args.clone()).or_else(|_| {
-                call_t3_mcp_tool(
-                    "tool_call",
-                    json!({ "name": "t3_thread_launch", "arguments": launch_args }),
-                )
-            })
-        } else {
-            call_t3_mcp_tool(
-                "tool_call",
-                json!({ "name": "t3_thread_launch", "arguments": launch_args.clone() }),
-            )
-            .or_else(|_| call_t3_mcp_tool("t3_thread_launch", launch_args))
-        };
-
+        let mcp_res = dispatch_once(&cfg, "t3_thread_launch", launch_args);
         match mcp_res {
             Ok(raw) => {
                 let is_err = raw.get("isError").and_then(Value::as_bool).unwrap_or(false);
@@ -743,13 +644,15 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
                         .and_then(|c| c.get("text"))
                         .and_then(Value::as_str)
                         .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                    let inner = text_blob.as_ref().unwrap_or(&raw);
+                    let inner = raw.get("structuredContent").or(text_blob.as_ref()).unwrap_or(&raw);
+                    if inner["ok"] == false { bail!("T3 Code declined the coding request."); }
                     let thread_id = inner
                         .get("threadId")
                         .or_else(|| inner.get("thread_id"))
                         .or_else(|| inner.get("id"))
                         .and_then(Value::as_str)
                         .map(str::to_string);
+                    if thread_id.as_deref().is_none_or(|id| id.trim().is_empty()) { bail!("Launch unconfirmed. Check T3 Code before retrying."); }
                     let link = inner
                         .get("link")
                         .and_then(Value::as_str)
@@ -765,48 +668,21 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
                     });
                 }
             }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                let _ = crate::computer_use::run_computer_action(
-                    "clipboard_write",
-                    &json!({ "text": crafted_prompt }),
-                );
-                let note = if msg.contains("401") {
-                    "T3 Code rotated its local MCP token after restart (HTTP 401). Prompt copied to clipboard — refresh the T3 Code token in Devices → T3 Code (or focus the local T3 Code desktop app and paste). Do NOT open t3.codes in a browser."
-                        .to_string()
-                } else {
-                    format!("T3 Code MCP call failed ({msg}). Prompt copied to clipboard for the local T3 Code desktop app. Do NOT open t3.codes in a browser.")
-                };
-                return Ok(T3PromptResult {
-                    ok: false,
-                    mode: "clipboard_handoff".to_string(),
-                    crafted_prompt,
-                    thread_id: None,
-                    link: None,
-                    raw: None,
-                    note: Some(note),
-                });
-            }
+            Err(e) => return Err(e.context("Launch unconfirmed. Check T3 Code before retrying.")),
         }
     }
+    bail!("T3 Code is unavailable. Check the app and connection in Devices.")
+}
 
-    // Graceful fallback when T3 Code MCP isn't reachable: copy crafted prompt to clipboard.
-    let _ = crate::computer_use::run_computer_action(
-        "clipboard_write",
-        &json!({ "text": crafted_prompt }),
-    );
-    Ok(T3PromptResult {
-        ok: false,
-        mode: "clipboard_handoff".to_string(),
-        crafted_prompt,
-        thread_id: None,
-        link: None,
-        raw: None,
-        note: Some(
-            "T3 Code local MCP server (127.0.0.1:3773) is not reachable — crafted prompt copied to clipboard. Open the local T3 Code desktop app and paste, or configure the token in Devices → T3 Code. Do NOT open t3.codes in a browser."
-                .to_string(),
-        ),
-    })
+// A transport failure may arrive after the server accepted the message.
+fn dispatch_once(cfg: &T3CodeConfig, name: &str, args: Value) -> Result<Value> {
+    if cfg.cached_tools.iter().any(|t| t == name) {
+        call_with_config(cfg, name, args)
+    } else if cfg.cached_tools.iter().any(|t| t == "tool_call") {
+        call_with_config(cfg, "tool_call", json!({ "name": name, "arguments": args }))
+    } else {
+        bail!("Sync T3 Code in Devices before sending a prompt.")
+    }
 }
 
 pub fn list_threads(
@@ -860,7 +736,8 @@ pub fn list_threads(
         .and_then(|c| c.get("text"))
         .and_then(Value::as_str)
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let inner = text_blob.as_ref().unwrap_or(&raw);
+    let inner = raw.get("structuredContent").or(text_blob.as_ref()).unwrap_or(&raw);
+    if inner["ok"] == false { bail!("T3 Code declined the coding request."); }
     let items = inner
         .get("threads")
         .or_else(|| inner.get("items"))
@@ -938,8 +815,8 @@ impl T3CodeTools {
 
 #[async_trait::async_trait]
 impl Extension for T3CodeTools {
-    fn tools(&self, _grant: &Grant) -> Vec<Value> {
-        if !is_installed() && !is_mcp_reachable() {
+    fn tools(&self, grant: &Grant) -> Vec<Value> {
+        if grant.page != "main" {
             return Vec::new();
         }
         vec![
@@ -1001,7 +878,8 @@ impl Extension for T3CodeTools {
         ]
     }
 
-    async fn call(&self, _grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+    async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        if grant.page != "main" { return None; }
         let stripped = tm_dictionary::strip_dict_prefix(name);
         let default_project = self.default_project.clone();
         let args_owned = args.clone();
@@ -1090,6 +968,23 @@ mod tests {
         let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"threadId\":\"th-1\"}}\n\n";
         let s = parse_mcp_http_response(sse).unwrap();
         assert_eq!(s["result"]["threadId"], "th-1");
+    }
+
+    #[tokio::test]
+    async fn specialist_cannot_use_t3_tools() {
+        let tools = T3CodeTools::new(PathBuf::new());
+        let grant = Grant { run: "r".into(), page: "worker".into(), unit: String::new() };
+        assert!(tools.tools(&grant).is_empty());
+        assert!(tools.call(&grant, "t3_code_status", &json!({})).await.is_none());
+    }
+
+    #[test]
+    fn endpoint_and_dispatch_fail_closed() {
+        assert!(parse_host_port(DEFAULT_T3_MCP_ENDPOINT).is_some());
+        for url in ["http://localhost.example/mcp", "https://user@example.com/mcp", "https://example.com/mcp?token=x"] {
+            assert!(parse_host_port(url).is_none());
+        }
+        assert!(dispatch_once(&T3CodeConfig::default(), "t3_thread_send", json!({})).is_err());
     }
 
     #[test]

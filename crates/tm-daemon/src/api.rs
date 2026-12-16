@@ -1075,6 +1075,10 @@ fn router(app: Arc<App>) -> Router {
 // Access.
 
 fn required_scope(method: &Method, path: &str) -> &'static str {
+    if path.starts_with("/api/connect/supabase") || matches!(path,
+        "/api/connect/network" | "/api/t3-code/connect" | "/api/t3-code/sync") {
+        return "admin";
+    }
     if *method == Method::GET || *method == Method::HEAD || path == "/api/auth/logout" {
         return "read";
     }
@@ -4150,4 +4154,12 @@ mod tests {
         assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn managing_device_connections_requires_admin() {
+    for path in ["/api/connect/network", "/api/t3-code/connect", "/api/t3-code/sync", "/api/connect/supabase/pair"] {
+        assert_eq!(required_scope(&Method::POST, path), "admin");
+    }
+    assert_eq!(required_scope(&Method::POST, "/api/t3-code/prompt"), "runs:write");
 }

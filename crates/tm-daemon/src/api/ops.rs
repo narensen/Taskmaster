@@ -3872,12 +3872,11 @@ pub(super) async fn t3_code_connect(Json(body): Json<T3CodeConnectBody>) -> Repl
 pub(super) async fn t3_code_sync(State(app): State<Arc<App>>) -> Reply {
     let project = app.project();
     let res = tokio::task::spawn_blocking(move || {
-        let _ = crate::t3_code::sync_mcp_capabilities();
-        crate::t3_code::status(Some(&project))
+        crate::t3_code::sync_mcp_capabilities().map(|_| crate::t3_code::status(Some(&project)))
     })
     .await
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    ok(json!({ "t3_code": res }))
+    ok(json!({ "t3_code": res.map_err(|e| fail(StatusCode::BAD_GATEWAY, e.to_string()))? }))
 }
 
 #[derive(Deserialize)]

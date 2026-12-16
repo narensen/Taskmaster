@@ -1359,7 +1359,7 @@ async fn collect_snapshot(
     let mut seen_interactions: HashSet<String> = HashSet::new();
 
     for sum in summaries.iter().take(10) {
-        if let Some(full) = app.computer_team.get(&sum.id) {
+        if let Some(full) = app.computer_team.get_relay(&sum.id) {
             if matches!(full.status.as_str(), "running" | "needs_human" | "waiting_human") {
                 comp_working = true;
                 if active_session_id.is_none() {
@@ -1676,7 +1676,7 @@ async fn collect_snapshot(
     let full_sessions: Vec<crate::computer_team::ComputerSession> = summaries
         .iter()
         .take(10)
-        .filter_map(|s| app.computer_team.get(&s.id))
+        .filter_map(|s| app.computer_team.get_relay(&s.id))
         .collect();
     let bot_message_rows = collect_bot_message_rows(&cfg.machine_id, &full_sessions);
 

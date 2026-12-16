@@ -220,33 +220,57 @@ function Workspace({ profile }: { profile: MachineProfile }) {
   const [revision, refresh] = useState(0);
   const [, tick] = useState(0);
   const pending = useRef(false);
+  const fastPoll = useRef(false);
 
   useEffect(() => {
     let live = true;
     let loading = false;
-    // One visible page × at most two requests every 12 s, never one per row.
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    function schedule() {
+      clearTimeout(timer);
+      if (!live) return;
+      // One visible page × at most two requests per poll: 5 s while a bot is
+      // working or waiting, 12 s idle, backing off to 30 s on failures.
+      const base = fastPoll.current ? 5000 : 12000;
+      const delay = failures ? Math.min(30000, base * 2 ** Math.min(failures, 2)) : base;
+      timer = setTimeout(() => void load(), delay);
+    }
+
     async function load() {
-      if (loading || document.hidden) return;
+      clearTimeout(timer);
+      if (!live) return;
+      // No timer while backgrounded: visibilitychange starts the next poll.
+      if (document.hidden) return;
+      if (loading) return;
       loading = true;
       try {
-        const next = await client.cloudWorkspace();
+        const extra =
+          tab === "History"
+            ? client.listRuns()
+            : tab === "Inbox"
+              ? client.listApprovals()
+              : tab === "Routines"
+                ? client.listRoutines()
+                : null;
+        // Start the tab's extra request beside the workspace poll so a phone
+        // never waits two round trips for History, Inbox or Routines.
+        const [workspace, list] = await Promise.allSettled([client.cloudWorkspace(), extra]);
         if (!live) return;
-        setSnap(next);
+        if (workspace.status === "rejected") throw workspace.reason;
+        setSnap(workspace.value);
+        if (list.status === "rejected") throw list.reason;
+        if (list.status === "fulfilled" && list.value) {
+          if (tab === "History") setRuns(list.value as RunSummary[]);
+          else if (tab === "Inbox") setApprovals(list.value as ApprovalItem[]);
+          else if (tab === "Routines") setRoutines(list.value as MobileRoutineSummary[]);
+        }
         setError("");
         setRevoked(false);
-        if (tab === "History") {
-          const list = await client.listRuns();
-          if (live) setRuns(list);
-        }
-        if (tab === "Inbox") {
-          const list = await client.listApprovals();
-          if (live) setApprovals(list);
-        }
-        if (tab === "Routines") {
-          const list = await client.listRoutines();
-          if (live) setRoutines(list);
-        }
+        failures = 0;
       } catch (e) {
+        failures = Math.min(failures + 1, 4);
         if (!live) return;
         const text = message(e);
         setError(text);
@@ -260,18 +284,28 @@ function Workspace({ profile }: { profile: MachineProfile }) {
         }
       } finally {
         loading = false;
+        if (live && !document.hidden) schedule();
       }
     }
+
+    function onVisible() {
+      if (!document.hidden) void load();
+    }
+    function onOnline() {
+      failures = 0;
+      void load();
+    }
     void load();
-    const timer = setInterval(load, 12000);
     // Relative times ("2 min ago") stay honest between polls.
     const clock = setInterval(() => tick((n) => n + 1), 30000);
-    document.addEventListener("visibilitychange", load);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", onOnline);
     return () => {
       live = false;
-      clearInterval(timer);
+      clearTimeout(timer);
       clearInterval(clock);
-      document.removeEventListener("visibilitychange", load);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", onOnline);
     };
   }, [client, tab, revision]);
 
@@ -304,6 +338,11 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     const ids = new Set(synced.map((s) => s.id));
     return [...started.filter((s) => !ids.has(s.id)), ...synced];
   }, [snap, started]);
+  // A working or waiting bot deserves quicker updates than an idle roster.
+  fastPoll.current =
+    sessions.some((s) => s.status === "running" || waiting(s)) ||
+    (tab === "Inbox" && approvals.length > 0) ||
+    (tab === "History" && runs.some((r) => r.active));
   useEffect(() => {
     const ids = new Set((snap?.sessions ?? []).map((s) => s.id));
     setStarted((list) => (list.some((s) => ids.has(s.id)) ? list.filter((s) => !ids.has(s.id)) : list));

@@ -8,6 +8,24 @@ import "../src/pages/Bots.css";
 
 export type Portrait = BotSummary & { model_3d?: string; colors?: BotColors; description?: string };
 
+type NetworkInfo = { saveData?: boolean; effectiveType?: string };
+type NavigatorHints = Navigator & { connection?: NetworkInfo; deviceMemory?: number };
+
+/**
+ * Phones on data saver, slow cellular, small-memory hardware or reduced motion
+ * keep the crisp 2D portraits and skip the Three.js/WebGL chunk entirely.
+ */
+export function preferLiteAvatars() {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return true;
+  const nav = navigator as NavigatorHints;
+  const network = nav.connection;
+  if (network?.saveData) return true;
+  if (network?.effectiveType && /^(slow-2g|2g|3g)$/.test(network.effectiveType)) return true;
+  if (typeof nav.deviceMemory === "number" && nav.deviceMemory <= 2) return true;
+  const cores = navigator.hardwareConcurrency;
+  return typeof cores === "number" && cores > 0 && cores <= 2;
+}
+
 /** The main app's portrait. Phones scroll over it, so it never captures drags. */
 export function Avatar({
   bot,
@@ -20,6 +38,7 @@ export function Avatar({
   live?: boolean;
   flat?: boolean;
 }) {
+  const [lite] = useState(preferLiteAvatars);
   return (
     <BotAvatar
       name={bot.name}
@@ -27,7 +46,7 @@ export function Avatar({
       model3d={bot.model_3d}
       colors={bot.colors}
       size={size}
-      flat={flat}
+      flat={flat || lite}
       interactive={false}
       isMainPa={bot.id === MAIN_BOT}
       mood={live ? "thinking" : "idle"}

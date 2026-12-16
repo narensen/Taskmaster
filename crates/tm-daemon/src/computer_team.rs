@@ -729,6 +729,17 @@ impl Default for ComputerTeamManager {
     }
 }
 
+fn strip_session_for_relay(s: &mut ComputerSession) {
+    s.latest_screen = None;
+    s.stream_text.clear();
+    s.stream_thought.clear();
+    s.steps.clear();
+    s.agents.clear();
+    s.attachments.clear();
+    s.artifacts.clear();
+    s.ui_previews.clear();
+}
+
 impl ComputerTeamManager {
     pub fn new() -> Self {
         let mut sessions = HashMap::new();
@@ -962,6 +973,17 @@ impl ComputerTeamManager {
                 info,
             });
         }
+        Some(s)
+    }
+
+    /// A session shaped for the cloud relay: status, handoff, reply and job
+    /// milestones for paired phones, without screenshots, streaming buffers,
+    /// steps, agents or HTML previews that phones never read from the relay.
+    /// `get_relay` also skips attaching the last screen capture.
+    pub fn get_relay(&self, id: &str) -> Option<ComputerSession> {
+        let mut s = self.sessions.lock().unwrap().get(id).cloned()?;
+        s.job.status_line = compute_status_line(&s);
+        strip_session_for_relay(&mut s);
         Some(s)
     }
 
@@ -6983,4 +7005,119 @@ for line in sys.stdin:
         assert!(!is_pure_small_talk("Search for patents in TRL 4 and 5"));
         assert!(!is_pure_small_talk("Fix the bug in crates/tm-daemon/src/voice.rs"));
     }
+    #[test]
+    fn relay_session_omits_screenshots_streams_steps_agents_and_previews() {
+        let session = ComputerSession {
+            id: "cs-relay".into(),
+            bot_id: "taskmaster-pa".into(),
+            bot_name: "Taskmaster".into(),
+            bot_avatar: "/icon.png".into(),
+            task: "Book a room".into(),
+            harness: "claude".into(),
+            model: None,
+            status: "needs_human".into(),
+            created_at: 100,
+            parent_session_id: None,
+            agents: vec![TeamAgent {
+                id: "a1".into(),
+                name: "Main Agent".into(),
+                role: "main".into(),
+                task: "Book a room".into(),
+                harness: "claude".into(),
+                model: None,
+                status: "working".into(),
+                activity: vec!["opened calendar".repeat(20)],
+                report: "long report".repeat(100),
+            }],
+            steps: vec![ComputerStep {
+                result_received: true,
+                seq: 1,
+                ts: 101,
+                agent: "Main Agent".into(),
+                tool: "browser_click".into(),
+                summary: "clicked".repeat(50),
+                ok: true,
+            }],
+            handoff: Some(HumanHandoff {
+                id: "h1".into(),
+                agent_name: "Main Agent".into(),
+                category: "question".into(),
+                reason: "Which card?".into(),
+                instructions: "Reply with a card.".into(),
+                options: vec![],
+            }),
+            latest_screen: Some(ScreenSnapshot {
+                mime: "image/jpeg".into(),
+                data: "A".repeat(300_000),
+                info: "screen".into(),
+            }),
+            final_reply: "Booked.".into(),
+            error: None,
+            limit: None,
+            verification: None,
+            attachments: vec![crate::doc_tools::DocArtifact {
+                id: "doc-1".into(),
+                filename: "notes.pdf".into(),
+                kind: "pdf".into(),
+                title: "Notes".into(),
+                path: "/tmp/notes.pdf".into(),
+                desktop_path: None,
+                size_bytes: 1024,
+                page_count: 2,
+                source: "generated".into(),
+                created_at: 100,
+                preview_urls: vec![format!("data:image/png;base64,{}", "B".repeat(50_000))],
+                download_url: "http://localhost/doc".into(),
+            }],
+            artifacts: Vec::new(),
+            ui_previews: vec![UiPreviewCard {
+                id: "p1".into(),
+                title: "Preview".into(),
+                html: format!("<html>{}</html>", "x".repeat(100_000)),
+                height: 400,
+                created_at: 102,
+            }],
+            stream_text: "streamed answer ".repeat(2000),
+            stream_thought: "thinking ".repeat(500),
+            chain_depth: 0,
+            input_tokens: 20,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: None,
+            ack_line: None,
+            is_inline: false,
+            task_id: None,
+            job: crate::bot_jobs::JobState {
+                milestones: vec![crate::bot_jobs::Milestone {
+                    seq: 1,
+                    ts: 101,
+                    text: "Opening calendar".into(),
+                    kind: "progress".into(),
+                }],
+                asides: Vec::new(),
+                steers: Vec::new(),
+                status_line: String::new(),
+            },
+        };
+        let full_size = serde_json::to_string(&session).unwrap().len();
+        let mut relay = session.clone();
+        strip_session_for_relay(&mut relay);
+        let value = serde_json::to_value(&relay).unwrap();
+        let relay_size = serde_json::to_string(&value).unwrap().len();
+        assert!(full_size > 300_000, "fixture should be large: {full_size}");
+        assert!(relay_size < 2_000, "relay payload should stay tiny: {relay_size}");
+        assert!(value["latest_screen"].is_null());
+        assert_eq!(value["stream_text"], "");
+        assert_eq!(value["stream_thought"], "");
+        assert!(value["steps"].as_array().unwrap().is_empty());
+        assert!(value["agents"].as_array().unwrap().is_empty());
+        assert!(value["attachments"].as_array().unwrap().is_empty());
+        assert!(value["artifacts"].as_array().unwrap().is_empty());
+        assert!(value["ui_previews"].as_array().unwrap().is_empty());
+        assert_eq!(value["final_reply"], "Booked.");
+        assert_eq!(value["handoff"]["reason"], "Which card?");
+        assert_eq!(value["job"]["milestones"][0]["text"], "Opening calendar");
+    }
+
 }

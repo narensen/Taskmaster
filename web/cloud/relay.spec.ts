@@ -1,14 +1,18 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { resolve } from "node:path";
 
-test("claim a phone, browse bots, send a task, reconnect, and handle revocation", async ({ page }) => {
-  const origin = process.env.CLOUD_TEST_ORIGIN || "https://phone.test";
+async function serveBuild(page: Page, origin: string) {
   if (!process.env.CLOUD_TEST_ORIGIN) {
     await page.route(origin + "/**", (route) => {
       const path = new URL(route.request().url()).pathname.slice(1) || "index.html";
       return route.fulfill({ path: resolve("cloud/dist", path) });
     });
   }
+}
+
+test("claim a phone, browse bots, send a task, reconnect, and handle revocation", async ({ page }) => {
+  const origin = process.env.CLOUD_TEST_ORIGIN || "https://phone.test";
+  await serveBuild(page, origin);
   await page.setViewportSize({ width: 360, height: 780 });
   let claims = 0,
     posts = 0,
@@ -146,4 +150,61 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await page.getByLabel("Refresh").click();
   await expect(page.getByText(/Access was revoked/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Chat with Scout" })).toHaveCount(0);
+});
+
+test("lite phones skip loading the 3D avatar bundle", async ({ page }) => {
+  const origin = process.env.CLOUD_TEST_ORIGIN || "https://lite.test";
+  await serveBuild(page, origin);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const scripts: string[] = [];
+  page.on("request", (req) => {
+    if (req.resourceType() === "script") scripts.push(req.url());
+  });
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem(
+        "taskmaster.cloud.v1",
+        JSON.stringify({
+          id: "tm-fixture",
+          name: "Laptop",
+          role: "laptop",
+          supabaseUrl: "https://fixture.supabase.co",
+          supabaseAnonKey: "sb_publishable_test",
+          supabaseMachineId: "tm-fixture",
+          supabasePhoneToken: "phone-session",
+          tier: "relay",
+          online: false,
+        }),
+      );
+    } catch {
+      /* the app frame has the origin storage */
+    }
+  });
+  const now = new Date().toISOString();
+  await page.route("https://fixture.supabase.co/**", (route) => {
+    if (new URL(route.request().url()).pathname.endsWith("/token"))
+      return route.fulfill({
+        json: { access_token: "phone-session", refresh_token: "refresh", expires_in: 3600 },
+        headers: { "access-control-allow-origin": "*" },
+      });
+    return route.fulfill({
+      json: [
+        {
+          name: "Laptop",
+          project: "/work",
+          online: true,
+          last_seen_at: now,
+          tm_computer_state: [{ updated_at: now, sessions_json: [] }],
+          tm_cloud_state: [{ namespace: "bots", updated_at: now, bots: [{ id: "taskmaster-pa", name: "Taskmaster" }] }],
+        },
+      ],
+      headers: { "access-control-allow-origin": "*" },
+    });
+  });
+  await page.goto(origin + "/");
+  await expect(page.getByRole("button", { name: "Chat with Taskmaster" })).toBeVisible();
+  await expect(page.locator("[data-render-mode='2d']").first()).toBeVisible();
+  // Give the dynamic import time to fire if it were going to.
+  await page.waitForTimeout(400);
+  expect(scripts.filter((url) => /BotScene3D/.test(url))).toEqual([]);
 });

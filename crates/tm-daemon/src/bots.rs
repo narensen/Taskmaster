@@ -1122,7 +1122,24 @@ impl BotStore {
         let mut guard = self.bots.lock().unwrap();
         let base = if name.is_empty() { "Companion" } else { name.trim() };
         let bot_name = reserve_name(&mut taken_names(&guard), base);
+        // Match the directory's starter portraits. Other prompts rotate through
+        // the colorful presets without modifying any existing bot's appearance.
+        let model = if low.contains("research analyst") {
+            "nova"
+        } else if low.contains("inbox triager") {
+            "pip"
+        } else if low.contains("meeting brief") {
+            "hex"
+        } else if low.contains("web operator") {
+            "lumi"
+        } else {
+            const MODELS: [&str; 7] = ["lumi", "nova", "pip", "hex", "bolt", "rex", "orb"];
+            MODELS[guard.len() % MODELS.len()]
+        };
+        let preset = avatar_presets().into_iter().find(|preset| preset.model_3d == model);
         let bot = self.upsert_locked(&mut guard, BotUpsert {
+            avatar: preset.map(|preset| preset.path),
+            model_3d: Some(model.into()),
             name: Some(bot_name.clone()),
             tagline: Some(format!("Dedicated assistant · {}", clean.chars().take(60).collect::<String>())),
             description: Some(clean.chars().take(500).collect()),
@@ -1241,6 +1258,17 @@ mod tests {
         assert_eq!(store.get(DEFAULT_BOT_ID).unwrap().name, "Atlas");
         store.delete(&other.id).unwrap();
         assert_eq!(store.reset_builtin(DEFAULT_BOT_ID).unwrap().name, "Taskmaster");
+    }
+
+    #[test]
+    fn conversation_portraits_follow_the_starter_or_rotate() {
+        let store = BotStore::open(None);
+        let (first, _) = store.create_from_conversation("Plan meals").unwrap();
+        let (second, _) = store.create_from_conversation("Write notes").unwrap();
+        assert_ne!(first.colors.primary, second.colors.primary);
+        let (analyst, _) = store.create_from_conversation("Create a Research Analyst bot").unwrap();
+        assert_eq!(analyst.model_3d, "nova");
+        assert_eq!(analyst.colors.primary, "#9364FF");
     }
 
     #[test]

@@ -24,18 +24,55 @@ export function planForPage(id: string): Plan {
   };
 }
 
-/** Start a run on the scripted daemon and wait until it has finished. */
+type RunSnap = { phase?: string; active?: boolean; last_at?: string | number | null; state?: string };
+
+/** Start a run on the scripted daemon and wait until it has finished.
+ * A 409 can mean the run is already going, or that the request was saved and then
+ * refused because another run still holds the working tree. Only a run that is
+ * actually moving should be polled. A saved run that never started is removed
+ * and the start is tried again. */
 export async function finishedRun(fixture: { url: string; token: string }, id: string, input: string | Plan): Promise<void> {
   const headers = { "content-type": "application/json", authorization: `Bearer ${fixture.token}` };
   const request = typeof input === "string" ? { prompt: input } : { plan: input };
-  const made = await fetch(`${fixture.url}/api/runs`, { method: "POST", headers, body: JSON.stringify({ id, ...request, yes: true, roles: CHOSEN }) });
-  if (made.status !== 202 && made.status !== 409) throw new Error(`run not started: ${made.status} ${await made.text()}`);
-  for (let i = 0; i < 600; i++) {
-    const run = (await (await fetch(`${fixture.url}/api/runs/${id}`, { headers })).json()) as { phase: string; active: boolean };
-    if (!run.active && (run.phase === "done" || run.phase === "failed")) return;
-    await new Promise((r) => setTimeout(r, 100));
+  const body = JSON.stringify({ id, ...request, yes: true, roles: CHOSEN });
+  const snap = async (): Promise<RunSnap | null> => {
+    const looked = await fetch(`${fixture.url}/api/runs/${id}`, { headers });
+    if (!looked.ok) return null;
+    return (await looked.json()) as RunSnap;
+  };
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  let started = false;
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 8 && !started; attempt++) {
+    const made = await fetch(`${fixture.url}/api/runs`, { method: "POST", headers, body });
+    lastStatus = made.status;
+    if (made.status === 202) {
+      started = true;
+      break;
+    }
+    if (made.status !== 409) throw new Error(`run not started: ${made.status} ${await made.text()}`);
+    const run = await snap();
+    if (run && (run.active || run.phase === "done" || run.phase === "failed")) {
+      started = true;
+      break;
+    }
+    await fetch(`${fixture.url}/api/runs/${id}`, { method: "DELETE", headers });
+    await pause(250 * (attempt + 1));
   }
-  throw new Error(`run ${id} did not finish`);
+  if (!started) throw new Error(`run not started: ${lastStatus}`);
+
+  let lastPhase = "unknown";
+  let lastActive = false;
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    const run = await snap();
+    lastPhase = run?.phase ?? "unknown";
+    lastActive = Boolean(run?.active);
+    if (run && !run.active && (run.phase === "done" || run.phase === "failed")) return;
+    await pause(100);
+  }
+  throw new Error(`run ${id} did not finish (phase ${lastPhase}, active ${lastActive})`);
 }
 
 export const test = base.extend<{ daemon: Daemon; open: (path: string) => Promise<Page>; openFixture: (path: string) => Promise<Page> }>({

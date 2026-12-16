@@ -40,8 +40,18 @@ export function useWaitingRunInteractions(
   useEffect(() => {
     refresh();
     if (!shouldWatch) return;
-    const timer = window.setInterval(refresh, 2500);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    const onVis = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    const timer = window.setInterval(tick, 2500);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [refresh, shouldWatch]);
 
   return { interactions: list, refreshInteractions: refresh };

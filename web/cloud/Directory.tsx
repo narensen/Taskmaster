@@ -1,30 +1,12 @@
 import { ArrowUpRight, Search } from "lucide-react";
 import { useMemo, useState } from "react";
-import { BotAvatar } from "../src/components/BotAvatar";
+import { BotAvatar, preferLiteAvatars } from "../src/components/BotAvatar";
 import type { BotColors } from "../src/api";
 import type { BotSummary, ComputerSessionSummary } from "../../mobile/src/types";
 import { MAIN_BOT, botOf, sessionLabel, waiting } from "./model";
 import "../src/pages/Bots.css";
 
 export type Portrait = BotSummary & { model_3d?: string; colors?: BotColors; description?: string };
-
-type NetworkInfo = { saveData?: boolean; effectiveType?: string };
-type NavigatorHints = Navigator & { connection?: NetworkInfo; deviceMemory?: number };
-
-/**
- * Phones on data saver, slow cellular, small-memory hardware or reduced motion
- * keep the crisp 2D portraits and skip the Three.js/WebGL chunk entirely.
- */
-export function preferLiteAvatars() {
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return true;
-  const nav = navigator as NavigatorHints;
-  const network = nav.connection;
-  if (network?.saveData) return true;
-  if (network?.effectiveType && /^(slow-2g|2g|3g)$/.test(network.effectiveType)) return true;
-  if (typeof nav.deviceMemory === "number" && nav.deviceMemory <= 2) return true;
-  const cores = navigator.hardwareConcurrency;
-  return typeof cores === "number" && cores > 0 && cores <= 2;
-}
 
 /** The main app's portrait. Phones scroll over it, so it never captures drags. */
 export function Avatar({

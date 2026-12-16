@@ -32,7 +32,10 @@ export function useRunInteractions(run: string, entries: AgentEntry[], active: b
   // Only poll gently when an interaction is actively waiting for resolution/timeout.
   useEffect(() => {
     if (!list.length) return;
-    const timer = window.setInterval(load, 3000);
+    const tick = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    const timer = window.setInterval(tick, 3000);
     return () => window.clearInterval(timer);
   }, [list.length, load]);
 

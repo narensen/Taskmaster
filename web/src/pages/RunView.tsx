@@ -224,7 +224,9 @@ function ReviewAsk({ id, started }: { id: string; started: number }) {
   }, [id, load, started]);
   useEffect(() => {
     if (job?.status !== "running") return;
-    const t = setInterval(() => void load(job.id).catch(() => undefined), 1500);
+    const t = setInterval(() => {
+      if (document.visibilityState === "visible") void load(job.id).catch(() => undefined);
+    }, 1500);
     return () => clearInterval(t);
   }, [job?.id, job?.status, load]);
   const confirmed = job?.report?.findings.filter((f) => f.outcome === "confirmed") ?? [];
@@ -536,7 +538,9 @@ export function RunView({ id }: { id: string }) {
   useEffect(() => {
     loadElicitations();
     if (!detail?.active && elicitations.length === 0) return;
-    const timer = window.setInterval(loadElicitations, 3000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") loadElicitations();
+    }, 3000);
     return () => window.clearInterval(timer);
   }, [loadElicitations, detail?.phase, detail?.active, elicitations.length]);
 

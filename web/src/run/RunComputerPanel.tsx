@@ -73,6 +73,7 @@ export function RunComputerPanel({
   useEffect(() => {
     let alive = true;
     const check = () => {
+      if (document.visibilityState !== "visible") return;
       api
         .computerStatus()
         .then((next) => {

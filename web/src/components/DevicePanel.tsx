@@ -46,7 +46,9 @@ export function DevicePanel() {
 
   useEffect(() => {
     if (!autoRefresh || !data?.devices.length) return;
-    const t = window.setInterval(() => void snap(), 2000);
+    const t = window.setInterval(() => {
+      if (document.visibilityState === "visible") void snap();
+    }, 2000);
     return () => window.clearInterval(t);
   }, [autoRefresh, data?.devices.length, snap]);
 

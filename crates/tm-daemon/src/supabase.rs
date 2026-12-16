@@ -8,7 +8,7 @@
 //! - Paired phones authenticate via Supabase Auth + Postgres RLS (`auth.uid()` + `is_paired_for_machine`)
 //!   and only ever hold `publishable_key` + their per-device user session.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +48,10 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const ACTIVE_POLL_SECS: u64 = 1;
 const IDLE_POLL_SECS: u64 = 6;
 const SCHEMA_PROBE_TTL: Duration = Duration::from_secs(60);
+/// Refresh heartbeat and freshness timestamps at most this often while content is unchanged.
+const FRESHNESS_REFRESH_TTL: Duration = Duration::from_secs(20);
+/// Re-read the paired-phone list at most this often; pairing and revocation update it directly.
+const PHONES_REFRESH_TTL: Duration = Duration::from_secs(30);
 
 const REQUIRED_TABLES: &[&str] = &[
     "tm_machines",
@@ -168,6 +172,41 @@ struct ProbeState {
     paired_phones: Vec<SupabasePhone>,
 }
 
+/// Per-machine push cache so unchanged rows are not rewritten every poll cycle.
+#[derive(Debug, Clone, Default)]
+struct SyncPushCache {
+    machine_hash: Option<String>,
+    computer_hash: Option<String>,
+    run_hashes: HashMap<String, String>,
+    run_ids: Option<Vec<String>>,
+    interaction_hashes: HashMap<String, String>,
+    interaction_ids: Option<Vec<String>>,
+    memory_hashes: HashMap<String, String>,
+    memory_ids: Option<Vec<String>>,
+    cloud_state_hashes: HashMap<String, String>,
+    bot_message_hashes: HashMap<String, String>,
+    freshness_refreshed_at: Option<Instant>,
+}
+
+/// What one snapshot push actually needs to send.
+#[derive(Debug, Default)]
+struct SnapshotPushPlan {
+    machine_upsert: Option<Value>,
+    machine_touch: bool,
+    run_upserts: Vec<Value>,
+    delete_runs: bool,
+    computer_upsert: Option<Value>,
+    computer_touch: bool,
+    delete_interactions: bool,
+    interaction_upserts: Vec<Value>,
+    delete_memories: bool,
+    memory_upserts: Vec<Value>,
+    cloud_state_upserts: Vec<Value>,
+    bots_touch: bool,
+    bot_message_upserts: Vec<Value>,
+    next_cache: SyncPushCache,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SupabaseCommand {
     id: String,
@@ -212,6 +251,8 @@ pub struct SupabaseBridge {
     last_screen_hash: Mutex<Option<String>>,
     cached_client: Mutex<Option<(String, String, SupabaseClient)>>,
     schema_verified_at: Mutex<Option<(Instant, bool)>>,
+    push_cache: Mutex<SyncPushCache>,
+    last_phones_at: Mutex<Option<Instant>>,
     sync_lock: AsyncMutex<()>,
     wake: Notify,
 }
@@ -322,6 +363,8 @@ impl SupabaseBridge {
             last_screen_hash: Mutex::new(None),
             cached_client: Mutex::new(None),
             schema_verified_at: Mutex::new(None),
+            push_cache: Mutex::new(SyncPushCache::default()),
+            last_phones_at: Mutex::new(None),
             sync_lock: AsyncMutex::new(()),
             wake: Notify::new(),
         };
@@ -345,6 +388,8 @@ impl SupabaseBridge {
             last_screen_hash: Mutex::new(None),
             cached_client: Mutex::new(None),
             schema_verified_at: Mutex::new(None),
+            push_cache: Mutex::new(SyncPushCache::default()),
+            last_phones_at: Mutex::new(None),
             sync_lock: AsyncMutex::new(()),
             wake: Notify::new(),
         }
@@ -540,6 +585,8 @@ impl SupabaseBridge {
         *self.cached_client.lock().unwrap() = None;
         *self.runtime.lock().unwrap() = ProbeState::default();
         *self.last_screen_hash.lock().unwrap() = None;
+        *self.push_cache.lock().unwrap() = SyncPushCache::default();
+        *self.last_phones_at.lock().unwrap() = None;
         drop(guard);
         if cfg.enabled && !cfg.url.is_empty() && !cfg.publishable_key.is_empty() && self.load_secret().is_some() {
             let _ = self.sync_once(app).await;
@@ -568,6 +615,8 @@ impl SupabaseBridge {
         }
         *self.schema_verified_at.lock().unwrap() = None;
         *self.cached_client.lock().unwrap() = None;
+        *self.push_cache.lock().unwrap() = SyncPushCache::default();
+        *self.last_phones_at.lock().unwrap() = None;
         Ok(self.status())
     }
 
@@ -679,10 +728,16 @@ impl SupabaseBridge {
             return false;
         }
 
-        // 2. Pull pending phone commands immediately and execute locally.
+        // 2. Pull pending phone commands and remote memories in parallel.
         let cmd_client = client.clone();
-        let mid = cfg.machine_id.clone();
-        let Ok(Ok(commands)) = tokio::task::spawn_blocking(move || cmd_client.fetch_pending_commands(&mid)).await else {
+        let mid_cmds = cfg.machine_id.clone();
+        let mem_client = client.clone();
+        let mid_mem = cfg.machine_id.clone();
+        let cmd_task = tokio::task::spawn_blocking(move || cmd_client.fetch_pending_commands(&mid_cmds));
+        let mem_task = tokio::task::spawn_blocking(move || mem_client.fetch_user_memories(&mid_mem));
+        let commands_res = cmd_task.await;
+        let remote_mems = mem_task.await.unwrap_or_else(|_| Ok(Vec::new()));
+        let Ok(Ok(commands)) = commands_res else {
             let mut rt = self.runtime.lock().unwrap();
             rt.online = false;
             rt.last_error = Some("Could not read phone commands. Check relay permissions and sync again.".into());
@@ -712,14 +767,8 @@ impl SupabaseBridge {
             .await;
         }
 
-        // 2.5 Pull any remote personal user memories saved from paired devices before pushing
-        let mem_client = client.clone();
-        let mid_mem = cfg.machine_id.clone();
-        if let Ok(remote_mems) =
-            tokio::task::spawn_blocking(move || mem_client.fetch_user_memories(&mid_mem))
-                .await
-                .unwrap_or(Ok(Vec::new()))
-        {
+        // 2.5 Merge any remote personal user memories saved from paired devices before pushing
+        if let Ok(remote_mems) = remote_mems {
             crate::user_memory::UserMemoryStore::global().merge_remote(remote_mems);
         }
 
@@ -736,25 +785,43 @@ impl SupabaseBridge {
         let has_active = snap.has_active_work;
         let uploaded_hash = snap.screen_upload.as_ref().map(|(hash, _, _)| hash.clone());
 
+        let cache = self.push_cache.lock().unwrap().clone();
         let push_client = client.clone();
         let mid_push = cfg.machine_id.clone();
-        let push_res = tokio::task::spawn_blocking(move || push_client.push_snapshot(&mid_push, snap))
+        let push_task = tokio::task::spawn_blocking(move || {
+            push_client.push_snapshot(&mid_push, snap, cache)
+        });
+        let skip_phones = self
+            .last_phones_at
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < PHONES_REFRESH_TTL);
+        let phones_task = if skip_phones {
+            None
+        } else {
+            let list_client = client;
+            let mid_list = cfg.machine_id.clone();
+            Some(tokio::task::spawn_blocking(move || list_client.list_phones(&mid_list)))
+        };
+        let push_res = push_task
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
-
-        let list_client = client;
-        let mid_list = cfg.machine_id.clone();
-        let phones = tokio::task::spawn_blocking(move || list_client.list_phones(&mid_list)).await;
+        let phones = match phones_task {
+            Some(task) => Some(task.await),
+            None => None,
+        };
 
         let mut rt = self.runtime.lock().unwrap();
         rt.schema_ready = true;
         rt.missing_tables.clear();
         rt.bucket_ready = bucket_ready;
-        if let Ok(Ok(phones)) = phones {
+        if let Some(Ok(Ok(phones))) = phones {
             rt.paired_phones = phones;
+            *self.last_phones_at.lock().unwrap() = Some(Instant::now());
         }
         match push_res {
-            Ok(()) => {
+            Ok(next_cache) => {
+                *self.push_cache.lock().unwrap() = next_cache;
                 rt.online = true;
                 if let Some(hash) = uploaded_hash {
                     *self.last_screen_hash.lock().unwrap() = Some(hash);
@@ -895,6 +962,7 @@ impl SupabaseBridge {
                 tokio::task::spawn_blocking(move || list_client.list_phones(&mid)).await
             {
                 self.runtime.lock().unwrap().paired_phones = phones;
+                *self.last_phones_at.lock().unwrap() = Some(Instant::now());
             }
         }
 
@@ -1183,21 +1251,28 @@ impl SupabaseClient {
         Ok(())
     }
 
-    fn push_snapshot(&self, machine_id: &str, snap: SnapshotPayload) -> anyhow::Result<()> {
-        if let Some((_, ref mime, ref bytes)) = snap.screen_upload {
-            let obj = format!("{machine_id}/computer/latest");
-            self.upload_screen(&obj, mime, bytes)?;
-        }
-        self.upsert_rows("tm_machines", "id", &[snap.machine_row])?;
-        if !snap.run_rows.is_empty() {
-            self.upsert_rows("tm_runs", "machine_id,run_id", &snap.run_rows)?;
-        }
-        self.sync_deleted_runs(machine_id, &snap.run_ids);
-        if let Err(err) = self.upsert_rows("tm_computer_state", "machine_id", std::slice::from_ref(&snap.computer_row)) {
+    fn patch_row(&self, table: &str, filter: &str, body: &Value) -> anyhow::Result<bool> {
+        let path = format!("/rest/v1/{table}?{filter}");
+        let res = self.call_json(
+            self.req("PATCH", &path).set("prefer", "return=representation"),
+            Some(body),
+        )?;
+        Ok(res.as_array().is_some_and(|arr| !arr.is_empty()))
+    }
+
+    fn upsert_computer_row(&self, row: &Value) -> anyhow::Result<()> {
+        if let Err(err) = self.upsert_rows(
+            "tm_computer_state",
+            "machine_id",
+            std::slice::from_ref(row),
+        ) {
             // Backward-compatible fallback if migration 003 hasn't been applied to Supabase yet.
             let msg = format!("{err:#}");
-            if msg.contains("chrome_extension_json") || msg.contains("capabilities_json") || msg.contains("PGRST204") {
-                let mut legacy = snap.computer_row.clone();
+            if msg.contains("chrome_extension_json")
+                || msg.contains("capabilities_json")
+                || msg.contains("PGRST204")
+            {
+                let mut legacy = row.clone();
                 if let Some(obj) = legacy.as_object_mut() {
                     obj.remove("chrome_extension_json");
                     obj.remove("capabilities_json");
@@ -1207,34 +1282,114 @@ impl SupabaseClient {
                 return Err(err);
             }
         }
+        Ok(())
+    }
 
-        // Sync active interactions cleanly: remove resolved rows, upsert pending rows
-        let active_ids: Vec<String> = snap
-            .interactions
-            .iter()
-            .filter_map(|v| v["interaction_id"].as_str().map(str::to_string))
-            .collect();
-        self.sync_deleted_interactions(machine_id, &active_ids);
-        if !snap.interactions.is_empty() {
-            self.upsert_rows("tm_interactions", "machine_id,interaction_id", &snap.interactions)?;
+    fn push_snapshot(
+        &self,
+        machine_id: &str,
+        snap: SnapshotPayload,
+        cache: SyncPushCache,
+    ) -> anyhow::Result<SyncPushCache> {
+        if let Some((_, ref mime, ref bytes)) = snap.screen_upload {
+            let obj = format!("{machine_id}/computer/latest");
+            self.upload_screen(&obj, mime, bytes)?;
+        }
+        let refresh_freshness = cache
+            .freshness_refreshed_at
+            .is_none_or(|at| at.elapsed() >= FRESHNESS_REFRESH_TTL);
+        let plan = build_push_plan(&snap, &cache, refresh_freshness);
+        let now = rfc3339_now();
+
+        if let Some(row) = plan.machine_upsert {
+            self.upsert_rows("tm_machines", "id", &[row])?;
+        } else if plan.machine_touch
+            && !self.patch_row(
+                "tm_machines",
+                &format!("id=eq.{machine_id}"),
+                &json!({ "last_seen_at": now }),
+            )?
+        {
+            self.upsert_rows("tm_machines", "id", &[snap.machine_row])?;
         }
 
-        // Sync personal user memories & unified cloud state namespaces
-        self.sync_deleted_memories(machine_id, &snap.memory_ids);
-        if !snap.memory_rows.is_empty() {
-            self.upsert_rows("tm_user_memories", "machine_id,memory_id", &snap.memory_rows)?;
+        if !plan.run_upserts.is_empty() {
+            self.upsert_rows("tm_runs", "machine_id,run_id", &plan.run_upserts)?;
         }
-        if !snap.cloud_state_rows.is_empty() {
-            self.upsert_rows("tm_cloud_state", "machine_id,namespace", &snap.cloud_state_rows)?;
+        if plan.delete_runs {
+            self.sync_deleted_runs(machine_id, &snap.run_ids);
         }
-        if !snap.bot_message_rows.is_empty() {
+
+        if let Some(row) = plan.computer_upsert {
+            self.upsert_computer_row(&row)?;
+        } else if plan.computer_touch
+            && !self.patch_row(
+                "tm_computer_state",
+                &format!("machine_id=eq.{machine_id}"),
+                &json!({ "updated_at": now }),
+            )?
+        {
+            self.upsert_computer_row(&snap.computer_row)?;
+        }
+
+        if plan.delete_interactions {
+            let active_ids: Vec<String> = snap
+                .interactions
+                .iter()
+                .filter_map(|v| v["interaction_id"].as_str().map(str::to_string))
+                .collect();
+            self.sync_deleted_interactions(machine_id, &active_ids);
+        }
+        if !plan.interaction_upserts.is_empty() {
+            self.upsert_rows(
+                "tm_interactions",
+                "machine_id,interaction_id",
+                &plan.interaction_upserts,
+            )?;
+        }
+
+        if plan.delete_memories {
+            self.sync_deleted_memories(machine_id, &snap.memory_ids);
+        }
+        if !plan.memory_upserts.is_empty() {
+            self.upsert_rows(
+                "tm_user_memories",
+                "machine_id,memory_id",
+                &plan.memory_upserts,
+            )?;
+        }
+
+        if !plan.cloud_state_upserts.is_empty() {
+            self.upsert_rows("tm_cloud_state", "machine_id,namespace", &plan.cloud_state_upserts)?;
+        }
+        if plan.bots_touch {
+            let touched = self.patch_row(
+                "tm_cloud_state",
+                &format!("machine_id=eq.{machine_id}&namespace=eq.bots"),
+                &json!({ "updated_at": now }),
+            )?;
+            if !touched
+                && let Some(row) = snap
+                    .cloud_state_rows
+                    .iter()
+                    .find(|r| r["namespace"].as_str() == Some("bots"))
+            {
+                self.upsert_rows(
+                    "tm_cloud_state",
+                    "machine_id,namespace",
+                    std::slice::from_ref(row),
+                )?;
+            }
+        }
+
+        if !plan.bot_message_upserts.is_empty() {
             let _ = self.upsert_rows(
                 "tm_bot_messages",
                 "machine_id,message_key",
-                &snap.bot_message_rows,
+                &plan.bot_message_upserts,
             );
         }
-        Ok(())
+        Ok(plan.next_cache)
     }
 
     fn sync_deleted_memories(&self, machine_id: &str, keep_ids: &[String]) {
@@ -1280,6 +1435,137 @@ impl SupabaseClient {
         };
         let _ = self.call_json(self.req("DELETE", &path), None);
     }
+}
+
+fn digest_value(value: &Value) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn digest_without(mut value: Value, ignored: &[&str]) -> String {
+    if let Some(obj) = value.as_object_mut() {
+        for key in ignored {
+            obj.remove(*key);
+        }
+    }
+    digest_value(&value)
+}
+
+/// Compare the freshly collected snapshot with the last successful push.
+/// Only changed rows are uploaded; unchanged freshness timestamps are touched separately.
+fn build_push_plan(
+    snap: &SnapshotPayload,
+    prev: &SyncPushCache,
+    refresh_freshness: bool,
+) -> SnapshotPushPlan {
+    let mut plan = SnapshotPushPlan::default();
+    let mut next = SyncPushCache::default();
+
+    let machine_hash = digest_without(snap.machine_row.clone(), &["last_seen_at"]);
+    if prev.machine_hash.as_deref() != Some(machine_hash.as_str()) {
+        plan.machine_upsert = Some(snap.machine_row.clone());
+    } else if refresh_freshness {
+        plan.machine_touch = true;
+    }
+    next.machine_hash = Some(machine_hash);
+
+    let computer_hash = digest_without(
+        snap.computer_row.clone(),
+        &["updated_at", "screen_updated_at"],
+    );
+    if prev.computer_hash.as_deref() != Some(computer_hash.as_str()) {
+        plan.computer_upsert = Some(snap.computer_row.clone());
+    } else if refresh_freshness {
+        plan.computer_touch = true;
+    }
+    next.computer_hash = Some(computer_hash);
+
+    let mut run_ids = Vec::with_capacity(snap.run_rows.len());
+    for row in &snap.run_rows {
+        let Some(id) = row["run_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        run_ids.push(id.to_string());
+        let hash = digest_without(row.clone(), &["updated_at"]);
+        if prev.run_hashes.get(id).map(String::as_str) != Some(hash.as_str()) {
+            plan.run_upserts.push(row.clone());
+        }
+        next.run_hashes.insert(id.to_string(), hash);
+    }
+    run_ids.sort();
+    run_ids.dedup();
+    plan.delete_runs = prev.run_ids.as_deref() != Some(run_ids.as_slice());
+    next.run_ids = Some(run_ids);
+
+    let mut interaction_ids = Vec::with_capacity(snap.interactions.len());
+    for row in &snap.interactions {
+        let Some(id) = row["interaction_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        interaction_ids.push(id.to_string());
+        let hash = digest_value(row);
+        if prev.interaction_hashes.get(id).map(String::as_str) != Some(hash.as_str()) {
+            plan.interaction_upserts.push(row.clone());
+        }
+        next.interaction_hashes.insert(id.to_string(), hash);
+    }
+    interaction_ids.sort();
+    interaction_ids.dedup();
+    plan.delete_interactions =
+        prev.interaction_ids.as_deref() != Some(interaction_ids.as_slice());
+    next.interaction_ids = Some(interaction_ids);
+
+    let mut memory_ids = Vec::with_capacity(snap.memory_rows.len());
+    for row in &snap.memory_rows {
+        let Some(id) = row["memory_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        memory_ids.push(id.to_string());
+        let hash = digest_value(row);
+        if prev.memory_hashes.get(id).map(String::as_str) != Some(hash.as_str()) {
+            plan.memory_upserts.push(row.clone());
+        }
+        next.memory_hashes.insert(id.to_string(), hash);
+    }
+    memory_ids.sort();
+    memory_ids.dedup();
+    plan.delete_memories = prev.memory_ids.as_deref() != Some(memory_ids.as_slice());
+    next.memory_ids = Some(memory_ids);
+
+    for row in &snap.cloud_state_rows {
+        let Some(namespace) = row["namespace"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let hash = row.get("state_json").map(digest_value).unwrap_or_default();
+        if prev.cloud_state_hashes.get(namespace).map(String::as_str) != Some(hash.as_str()) {
+            plan.cloud_state_upserts.push(row.clone());
+        } else if namespace == "bots" && refresh_freshness {
+            plan.bots_touch = true;
+        }
+        next.cloud_state_hashes.insert(namespace.to_string(), hash);
+    }
+
+    for row in &snap.bot_message_rows {
+        let Some(key) = row["message_key"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let hash = digest_value(row);
+        if prev.bot_message_hashes.get(key).map(String::as_str) != Some(hash.as_str()) {
+            plan.bot_message_upserts.push(row.clone());
+        }
+        next.bot_message_hashes.insert(key.to_string(), hash);
+    }
+
+    next.freshness_refreshed_at = if refresh_freshness {
+        Some(Instant::now())
+    } else {
+        prev.freshness_refreshed_at
+    };
+    plan.next_cache = next;
+    plan
 }
 
 async fn collect_snapshot(
@@ -1354,6 +1640,7 @@ async fn collect_snapshot(
     let summaries = app.computer_team.list();
     let mut active_session_id: Option<String> = None;
     let mut sessions_detail = Vec::new();
+    let mut full_sessions: Vec<crate::computer_team::ComputerSession> = Vec::new();
     let mut comp_working = false;
     let mut interactions: Vec<Value> = Vec::new();
     let mut seen_interactions: HashSet<String> = HashSet::new();
@@ -1382,7 +1669,8 @@ async fn collect_snapshot(
                     }));
                 }
             }
-            sessions_detail.push(json!(full));
+            sessions_detail.push(json!(&full));
+            full_sessions.push(full);
         }
     }
 
@@ -1630,8 +1918,8 @@ async fn collect_snapshot(
             "machine_id": cfg.machine_id,
             "namespace": "computer_status",
             "state_json": {
-                "capabilities": crate::computer_use::detect_capabilities(comp_enabled),
-                "chrome_extension": crate::chrome_extension::ChromeExtensionHub::global().status(),
+                "capabilities": comp_caps_snap,
+                "chrome_extension": ext_state_snap,
             },
             "updated_at": now_ts,
         }),
@@ -1673,11 +1961,6 @@ async fn collect_snapshot(
         },
     });
 
-    let full_sessions: Vec<crate::computer_team::ComputerSession> = summaries
-        .iter()
-        .take(10)
-        .filter_map(|s| app.computer_team.get_relay(&s.id))
-        .collect();
     let bot_message_rows = collect_bot_message_rows(&cfg.machine_id, &full_sessions);
 
     SnapshotPayload {
@@ -2609,6 +2892,222 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         TmpDir(path)
+    }
+
+    fn sample_snapshot() -> SnapshotPayload {
+        SnapshotPayload {
+            machine_row: json!({
+                "id": "mach-1",
+                "name": "Laptop",
+                "hostname": "laptop",
+                "project": "/work/app",
+                "version": "2.2.0",
+                "online": true,
+                "last_seen_at": "2026-12-17T10:00:00Z",
+                "summary_json": { "run_count": 2 },
+            }),
+            run_rows: vec![
+                json!({
+                    "machine_id": "mach-1",
+                    "run_id": "r1",
+                    "project": "app",
+                    "phase": "done",
+                    "active": false,
+                    "title": "First",
+                    "prompt": "hello",
+                    "error": null,
+                    "spent_usd": 0.1,
+                    "pending_approvals": 0,
+                    "summary_json": { "id": "r1", "phase": "done" },
+                    "detail_json": { "id": "r1", "prompt": "hello" },
+                    "updated_at": "2026-12-17T10:00:00Z",
+                }),
+                json!({
+                    "machine_id": "mach-1",
+                    "run_id": "r2",
+                    "project": "app",
+                    "phase": "running",
+                    "active": true,
+                    "title": "Second",
+                    "prompt": "world",
+                    "error": null,
+                    "spent_usd": 0.2,
+                    "pending_approvals": 0,
+                    "summary_json": { "id": "r2", "phase": "running" },
+                    "detail_json": { "id": "r2", "prompt": "world" },
+                    "updated_at": "2026-12-17T10:00:00Z",
+                }),
+            ],
+            run_ids: vec!["r1".into(), "r2".into()],
+            computer_row: json!({
+                "machine_id": "mach-1",
+                "enabled": true,
+                "mode": "host",
+                "active_session_id": "cs1",
+                "screen_path": "mach-1/computer/latest",
+                "screen_hash": "abc",
+                "screen_updated_at": null,
+                "sessions_json": [{ "id": "cs1", "status": "running" }],
+                "chrome_extension_json": {},
+                "capabilities_json": {},
+                "updated_at": "2026-12-17T10:00:00Z",
+            }),
+            interactions: vec![json!({
+                "machine_id": "mach-1",
+                "interaction_id": "approval:a1",
+                "kind": "approval",
+                "title": "Approve tool",
+                "message": "run",
+                "source_id": "a1",
+                "payload_json": { "id": "a1" },
+            })],
+            memory_rows: vec![json!({
+                "machine_id": "mach-1",
+                "memory_id": "m1",
+                "category": "fact",
+                "content": "likes tea",
+                "pinned": false,
+                "importance": 3,
+                "source": "user",
+                "created_at": "2026-12-17T09:00:00Z",
+                "updated_at": "2026-12-17T09:00:00Z",
+            })],
+            memory_ids: vec!["m1".into()],
+            cloud_state_rows: vec![
+                json!({
+                    "machine_id": "mach-1",
+                    "namespace": "bots",
+                    "state_json": { "bots": [{ "id": "taskmaster-pa" }] },
+                    "updated_at": "2026-12-17T10:00:00Z",
+                }),
+                json!({
+                    "machine_id": "mach-1",
+                    "namespace": "routines",
+                    "state_json": { "computer": { "routines": [] } },
+                    "updated_at": "2026-12-17T10:00:00Z",
+                }),
+            ],
+            bot_message_rows: vec![json!({
+                "machine_id": "mach-1",
+                "message_key": "cs1:task",
+                "bot_id": "taskmaster-pa",
+                "session_id": "cs1",
+                "role": "user",
+                "text": "check mail",
+                "card_json": null,
+                "via": "typed",
+            })],
+            screen_upload: None,
+            has_active_work: true,
+        }
+    }
+
+    #[test]
+    fn push_plan_uploads_everything_once_then_only_changes_and_freshness_ticks() {
+        let snap = sample_snapshot();
+        let first = build_push_plan(&snap, &SyncPushCache::default(), true);
+        assert!(first.machine_upsert.is_some());
+        assert!(first.computer_upsert.is_some());
+        assert_eq!(first.run_upserts.len(), 2);
+        assert!(first.delete_runs);
+        assert_eq!(first.interaction_upserts.len(), 1);
+        assert!(first.delete_interactions);
+        assert_eq!(first.memory_upserts.len(), 1);
+        assert!(first.delete_memories);
+        assert_eq!(first.cloud_state_upserts.len(), 2);
+        assert_eq!(first.bot_message_upserts.len(), 1);
+        assert!(!first.machine_touch && !first.computer_touch && !first.bots_touch);
+        let cache = first.next_cache;
+
+        // Identical content inside the freshness window sends no writes at all.
+        let quiet = build_push_plan(&snap, &cache, false);
+        assert!(quiet.machine_upsert.is_none() && !quiet.machine_touch);
+        assert!(quiet.computer_upsert.is_none() && !quiet.computer_touch);
+        assert!(quiet.run_upserts.is_empty() && !quiet.delete_runs);
+        assert!(quiet.interaction_upserts.is_empty() && !quiet.delete_interactions);
+        assert!(quiet.memory_upserts.is_empty() && !quiet.delete_memories);
+        assert!(quiet.cloud_state_upserts.is_empty() && !quiet.bots_touch);
+        assert!(quiet.bot_message_upserts.is_empty());
+        assert_eq!(quiet.next_cache.freshness_refreshed_at, cache.freshness_refreshed_at);
+
+        // When the freshness tick is due, only the three timestamps are patched.
+        let tick = build_push_plan(&snap, &cache, true);
+        assert!(tick.machine_upsert.is_none() && tick.machine_touch);
+        assert!(tick.computer_upsert.is_none() && tick.computer_touch);
+        assert!(tick.run_upserts.is_empty() && !tick.delete_runs);
+        assert!(tick.cloud_state_upserts.is_empty() && tick.bots_touch);
+        assert!(tick.next_cache.freshness_refreshed_at.is_some());
+    }
+
+    #[test]
+    fn push_plan_ignores_synced_timestamps_and_uploads_only_changed_rows() {
+        let snap = sample_snapshot();
+        let first = build_push_plan(&snap, &SyncPushCache::default(), true);
+        let cache = first.next_cache;
+
+        let mut bumped = sample_snapshot();
+        // Timestamps the daemon writes each cycle must not mark rows as changed.
+        bumped.machine_row["last_seen_at"] = json!("2026-12-17T10:00:20Z");
+        bumped.computer_row["updated_at"] = json!("2026-12-17T10:00:20Z");
+        bumped.computer_row["screen_updated_at"] = json!("2026-12-17T10:00:10Z");
+        bumped.run_rows[0]["updated_at"] = json!("2026-12-17T10:00:20Z");
+        for row in &mut bumped.cloud_state_rows {
+            row["updated_at"] = json!("2026-12-17T10:00:20Z");
+        }
+        let quiet = build_push_plan(&bumped, &cache, false);
+        assert!(quiet.machine_upsert.is_none());
+        assert!(quiet.computer_upsert.is_none());
+        assert!(quiet.run_upserts.is_empty());
+        assert!(quiet.cloud_state_upserts.is_empty());
+
+        let mut changed = sample_snapshot();
+        changed.run_rows[1]["detail_json"] = json!({ "id": "r2", "prompt": "world", "reply": "new" });
+        changed.run_rows.remove(0);
+        changed.run_ids = vec!["r2".into()];
+        changed.interactions.clear();
+        changed.memory_rows[0]["content"] = json!("likes coffee");
+        changed.cloud_state_rows[1]["state_json"] = json!({ "computer": { "routines": [{ "id": "rt1" }] } });
+        changed.bot_message_rows.push(json!({
+            "machine_id": "mach-1",
+            "message_key": "cs1:reply",
+            "bot_id": "taskmaster-pa",
+            "session_id": "cs1",
+            "role": "assistant",
+            "text": "done",
+            "card_json": null,
+            "via": "typed",
+        }));
+        let plan = build_push_plan(&changed, &cache, false);
+        assert_eq!(plan.run_upserts.len(), 1);
+        assert_eq!(plan.run_upserts[0]["run_id"], "r2");
+        assert!(plan.delete_runs);
+        assert!(plan.interaction_upserts.is_empty());
+        assert!(plan.delete_interactions);
+        assert_eq!(plan.memory_upserts.len(), 1);
+        assert!(!plan.delete_memories);
+        assert_eq!(plan.cloud_state_upserts.len(), 1);
+        assert_eq!(plan.cloud_state_upserts[0]["namespace"], "routines");
+        assert_eq!(plan.bot_message_upserts.len(), 1);
+        assert_eq!(plan.bot_message_upserts[0]["message_key"], "cs1:reply");
+        assert!(plan.machine_upsert.is_none() && !plan.machine_touch);
+        assert!(plan.computer_upsert.is_none() && !plan.computer_touch);
+
+        // A due freshness tick still patches bots even when another namespace uploads.
+        let tick = build_push_plan(&changed, &cache, true);
+        assert_eq!(tick.cloud_state_upserts.len(), 1);
+        assert!(tick.bots_touch);
+    }
+
+    #[test]
+    fn push_plan_uploads_computer_row_when_screen_changes() {
+        let snap = sample_snapshot();
+        let cache = build_push_plan(&snap, &SyncPushCache::default(), true).next_cache;
+        let mut moved = sample_snapshot();
+        moved.computer_row["screen_hash"] = json!("def");
+        moved.computer_row["screen_updated_at"] = json!("2026-12-17T10:01:00Z");
+        let plan = build_push_plan(&moved, &cache, false);
+        assert!(plan.computer_upsert.is_some());
+        assert!(!plan.computer_touch);
     }
 
     #[test]

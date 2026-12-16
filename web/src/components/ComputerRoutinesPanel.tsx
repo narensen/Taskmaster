@@ -135,7 +135,7 @@ export function ComputerRoutinesPanel({
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      void load();
+      if (document.visibilityState === "visible") void load();
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [load]);

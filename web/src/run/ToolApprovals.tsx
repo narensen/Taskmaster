@@ -29,7 +29,10 @@ export function useToolApprovals(run: string, pending: number | undefined, entri
   // A request that times out resolves on the daemon; poll while any card is showing.
   useEffect(() => {
     if (!list.length) return;
-    const timer = window.setInterval(load, 3000);
+    const tick = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    const timer = window.setInterval(tick, 3000);
     return () => window.clearInterval(timer);
   }, [list.length, load]);
 

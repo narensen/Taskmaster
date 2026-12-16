@@ -264,7 +264,10 @@ export function LivePreview({
   // Follow the server from starting to running, or to its exit.
   useEffect(() => {
     if (!live) return;
-    const t = window.setInterval(load, 1200);
+    const tick = () => {
+      if (document.visibilityState === "visible") load();
+    };
+    const t = window.setInterval(tick, 1200);
     return () => window.clearInterval(t);
   }, [live, load]);
 

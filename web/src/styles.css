@@ -27804,3 +27804,52 @@ a,
     padding-inline: 10px;
   }
 }
+
+/* The page, portaled controls and appearance samples share each dark palette. */
+:root.theme-dark, .shell.theme-dark, .tone-sample.surface-obsidian {
+  --bg-sunken: #060606;
+  --bg-side: #0b0b0b;
+  --bg: #121212;
+  --bg-elev: #1c1c1c;
+  --bg-elev-2: #252525;
+  --bg-hover: #292929;
+  --bg-active: #343434;
+  --line: #333333;
+  --line-strong: #565656;
+  --ink: #f2f2f2;
+  --ink-2: #d2d2d2;
+  --muted: #adadad;
+}
+:root.theme-dark.surface-slate, .shell.theme-dark.surface-slate, .tone-sample.surface-slate {
+  --bg-sunken: #151515;
+  --bg-side: #1b1b1b;
+  --bg: #242424;
+  --bg-elev: #2e2e2e;
+  --bg-elev-2: #373737;
+  --bg-hover: #3c3c3c;
+  --bg-active: #464646;
+  --line: #454545;
+  --line-strong: #696969;
+  --ink: #f7f7f7;
+  --ink-2: #dedede;
+  --muted: #bdbdbd;
+}
+:root.theme-dark, .shell.theme-dark {
+  --brand-action: var(--ink);
+  --brand-hover: var(--ink-2);
+  --brand-mark: var(--ink);
+  --cta-ink: var(--bg);
+}
+.shell.theme-dark :is(button.primary,.button.primary,.composer-foot-unified .send-btn,.comp-send-btn):not(:disabled,.is-stop,.danger) {
+  color: var(--cta-ink) !important;
+}
+.tone-sample {
+  display: inline-block;
+  width: 30px;
+  height: 16px;
+  flex: none;
+  vertical-align: middle;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  background: linear-gradient(90deg, var(--bg-side) 33%, var(--bg) 33% 66%, var(--bg-active) 66%);
+}

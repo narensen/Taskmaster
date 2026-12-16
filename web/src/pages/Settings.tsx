@@ -1124,11 +1124,11 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Dark surface tone" note="Choose deep black or softer slate. Both use red accents.">
+      <Section title="Dark surface tone" note="Choose a near-black background or a softer charcoal gray.">
         <div className="seg" role="radiogroup" aria-label="Dark surface tone" data-testid="surface-tone-picker">
           {([
-            ["obsidian", "Obsidian (#070709)"],
-            ["slate", "Soft Slate (#111216)"],
+            ["obsidian", "Obsidian"],
+            ["slate", "Soft Slate"],
           ] as const).map(([tone, label]) => (
             <button
               key={tone}
@@ -1137,6 +1137,7 @@ const AppearanceTab = memo(function AppearanceTab() {
               className={(p.surfaceTone ?? "obsidian") === tone ? "on" : ""}
               onClick={() => setPrefs({ surfaceTone: tone })}
             >
+              <span className={`tone-sample surface-${tone}`} aria-hidden />
               {label}
             </button>
           ))}

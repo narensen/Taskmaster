@@ -78,7 +78,7 @@ export interface Prefs {
   showBots: boolean;
   /** Show Coding Runs navigation items (Home, Reviews, Files, Knowledge) alongside Bots & Computer. */
   showCoding: boolean;
-  /** Dark surface tone: pure monochrome obsidian (#070709) or softer charcoal slate (#111216). */
+  /** Dark surface tone: near-black Obsidian or charcoal Soft Slate. */
   surfaceTone: SurfaceTone;
   /** Workspace complexity preset: full Studio vs streamlined Builder/Focused view. */
   workspaceMode: WorkspaceModePref;

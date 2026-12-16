@@ -1384,7 +1384,8 @@ export function App() {
     document.documentElement.classList.toggle("theme-dark", dark);
     const scale = p.fontScale ?? 14;
     document.documentElement.style.fontSize = `${scale}px`;
-    const color = dark ? (p.surfaceTone === "slate" ? "#202126" : "#131316") : "#ffffff";
+    document.documentElement.classList.toggle("surface-slate", dark && p.surfaceTone === "slate");
+    const color = dark ? getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() : "#ffffff";
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", color);
   }, [p.theme, p.surfaceTone, p.fontScale, signedIn]);
 

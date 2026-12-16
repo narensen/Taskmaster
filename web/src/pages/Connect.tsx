@@ -8,7 +8,7 @@
 //   watch and steer runs here.
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Bot, Check, Cloud, Copy, ExternalLink, Globe, KeyRound, Laptop, Link2, LogOut, Monitor, Pencil, Plug, RefreshCw, Server, Smartphone, Trash2, Wifi } from "lucide-react";
+import { Bot, Check, ChevronDown, Cloud, Copy, ExternalLink, Globe, KeyRound, Laptop, Link2, LogOut, Monitor, Pencil, Plug, RefreshCw, Server, Smartphone, Trash2, Wifi } from "lucide-react";
 import { SelectMenu } from "../components/SelectMenu";
 import {
   api,
@@ -105,18 +105,33 @@ function CopyButton({ text, what, testId }: { text: string; what: string; testId
 }
 
 function Card({ id, icon, title, note, children }: { id: string; icon: ReactNode; title: string; note?: ReactNode; children: ReactNode }) {
+  const advanced = ["cloud-supabase", "machines", "agents", "t3-code"].includes(id);
+  const heading = <h2 className="section-title connect-title" id={`h-${id}`}>{icon}{title}</h2>;
+  const description = note && <p className="muted small">{note}</p>;
+  const body = <div className="settings-body">{children}</div>;
   return (
     <section className="settings-section connect-card" id={id} tabIndex={-1} aria-labelledby={`h-${id}`}>
-      <div className="settings-head">
-        <h2 className="section-title connect-title" id={`h-${id}`}>
-          {icon}
-          {title}
-        </h2>
-        {note && <p className="muted small">{note}</p>}
-      </div>
-      <div className="settings-body">{children}</div>
+      {advanced ? (
+        <details className="device-disclosure">
+          <summary>{heading}<ChevronDown size={16} aria-hidden /></summary>
+          {description}
+          {body}
+        </details>
+      ) : (
+        <>
+          <div className="settings-head">{heading}{description}</div>
+          {body}
+        </>
+      )}
     </section>
   );
+}
+
+function revealDeviceSection(section: HTMLElement) {
+  const disclosure = section.querySelector<HTMLDetailsElement>(":scope > details");
+  if (disclosure) disclosure.open = true;
+  section.focus({ preventScroll: true });
+  section.scrollIntoView({ block: "start" });
 }
 
 /** Where this daemon can be reached, and one-click buttons to open LAN or Tailscale access. */
@@ -147,7 +162,7 @@ function Reach({ view, onChange }: { view: ConnectView | null; onChange: () => P
     <div className="connect-reach" data-testid="connect-reach">
       <div className="connect-reach-main">
         <span className="connect-reach-label">
-          <Wifi size={13} aria-hidden /> Reachable at
+          <Wifi size={13} aria-hidden /> Network access
         </span>
         {view.routes.map((route) => (
           <span key={route.url} className={`connect-route kind-${route.kind}`} title={route.url}>
@@ -158,7 +173,7 @@ function Reach({ view, onChange }: { view: ConnectView | null; onChange: () => P
       </div>
       {switchable && (
         <div className="connect-reach-actions" data-testid="connect-only-here">
-          {view.only_this_computer && <span className="muted small">For a phone, enable access on a trusted network.</span>}
+          {view.only_this_computer && <span className="muted small">To pair a phone, choose a trusted network first.</span>}
           <div className="connect-reach-buttons">
             {mode !== "lan" && (
               <button type="button" className="small" disabled={busy !== null} onClick={() => void switchMode("lan")} data-testid="connect-lan">
@@ -245,7 +260,7 @@ function PairCard({ view, devices, onChange }: { view: ConnectView | null; devic
       id="pair"
       icon={<Link2 size={15} aria-hidden />}
       title="Pair a device"
-      note="Scan the QR code or open the link on your device. The link works once and expires in 10 minutes."
+      note="Create a one-time link or QR code. It expires in 10 minutes."
     >
       <div className="connect-form">
         <label className="connect-field">
@@ -253,7 +268,7 @@ function PairCard({ view, devices, onChange }: { view: ConnectView | null; devic
           <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="My phone" maxLength={60} data-testid="pair-label" />
         </label>
         <div className="connect-field">
-          <span>Kind</span>
+          <span>Device type</span>
           <SelectMenu
             ariaLabel="Device kind"
             value={kind}
@@ -262,7 +277,7 @@ function PairCard({ view, devices, onChange }: { view: ConnectView | null; devic
           />
         </div>
         <button type="button" className="primary small" disabled={busy} onClick={() => void make()} data-testid="pair-make">
-          {busy ? "Making…" : offer ? "Make another" : "Make pairing link"}
+          {busy ? "Making…" : offer ? "Make another" : "Create device link"}
         </button>
       </div>
       <Problem error={error && "Couldn’t create a pairing link. Try again."} />
@@ -418,7 +433,7 @@ function DevicesCard({ devices, error, onChange }: { devices: Device[] | null; e
     <Card id="devices" icon={<Smartphone size={15} aria-hidden />} title="Signed-in devices" note="Revoke access to sign a device out immediately.">
       <Problem error={error && "Couldn’t load signed-in devices."} onRetry={onChange} />
       {!devices && !error && <p role="status">Loading devices…</p>}
-      {devices && people.length === 0 && <p className="muted small">No devices yet.</p>}
+      {devices && people.length === 0 && <p className="muted small">Paired phones, browsers and computers will appear here.</p>}
       <ul className="connect-devices" data-testid="devices">
         {people.map((d) => (
           <DeviceRow key={d.id} device={d} onChange={onChange} />
@@ -1592,8 +1607,7 @@ export function Connect() {
       if (!id) return;
       const section = document.getElementById(id);
       if (!section?.matches(".device-sections > section")) return;
-      section.focus({ preventScroll: true });
-      section.scrollIntoView({ block: "start" });
+      revealDeviceSection(section);
     };
     showSection();
     window.addEventListener("popstate", showSection);
@@ -1612,8 +1626,7 @@ export function Connect() {
     if (!section?.matches(".device-sections > section")) return;
     const next = `${window.location.pathname}${window.location.search}#${id}`;
     if (`#${id}` !== window.location.hash) window.history.pushState(null, "", next);
-    section.focus({ preventScroll: true });
-    section.scrollIntoView({ block: "start" });
+    revealDeviceSection(section);
   };
   const reload = () => {
     void view.reload();
@@ -1624,29 +1637,24 @@ export function Connect() {
       <header className="page-head">
         <div className="grow">
           <h1>Devices</h1>
-          <p className="page-lede">Pair a phone, manage Chrome &amp; Cloud Relay, and connect T3 Code or outside agents.</p>
         </div>
+        <nav className="connect-jump" aria-label="Device sections">
+          <a href="#pair" onClick={jumpTo}>Pair</a>
+          <a href="#devices" onClick={jumpTo}>Signed in</a>
+          <a href="#chrome-extension" onClick={jumpTo}>Chrome</a>
+          <a href="#cloud-supabase" onClick={jumpTo}>Cloud relay</a>
+        </nav>
       </header>
-      <nav className="connect-jump" aria-label="Device sections">
-        <a href="#pair" onClick={jumpTo}>Pair phone</a>
-        <a href="#chrome-extension" onClick={jumpTo}>Chrome extension</a>
-        <a href="#cloud-supabase" onClick={jumpTo}>Cloud Relay</a>
-        <a href="#direct-auth" onClick={jumpTo}>Remote sign-in</a>
-        <a href="#t3-code" onClick={jumpTo}>T3 Code MCP</a>
-        <a href="#devices" onClick={jumpTo}>Paired devices</a>
-        <a href="#machines" onClick={jumpTo}>Machines</a>
-        <a href="#agents" onClick={jumpTo}>Outside agents</a>
-      </nav>
       <Problem error={view.error && "Couldn’t load network access."} onRetry={view.reload} />
       {view.loading && !view.data && <p role="status">Checking network access…</p>}
       <Reach view={view.data} onChange={() => view.reload()} />
       <div className="device-sections">
         <PairCard view={view.data} devices={devices.data} onChange={reload} />
+        <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />
         <ChromeExtensionCard view={view.data} />
+        <DirectLoginCard onChange={reload} />
         <SupabaseCard routes={view.data?.routes} />
         <T3CodeCard />
-        <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />
-        <DirectLoginCard onChange={reload} />
         <MachinesCard />
         <AgentsCard view={view.data} devices={devices.data} onChange={reload} />
       </div>

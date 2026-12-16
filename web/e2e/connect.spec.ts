@@ -119,3 +119,17 @@ test("Devices retries network access without losing pairing input and fits small
     }
   }
 });
+
+test("device shortcuts reveal advanced settings without discarding pairing input", async ({ page, open }) => {
+  await open("/connect");
+  const label = page.getByTestId("pair-label");
+  await label.fill("Reading room");
+  const relay = page.locator("#cloud-supabase > details");
+  await expect(relay).not.toHaveAttribute("open", "");
+  await page.getByRole("link", { name: "Cloud relay", exact: true }).click();
+  await expect(relay).toHaveAttribute("open", "");
+  await expect(page.locator("#cloud-supabase")).toBeInViewport();
+  await page.getByRole("link", { name: "Pair", exact: true }).click();
+  await expect(label).toHaveValue("Reading room");
+  await expect(label).toBeInViewport();
+});

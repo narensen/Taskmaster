@@ -235,3 +235,49 @@
     gap: 8px 12px;
   }
 }
+
+.shell .page.connect-page {
+  width: 100%;
+  max-width: 1000px;
+  margin-inline: auto;
+  padding: 32px clamp(18px, 4vw, 48px) 80px;
+  container-type: inline-size;
+}
+.connect-page .page-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 20px; }
+.connect-page .page-head h1 { font-size: 28px; letter-spacing: -.035em; margin: 0; }
+.connect-page .connect-jump { border: 0; padding: 0; margin: 0; gap: 18px; }
+.connect-page .connect-jump a { display: inline-flex; align-items: center; min-height: 36px; font-size: 14px; }
+.connect-page .connect-jump a:hover { text-decoration: underline; text-underline-offset: 4px; }
+.shell .connect-page .connect-reach { display: grid; gap: 12px; padding: 18px 0 24px; margin: 0; border-block: 1px solid var(--line); }
+.connect-page .connect-reach-main, .connect-page .connect-reach-actions { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 0; }
+.shell .connect-page .connect-reach-label { font-size: 16px; font-weight: 600; color: var(--ink); }
+.shell .connect-page .connect-route { gap: 10px; padding: 0; font-size: 13px; }
+.shell .connect-page .connect-reach-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+.shell .connect-page .connect-reach-buttons button { box-shadow: none; min-height: 38px; }
+.shell .device-sections .connect-card { scroll-margin-top: 16px; align-items: start; padding-block: 26px; }
+.shell .device-sections .connect-title { font-size: 17px; letter-spacing: -.02em; margin: 0; }
+.shell .device-sections .connect-form { align-items: flex-end; }
+.shell .device-sections .connect-form :is(input, button) { min-height: 40px; }
+.shell .device-sections .connect-card:has(> details) { display: block; padding-block: 0; }
+.device-disclosure summary { display: flex; align-items: center; justify-content: space-between; padding: 20px 0; cursor: pointer; list-style: none; }
+.device-disclosure summary::-webkit-details-marker { display: none; }
+.device-disclosure[open] summary > svg { transform: rotate(180deg); }
+.device-disclosure > p { margin: 0 0 16px; }
+.device-disclosure[open] { padding-bottom: 24px; }
+.shell .connect-page .small { font-size: 14px; line-height: 1.5; }
+@container (max-width: 740px) {
+  .shell .device-sections .connect-card { grid-template-columns: minmax(0, 1fr); gap: 15px; padding-block: 21px; }
+  .connect-page .page-head { gap: 4px; margin-bottom: 10px; }
+  .shell .connect-page .connect-reach-buttons { width: 100%; }
+  .shell .connect-page .connect-reach-buttons button { flex: 1; min-height: 44px; }
+  .shell .connect-page #pair .connect-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .shell .connect-page #pair .connect-form > button { grid-column: 1 / -1; }
+  .shell .connect-page .connect-form :is(input,button) { min-height: 44px; min-width: 0; }
+  .shell .connect-page input { font-size: 16px; }
+}
+.shell .connect-page .connect-reach { border-radius: 0; border-top: 0; padding-top: 0; }
+.shell .connect-page .connect-device button { box-shadow: none; }
+.shell .connect-page .connect-device-name { line-height: 1.4; font-family: inherit; font-size: 15px; font-weight: 600; }
+.shell .connect-page .connect-device-name .muted { font-weight: 400; }
+.shell .connect-page .connect-device-main { min-width: 0; }
+.shell .connect-page .device-sections .connect-field > span { font-size: 13px; }

@@ -15,21 +15,43 @@ import "./Bots.css";
 const BOT_BLUEPRINTS = [
   {
     label: "Research analyst",
+    accent: "#1A84FF",
     prompt: "Create a Research Analyst bot that browses portals, maps patents and founders, and compiles structured tables.",
   },
   {
     label: "Inbox triager",
+    accent: "#F25C19",
     prompt: "Create an Inbox Triager bot that watches important messages, summarizes urgent threads, and drafts replies for my approval.",
   },
   {
     label: "Meeting brief",
+    accent: "#9364FF",
     prompt: "Create a Meeting Brief bot that prepares talking points before calls and turns notes into clear follow-up tasks.",
   },
   {
     label: "Web operator",
+    accent: "#1CC86E",
     prompt: "Create a Web Operator bot that uses my Chrome tabs to fill forms, gather data across pages, and verify results.",
   },
 ] as const;
+
+function relLuma(hex: string): number {
+  const h = hex.replace("#", "");
+  const lin = (start: number) => {
+    const n = parseInt(h.slice(start, start + 2), 16) / 255;
+    return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(0) + 0.7152 * lin(2) + 0.0722 * lin(4);
+}
+
+/** A stripe that stays visible: near-white marble reads as metal on a dark page and as ink on a light page. */
+function identityStripe(colors: { primary: string; secondary: string }): { dark: string; light: string } {
+  const luma = relLuma(colors.primary);
+  return {
+    dark: luma < 0.08 ? "#9A9AA6" : colors.primary,
+    light: luma > 0.82 ? colors.secondary || "#3A3A44" : colors.primary,
+  };
+}
 
 const AssistantWorkspace = lazy(() =>
   import("../components/AssistantWorkspace").then((module) => ({ default: module.AssistantWorkspace })),
@@ -115,6 +137,7 @@ function BotRow({ bot, session, status, featured, onEdit }: {
   const isPa = bot.id === "taskmaster-pa";
   const model3d = (bot.model_3d || (isPa ? "chad" : "lumi")) as BotModel3D;
   const colors = bot.colors ?? DEFAULT_MODEL_COLORS[model3d] ?? DEFAULT_MODEL_COLORS.lumi;
+  const stripe = identityStripe(colors);
 
   const onPointerMove = (e: PointerEvent<HTMLLIElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -126,6 +149,7 @@ function BotRow({ bot, session, status, featured, onEdit }: {
     <li
       className={`bot-directory-row ${featured ? "is-featured" : ""} ${live ? "is-live" : ""}`}
       data-bot-id={bot.id}
+      style={{ ["--bot-stripe-dark" as string]: stripe.dark, ["--bot-stripe-light" as string]: stripe.light }}
       onPointerMove={onPointerMove}
     >
       <Link
@@ -318,6 +342,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
                 key={bp.label}
                 type="button"
                 className="bot-blueprint-btn"
+                style={{ ["--bp" as string]: bp.accent }}
                 disabled={creating}
                 onClick={() => {
                   setPrompt(bp.prompt);

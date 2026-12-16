@@ -18,9 +18,20 @@
 }
 
 .bot-directory-hero {
+  position: relative;
   flex-wrap: wrap;
   padding-bottom: 18px;
   border-bottom: 1px solid var(--line);
+}
+
+.bot-directory-hero::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 3px;
+  background: linear-gradient(90deg, #d7d7e0 0%, #1a84ff 18%, #9364ff 40%, #1cc86e 62%, #f25c19 80%, #12b59a 100%);
 }
 
 .bot-directory h1 {
@@ -88,9 +99,10 @@
   gap: 6px;
   min-height: 36px;
   padding: 0 12px;
-  border-radius: 999px;
+  border-radius: 10px;
   border: 1px solid var(--line-strong, var(--line));
-  background: color-mix(in srgb, var(--ink) 3%, transparent);
+  border-top: 2px solid #12b59a;
+  background: color-mix(in srgb, #12b59a 8%, transparent);
   color: var(--ink);
   font-size: 13px;
   font-weight: 500;
@@ -101,7 +113,8 @@
 .bot-voice-launch:hover,
 .bot-voice-launch:focus-visible {
   border-color: var(--ink);
-  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  border-top-color: #12b59a;
+  background: color-mix(in srgb, #12b59a 14%, transparent);
   transform: translateY(-1px);
 }
 
@@ -117,7 +130,7 @@
   width: min(100%, 196px);
   min-height: 36px;
   padding: 0 10px;
-  border-radius: 999px;
+  border-radius: 10px;
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--ink) 2%, transparent);
   transition: border-color 160ms ease, background-color 160ms ease;
@@ -126,9 +139,11 @@
 .bot-directory-search svg { flex: none; }
 
 .bot-directory-create {
+  position: relative;
   padding: 16px 16px 12px;
   border: 1px solid var(--line-strong);
   border-radius: 16px;
+  overflow: hidden;
   background: linear-gradient(
     180deg,
     color-mix(in srgb, var(--ink) 4.5%, transparent) 0%,
@@ -181,12 +196,23 @@
   flex-wrap: wrap;
 }
 
+.bot-directory-create::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #1a84ff, #9364ff, #1cc86e, #f25c19);
+}
+
 .shell .bot-blueprint-btn {
   min-height: 30px;
   padding: 0 10px;
-  border-radius: 999px;
+  border-radius: 8px;
   border: 1px solid var(--line);
-  background: transparent;
+  border-top: 2px solid var(--bp, var(--muted));
+  background: color-mix(in srgb, var(--bp, var(--ink)) 8%, transparent);
   color: var(--muted);
   font-size: 12px;
   font-weight: 450;
@@ -198,7 +224,8 @@
 .shell .bot-blueprint-btn:focus-visible {
   color: var(--ink);
   border-color: var(--muted);
-  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  border-top-color: var(--bp, var(--ink));
+  background: color-mix(in srgb, var(--bp, var(--ink)) 14%, transparent);
 }
 
 .bot-directory input::placeholder,
@@ -241,11 +268,13 @@
   min-width: 0;
   max-width: 100%;
   border: 1px solid var(--line);
+  border-top: 3px solid var(--bot-stripe, var(--line-strong));
   border-radius: 16px;
-  background: linear-gradient(
+  background-image: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--ink) 3.8%, transparent) 0%,
-    color-mix(in srgb, var(--ink) 1.2%, transparent) 100%
+    color-mix(in srgb, var(--bot-stripe, var(--ink)) 16%, transparent) 0%,
+    color-mix(in srgb, var(--bot-stripe, var(--ink)) 5%, transparent) 46%,
+    transparent 100%
   );
   overflow: hidden;
   transition: border-color 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease;
@@ -257,7 +286,7 @@
   inset: 0;
   background: radial-gradient(
     260px circle at var(--mx, 28%) var(--my, 28%),
-    color-mix(in srgb, var(--ink) 8%, transparent),
+    color-mix(in srgb, var(--bot-stripe, var(--ink)) 24%, transparent),
     transparent 65%
   );
   opacity: 0;
@@ -271,16 +300,27 @@
 
 .bot-directory-row:hover {
   border-color: color-mix(in srgb, var(--ink) 34%, transparent);
+  border-top-color: var(--bot-stripe, var(--line-strong));
   transform: translateY(-2px);
 }
 
 .bot-directory-row.is-featured {
   grid-column: 1 / -1;
   border-color: color-mix(in srgb, var(--ink) 22%, transparent);
+  border-top-color: var(--bot-stripe, var(--line-strong));
+}
+
+.bot-directory-row {
+  --bot-stripe: var(--bot-stripe-dark, var(--line-strong));
+}
+
+.theme-light .bot-directory-row {
+  --bot-stripe: var(--bot-stripe-light, var(--bot-stripe-dark));
 }
 
 .bot-directory-row.is-live {
-  border-color: color-mix(in srgb, var(--ink) 40%, transparent);
+  border-color: color-mix(in srgb, var(--bot-stripe, var(--ink)) 55%, var(--line));
+  border-top-color: var(--bot-stripe, var(--line-strong));
 }
 
 .bot-directory-chat {
@@ -308,7 +348,7 @@
   position: absolute;
   inset: -10px;
   border-radius: 999px;
-  background: radial-gradient(circle, color-mix(in srgb, var(--ink) 9%, transparent) 0%, transparent 68%);
+  background: radial-gradient(circle, color-mix(in srgb, var(--bot-stripe, var(--ink)) 32%, transparent) 0%, transparent 68%);
   opacity: 0.55;
   pointer-events: none;
   transition: opacity 180ms ease, transform 180ms ease;
@@ -380,7 +420,7 @@
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: var(--ink);
+  background: var(--bot-stripe, var(--ink));
   display: inline-block;
   flex-shrink: 0;
   animation: bot-live-blink 1.8s ease-in-out infinite;

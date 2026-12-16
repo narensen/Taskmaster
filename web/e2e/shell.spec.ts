@@ -343,6 +343,8 @@ test("Main destinations, pending decisions and keyboard-accessible phone navigat
   const bottomBar = page.getByRole("navigation", { name: "Quick navigation" });
   await expect(bottomBar).toBeVisible();
   await expect(bottomBar.getByRole("link", { name: "Routines" })).toBeVisible();
+  await bottomBar.getByRole("link", { name: "Inbox" }).click();
+  await expect(page.getByRole("heading", { name: "Waiting for you" })).toBeVisible();
   const menu = page.getByRole("button", { name: "Menu" });
   await menu.click();
   await expect(page.locator(".side.open")).toBeVisible();

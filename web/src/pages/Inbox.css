@@ -42,3 +42,17 @@
 .inbox summary svg { float: right; margin-top: 12px; color: var(--muted); }
 .inbox details[open] summary svg { transform: rotate(180deg); }
 .inbox details p { margin: 0 0 16px; line-height: 1.6; }
+
+.inbox section[aria-labelledby] { margin-top: 40px; }
+.inbox section[aria-labelledby] h2 {
+  font-size: 18px;
+  letter-spacing: -.02em;
+  margin: 0;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.inbox section[aria-labelledby] > a { border: 0; border-bottom: 1px solid var(--line); padding: 20px 4px; }
+.inbox-empty { display: flex; align-items: center; gap: 18px; padding: 26px 4px; color: var(--muted); }
+.inbox-empty svg { flex: none; }
+.inbox-empty strong { font-weight: 550; color: var(--ink); }
+.inbox .inbox-empty p { margin: 4px 0 0; line-height: 1.5; }

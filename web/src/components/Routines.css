@@ -56,3 +56,19 @@
 @container (max-width: 540px) {
   .workflow-form :is(select,input,button) { min-height: 44px; width: 100%; }
 }
+
+.routines-page .routine-sections { margin-bottom: 24px; gap: clamp(12px, 2vw, 28px); }
+.routines-page .page-lede { color: var(--muted); margin: 10px 0 0; }
+.routines-page .comp-logs-bar { margin-bottom: 18px; }
+.routines-page .comp-routines-panel .comp-drawer-placeholder { border: 0; padding: 0; }
+.routine-empty { display: grid; justify-items: center; gap: 10px; padding: 56px 12px; font-size: 14px; line-height: 1.5; }
+.routine-empty strong { color: var(--ink); font-size: 18px; letter-spacing: -.02em; }
+.routines-page .comp-routines-panel .comp-routine-card {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  padding: 20px 0;
+  gap: 12px;
+}
+.routines-page .routine-name { font-size: 16px; letter-spacing: -.015em; }

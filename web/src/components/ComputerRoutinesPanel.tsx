@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUpRight, Check, Copy, Edit3, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { ArrowUpRight, CalendarClock, Check, Copy, Edit3, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { api, type ComputerRoutine } from "../api";
 import { confirmDialog, toast } from "../overlay";
 import { navigate } from "../router";
@@ -597,7 +597,7 @@ export function ComputerRoutinesPanel({
 
       {loadError && !routines.length ? null : filtered.length === 0 ? (
         <div className="comp-drawer-placeholder small muted">
-          {loading ? "Loading routines…" : routines.length ? "No routines match these filters." : "No routines yet. Choose New routine to schedule a task or watch a feed."}
+          {loading ? "Loading routines…" : routines.length ? "No routines match these filters." : <div className="routine-empty"><CalendarClock size={32} aria-hidden /><strong>No routines yet</strong><span>Choose New routine to schedule a task or watch a feed.</span></div>}
         </div>
       ) : (
         <div className="comp-logs-list">

@@ -1678,6 +1678,15 @@ export function App() {
                 <span>Bots</span>
                 {waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
               </Link>
+              <Link to={showBots ? "/routines" : "/runs"} className={`mbar-item ${path === (showBots ? "/routines" : "/runs") ? "on" : ""}`} onClick={closeDrawer}>
+                {showBots ? <Clock size={17} /> : <LayoutGrid size={17} />}
+                <span>{showBots ? "Routines" : "Runs"}</span>
+              </Link>
+              <Link to="/inbox" className={`mbar-item ${path === "/inbox" ? "on" : ""}`}
+                aria-current={path === "/inbox" ? "page" : undefined} onClick={closeDrawer}>
+                <Inbox size={17} />
+                <span>Inbox</span>
+              </Link>
               <Link
                 to="/connect"
                 className={`mbar-item ${path.startsWith("/connect") ? "on" : ""}`}
@@ -1685,10 +1694,6 @@ export function App() {
               >
                 <Laptop size={16} strokeWidth={1.7} />
                 <span>Devices</span>
-              </Link>
-              <Link to={showBots ? "/routines" : "/runs"} className={`mbar-item ${path === (showBots ? "/routines" : "/runs") ? "on" : ""}`} onClick={closeDrawer}>
-                {showBots ? <Clock size={17} /> : <LayoutGrid size={17} />}
-                <span>{showBots ? "Routines" : "Runs"}</span>
               </Link>
               <button
                 type="button"

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, ChevronDown, RefreshCw } from "lucide-react";
+import { ArrowRight, CircleCheck, ChevronDown, ScanLine, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { ago } from "../format";
 import { BotCardView } from "../components/BotCard";
@@ -102,7 +102,7 @@ function Queue() {
         {feed.isPending && <p role="status">Checking bots…</p>}
         {feed.isError && <p role="alert">Couldn’t refresh bot requests. <button onClick={() => void feed.refetch()}>Try again</button></p>}
         {data && !feed.isError && !data.open_count && !pending.length && runs.status === "ready" &&
-          <p>No decisions waiting. Run approvals, questions and drafts appear here.</p>}
+          <div className="inbox-empty"><CircleCheck size={24} aria-hidden /><div><strong>No decisions waiting</strong><p>Run approvals, questions and drafts appear here.</p></div></div>}
         {data?.cards.map(card => (
           <Link key={card.id} to={`/inbox?${new URLSearchParams({ bot: card.bot_id, card: card.id })}`}>
             <span><small>{names.get(card.bot_id) || card.bot_id} · {kinds[card.kind] || "Review request"} · {when(card.created_at)}</small>
@@ -117,7 +117,7 @@ function Queue() {
       </section>
       {data && !offset && <section aria-labelledby="watch-heading">
         <h2 id="watch-heading">Recent watch scans</h2>
-        {!data.watch_runs.length && <p>No scans yet. <Link to="/routines">View routines</Link></p>}
+        {!data.watch_runs.length && <div className="inbox-empty"><ScanLine size={24} aria-hidden /><div><strong>No scans yet.</strong><p><Link to="/routines">View routines</Link></p></div></div>}
         {data.watch_runs.map(scan => (
           <details key={scan.id}>
             <summary>

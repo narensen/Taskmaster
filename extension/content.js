@@ -438,12 +438,22 @@
         ? win.HTMLTextAreaElement?.prototype
         : tag === "select"
           ? win.HTMLSelectElement?.prototype
-          : win.HTMLInputElement?.prototype;
+          : tag === "input"
+            ? win.HTMLInputElement?.prototype
+            : null;
     const descriptor = proto && Object.getOwnPropertyDescriptor(proto, "value");
     if (descriptor && descriptor.set) {
-      descriptor.set.call(el, value);
-    } else {
+      try {
+        descriptor.set.call(el, value);
+        return;
+      } catch {
+        // Fall through to direct assignment or textContent.
+      }
+    }
+    if ("value" in el) {
       el.value = value;
+    } else {
+      el.textContent = value;
     }
   }
 
@@ -453,9 +463,15 @@
     const submit = Boolean(options.submit || options.press_enter);
     const hasLocator =
       options.idx != null || Boolean(options.selector) || Boolean(options.label) || Boolean(options.placeholder);
-    const el = hasLocator ? locateElement(options, true) : document.activeElement;
+    let el = hasLocator ? locateElement(options, true) : document.activeElement;
     if (!el) {
       return { ok: false, error: "Input element not found in active tab. Run browser_dom to inspect inputs." };
+    }
+    // If a wrapper element (e.g. React/WhatsApp div) was matched, descend into its inner editable control.
+    const initialTag = (el.tagName || "").toLowerCase();
+    if (initialTag !== "input" && initialTag !== "textarea" && initialTag !== "select" && !el.isContentEditable) {
+      const inner = el.querySelector?.('input:not([type="hidden"]):not([type="file"]), textarea, select, [contenteditable="true"]');
+      if (inner) el = inner;
     }
     try {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });

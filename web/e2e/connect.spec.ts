@@ -14,7 +14,8 @@ test("a pairing link signs a second browser in, and revoking it signs it out", a
   const other = await browser.newContext();
   const phone = await other.newPage();
   await phone.goto(link);
-  await expect(phone.getByTestId("home-heading")).toBeVisible();
+  await expect(phone.getByTestId("bots-page")).toBeVisible();
+  expect(new URL(phone.url()).pathname).toBe("/");
   expect(phone.url()).not.toContain("code=");
   expect(await phone.evaluate(() => localStorage.getItem("taskmaster.token"))).toMatch(/^[0-9a-f]{64}$/);
 

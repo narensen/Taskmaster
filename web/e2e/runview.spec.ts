@@ -160,7 +160,7 @@ test("Ctrl+K finds words said in a run and opens the run at them, marked", async
 test("Settle lives on the daemon: a cleared browser still shows the run settled", async ({ openFixture, page, daemon }) => {
   test.setTimeout(60_000);
   await finishedRun(daemon.fixture!, "flag-run", "A page to settle");
-  await openFixture("/");
+  await openFixture("/runs");
   const row = page.locator(".runrow", { hasText: "flag-run" });
   await expect(row).toBeVisible();
   await row.hover();

@@ -180,7 +180,7 @@ test("a bot stays available in chat and the switcher until deleted", async ({ op
   await open("/bots");
   const directory = page.getByTestId("bots-page");
   await expect(directory.getByRole("link", { name: "Chat with Taskmaster" })).toBeVisible();
-  await expect(directory.locator("canvas")).toHaveCount(0);
+  await expect(directory.locator("canvas").first()).toBeVisible();
   await directory.getByRole("button", { name: "Set up manually" }).click();
   await page.getByTestId("bot-name-input").fill("E2E Ops Bot");
   await page.getByTestId("bot-instructions-input").fill("Reply concisely.");
@@ -941,7 +941,7 @@ test("stress-tests live SSE streaming, asking mid-run, slide revision, secret ma
   await open("/bots");
   const bots = page.getByTestId("bots-page");
   await expect(bots.getByRole("link", { name: /^Chat with/ })).toHaveCount(allModels.length);
-  await expect(bots.locator("canvas")).toHaveCount(0);
+  await expect(bots.locator("canvas").first()).toBeVisible();
 
   // 2. Live SSE streaming + auto-Canvas + SVG/Shiki preview + Queue + Slide revision + Secret password input
   await open("/computer");

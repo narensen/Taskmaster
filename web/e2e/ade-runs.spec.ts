@@ -220,8 +220,12 @@ test("Global Sudo/Secret popup captures password securely and finished RunView r
   await page.route("**/api/runs/ade-handoff-run", async (route) => {
     const res = await route.fetch();
     const body = (await res.json()) as Record<string, unknown>;
+    const headers = res.headers();
+    delete headers["content-length"];
+    delete headers["content-encoding"];
     await route.fulfill({
-      response: res,
+      status: res.status(),
+      headers,
       json: {
         ...body,
         report: {
@@ -392,8 +396,13 @@ test("RunView nests parallel child subagents under their parent with live bar an
   await page.route("**/api/runs/ade-subagents-run", async (route) => {
     const res = await route.fetch();
     const body = (await res.json()) as Record<string, unknown>;
+    // Reading the body disposes the response, so fulfill must not reuse it.
+    const headers = res.headers();
+    delete headers["content-length"];
+    delete headers["content-encoding"];
     await route.fulfill({
-      response: res,
+      status: res.status(),
+      headers,
       json: { ...body, active: true, phase: "building" },
     });
   });

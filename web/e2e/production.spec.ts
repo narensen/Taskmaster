@@ -35,7 +35,7 @@ async function pickIfNeeded(page: Page) {
 }
 
 test("home offers this project, a new folder, and a clone", async ({ open, page }) => {
-  await open("/");
+  await open("/runs");
   await expect(page.getByTestId("home-heading")).toBeVisible();
   await expect(page.getByTestId("project-mode-this")).toBeVisible();
   await expect(page.getByTestId("project-mode-new")).toBeVisible();
@@ -88,7 +88,7 @@ test("a new project is a git repository", async ({ openFixture, page, daemon }) 
   const before = (await (await fetch(`${fixture.url}/api/settings`, { headers: auth(fixture.token) })).json()) as { project: string };
   const name = `n${Date.now().toString().slice(-8)}`;
   try {
-    await openFixture("/");
+    await openFixture("/runs");
     await page.getByTestId("project-mode-new").click();
     await page.getByRole("button", { name: "Options", exact: true }).click();
     await page.getByTestId("new-project-name").fill(name);
@@ -128,7 +128,7 @@ test("a folder on this machine can be cloned from Home", async ({ open, page, da
   execFileSync("git", ["commit", "-qm", "init"], { cwd: source });
   const folder = `c${Date.now().toString().slice(-8)}`;
   try {
-    await open("/");
+    await open("/runs");
     await page.getByTestId("project-mode-clone").click();
     await page.getByLabel("Git address").fill(source);
     await page.getByLabel("Folder name").fill(folder);

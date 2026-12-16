@@ -134,7 +134,7 @@ test("Launch server launches/stops workspace dev server and sidebar layout has z
   const runId = `sidebar-layout-long-name-${Date.now().toString(36)}`;
   await finishedRun(fixture, runId, "Sidebar layout and unread row alignment verification");
   await page.setViewportSize({ width: 1360, height: 860 });
-  await openFixture("/");
+  await openFixture("/runs");
 
   const row = page.locator(".runrow", { hasText: runId });
   await expect(row).toBeVisible();

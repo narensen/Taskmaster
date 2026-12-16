@@ -91,7 +91,10 @@ test("F20 guard: every primary route stays monochrome, pill-free, tile-free, and
       expect(report.overflow, `${route} @ ${width}px horizontal overflow`).toBeLessThanOrEqual(0);
       expect(report.pills, `${route} @ ${width}px boxed status pills`).toEqual([]);
       expect(report.tiles, `${route} @ ${width}px decorative icon tiles`).toEqual([]);
-      expect(report.hues, `${route} @ ${width}px dark-mode hue accents`).toEqual([]);
+      // Bots is the one screen allowed to use identity color. Everywhere else stays monochrome.
+      if (route !== "/" && route !== "/bots") {
+        expect(report.hues, `${route} @ ${width}px dark-mode hue accents`).toEqual([]);
+      }
     }
   }
 });

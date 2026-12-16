@@ -6,15 +6,16 @@ test("Bot chat defaults to Computer Off (no desktop mode chrome until opted in) 
 }) => {
   await open("/");
 
-  // The roster is contextual. Normal project work pays no roster fetch or WebGL cost.
-  await expect(page.getByTestId("bot-roster-rail")).toHaveCount(0);
-  await page.getByRole("navigation", { name: "Workspace" }).getByRole("link", { name: "Bots" }).click();
+  // Bots is the landing page: the roster and its WebGL avatars are part of that screen.
+  const rail = page.getByTestId("bot-roster-rail");
+  await expect(rail).toBeVisible();
+  await expect(rail.locator("canvas").first()).toBeVisible();
   await page.getByTestId("bot-roster-taskmaster-pa").click();
   await expect(page).toHaveURL(/\/bots\?bot=taskmaster-pa/);
   const focusedRail = page.getByTestId("bot-roster-rail");
   await expect(focusedRail).toHaveClass(/is-focused/);
   await expect(page.getByTestId("bot-roster-taskmaster-pa")).toBeVisible();
-  await expect(focusedRail.locator("canvas")).toHaveCount(0);
+  await expect(focusedRail.locator("canvas").first()).toBeVisible();
 
   // Bot chat defaults to Computer Off — desktop-only controls stay hidden until explicitly opted in.
   const toggleWrap = page.getByTestId("bot-computer-toggle");
@@ -210,7 +211,7 @@ test("Launch renders monochrome pre-hydrate loader immediately without blank scr
     localStorage.setItem("taskmaster.prefs", JSON.stringify({ theme: "dark" }));
   }, daemon.token);
 
-  const nav = page.goto(daemon.url, { waitUntil: "commit" });
+  const nav = page.goto(`${daemon.url}/runs`, { waitUntil: "commit" });
   const loader = page.getByTestId("launch-loader");
   await expect(loader).toBeVisible();
   await expect(loader).toContainText("TASKMASTER");
@@ -285,7 +286,7 @@ test("Zero-CLI quick onboarding connects local endpoint and starter recipes pre-
     route.fulfill({ json: { providers: connectedLocal ? configuredProviders : emptyProviders } }),
   );
 
-  await open("/");
+  await open("/runs");
   await expect(page.getByTestId("quick-key-setup")).toBeVisible();
   await page.getByTestId("connect-local-ollama").click();
   await page.getByTestId("templates-toggle").click();
@@ -303,7 +304,7 @@ test("Home has one recent runs list with review actions, appearance and run mile
   test.setTimeout(90_000);
   await finishedRun(daemon.fixture!, "recent-run", planForPage("gifts"));
 
-  await openFixture("/");
+  await openFixture("/runs");
   const recent = page.getByRole("region", { name: "Recent runs" });
   await expect(recent.getByRole("link", { name: /recent-run/ })).toHaveAttribute("href", "/runs/recent-run");
   await recent.getByRole("button", { name: "Actions for recent-run" }).click();

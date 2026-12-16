@@ -85,7 +85,7 @@ test("enabling Computer on New Run persists computer_use and opens the RunView C
 });
 
 test("New Run and Gallery are centered, and Computer is one chat for the open bot", async ({ open, page }) => {
-  await open("/");
+  await open("/runs");
 
   await expect(page.getByTestId("project-switcher")).toHaveCount(0);
 

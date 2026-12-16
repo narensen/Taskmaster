@@ -5,7 +5,7 @@ test("Phase 3: GitChip workbench, split view, and inline voice dictation", async
   page,
 }) => {
   // 1. Composer inline voice dictation button on Home and New Run.
-  await open("/");
+  await open("/runs");
   await expect(page.getByTestId("gallery-dictate-btn")).toBeVisible();
 
   await open("/runs/new");

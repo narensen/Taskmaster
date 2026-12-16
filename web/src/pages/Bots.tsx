@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Mic, Pencil, Search } from "lucide-react";
 import { api, type Bot, type ComputerSessionSummary } from "../api";
 import { isLiveJob } from "../botJob";
-import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
+import { BotAvatar, DEFAULT_MODEL_COLORS, monochromeHex, toMonochromeColors } from "../components/BotAvatar";
 import type { BotModel3D, BotMood } from "../components/BotScene3D";
 import { BotEditorModal } from "../components/BotEditorModal";
 import { ago } from "../format";
@@ -15,28 +15,27 @@ import "./Bots.css";
 const BOT_BLUEPRINTS = [
   {
     label: "Research analyst",
-    accent: "#1A84FF",
     prompt: "Create a Research Analyst bot that browses portals, maps patents and founders, and compiles structured tables.",
   },
   {
     label: "Inbox triager",
-    accent: "#F25C19",
     prompt: "Create an Inbox Triager bot that watches important messages, summarizes urgent threads, and drafts replies for my approval.",
   },
   {
     label: "Meeting brief",
-    accent: "#9364FF",
     prompt: "Create a Meeting Brief bot that prepares talking points before calls and turns notes into clear follow-up tasks.",
   },
   {
     label: "Web operator",
-    accent: "#1CC86E",
     prompt: "Create a Web Operator bot that uses my Chrome tabs to fill forms, gather data across pages, and verify results.",
   },
 ] as const;
 
+const STRIPE_RAMP = ["#d4d4d4", "#b4b4b4", "#949494", "#747474", "#545454", "#3a3a3a", "#2a2a2a"];
+
 function relLuma(hex: string): number {
   const h = hex.replace("#", "");
+  if (h.length < 6 || Number.isNaN(parseInt(h.slice(0, 2), 16))) return 0.5;
   const lin = (start: number) => {
     const n = parseInt(h.slice(start, start + 2), 16) / 255;
     return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
@@ -44,12 +43,20 @@ function relLuma(hex: string): number {
   return 0.2126 * lin(0) + 0.7152 * lin(2) + 0.0722 * lin(4);
 }
 
-/** A stripe that stays visible: near-white marble reads as metal on a dark page and as ink on a light page. */
-function identityStripe(colors: { primary: string; secondary: string }): { dark: string; light: string } {
-  const luma = relLuma(colors.primary);
+function shadeFor(id: string): string {
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) hash = (hash * 33 + id.charCodeAt(i)) >>> 0;
+  return STRIPE_RAMP[hash % STRIPE_RAMP.length] ?? "#949494";
+}
+
+/** A grey stripe that stays visible on both themes. Missing or tinted primaries never throw and never carry a hue. */
+function identityStripe(colors: { primary?: string; secondary?: string } | null | undefined, id: string): { dark: string; light: string } {
+  const primary = monochromeHex(colors?.primary) ?? shadeFor(id);
+  const luma = relLuma(primary);
+  const secondary = monochromeHex(colors?.secondary);
   return {
-    dark: luma < 0.08 ? "#9A9AA6" : colors.primary,
-    light: luma > 0.82 ? colors.secondary || "#3A3A44" : colors.primary,
+    dark: luma < 0.08 ? "#a0a0a0" : primary,
+    light: luma > 0.82 ? (secondary && relLuma(secondary) <= 0.82 ? secondary : "#3a3a3a") : primary,
   };
 }
 
@@ -136,8 +143,9 @@ function BotRow({ bot, session, status, featured, onEdit }: {
     bot.tagline || bot.description || session?.task;
   const isPa = bot.id === "taskmaster-pa";
   const model3d = (bot.model_3d || (isPa ? "chad" : "lumi")) as BotModel3D;
-  const colors = bot.colors ?? DEFAULT_MODEL_COLORS[model3d] ?? DEFAULT_MODEL_COLORS.lumi;
-  const stripe = identityStripe(colors);
+  const modelColors = DEFAULT_MODEL_COLORS[model3d] ?? DEFAULT_MODEL_COLORS.lumi;
+  const colors = toMonochromeColors({ ...modelColors, ...bot.colors });
+  const stripe = identityStripe(colors, bot.id);
 
   const onPointerMove = (e: PointerEvent<HTMLLIElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -168,6 +176,7 @@ function BotRow({ bot, session, status, featured, onEdit }: {
             size={featured ? 58 : 48}
             isMainPa={isPa}
             interactive
+            monochrome
             mood={moodForSession(session)}
           />
         </div>
@@ -284,25 +293,27 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
               model3d="chad"
               colors={DEFAULT_MODEL_COLORS.chad}
               name="Taskmaster"
-              size={66}
+              size={52}
               isMainPa
               interactive
+              monochrome
               mood={liveCount > 0 ? "thinking" : "idle"}
             />
           </div>
           <div className="bot-dir-heading">
+            <p className="bot-dir-kicker">Roster</p>
             <h1>Bots</h1>
             <p className="bot-dir-subtitle">
               {liveCount > 0
-                ? `${liveCount} ${liveCount === 1 ? "bot" : "bots"} active · ${totalBots} total`
+                ? `${liveCount} ${liveCount === 1 ? "bot is" : "bots are"} working`
                 : totalBots > 0
-                  ? `${totalBots} ${totalBots === 1 ? "bot" : "bots"} ready · Drag emblem to orbit 360°`
-                  : "Autonomous assistants for your computer, browser, and voice"}
+                  ? "Ready when you are"
+                  : "Assistants for your computer, browser, and voice"}
             </p>
           </div>
         </div>
         <div className="bot-directory-controls">
-          <Link className="bot-voice-launch" to="/orb" title="Open voice mode">
+          <Link className="bot-voice-launch" to="/orb" aria-label="Voice" title="Open voice mode">
             <Mic size={14} aria-hidden />
             <span>Voice</span>
           </Link>
@@ -319,7 +330,12 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
         </div>
       </header>
 
+      <div className="bot-directory-stage">
       <form className="bot-directory-create" onSubmit={createFromConversation} data-testid="bot-converse-form">
+        <div className="bot-create-lead">
+          <h2>New bot</h2>
+          <p>Describe what it watches, which tools it uses, and how it should help.</p>
+        </div>
         <textarea
           rows={2}
           ref={promptRef}
@@ -332,7 +348,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
             }
           }}
           aria-label="Describe a new bot"
-          placeholder="Describe a new bot — what it watches, what tools it uses, and how it should help…"
+          placeholder="A research analyst that maps founders and compiles a table…"
           disabled={creating}
         />
         <div className="bot-create-footer">
@@ -342,7 +358,6 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
                 key={bp.label}
                 type="button"
                 className="bot-blueprint-btn"
-                style={{ ["--bp" as string]: bp.accent }}
                 disabled={creating}
                 onClick={() => {
                   setPrompt(bp.prompt);
@@ -369,9 +384,14 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
             </button>
           </div>
         </div>
+        {creationError && <p className="bot-create-error" role="alert">{creationError}</p>}
       </form>
-      {creationError && <p role="alert">{creationError}</p>}
 
+      <section className="bot-directory-roster" aria-label="Your bots">
+        <div className="bot-directory-roster-head">
+          <h2>Your bots</h2>
+          <span className="bot-roster-count">{query.trim() ? `${matches.length} shown` : `${totalBots} ${totalBots === 1 ? "bot" : "bots"}`}</span>
+        </div>
       {isPending && <Loading label="Loading bots" />}
       {error && (
         <div role="alert" className="bot-directory-notice">
@@ -421,6 +441,8 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
           })}
         </ul>
       )}
+      </section>
+      </div>
 
       <BotEditorModal
         open={editor !== undefined}

@@ -39,13 +39,13 @@ import {
   stopMobileSpeech,
 } from "../voice/localSpeech";
 
-const BOT_ACCENTS = ["#1A84FF", "#F25C19", "#9364FF", "#1CC86E", "#EF2E48", "#12B59A", "#C6A15A", "#60A5FA"];
+const BOT_SHADES = ["#E4E4E4", "#C8C8C8", "#A6A6A6", "#8A8A8A", "#6E6E6E", "#525252", "#3C3C3C", "#2A2A2A"];
 
-function botAccent(id: string): string {
-  if (id === "taskmaster-pa") return "#C6C6D0";
+function botShade(id: string): string {
+  if (id === "taskmaster-pa") return "#D0D0D0";
   let hash = 0;
   for (let i = 0; i < id.length; i += 1) hash = (hash * 33 + id.charCodeAt(i)) >>> 0;
-  return BOT_ACCENTS[hash % BOT_ACCENTS.length] ?? "#1A84FF";
+  return BOT_SHADES[hash % BOT_SHADES.length] ?? "#A6A6A6";
 }
 
 interface BotsScreenProps {
@@ -431,7 +431,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       ? activeSession
       : null;
 
-  const accent = botAccent(activeBot.id);
+  const accent = botShade(activeBot.id);
 
   return (
     <View style={[styles.root, { backgroundColor: theme.bg }]}>
@@ -441,15 +441,22 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       {!openPage ? (
         <>
           <View style={styles.hero}>
-            <Text style={[styles.heroTitle, { color: theme.ink }]}>Bots</Text>
-            <Text style={{ color: theme.muted, fontSize: 12 }}>
-              {bots.length} {bots.length === 1 ? "assistant" : "assistants"}
-            </Text>
+            <View style={[styles.mark, { borderColor: theme.line, backgroundColor: theme.surfaceElevated }]}>
+              <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "700" }}>
+                {(activeBot.name || "B").slice(0, 1).toUpperCase()}
+              </Text>
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={[styles.kicker, { color: theme.muted }]}>ROSTER</Text>
+              <Text style={[styles.heroTitle, { color: theme.ink }]}>Bots</Text>
+              <Text style={{ color: theme.muted, fontSize: 13 }}>
+                {bots.length} {bots.length === 1 ? "assistant" : "assistants"}
+                {liveJob ? " · one is working" : " · ready when you are"}
+              </Text>
+            </View>
           </View>
-          <View style={styles.spectrum} accessibilityElementsHidden>
-            {BOT_ACCENTS.map((color) => (
-              <View key={color} style={{ flex: 1, height: 3, backgroundColor: color }} />
-            ))}
+          <View style={[styles.rule, { backgroundColor: theme.line }]} accessibilityElementsHidden>
+            <View style={{ width: "28%", height: 2, backgroundColor: accent }} />
           </View>
           <ScrollView
             horizontal
@@ -458,7 +465,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
           >
             {bots.map((b) => {
               const active = b.id === activeBot.id;
-              const color = botAccent(b.id);
+              const color = botShade(b.id);
               return (
                 <Pressable
                   key={b.id}
@@ -1127,11 +1134,13 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  hero: { paddingHorizontal: 14, paddingTop: 12, paddingBottom: 6, gap: 2 },
-  heroTitle: { fontSize: 22, fontWeight: "700" },
-  spectrum: { flexDirection: "row", marginHorizontal: 14, marginBottom: 4, borderRadius: 2, overflow: "hidden" },
+  hero: { flexDirection: "row", alignItems: "center", paddingHorizontal: 14, paddingTop: 14, paddingBottom: 10, gap: 12 },
+  mark: { width: 44, height: 44, borderRadius: 12, borderWidth: 1, alignItems: "center", justifyContent: "center" },
+  kicker: { fontSize: 11, fontWeight: "700", letterSpacing: 1.4 },
+  heroTitle: { fontSize: 28, fontWeight: "700", letterSpacing: -0.6 },
+  rule: { height: 2, marginHorizontal: 14, marginBottom: 6, borderRadius: 1, overflow: "hidden" },
   botTabs: { paddingHorizontal: 12, paddingVertical: 8, gap: 8, flexGrow: 0 },
-  botTab: { borderWidth: 1, borderTopWidth: 3, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 },
+  botTab: { borderWidth: 1, borderTopWidth: 3, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
   jobCard: { marginHorizontal: 12, marginBottom: 8, padding: 10, borderWidth: 1, borderRadius: 8, gap: 4 },
   jobStatus: { fontSize: 13, fontWeight: "600" },
   jobMilestone: { fontSize: 12 },

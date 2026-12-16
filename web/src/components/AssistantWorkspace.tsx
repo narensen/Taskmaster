@@ -2176,6 +2176,7 @@ export function AssistantWorkspace({
                 size={30}
                 isMainPa={currentBotId === "taskmaster-pa"}
                 interactive
+                monochrome
                 mood={
                   (voicePhase === "speaking" ||
                   (activeSession?.status === "running" && Boolean(activeSession.stream_text?.trim())) ||
@@ -2394,6 +2395,7 @@ export function AssistantWorkspace({
                     size={104}
                     isMainPa={currentBotId === "taskmaster-pa"}
                     interactive
+                    monochrome
                     mood={
                       (voicePhase === "speaking"
                         ? "speaking"
@@ -2506,6 +2508,7 @@ export function AssistantWorkspace({
                               isMainPa={(turn.bot_id || currentBotId) === "taskmaster-pa"}
                               interactive={isLatestTurn || isWorking || isTalking}
                               flat={!isLatestTurn && !isWorking && !isTalking}
+                              monochrome
                               mood={turnMood}
                               audioLevel={
                                 turn.id === activeSession?.id && (voicePhase === "speaking" || voicePhase === "listening")

@@ -102,7 +102,5 @@ test("the start flow and bot directory keep neutral surfaces and bare status tex
   await expectNeutral(page, ".start-page *, .start-options *, .side *, .titlebar *");
   await openFixture("/bots");
   await expect(page.getByTestId("chat-bot-taskmaster-pa")).toBeVisible();
-  // The Bots screen may use identity color. The shell around it stays monochrome,
-  // and status stays plain text rather than a boxed chip.
-  await expectNeutral(page, ".side *, .titlebar *");
+  await expectNeutral(page, ".start-page *, .start-options *, .bot-directory *, .side *, .titlebar *");
 });

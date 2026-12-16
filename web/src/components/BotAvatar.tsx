@@ -108,15 +108,49 @@ function resolveModel(model3d?: string | null, avatar?: string | null, isMainPa?
 }
 
 function flatEyeColor(primaryHex: string): string {
-  const clean = (primaryHex || "#F4F4F6").replace("#", "");
+  const clean = (primaryHex || "#F4F4F4").replace("#", "");
   if (clean.length === 6) {
     const r = parseInt(clean.slice(0, 2), 16) / 255;
     const g = parseInt(clean.slice(2, 4), 16) / 255;
     const b = parseInt(clean.slice(4, 6), 16) / 255;
     const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if (lum < 0.14) return "#F5F5F8";
+    if (lum < 0.14) return "#F5F5F5";
   }
-  return "#111116";
+  return "#111111";
+}
+
+/** Equal-channel grey with the same luminance, so a bot stays distinct without a hue. */
+export function monochromeHex(hex: string | undefined | null): string | null {
+  if (!hex) return null;
+  const raw = hex.trim();
+  if (raw === "transparent") return null;
+  const h = raw.replace("#", "");
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return null;
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  if (r === g && g === b) return `#${h.toLowerCase()}`;
+  const lin = (n: number) => {
+    const c = n / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const y = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  const s = y <= 0.0031308 ? y * 12.92 : 1.055 * y ** (1 / 2.4) - 0.055;
+  const v = Math.max(0, Math.min(255, Math.round(s * 255)));
+  const byte = v.toString(16).padStart(2, "0");
+  return `#${byte}${byte}${byte}`;
+}
+
+export function toMonochromeColors(colors: Partial<BotColors> | null | undefined): BotColors {
+  const base = DEFAULT_MODEL_COLORS.chad;
+  return {
+    primary: monochromeHex(colors?.primary) ?? monochromeHex(base.primary) ?? "#c8c8c8",
+    secondary: monochromeHex(colors?.secondary) ?? "#2a2a2a",
+    accent: monochromeHex(colors?.accent) ?? "#a0a0a0",
+    eyes: monochromeHex(colors?.eyes) ?? "#111111",
+    bg: !colors?.bg || colors.bg === "transparent" ? colors?.bg || "transparent" : monochromeHex(colors.bg) ?? "transparent",
+    finish: colors?.finish || base.finish,
+  };
 }
 
 function FlatBotSvg({ model, primary, size }: { model: BotModel; primary: string; size: number }) {
@@ -214,6 +248,7 @@ export function BotAvatar({
   mood = "idle",
   audioLevel = 0,
   flat,
+  monochrome = false,
   className = "",
 }: {
   avatar?: string | null;
@@ -227,6 +262,8 @@ export function BotAvatar({
   audioLevel?: number;
   /** Skip loading Three.js/WebGL and render a crisp zero-GPU badge when explicitly requested. */
   flat?: boolean;
+  /** Draw this avatar in equal-channel greys. Used on the Bots screens. */
+  monochrome?: boolean;
   className?: string;
 }) {
   const useFlat = Boolean(flat);
@@ -238,6 +275,7 @@ export function BotAvatar({
       size: number;
       interactive?: boolean;
       mood?: BotMood;
+      monochrome?: boolean;
     }) => void;
     setHovered: (h: boolean) => void;
     setDragging: (d: boolean) => void;
@@ -265,6 +303,10 @@ export function BotAvatar({
       finish: colors.finish || base.finish,
     };
   }, [resolvedModel, colors]);
+  const paint = useMemo(
+    () => (monochrome ? toMonochromeColors(resolvedColors) : resolvedColors),
+    [monochrome, resolvedColors],
+  );
 
   useEffect(() => {
     if (useFlat) return;
@@ -276,10 +318,11 @@ export function BotAvatar({
       const stage = getSharedBotStage();
       ctrlRef.current = stage.register(canvasRef.current, {
         model3d: resolvedModel,
-        colors: resolvedColors,
+        colors: paint,
         size,
         interactive,
         mood,
+        monochrome,
       });
     });
     return () => {
@@ -293,12 +336,13 @@ export function BotAvatar({
     if (useFlat) return;
     ctrlRef.current?.update({
       model3d: resolvedModel,
-      colors: resolvedColors,
+      colors: paint,
       size,
       interactive,
       mood,
+      monochrome,
     });
-  }, [useFlat, resolvedModel, resolvedColors, size, interactive, mood]);
+  }, [useFlat, resolvedModel, paint, size, interactive, mood, monochrome]);
 
   useEffect(() => {
     if (useFlat) return;
@@ -331,7 +375,7 @@ export function BotAvatar({
             draggable={false}
           />
         ) : (
-          <FlatBotSvg model={resolvedModel} primary={resolvedColors.primary} size={size} />
+          <FlatBotSvg model={resolvedModel} primary={paint.primary} size={size} />
         )}
       </span>
     );

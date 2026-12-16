@@ -20,6 +20,8 @@ export interface BotRenderConfig {
   size: number;
   interactive?: boolean;
   mood?: BotMood;
+  /** Keep the rig, eyes, and error glow in equal-channel greys. */
+  monochrome?: boolean;
 }
 
 interface BotSlot {
@@ -182,7 +184,7 @@ function ensureIconRelief(onReady: () => void): ReliefMaps | null {
         if (isOut) {
           cImg.data[p] = 28;
           cImg.data[p + 1] = 28;
-          cImg.data[p + 2] = 34;
+          cImg.data[p + 2] = 28;
           cImg.data[p + 3] = 255;
 
           haImg.data[p] = 0;
@@ -204,7 +206,7 @@ function ensureIconRelief(onReady: () => void): ReliefMaps | null {
           const shade = Math.round(30 + (lum / 255) * 225);
           cImg.data[p] = shade;
           cImg.data[p + 1] = shade;
-          cImg.data[p + 2] = Math.min(255, Math.round(shade * 1.015));
+          cImg.data[p + 2] = shade;
           cImg.data[p + 3] = 255;
 
           // Natural diagonal toga collar contour separating Head+Laurel+Neck from Shoulders+Brooch
@@ -325,7 +327,7 @@ export function inferModel3D(model3d?: string | null, avatarHint?: string | null
 
 function configKey(c: BotRenderConfig, reliefReady: boolean): string {
   const col = c.colors;
-  return `${c.model3d}|${col.primary}|${col.secondary}|${col.accent}|${col.eyes}|${col.bg}|${col.finish}|${c.model3d === "chad" ? (reliefReady ? "1" : "0") : "0"}`;
+  return `${c.model3d}|${col.primary}|${col.secondary}|${col.accent}|${col.eyes}|${col.bg}|${col.finish}|${c.monochrome ? "mono" : "color"}|${c.model3d === "chad" ? (reliefReady ? "1" : "0") : "0"}`;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -333,18 +335,18 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 function hexMix(hexA: string, hexB: string, t: number): THREE.Color {
-  const c = new THREE.Color(hexA || "#F4F4F6");
+  const c = new THREE.Color(hexA || "#F4F4F4");
   c.lerp(new THREE.Color(hexB), t);
   return c;
 }
 
 function smartEyeHex(primaryHex: string): string {
   try {
-    const c = new THREE.Color(primaryHex || "#F4F4F6");
+    const c = new THREE.Color(primaryHex || "#F4F4F4");
     const lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    return lum < 0.09 ? "#F5F5F8" : "#111116";
+    return lum < 0.09 ? "#F5F5F5" : "#111111";
   } catch {
-    return "#111116";
+    return "#111111";
   }
 }
 
@@ -372,7 +374,7 @@ function makeCharacterMaterial(hex: string, finish: string): THREE.MeshPhysicalM
   }
 
   return new THREE.MeshPhysicalMaterial({
-    color: new THREE.Color(hex || "#F4F4F6"),
+    color: new THREE.Color(hex || "#F4F4F4"),
     roughness,
     metalness,
     clearcoat,
@@ -516,19 +518,19 @@ function buildTaskmasterIconRelief(colors: BotColors, relief: ReliefMaps | null)
   let headGroup: THREE.Group | undefined;
   let headPivot: THREE.Vector3 | undefined;
 
-  const tint = new THREE.Color(colors.primary || "#F2F2F6");
+  const tint = new THREE.Color(colors.primary || "#F2F2F2");
   const obsidianMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color("#111116"),
+    color: new THREE.Color("#111111"),
     roughness: 0.34,
     metalness: 0.62,
   });
   const silverRimMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color("#DCDCE4"),
+    color: new THREE.Color("#DCDCDC"),
     roughness: 0.22,
     metalness: 0.86,
   });
   const dialRingMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color("#82828E"),
+    color: new THREE.Color("#828282"),
     roughness: 0.3,
     metalness: 0.76,
   });
@@ -561,7 +563,7 @@ function buildTaskmasterIconRelief(colors: BotColors, relief: ReliefMaps | null)
 
   // Razor-thin tilted monochrome 3D orbital halo for 360° spatial depth
   const haloMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color("#B8B8C4"),
+    color: new THREE.Color("#B8B8B8"),
     roughness: 0.24,
     metalness: 0.8,
     transparent: true,
@@ -624,7 +626,7 @@ function buildTaskmasterIconRelief(colors: BotColors, relief: ReliefMaps | null)
     // 3. Sculpted Brushed-Platinum Rear Medallion Relief (full 360° back face)
     for (const rearAlpha of [relief.shouldersAlphaTex, relief.headAlphaTex]) {
       const rearReliefMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color("#D6D6DF"),
+        color: new THREE.Color("#D6D6D6"),
         map: relief.colorTex,
         alphaMap: rearAlpha,
         alphaTest: 0.14,
@@ -670,7 +672,7 @@ function buildNicheBotToken(model: Exclude<BotModel3D, "chad">, colors: BotColor
   const blinkTargets: THREE.Object3D[] = [];
   root.add(body);
 
-  const primaryHex = colors.primary || "#F4F4F6";
+  const primaryHex = colors.primary || "#F4F4F4";
   const bodyMat = makeCharacterMaterial(primaryHex, colors.finish || "glossy");
   const eyeColor = smartEyeHex(primaryHex);
   const eyeMat = new THREE.MeshPhysicalMaterial({
@@ -678,8 +680,8 @@ function buildNicheBotToken(model: Exclude<BotModel3D, "chad">, colors: BotColor
     roughness: 0.18,
     metalness: 0.08,
     clearcoat: 0.9,
-    emissive: eyeColor === "#F5F5F8" ? new THREE.Color("#FFFFFF") : new THREE.Color(0x000000),
-    emissiveIntensity: eyeColor === "#F5F5F8" ? 0.35 : 0,
+    emissive: eyeColor === "#F5F5F5" ? new THREE.Color("#FFFFFF") : new THREE.Color(0x000000),
+    emissiveIntensity: eyeColor === "#F5F5F5" ? 0.35 : 0,
   });
 
   const extrudeOpts: THREE.ExtrudeGeometryOptions = {
@@ -826,22 +828,24 @@ class SharedBotStage {
   private rectEpoch = 0;
 
   private keyLight: THREE.DirectionalLight;
+  private hemi: THREE.HemisphereLight;
+  private fillLight: THREE.DirectionalLight;
 
   constructor() {
     this.camera.position.set(0, 0.02, 4.15);
     this.camera.lookAt(0, 0, 0);
 
     // Sculpted soft studio lighting (clean highlights on satin ceramic & marble relief)
-    const hemi = new THREE.HemisphereLight(0xffffff, 0x262632, 1.45);
-    this.scene.add(hemi);
+    this.hemi = new THREE.HemisphereLight(0xffffff, 0x262632, 1.45);
+    this.scene.add(this.hemi);
 
     this.keyLight = new THREE.DirectionalLight(0xffffff, 1.85);
     this.keyLight.position.set(2.8, 3.8, 4.6);
     this.scene.add(this.keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0xe0ecff, 0.75);
-    fillLight.position.set(-3.2, 1.2, 2.8);
-    this.scene.add(fillLight);
+    this.fillLight = new THREE.DirectionalLight(0xe0ecff, 0.75);
+    this.fillLight.position.set(-3.2, 1.2, 2.8);
+    this.scene.add(this.fillLight);
 
     const rimLight = new THREE.DirectionalLight(0xffffff, 1.15);
     rimLight.position.set(-1.4, 2.8, -3.5);
@@ -1049,7 +1053,7 @@ class SharedBotStage {
 
   private drawBackdrop(ctx: CanvasRenderingContext2D, w: number, h: number, slot: BotSlot) {
     const bgHex = slot.config.colors.bg || "transparent";
-    const glowHex = slot.config.colors.primary || "#E8E8EE";
+    const glowHex = slot.config.colors.primary || "#E8E8E8";
     ctx.clearRect(0, 0, w, h);
     if (bgHex !== "transparent") {
       ctx.fillStyle = bgHex;
@@ -1062,7 +1066,7 @@ class SharedBotStage {
     const cy = h * (0.5 - offsetY);
     const r = Math.min(w, h) * clamp(0.42 + slot.hoverAmount * 0.03, 0.36, 0.46);
     const grad = ctx.createRadialGradient(cx, cy, 1, cx, cy, r);
-    const effectiveGlow = slot.config.mood === "error" ? "#EF4444" : glowHex;
+    const effectiveGlow = slot.config.mood === "error" ? (slot.config.monochrome ? "#D0D0D0" : "#EF4444") : glowHex;
     const accentCol = hexMix(effectiveGlow, "#FFFFFF", 0.12);
     const cr = Math.round(accentCol.r * 255);
     const cg = Math.round(accentCol.g * 255);
@@ -1082,12 +1086,12 @@ class SharedBotStage {
     const r = Math.min(w, h) * 0.36;
 
     ctx.save();
-    ctx.fillStyle = c.primary || "#F4F4F6";
+    ctx.fillStyle = c.primary || "#F4F4F4";
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = smartEyeHex(c.primary || "#F4F4F6");
+    ctx.fillStyle = smartEyeHex(c.primary || "#F4F4F4");
     const ex = slot.eyeX * r * 0.35;
     const ey = -slot.eyeY * r * 0.35;
     const ew = Math.max(2, r * 0.16);
@@ -1159,6 +1163,16 @@ class SharedBotStage {
     if (!this.ensureRenderer(px) || !this.renderer) {
       this.drawFallback25D(ctx, px, px, slot);
       return true;
+    }
+
+    // Monochrome avatars share this stage with colored ones. Drop the blue
+    // fill for a grey slot so a Bots portrait does not pick up a hue.
+    if (config.monochrome) {
+      this.hemi.groundColor.set(0x2a2a2a);
+      this.fillLight.color.set(0xffffff);
+    } else {
+      this.hemi.groundColor.set(0x262632);
+      this.fillLight.color.set(0xe0ecff);
     }
 
     const rig = this.getOrBuildRig(config);

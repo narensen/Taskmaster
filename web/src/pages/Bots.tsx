@@ -348,7 +348,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
             }
           }}
           aria-label="Describe a new bot"
-          placeholder="A research analyst that maps founders and compiles a table…"
+          placeholder="Describe a new bot…"
           disabled={creating}
         />
         <div className="bot-create-footer">

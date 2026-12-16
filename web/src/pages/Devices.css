@@ -303,3 +303,6 @@
   .shell .device-sections :is(#cloud-supabase,#t3-code) :is(input,button) { min-height: 44px; }
   .shell .device-sections #t3-code .connect-form > * { flex: 1 1 100%; }
 }
+
+#cloud-supabase .connect-sub p { overflow-wrap: anywhere; }
+#cloud-supabase .connect-offer .qr-code { width: min(264px, 100%); height: auto; }

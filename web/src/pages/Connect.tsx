@@ -904,7 +904,10 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
   };
 
   const origin = relayOrigin(routes);
-  const phoneBase = isLoopback(origin) ? "taskmaster://pair" : `${origin}/phone`;
+  // A pairing fragment grants access. Only use a trusted, build-configured origin.
+  const hosted = import.meta.env.VITE_TASKMASTER_PHONE_ORIGIN as string | undefined;
+  const cloudOrigin = hosted && /^https:\/\/[a-z0-9.-]+$/i.test(hosted) ? hosted : null;
+  const phoneBase = cloudOrigin ?? (isLoopback(origin) ? "taskmaster://pair" : `${origin}/phone`);
   const phonePairUrl = pairing ? phoneBase + pairing.pair_fragment : "";
   const relayTouched = Boolean(s && (s.enabled || s.url.trim() || s.publishable_key.trim() || s.configured));
   const changedProject = Boolean(s?.has_secret_key && url.trim().replace(/\/+$/, "") !== s.url);
@@ -1069,10 +1072,13 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
               Create pairing QR
             </button>
           </div>
-          <p className="small">Scan the QR in Taskmaster Mobile to connect through Supabase.</p>
+          {cloudOrigin ? <p className="small">
+            Scan with your phone camera, then tap <strong>Connect this phone</strong>. Bookmark{" "}
+            <a href={cloudOrigin} target="_blank" rel="noreferrer">{new URL(cloudOrigin).hostname}</a> to return on Wi-Fi or mobile data.
+          </p> : <p className="small">Scan the QR in Taskmaster Mobile to connect through Supabase.</p>}
           {pairing && !changedProject && (
             <div className="connect-offer" style={{ marginTop: 10 }}>
-              <QrCode value={phonePairUrl} label="QR code to pair phone via Supabase" />
+              <QrCode value={phonePairUrl} size={264} label="QR code to pair phone via Supabase" />
               <div className="connect-offer-side">
                 <div className="connect-cmd-row">
                   <code className="mono clip">{`${phoneBase}#pair=…`}</code>

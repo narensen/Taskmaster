@@ -1512,9 +1512,6 @@ export function RunView({ id }: { id: string }) {
     },
     [narrow, isDirectAgent, setTab, setPanelOpen, openLivePreview],
   );
-  if (data.error && (!detail || !data.historyReady)) {
-    return <div className="page"><Problem error="Couldn’t open the run activity." onRetry={data.retryHistory} /></div>;
-  }
   const panelBodyRef = useRef<HTMLDivElement>(null);
   const panelScrollRef = useRef<Map<string, number>>(new Map());
   const lensScrollRef = useRef<Map<string, number>>(new Map());
@@ -1550,6 +1547,10 @@ export function RunView({ id }: { id: string }) {
       prevLensRef.current = lens;
     }
   }, [lens]);
+
+  if (data.error && (!detail || !data.historyReady)) {
+    return <div className="page"><Problem error="Couldn’t open the run activity." onRetry={data.retryHistory} /></div>;
+  }
 
   if (!detail) return <FlowSkeleton />;
 

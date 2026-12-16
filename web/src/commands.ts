@@ -42,24 +42,24 @@ export function useRunContext(): RunContext | null {
 
 let cloneOnOpen = false;
 
-/** Home reads this once and opens the clone form. */
+/** Runs reads this once and opens the clone form. */
 export function consumeCloneRequest(): boolean {
   const pending = cloneOnOpen;
   cloneOnOpen = false;
   return pending;
 }
 
-/** Open Home on the clone form, from the command palette or anywhere else. */
+/** Open Runs on the clone form, from the command palette or anywhere else. */
 export function requestClone() {
   cloneOnOpen = true;
   window.dispatchEvent(new Event("taskmaster-clone"));
-  navigate("/");
+  navigate("/runs");
 }
 
 export function commands(ctx: RunContext | null = runContext): Command[] {
   const go = (id: string, label: string, to: string): Command => ({ id, label, group: "Go", run: () => navigate(to) });
   const list: Command[] = [
-    go("gallery", "Home", "/"),
+    go("gallery", "Runs", "/runs"),
     go("inbox", "Inbox", "/inbox"),
     go("new-run", "New run", "/runs/new"),
     go("bots", "Bots", "/bots"),
@@ -132,7 +132,7 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
       group: "Mode",
       hint: "Summarize & fork context checkpoint",
       insertText: "Summarize key findings so far and save a context fork via `thread_transfer` (`action: \"fork\"`).",
-      run: () => navigate("/"),
+      run: () => navigate("/runs"),
     },
     {
       id: "learn",

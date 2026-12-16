@@ -93,7 +93,7 @@ export function Race({ id }: { id: string }) {
     const missing = race.error instanceof ApiError && race.error.status === 404;
     return <div className="page race-page">
       <h1>Race</h1>
-      {missing ? <Empty title="Race unavailable" action={<Link to="/">Go home</Link>}>Check the project or open a current race.</Empty>
+      {missing ? <Empty title="Race unavailable" action={<Link to="/runs">Go to Runs</Link>}>Check the project or open a current race.</Empty>
         : race.error ? <Problem error="Couldn’t load this race." onRetry={retry} />
         : <Loading rows={3} tall label="Loading race" />}
     </div>;

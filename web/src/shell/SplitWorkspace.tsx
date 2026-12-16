@@ -40,7 +40,7 @@ export function SplitWorkspace({
                 <option value="/reviews">Reviews</option>
                 <option value="/runs/new">New Run</option>
                 <option value="/knowledge">Knowledge</option>
-                <option value="/">Home</option>
+                <option value="/runs">Runs</option>
                 <option value="/bots">Bots</option>
                 <option value="/routines">Routines</option>
                 <option value="/providers">Models</option>

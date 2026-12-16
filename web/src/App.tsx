@@ -355,7 +355,7 @@ function Screen({ path }: { path: string }) {
     <div className="page missing-page">
       <h1>Page not found</h1>
       <p>The address may have changed. Search your workspace or return home to find a run.</p>
-      <Link to="/">Back to Home</Link>
+      <Link to="/runs">Back to Runs</Link>
     </div>
   );
 }
@@ -398,14 +398,14 @@ function crumbsFor(path: string, project: string): Crumb[] {
   if (subMatch) {
     return [
       home,
-      { label: "Runs", to: "/" },
+      { label: "Runs", to: "/runs" },
       { label: subMatch.id!, to: `/runs/${encodeURIComponent(subMatch.id!)}` },
       { label: "Subagent" },
     ];
   }
-  if (path.startsWith("/runs/")) return [home, { label: "Runs", to: "/" }, { label: decodeURIComponent(path.slice("/runs/".length)) }];
+  if (path.startsWith("/runs/")) return [home, { label: "Runs", to: "/runs" }, { label: decodeURIComponent(path.slice("/runs/".length)) }];
   if (path.startsWith("/reviews/")) return [home, { label: "Reviews", to: "/reviews" }, { label: "Review" }];
-  if (path.startsWith("/races/")) return [home, { label: "Runs", to: "/" }, { label: "Race" }];
+  if (path.startsWith("/races/")) return [home, { label: "Runs", to: "/runs" }, { label: "Race" }];
   return [home, { label: "Not found" }];
 }
 
@@ -525,7 +525,7 @@ const RunRow = memo(function RunRow({
     if (!ok) return;
     try {
       await api.deleteRun(run.id);
-      if (on) navigate("/");
+      if (on) navigate("/runs");
       reload();
       toast(`Deleted ${run.id}`);
     } catch (err) {
@@ -1598,6 +1598,7 @@ export function App() {
                     name="Taskmaster"
                     size={26}
                     isMainPa
+                    flat
                     interactive
                     mood={studioState.mood}
                     className="side-brand-mark"

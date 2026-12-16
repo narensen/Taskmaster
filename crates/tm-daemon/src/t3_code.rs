@@ -61,6 +61,10 @@ pub struct T3CodeStatus {
 pub struct T3PromptRequest {
     pub goal: String,
     #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub send_mode: Option<String>,
+    #[serde(default)]
     pub project_path: Option<String>,
     #[serde(default)]
     pub context: Option<String>,
@@ -525,8 +529,77 @@ pub fn call_t3_mcp_tool(tool_name: &str, arguments: Value) -> Result<Value> {
     Ok(call_val.get("result").cloned().unwrap_or(call_val))
 }
 
+/// Look up T3 Code's `projectId` for a local repo path via `t3_project_list`.
+fn resolve_t3_project_id(project_path: &str, environment_id: Option<&str>) -> Option<String> {
+    let target = project_path.trim().trim_end_matches('/');
+    if target.is_empty() {
+        return None;
+    }
+    let mut args = json!({ "limit": 50 });
+    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+        args["environmentId"] = json!(env_id);
+    }
+    let raw = call_t3_mcp_tool("t3_project_list", args.clone())
+        .or_else(|_| {
+            call_t3_mcp_tool(
+                "tool_call",
+                json!({ "name": "t3_project_list", "arguments": args }),
+            )
+        })
+        .ok()?;
+    let text_blob = raw
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let inner = text_blob.as_ref().unwrap_or(&raw);
+    let list = inner
+        .get("projects")
+        .or_else(|| inner.get("items"))
+        .and_then(Value::as_array)?;
+    let target_name = Path::new(target)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    for item in list {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("projectId"))
+            .and_then(Value::as_str);
+        let p = item
+            .get("workspaceRoot")
+            .or_else(|| item.get("cwd"))
+            .or_else(|| item.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        if let Some(id) = id
+            && (p == target || (!target_name.is_empty() && name.eq_ignore_ascii_case(target_name)))
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn derive_thread_title(req: &T3PromptRequest) -> String {
+    if let Some(t) = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return t.chars().take(72).collect();
+    }
+    let first_line = req.goal.lines().next().unwrap_or(req.goal.as_str()).trim();
+    let trimmed: String = first_line.chars().take(64).collect();
+    if trimmed.is_empty() {
+        "Taskmaster coding handoff".to_string()
+    } else {
+        trimmed
+    }
+}
+
 /// Dispatch a coding prompt to T3 Code (via direct MCP `t3_thread_launch`, falling back
-/// gracefully to clipboard + app-launch guidance if MCP auth isn't paired yet).
+/// gracefully to clipboard + local desktop app handoff if MCP auth expired/isn't paired yet).
 pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) -> Result<T3PromptResult> {
     let goal = req.goal.trim();
     if goal.is_empty() {
@@ -536,29 +609,110 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
     let cfg = sync_if_version_changed();
 
     if is_mcp_reachable() {
+        // Continue an existing/selected T3 Code thread via `t3_thread_send`.
+        if let Some(tid) = req.thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let mut send_args = json!({
+                "threadId": tid,
+                "message": crafted_prompt,
+                "mode": req
+                    .send_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| matches!(*s, "auto" | "queue" | "steer" | "restart"))
+                    .unwrap_or("auto"),
+            });
+            if let Some(env_id) = req.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                send_args["environmentId"] = json!(env_id);
+            }
+            let direct_send = cfg.cached_tools.iter().any(|t| t == "t3_thread_send");
+            let mcp_res = if direct_send {
+                call_t3_mcp_tool("t3_thread_send", send_args.clone()).or_else(|_| {
+                    call_t3_mcp_tool(
+                        "tool_call",
+                        json!({ "name": "t3_thread_send", "arguments": send_args }),
+                    )
+                })
+            } else {
+                call_t3_mcp_tool(
+                    "tool_call",
+                    json!({ "name": "t3_thread_send", "arguments": send_args.clone() }),
+                )
+                .or_else(|_| call_t3_mcp_tool("t3_thread_send", send_args))
+            };
+            match mcp_res {
+                Ok(raw) if !raw.get("isError").and_then(Value::as_bool).unwrap_or(false) => {
+                    let text_blob = raw
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let inner = text_blob.as_ref().unwrap_or(&raw);
+                    let link = inner.get("link").and_then(Value::as_str).map(str::to_string);
+                    return Ok(T3PromptResult {
+                        ok: true,
+                        mode: "mcp_send".to_string(),
+                        crafted_prompt,
+                        thread_id: Some(tid.to_string()),
+                        link,
+                        raw: Some(raw),
+                        note: None,
+                    });
+                }
+                Ok(raw) => {
+                    return Ok(T3PromptResult {
+                        ok: false,
+                        mode: "clipboard_handoff".to_string(),
+                        crafted_prompt,
+                        thread_id: Some(tid.to_string()),
+                        link: None,
+                        raw: Some(raw),
+                        note: Some("T3 Code rejected t3_thread_send — verify the threadId and try again.".into()),
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let _ = crate::computer_use::run_computer_action(
+                        "clipboard_write",
+                        &json!({ "text": crafted_prompt }),
+                    );
+                    return Ok(T3PromptResult {
+                        ok: false,
+                        mode: "clipboard_handoff".to_string(),
+                        crafted_prompt,
+                        thread_id: Some(tid.to_string()),
+                        link: None,
+                        raw: None,
+                        note: Some(format!("T3 Code MCP t3_thread_send failed ({msg}). Prompt copied to clipboard.")),
+                    });
+                }
+            }
+        }
+
         let mut launch_args = json!({
-            "prompt": crafted_prompt,
+            "title": derive_thread_title(req),
+            "message": crafted_prompt,
         });
-        if let Some(proj) = req
+        let target_proj = req
             .project_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| default_project.and_then(|p| p.to_str()))
+            .or_else(|| default_project.and_then(|p| p.to_str()));
+        if let Some(proj) = target_proj
+            && let Some(pid) = resolve_t3_project_id(proj, req.environment_id.as_deref())
         {
-            launch_args["projectPath"] = json!(proj);
+            launch_args["projectId"] = json!(pid);
         }
-        if let Some(ws) = req.workspace_strategy.as_deref().filter(|s| !s.trim().is_empty()) {
-            launch_args["workspaceStrategy"] = json!(ws);
+        if let Some(ws) = req.workspace_strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            launch_args["workspaceStrategy"] = json!({ "type": ws });
         }
         if let Some(env_id) = req.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
             launch_args["environmentId"] = json!(env_id);
         }
         if let Some(model) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
-            launch_args["model"] = json!(model);
-        }
-        if let Some(title) = req.title.as_deref().filter(|s| !s.trim().is_empty()) {
-            launch_args["title"] = json!(title);
+            launch_args["modelSelection"] = json!({ "model": model });
         }
 
         // Adapt automatically whether T3 Code exposes `t3_thread_launch` directly or via `tool_call`.
@@ -578,55 +732,176 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
             .or_else(|_| call_t3_mcp_tool("t3_thread_launch", launch_args))
         };
 
-        if let Ok(raw) = mcp_res {
-            let text_blob = raw
-                .get("content")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|c| c.get("text"))
-                .and_then(Value::as_str)
-                .and_then(|s| serde_json::from_str::<Value>(s).ok());
-            let inner = text_blob.as_ref().unwrap_or(&raw);
-            let thread_id = inner
-                .get("threadId")
-                .or_else(|| inner.get("thread_id"))
-                .or_else(|| inner.get("id"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let link = inner
-                .get("link")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            return Ok(T3PromptResult {
-                ok: true,
-                mode: "mcp".to_string(),
-                crafted_prompt,
-                thread_id,
-                link,
-                raw: Some(raw),
-                note: None,
-            });
+        match mcp_res {
+            Ok(raw) => {
+                let is_err = raw.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                if !is_err {
+                    let text_blob = raw
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let inner = text_blob.as_ref().unwrap_or(&raw);
+                    let thread_id = inner
+                        .get("threadId")
+                        .or_else(|| inner.get("thread_id"))
+                        .or_else(|| inner.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let link = inner
+                        .get("link")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    return Ok(T3PromptResult {
+                        ok: true,
+                        mode: "mcp".to_string(),
+                        crafted_prompt,
+                        thread_id,
+                        link,
+                        raw: Some(raw),
+                        note: None,
+                    });
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let _ = crate::computer_use::run_computer_action(
+                    "clipboard_write",
+                    &json!({ "text": crafted_prompt }),
+                );
+                let note = if msg.contains("401") {
+                    "T3 Code rotated its local MCP token after restart (HTTP 401). Prompt copied to clipboard — refresh the T3 Code token in Devices → T3 Code (or focus the local T3 Code desktop app and paste). Do NOT open t3.codes in a browser."
+                        .to_string()
+                } else {
+                    format!("T3 Code MCP call failed ({msg}). Prompt copied to clipboard for the local T3 Code desktop app. Do NOT open t3.codes in a browser.")
+                };
+                return Ok(T3PromptResult {
+                    ok: false,
+                    mode: "clipboard_handoff".to_string(),
+                    crafted_prompt,
+                    thread_id: None,
+                    link: None,
+                    raw: None,
+                    note: Some(note),
+                });
+            }
         }
     }
 
-    // Graceful fallback when T3 Code MCP auth token isn't configured yet: copy the crafted
-    // prompt to the host clipboard so the user (or Dexter) can paste it straight into T3 Code.
+    // Graceful fallback when T3 Code MCP isn't reachable: copy crafted prompt to clipboard.
     let _ = crate::computer_use::run_computer_action(
         "clipboard_write",
         &json!({ "text": crafted_prompt }),
     );
     Ok(T3PromptResult {
-        ok: true,
+        ok: false,
         mode: "clipboard_handoff".to_string(),
         crafted_prompt,
         thread_id: None,
         link: None,
         raw: None,
         note: Some(
-            "T3 Code MCP auth is not paired yet — crafted prompt copied to clipboard. Pair your T3 Code MCP token in Connectors → T3 Code (or POST /api/t3-code/connect) for direct 1-tap thread launches from your phone."
+            "T3 Code local MCP server (127.0.0.1:3773) is not reachable — crafted prompt copied to clipboard. Open the local T3 Code desktop app and paste, or configure the token in Devices → T3 Code. Do NOT open t3.codes in a browser."
                 .to_string(),
         ),
     })
+}
+
+pub fn list_threads(
+    project_path: Option<&str>,
+    query: Option<&str>,
+    limit: u32,
+    environment_id: Option<&str>,
+) -> Result<Value> {
+    let lim = limit.clamp(1, 50);
+    let pid = project_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| resolve_t3_project_id(p, environment_id));
+
+    let raw = if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut args = json!({ "query": q, "limit": lim });
+        if let Some(p) = pid {
+            args["projectId"] = json!(p);
+        }
+        if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+            args["environmentId"] = json!(env_id);
+        }
+        call_t3_mcp_tool("t3_thread_search", args.clone()).or_else(|_| {
+            call_t3_mcp_tool(
+                "tool_call",
+                json!({ "name": "t3_thread_search", "arguments": args }),
+            )
+        })?
+    } else {
+        let mut args = json!({ "limit": lim });
+        if let Some(p) = pid {
+            args["projectId"] = json!(p);
+        } else {
+            args["allProjects"] = json!(true);
+        }
+        if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+            args["environmentId"] = json!(env_id);
+        }
+        call_t3_mcp_tool("t3_thread_list", args.clone()).or_else(|_| {
+            call_t3_mcp_tool(
+                "tool_call",
+                json!({ "name": "t3_thread_list", "arguments": args }),
+            )
+        })?
+    };
+
+    let text_blob = raw
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let inner = text_blob.as_ref().unwrap_or(&raw);
+    let items = inner
+        .get("threads")
+        .or_else(|| inner.get("items"))
+        .or_else(|| inner.get("results"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let threads: Vec<Value> = items
+        .into_iter()
+        .filter_map(|it| {
+            let id = it
+                .get("threadId")
+                .or_else(|| it.get("id"))
+                .and_then(Value::as_str)?
+                .to_string();
+            let title = it
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled thread")
+                .to_string();
+            let status = it
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
+                .to_string();
+            let link = it.get("link").and_then(Value::as_str).map(str::to_string);
+            let updated_at = it
+                .get("updatedAt")
+                .or_else(|| it.get("updated_at"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some(json!({
+                "id": id,
+                "title": title,
+                "status": status,
+                "link": link,
+                "updated_at": updated_at,
+            }))
+        })
+        .collect();
+    Ok(json!({ "threads": threads, "count": threads.len() }))
 }
 
 pub fn list_environments() -> Result<Value> {
@@ -674,20 +949,35 @@ impl Extension for T3CodeTools {
                 "inputSchema": { "type": "object", "properties": {} }
             }),
             json!({
+                "name": "t3_code_threads",
+                "description": "List or search previous T3 Code threads so you can inspect prior work or select an existing thread to continue via `t3_code_prompt(thread_id=...)`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Optional search query to find matching previous threads" },
+                        "project_path": { "type": "string", "description": "Optional repo path to filter threads by project" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max threads to return (default 15)" },
+                        "environment_id": { "type": "string", "description": "Optional remote environment ID" }
+                    }
+                }
+            }),
+            json!({
                 "name": "t3_code_prompt",
-                "description": "Craft a clean engineering prompt and launch a new coding thread in T3 Code (works from desktop, voice, and phone). Supports optional project_path, files, workspace_strategy, model, and environment_id (for remote Oracle/VMware/VPS hosts).",
+                "description": "Craft a clean engineering prompt and either continue a selected previous T3 Code thread (when `thread_id` is passed via `t3_thread_send`) OR launch a new coding thread (`t3_thread_launch`). Works from desktop, voice, and phone.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["goal"],
                     "properties": {
-                        "goal": { "type": "string", "description": "Clear coding task or bug fix to hand off to T3 Code" },
+                        "goal": { "type": "string", "description": "Clear coding task, follow-up, or bug fix for T3 Code" },
+                        "thread_id": { "type": "string", "description": "Optional existing T3 Code thread ID (from `t3_code_threads`) to continue working inside that selected thread" },
+                        "send_mode": { "type": "string", "enum": ["auto", "queue", "steer", "restart"], "description": "How to deliver into an existing thread when `thread_id` is set (default `auto`)" },
                         "project_path": { "type": "string", "description": "Absolute path to the target git repo (defaults to active project)" },
                         "context": { "type": "string", "description": "Extra background, constraints, or user requirements" },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Optional list of relevant file paths" },
                         "workspace_strategy": { "type": "string", "description": "Optional T3 Code workspace strategy (e.g. worktree)" },
                         "environment_id": { "type": "string", "description": "Optional linked remote environment ID (e.g. Oracle/VMware host)" },
                         "model": { "type": "string", "description": "Optional model override for the T3 Code thread" },
-                        "title": { "type": "string", "description": "Optional short title for the T3 Code thread" }
+                        "title": { "type": "string", "description": "Optional short title for a new T3 Code thread" }
                     }
                 }
             }),
@@ -718,6 +1008,15 @@ impl Extension for T3CodeTools {
         let res: Result<Value> = match stripped {
             "t3_code_status" => tokio::task::spawn_blocking(move || {
                 Ok(serde_json::to_value(status(Some(&default_project)))?)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))),
+            "t3_code_threads" => tokio::task::spawn_blocking(move || {
+                let query = args_owned.get("query").and_then(Value::as_str);
+                let proj = args_owned.get("project_path").and_then(Value::as_str);
+                let lim = args_owned.get("limit").and_then(Value::as_u64).unwrap_or(15) as u32;
+                let env_id = args_owned.get("environment_id").and_then(Value::as_str);
+                list_threads(proj, query, lim, env_id)
             })
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))),
@@ -766,6 +1065,8 @@ mod tests {
     fn crafts_structured_t3_prompt() {
         let req = T3PromptRequest {
             goal: "Fix the OAuth redirect loop".into(),
+            thread_id: None,
+            send_mode: None,
             project_path: Some("/home/naren/Documents/Taskmaster".into()),
             context: Some("Triggered from mobile app".into()),
             files: vec!["crates/tm-daemon/src/api.rs".into()],

@@ -431,9 +431,17 @@ export interface T3CodeStatusSummary {
   projects: string[];
 }
 
+export interface T3ThreadSummary {
+  id: string;
+  title: string;
+  status: string;
+  link?: string | null;
+  updated_at?: string | null;
+}
+
 export interface T3PromptResult {
   ok: boolean;
-  mode: "mcp" | "clipboard_handoff" | string;
+  mode: "mcp" | "mcp_send" | "clipboard_handoff" | string;
   crafted_prompt: string;
   thread_id?: string | null;
   link?: string | null;

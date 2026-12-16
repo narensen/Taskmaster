@@ -22,6 +22,7 @@ import type {
   MobileRoutineSummary,
   T3CodeStatusSummary,
   T3PromptResult,
+  T3ThreadSummary,
 } from "../types";
 import type { TaskmasterClient } from "../transport/client";
 import { BotCardMobile } from "../components/BotCardMobile";
@@ -78,6 +79,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [newBotPrompt, setNewBotPrompt] = useState("");
   const [t3Open, setT3Open] = useState(false);
   const [t3Status, setT3Status] = useState<T3CodeStatusSummary | null>(null);
+  const [t3Threads, setT3Threads] = useState<T3ThreadSummary[]>([]);
+  const [t3ThreadId, setT3ThreadId] = useState<string>("");
   const [t3Project, setT3Project] = useState<string>("");
   const [t3Goal, setT3Goal] = useState("");
   const [t3Busy, setT3Busy] = useState(false);
@@ -468,6 +471,9 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                       if (!t3Project && first) setT3Project(first);
                     }).catch(() => {});
                   }
+                  if (next) {
+                    void client.listT3Threads({ limit: 12 }).then(setT3Threads).catch(() => {});
+                  }
                   return next;
                 });
               }}
@@ -519,10 +525,47 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                   })}
                 </ScrollView>
               ) : null}
+              {t3Threads.length > 0 ? (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                  <Pressable
+                    onPress={() => setT3ThreadId("")}
+                    style={[
+                      styles.botTab,
+                      {
+                        borderColor: !t3ThreadId ? theme.ink : theme.line,
+                        backgroundColor: !t3ThreadId ? theme.surfaceElevated : theme.surface,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: !t3ThreadId ? theme.ink : theme.muted, fontSize: 11 }}>+ New thread</Text>
+                  </Pressable>
+                  {t3Threads.slice(0, 10).map((th) => {
+                    const selected = t3ThreadId === th.id;
+                    const label = th.title.length > 26 ? `${th.title.slice(0, 26)}…` : th.title;
+                    return (
+                      <Pressable
+                        key={th.id}
+                        onPress={() => setT3ThreadId(th.id)}
+                        style={[
+                          styles.botTab,
+                          {
+                            borderColor: selected ? theme.ink : theme.line,
+                            backgroundColor: selected ? theme.surfaceElevated : theme.surface,
+                          },
+                        ]}
+                      >
+                        <Text style={{ color: selected ? theme.ink : theme.muted, fontSize: 11 }}>
+                          {label} · {th.status}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              ) : null}
               <TextInput
                 value={t3Goal}
                 onChangeText={setT3Goal}
-                placeholder="Describe what T3 Code should build, fix, or refactor…"
+                placeholder={t3ThreadId ? "Follow-up prompt for selected thread…" : "Describe what T3 Code should build, fix, or refactor…"}
                 placeholderTextColor={theme.muted}
                 multiline
                 style={[styles.input, { color: theme.ink, borderColor: theme.line, minHeight: 54 }]}
@@ -538,6 +581,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                     try {
                       const res = await client.promptT3Code({
                         goal,
+                        thread_id: t3ThreadId || undefined,
                         project_path: t3Project || undefined,
                         context: "Sent from Taskmaster Mobile",
                       });
@@ -559,7 +603,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                   ]}
                 >
                   <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>
-                    {t3Busy ? "Sending…" : "Launch in T3 Code"}
+                    {t3Busy ? "Sending…" : t3ThreadId ? "Send to thread" : "Launch in T3 Code"}
                   </Text>
                 </Pressable>
                 <Pressable onPress={() => setT3Open(false)} style={{ paddingHorizontal: 8, paddingVertical: 6 }}>

@@ -1987,6 +1987,31 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 .map_err(|e| format!("{e}"))?;
             Ok(json!({ "t3_code": t3 }))
         }
+        "t3_code.threads" => {
+            let q = payload.get("query").and_then(Value::as_str).map(str::to_string);
+            let proj = payload.get("project_path").and_then(Value::as_str).map(str::to_string);
+            let lim = payload.get("limit").and_then(Value::as_u64).unwrap_or(15) as u32;
+            let env_id = payload.get("environment_id").and_then(Value::as_str).map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                crate::t3_code::list_threads(proj.as_deref(), q.as_deref(), lim, env_id.as_deref())
+            })
+            .await
+            .map_err(|e| format!("{e}"))?
+            .map_err(|e| format!("{e:#}"))
+        }
+        "t3_code.read" => {
+            let tid = payload["thread_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("thread_id is required")?
+                .to_string();
+            let env_id = payload.get("environment_id").and_then(Value::as_str).map(str::to_string);
+            tokio::task::spawn_blocking(move || crate::t3_code::read_thread(&tid, env_id.as_deref()))
+                .await
+                .map_err(|e| format!("{e}"))?
+                .map_err(|e| format!("{e:#}"))
+        }
         "t3_code.prompt" => {
             let req: crate::t3_code::T3PromptRequest =
                 serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;

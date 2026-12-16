@@ -25,6 +25,7 @@ import type {
   RunSummary,
   T3CodeStatusSummary,
   T3PromptResult,
+  T3ThreadSummary,
   TransportTier,
 } from "../types";
 import { normalizeBaseUrl, probeMachineTier, supabaseAuthHeaders } from "../store/machineLogic";
@@ -650,8 +651,29 @@ export class TaskmasterClient {
     );
   }
 
+  async listT3Threads(opts?: {
+    query?: string;
+    project_path?: string;
+    limit?: number;
+    environment_id?: string;
+  }): Promise<T3ThreadSummary[]> {
+    const qs = new URLSearchParams();
+    if (opts?.query) qs.set("query", opts.query);
+    if (opts?.project_path) qs.set("project_path", opts.project_path);
+    if (opts?.limit) qs.set("limit", String(opts.limit));
+    if (opts?.environment_id) qs.set("environment_id", opts.environment_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await this.withAutoFallback(
+      () => this.directJson<{ threads?: T3ThreadSummary[] }>(`/api/t3-code/threads${suffix}`),
+      () => this.sendRelayCommand<{ threads?: T3ThreadSummary[] }>("t3_code.threads", opts ?? {})
+    );
+    return res.threads ?? [];
+  }
+
   async promptT3Code(req: {
     goal: string;
+    thread_id?: string;
+    send_mode?: "auto" | "queue" | "steer" | "restart";
     project_path?: string;
     context?: string;
     files?: string[];

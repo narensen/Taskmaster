@@ -1420,6 +1420,98 @@ function ChromeExtensionCard({ view }: { view: ConnectView | null }) {
   );
 }
 
+function T3CodeCard() {
+  const status = useLoad(api.t3CodeStatus, []);
+  const [endpoint, setEndpoint] = useState("http://127.0.0.1:3773/mcp");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const info = status.data?.t3_code;
+  useEffect(() => {
+    if (info?.endpoint) setEndpoint(info.endpoint);
+  }, [info?.endpoint]);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      await api.connectT3Code({
+        endpoint: endpoint.trim() || undefined,
+        authorization: token.trim() || undefined,
+      });
+      setToken("");
+      await status.reload();
+      toast("T3 Code MCP saved");
+    } catch (e) {
+      toast("Could not save T3 Code MCP", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sync = async () => {
+    setBusy(true);
+    try {
+      await api.syncT3Code();
+      await status.reload();
+      toast("T3 Code MCP synced");
+    } catch (e) {
+      toast("Could not sync T3 Code MCP", e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const summaryLine = !info
+    ? "Checking T3 Code…"
+    : info.mcp_reachable
+      ? `MCP live${info.t3_app_version ? ` · v${info.t3_app_version}` : ""} · ${info.discovered_tools.length} tools · ${info.configured ? "token saved" : "no token"}`
+      : info.installed
+        ? `Installed${info.t3_app_version ? ` · v${info.t3_app_version}` : ""} · MCP not running`
+        : "Not detected on this computer";
+
+  return (
+    <Card
+      id="t3-code"
+      icon={<Plug size={15} strokeWidth={1.7} aria-hidden />}
+      title="T3 Code MCP"
+      note="Let Taskmaster bots launch coding threads in your local T3 Code app from desktop, voice, or phone."
+    >
+      <div className="stack" style={{ gap: 10 }}>
+        <div className="row between gap wrap" style={{ alignItems: "center" }}>
+          <span className="small muted">{summaryLine}</span>
+          <button type="button" className="ghost small" disabled={busy} onClick={() => void sync()}>
+            <RefreshCw size={13} aria-hidden />
+            Sync
+          </button>
+        </div>
+        <div className="connect-form">
+          <div className="connect-field">
+            <input
+              type="text"
+              aria-label="T3 Code MCP endpoint"
+              value={endpoint}
+              onChange={(e) => setEndpoint(e.target.value)}
+              placeholder="http://127.0.0.1:3773/mcp"
+            />
+          </div>
+          <div className="connect-field">
+            <input
+              type="password"
+              aria-label="T3 Code MCP bearer token"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              placeholder={info?.configured ? "Paste new token to refresh after T3 restart…" : "Bearer token (T3_ACP_MCP_AUTHORIZATION)"}
+            />
+          </div>
+          <button type="button" className="small" disabled={busy} onClick={() => void save()}>
+            Save
+          </button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 export function Connect() {
   const view = useLoad(api.connect, []);
   const devices = useLoad(api.devices, [], 5000);
@@ -1447,19 +1539,29 @@ export function Connect() {
       <header className="page-head">
         <div className="grow">
           <h1>Devices</h1>
-          <p className="page-lede">Pair a phone, manage remote access and connect outside agents.</p>
+          <p className="page-lede">Pair a phone, manage Chrome &amp; Cloud Relay, and connect T3 Code or outside agents.</p>
         </div>
       </header>
+      <nav className="connect-jump" aria-label="Device sections">
+        <a href="#pair">Pair phone</a>
+        <a href="#chrome-extension">Chrome extension</a>
+        <a href="#supabase">Cloud Relay</a>
+        <a href="#t3-code">T3 Code MCP</a>
+        <a href="#devices">Paired devices</a>
+        <a href="#machines">Machines</a>
+        <a href="#agents">Outside agents</a>
+      </nav>
       <Problem error={view.error && "Couldn’t load network access."} onRetry={view.reload} />
       {view.loading && !view.data && <p role="status">Checking network access…</p>}
       <Reach view={view.data} onChange={() => view.reload()} />
       <div className="device-sections">
         <PairCard view={view.data} devices={devices.data} onChange={reload} />
         <ChromeExtensionCard view={view.data} />
+        <SupabaseCard />
+        <T3CodeCard />
         <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />
         <DirectLoginCard onChange={reload} />
         <MachinesCard />
-        <SupabaseCard />
         <AgentsCard view={view.data} devices={devices.data} onChange={reload} />
       </div>
     </div>

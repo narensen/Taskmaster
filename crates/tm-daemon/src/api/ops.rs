@@ -3880,6 +3880,36 @@ pub(super) async fn t3_code_sync(State(app): State<Arc<App>>) -> Reply {
     ok(json!({ "t3_code": res }))
 }
 
+#[derive(Deserialize)]
+pub(super) struct T3ThreadsQuery {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    project_path: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    environment_id: Option<String>,
+}
+
+/// `GET /api/t3-code/threads` — list or search previous T3 Code threads.
+pub(super) async fn t3_code_threads(Query(q): Query<T3ThreadsQuery>) -> Reply {
+    let res = tokio::task::spawn_blocking(move || {
+        crate::t3_code::list_threads(
+            q.project_path.as_deref(),
+            q.query.as_deref(),
+            q.limit.unwrap_or(15),
+            q.environment_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match res {
+        Ok(val) => ok(val),
+        Err(e) => Err(fail(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+    }
+}
+
 /// `POST /api/t3-code/prompt` — craft a structured prompt and launch a T3 Code thread (desktop/phone).
 pub(super) async fn t3_code_prompt(
     State(app): State<Arc<App>>,

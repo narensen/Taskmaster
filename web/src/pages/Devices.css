@@ -1,47 +1,181 @@
-.shell .page.connect-page { max-width: 960px; overflow-wrap: anywhere; }
-.connect-page .connect-reach, .connect-page .connect-route {
+.shell .page.connect-page {
+  max-width: 960px;
+  overflow-wrap: anywhere;
+}
+
+.connect-page .connect-jump {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 10px 0 14px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 8px;
+}
+
+.connect-page .connect-jump a {
+  color: var(--muted);
+  font-size: 13px;
+  text-decoration: none;
+}
+
+.connect-page .connect-jump a:hover {
+  color: var(--ink);
+}
+
+.connect-page .connect-reach,
+.connect-page .connect-route {
   border: 0;
   padding: 0;
   background: transparent;
+  box-shadow: none;
 }
-.connect-page .connect-reach-actions { border: 0; }
-.connect-page .connect-route { flex-wrap: wrap; min-width: 0; }
+
+.connect-page .connect-reach {
+  padding: 12px 0 16px;
+}
+
+.connect-page .connect-reach-actions {
+  border: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.connect-page .connect-route {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
 .shell .device-sections .connect-card {
   display: grid;
-  grid-template-columns: minmax(200px, 30%) minmax(0, 1fr);
+  grid-template-columns: minmax(210px, 28%) minmax(0, 1fr);
   gap: 28px;
   border: 0;
   border-top: 1px solid var(--line);
   border-radius: 0;
   background: transparent;
+  box-shadow: none;
   padding: 24px 0;
   margin: 0;
 }
+
+.shell .device-sections .connect-card:first-child {
+  border-top: 0;
+  padding-top: 14px;
+}
+
 .device-sections .connect-card :is(.settings-head, .settings-body) {
   margin: 0;
   border: 0;
   padding: 0;
   min-width: 0;
   background: transparent;
+  box-shadow: none;
 }
-.device-sections .settings-head p { line-height: 1.55; margin: 6px 0 0; }
-.device-sections .connect-title { color: var(--ink); font-size: 16px; letter-spacing: normal; text-transform: none; }
-.device-sections .connect-field { min-width: 0; flex: 1 1 136px; }
-.device-sections .connect-field input { min-width: 0; width: 100%; }
-.device-sections .connect-device-name { white-space: normal; flex-wrap: wrap; }
-.device-sections .connect-form > button { min-height: 36px; }
-.device-sections .connect-device { flex-wrap: wrap; }
-.device-sections .connect-device-main { flex-basis: 210px; }
-.device-sections .connect-device-actions { margin-left: auto; }
-@media (max-width: 1100px) {
-  .shell .device-sections .connect-card { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 20px 0; }
+
+.device-sections .settings-head p {
+  line-height: 1.55;
+  margin: 6px 0 0;
 }
+
+.device-sections .connect-title {
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.device-sections .connect-field {
+  min-width: 0;
+  flex: 1 1 150px;
+}
+
+.device-sections .connect-field input {
+  min-width: 0;
+  width: 100%;
+}
+
+.device-sections .connect-device-name {
+  white-space: normal;
+  flex-wrap: wrap;
+}
+
+.device-sections .connect-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.device-sections .connect-form > button {
+  min-height: 36px;
+}
+
+.device-sections .connect-device {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.device-sections .connect-device-main {
+  flex: 1 1 210px;
+  min-width: 0;
+}
+
+.device-sections .connect-device-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.device-sections .connect-clients {
+  flex-wrap: wrap;
+  height: auto;
+}
+
+.device-sections .ops-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+}
+
+.device-sections .connect-card :is(input, .select-trigger, textarea) {
+  min-height: 36px;
+  max-width: 100%;
+}
+
+.device-sections .connect-card pre,
+.device-sections .connect-card code {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (max-width: 1024px) {
+  .shell .device-sections .connect-card {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    padding: 20px 0;
+  }
+}
+
 @media (max-width: 600px) {
-  .connect-page :is(button, input, .select-trigger) { min-height: 44px; }
-  .device-sections .connect-form > button { width: 100%; }
-  .device-sections .connect-form > *, .device-sections input { max-width: 100%; min-width: 0; }
-  .device-sections .connect-offer-side { min-width: 0; flex-basis: 100%; }
+  .connect-page :is(button, input, .select-trigger) {
+    min-height: 44px;
+  }
+  .device-sections .connect-form > button {
+    width: 100%;
+  }
+  .device-sections .connect-form > *,
+  .device-sections input {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .device-sections .connect-offer-side {
+    min-width: 0;
+    flex-basis: 100%;
+  }
 }
-.device-sections .connect-clients { flex-wrap: wrap; height: auto; }
-.device-sections .ops-form-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
-.device-sections .connect-card :is(input, .select-trigger) { min-height: 36px; }

@@ -953,6 +953,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/t3-code/status", get(ops::t3_code_status))
         .route("/api/t3-code/connect", post(ops::t3_code_connect))
         .route("/api/t3-code/sync", post(ops::t3_code_sync))
+        .route("/api/t3-code/threads", get(ops::t3_code_threads))
         .route("/api/t3-code/prompt", post(ops::t3_code_prompt))
         .route("/api/t3-code/environments", get(ops::t3_code_environments))
         .route("/api/voice/route", post(ops::voice_route))

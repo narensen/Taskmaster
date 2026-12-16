@@ -2620,9 +2620,9 @@ impl ComputerTeamManager {
         };
         let dexter_available = crate::dexter::is_installed() || crate::dexter::is_server_running();
         let t3_code_doc = if crate::t3_code::is_installed() || crate::t3_code::is_mcp_reachable() {
-            "             - **T3 Code Coding Workspace (`t3_code_prompt`, `t3_code_status`, `t3_code_read`, `t3_code_environments`):**\n\
-               • T3 Code is installed on this machine as the user's primary coding workspace (and supports linked remote environments such as Oracle/VMware/VPS hosts).\n\
-               • Whenever the user asks to code, fix a bug, add a feature, or refactor a repository — especially from their phone or voice — craft a crisp, specific engineering prompt (clear goal, target `project_path`, relevant files, verification) and call `t3_code_prompt` directly instead of clicking around an IDE.\n"
+            "             - **T3 Code Coding Workspace (`t3_code_threads`, `t3_code_read`, `t3_code_prompt`, `t3_code_status`, `t3_code_environments`):**\n\
+               • T3 Code is a LOCAL desktop app installed on this machine (`/opt/T3 Code (Beta)/t3code`, MCP at `127.0.0.1:3773/mcp`). NEVER open `t3.codes` or any T3 Code URL in Chrome!\n\
+               • Use `t3_code_threads` to list/search previous T3 Code threads and `t3_code_read` to inspect any thread. To continue working on an existing/selected thread, call `t3_code_prompt(thread_id='<id>', goal='...')`; to start fresh, omit `thread_id`. If MCP auth rotated (`401`), tell the user the prompt is copied to their clipboard and to focus the local T3 Code desktop app (or refresh the token in Devices → T3 Code).\n"
         } else {
             ""
         };

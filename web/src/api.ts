@@ -2631,6 +2631,25 @@ export const api = {
     call<{ dexter: NonNullable<ComputerCapabilities["dexter"]> }>("POST", "/api/dexter/start", {}),
   stopDexter: () =>
     call<{ stopped: boolean; dexter: NonNullable<ComputerCapabilities["dexter"]> }>("POST", "/api/dexter/stop", {}),
+  t3CodeStatus: () =>
+    call<{
+      t3_code: {
+        installed: boolean;
+        mcp_reachable: boolean;
+        configured: boolean;
+        endpoint: string;
+        connector_version: string;
+        t3_app_version?: string | null;
+        mcp_server_version?: string | null;
+        version_synced: boolean;
+        discovered_tools: string[];
+        projects: string[];
+      };
+    }>("GET", "/api/t3-code/status"),
+  connectT3Code: (body: { endpoint?: string; authorization?: string }) =>
+    call<{ t3_code: Record<string, unknown> }>("POST", "/api/t3-code/connect", body),
+  syncT3Code: () =>
+    call<{ t3_code: Record<string, unknown> }>("POST", "/api/t3-code/sync", {}),
   setComputerUse: (enabled: boolean) =>
     call<ComputerCapabilities>("POST", "/api/computer/toggle", { enabled }),
   setComputerMode: (mode: "host" | "virtual") =>

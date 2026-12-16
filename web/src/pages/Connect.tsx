@@ -105,7 +105,7 @@ function CopyButton({ text, what, testId }: { text: string; what: string; testId
 }
 
 function Card({ id, icon, title, note, children, status }: { status?: string; id: string; icon: ReactNode; title: string; note?: ReactNode; children: ReactNode }) {
-  const advanced = ["cloud-supabase", "machines", "agents", "t3-code"].includes(id);
+  const advanced = ["devices", "cloud-supabase", "machines", "agents", "t3-code"].includes(id);
   const heading = <h2 className="section-title connect-title" id={`h-${id}`}>{icon}{title}</h2>;
   const description = note && <p className="muted small">{note}</p>;
   const body = <div className="settings-body">{children}</div>;
@@ -430,7 +430,13 @@ function DeviceRow({ device, onChange }: { device: Device; onChange: () => void 
 function DevicesCard({ devices, error, onChange }: { devices: Device[] | null; error: unknown; onChange: () => void }) {
   const people = (devices ?? []).filter((d) => d.kind !== "agent");
   return (
-    <Card id="devices" icon={<Smartphone size={15} aria-hidden />} title="Signed-in devices" note="Revoke access to sign a device out immediately.">
+    <Card
+      id="devices"
+      icon={<Smartphone size={15} aria-hidden />}
+      title="Signed-in devices"
+      status={error ? "Unavailable" : !devices ? "Loading…" : `${people.length} device${people.length === 1 ? "" : "s"}`}
+      note="Revoke access to sign a device out immediately."
+    >
       <Problem error={error && "Couldn’t load signed-in devices."} onRetry={onChange} />
       {!devices && !error && <p role="status">Loading devices…</p>}
       {devices && people.length === 0 && <p className="muted small">Paired phones, browsers and computers will appear here.</p>}

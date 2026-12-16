@@ -19,6 +19,17 @@ test("a pairing link signs a second browser in, and revoking it signs it out", a
   expect(phone.url()).not.toContain("code=");
   expect(await phone.evaluate(() => localStorage.getItem("taskmaster.token"))).toMatch(/^[0-9a-f]{64}$/);
 
+  // The count updates while collapsed. The shortcut also opens the list.
+  const devices = page.locator("#devices > details");
+  await expect(devices).not.toHaveAttribute("open", "");
+  const summary = devices.locator("summary");
+  await expect(summary).toContainText("2 devices", { timeout: 10_000 });
+  await summary.click();
+  await expect(devices).toHaveAttribute("open", "");
+  await summary.click();
+  await expect(devices).not.toHaveAttribute("open", "");
+  await page.getByRole("link", { name: "Signed in", exact: true }).click();
+  await expect(devices).toHaveAttribute("open", "");
   // The first browser sees it by its name, and revokes it.
   const row = page.getByTestId("device-row").filter({ hasText: "Test phone" });
   await expect(row).toBeVisible({ timeout: 10_000 });
@@ -26,6 +37,7 @@ test("a pairing link signs a second browser in, and revoking it signs it out", a
   await row.getByTestId("device-revoke").click();
   await row.getByTestId("device-revoke").click();
   await expect(row).toHaveCount(0);
+  await expect(summary).toContainText("1 device");
   await phone.goto(daemon.url + "/settings");
   await expect(phone.getByTestId("pair-submit")).toBeVisible();
   await other.close();

@@ -26,6 +26,7 @@ test("bots recover from a blocked request and search the whole directory, includ
   await open("/bots");
   const directory = page.getByTestId("bots-page");
   await expect(directory.getByRole("alert")).toContainText("Couldn’t load bots");
+  await page.getByTestId("bots-page").getByRole("button", { name: "New bot" }).click();
   const prompt = directory.getByLabel("Describe a new bot");
   await prompt.fill("Help me plan the week");
   blocked = false;
@@ -99,6 +100,7 @@ test("manual setup requires a unique name and starts with no grants", async ({ o
   await open("/bots");
   const directory = page.getByTestId("bots-page");
   await expect(directory.getByRole("link", { name: "Chat with Taskmaster" })).toBeVisible();
+  await page.getByTestId("bots-page").getByRole("button", { name: "New bot" }).click();
   await directory.getByRole("button", { name: "Set up manually" }).click();
   const dialog = page.getByTestId("bot-editor-modal");
   const name = dialog.getByTestId("bot-name-input");

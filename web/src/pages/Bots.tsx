@@ -1,9 +1,9 @@
-import { lazy, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent } from "react";
+import { lazy, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUpRight, Mic, Pencil, Search } from "lucide-react";
+import { Activity, ArrowUpRight, CirclePause, MessageCircleQuestion, Mic, Plus, Pencil, Search } from "lucide-react";
 import { api, type Bot, type ComputerSessionSummary } from "../api";
 import { isLiveJob } from "../botJob";
-import { BotAvatar, DEFAULT_MODEL_COLORS, monochromeHex, toMonochromeColors } from "../components/BotAvatar";
+import { BotAvatar, DEFAULT_MODEL_COLORS, toMonochromeColors } from "../components/BotAvatar";
 import type { BotModel3D, BotMood } from "../components/BotScene3D";
 import { BotEditorModal } from "../components/BotEditorModal";
 import { ago } from "../format";
@@ -30,35 +30,6 @@ const BOT_BLUEPRINTS = [
     prompt: "Create a Web Operator bot that uses my Chrome tabs to fill forms, gather data across pages, and verify results.",
   },
 ] as const;
-
-const STRIPE_RAMP = ["#d4d4d4", "#b4b4b4", "#949494", "#747474", "#545454", "#3a3a3a", "#2a2a2a"];
-
-function relLuma(hex: string): number {
-  const h = hex.replace("#", "");
-  if (h.length < 6 || Number.isNaN(parseInt(h.slice(0, 2), 16))) return 0.5;
-  const lin = (start: number) => {
-    const n = parseInt(h.slice(start, start + 2), 16) / 255;
-    return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * lin(0) + 0.7152 * lin(2) + 0.0722 * lin(4);
-}
-
-function shadeFor(id: string): string {
-  let hash = 0;
-  for (let i = 0; i < id.length; i += 1) hash = (hash * 33 + id.charCodeAt(i)) >>> 0;
-  return STRIPE_RAMP[hash % STRIPE_RAMP.length] ?? "#949494";
-}
-
-/** A grey stripe that stays visible on both themes. Missing or tinted primaries never throw and never carry a hue. */
-function identityStripe(colors: { primary?: string; secondary?: string } | null | undefined, id: string): { dark: string; light: string } {
-  const primary = monochromeHex(colors?.primary) ?? shadeFor(id);
-  const luma = relLuma(primary);
-  const secondary = monochromeHex(colors?.secondary);
-  return {
-    dark: luma < 0.08 ? "#a0a0a0" : primary,
-    light: luma > 0.82 ? (secondary && relLuma(secondary) <= 0.82 ? secondary : "#3a3a3a") : primary,
-  };
-}
 
 const AssistantWorkspace = lazy(() =>
   import("../components/AssistantWorkspace").then((module) => ({ default: module.AssistantWorkspace })),
@@ -129,37 +100,26 @@ function moodForSession(session?: ComputerSessionSummary): BotMood {
   }
 }
 
-function BotRow({ bot, session, status, featured, onEdit }: {
+function BotRow({ bot, session, status, onEdit }: {
   bot: Bot;
   session?: ComputerSessionSummary;
   status: string;
-  featured?: boolean;
   onEdit: () => void;
 }) {
   const params = new URLSearchParams({ bot: bot.id });
   const live = Boolean(session && isLiveJob(session));
   if (live && session) params.set("session", session.id);
+  const StatusIcon = session?.status === "needs_human" ? MessageCircleQuestion
+    : session?.status === "paused" ? CirclePause
+    : session?.status === "running" ? Activity : null;
   const detail = (live && (session?.latest_milestone || session?.task)) ||
     bot.tagline || bot.description || session?.task;
   const isPa = bot.id === "taskmaster-pa";
   const model3d = (bot.model_3d || (isPa ? "chad" : "lumi")) as BotModel3D;
   const modelColors = DEFAULT_MODEL_COLORS[model3d] ?? DEFAULT_MODEL_COLORS.lumi;
   const colors = toMonochromeColors({ ...modelColors, ...bot.colors });
-  const stripe = identityStripe(colors, bot.id);
-
-  const onPointerMove = (e: PointerEvent<HTMLLIElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    e.currentTarget.style.setProperty("--mx", `${Math.round(e.clientX - rect.left)}px`);
-    e.currentTarget.style.setProperty("--my", `${Math.round(e.clientY - rect.top)}px`);
-  };
-
   return (
-    <li
-      className={`bot-directory-row ${featured ? "is-featured" : ""} ${live ? "is-live" : ""}`}
-      data-bot-id={bot.id}
-      style={{ ["--bot-stripe-dark" as string]: stripe.dark, ["--bot-stripe-light" as string]: stripe.light }}
-      onPointerMove={onPointerMove}
-    >
+    <li className="bot-directory-row" data-bot-id={bot.id}>
       <Link
         className="bot-directory-chat"
         to={`/bots?${params}`}
@@ -173,7 +133,7 @@ function BotRow({ bot, session, status, featured, onEdit }: {
             model3d={model3d}
             colors={{ ...colors, bg: "transparent" }}
             name={bot.name}
-            size={featured ? 58 : 48}
+            size={52}
             isMainPa={isPa}
             interactive
             monochrome
@@ -186,13 +146,13 @@ function BotRow({ bot, session, status, featured, onEdit }: {
             <ArrowUpRight size={14} className="bot-card-arrow" aria-hidden />
           </div>
           <span className="bot-directory-activity" id={`bot-activity-${bot.id}`} data-live={live}>
-            {live && <span className="bot-live-dot" aria-hidden />}
+            {StatusIcon && <StatusIcon size={16} aria-hidden />}
             {status}
           </span>
           {detail && <p className="bot-card-detail">{detail}</p>}
         </div>
       </Link>
-      <div className="bot-card-actions">
+      <div className="bot-directory-actions">
         <Link
           className="bot-card-action-btn"
           to={`/orb?bot=${encodeURIComponent(bot.id)}`}
@@ -218,6 +178,7 @@ function BotRow({ bot, session, status, featured, onEdit }: {
 function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
   const [query, setQuery] = useState("");
   const [editor, setEditor] = useState<Bot | null>();
+  const [expanded, setExpanded] = useState(focusPrompt);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const [prompt, setPrompt] = useState("");
   const [creating, setCreating] = useState(false);
@@ -243,10 +204,11 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
 
   useEffect(() => {
     if (focusPrompt) {
-      promptRef.current?.focus();
+      setExpanded(true);
       navigate("/bots", true);
     }
-  }, [focusPrompt]);
+    if (expanded) promptRef.current?.focus();
+  }, [focusPrompt, expanded]);
 
   useEffect(() => {
     const reload = () => void refetch();
@@ -278,119 +240,93 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
     }
   }
 
-  const liveCount = useMemo(
-    () => (activity.data?.sessions ?? []).filter((s) => isLiveJob(s)).length,
-    [activity.data],
-  );
   const totalBots = data?.bots.length ?? 0;
 
   return (
     <div className="page bot-directory" data-testid="bots-page">
       <header className="bot-directory-hero">
-        <div className="bot-directory-brand">
-          <div className={`bot-dir-emblem-stage ${liveCount > 0 ? "is-live" : ""}`}>
-            <BotAvatar
-              model3d="chad"
-              colors={DEFAULT_MODEL_COLORS.chad}
-              name="Taskmaster"
-              size={52}
-              isMainPa
-              interactive
-              monochrome
-              mood={liveCount > 0 ? "thinking" : "idle"}
-            />
-          </div>
-          <div className="bot-dir-heading">
-            <p className="bot-dir-kicker">Roster</p>
-            <h1>Bots</h1>
-            <p className="bot-dir-subtitle">
-              {liveCount > 0
-                ? `${liveCount} ${liveCount === 1 ? "bot is" : "bots are"} working`
-                : totalBots > 0
-                  ? "Ready when you are"
-                  : "Assistants for your computer, browser, and voice"}
-            </p>
-          </div>
-        </div>
+        <h1>Bots</h1>
         <div className="bot-directory-controls">
           <Link className="bot-voice-launch" to="/orb" aria-label="Voice" title="Open voice mode">
             <Mic size={14} aria-hidden />
             <span>Voice</span>
           </Link>
-          <label className="bot-directory-search">
-            <Search size={14} aria-hidden />
-            <input
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search bots"
-              aria-label="Search bots"
-            />
-          </label>
+          <button className="primary" type="button" aria-expanded={expanded} disabled={creating}
+            onClick={() => setExpanded(!expanded)}>
+            {!expanded && <Plus size={16} aria-hidden />}{expanded ? "Close setup" : "New bot"}
+          </button>
         </div>
       </header>
 
       <div className="bot-directory-stage">
-      <form className="bot-directory-create" onSubmit={createFromConversation} data-testid="bot-converse-form">
-        <div className="bot-create-lead">
-          <h2>New bot</h2>
-          <p>Describe what it watches, which tools it uses, and how it should help.</p>
-        </div>
-        <textarea
-          rows={2}
-          ref={promptRef}
-          value={prompt}
-          onChange={(event) => { setPrompt(event.target.value); setCreationError(""); }}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              event.currentTarget.form?.requestSubmit();
-            }
-          }}
-          aria-label="Describe a new bot"
-          placeholder="Describe a new bot…"
-          disabled={creating}
-        />
-        <div className="bot-create-footer">
-          <div className="bot-blueprints" role="group" aria-label="Bot ideas">
-            {BOT_BLUEPRINTS.map((bp) => (
+      {expanded && (
+        <form className="bot-directory-create" onSubmit={createFromConversation} data-testid="bot-converse-form">
+          <div className="bot-create-lead">
+            <h2>New bot</h2>
+            <p>Describe what it watches, which tools it uses, and how it should help.</p>
+          </div>
+          <textarea
+            rows={2}
+            ref={promptRef}
+            value={prompt}
+            onChange={(event) => { setPrompt(event.target.value); setCreationError(""); }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }
+            }}
+            aria-label="Describe a new bot"
+            placeholder="Describe a new bot…"
+            disabled={creating}
+          />
+          <div className="bot-create-footer">
+            <div className="bot-blueprints" role="group" aria-label="Bot ideas">
+              {BOT_BLUEPRINTS.map((bp) => (
+                <button
+                  key={bp.label}
+                  type="button"
+                  className="bot-blueprint-btn"
+                  disabled={creating}
+                  onClick={() => {
+                    setPrompt(bp.prompt);
+                    setCreationError("");
+                    promptRef.current?.focus();
+                  }}
+                >
+                  {bp.label}
+                </button>
+              ))}
+            </div>
+            <div className="bot-create-actions">
               <button
-                key={bp.label}
                 type="button"
-                className="bot-blueprint-btn"
+                className="ghost"
+                onClick={() => setEditor(null)}
                 disabled={creating}
-                onClick={() => {
-                  setPrompt(bp.prompt);
-                  setCreationError("");
-                  promptRef.current?.focus();
-                }}
+                data-testid="create-bot-btn"
               >
-                {bp.label}
+                Set up manually
               </button>
-            ))}
+              <button type="submit" className="primary" disabled={creating || !prompt.trim()}>
+                {creating ? "Creating…" : "Create bot"}
+              </button>
+            </div>
           </div>
-          <div className="bot-create-actions">
-            <button
-              type="button"
-              className="ghost"
-              onClick={() => setEditor(null)}
-              disabled={creating}
-              data-testid="create-bot-btn"
-            >
-              Set up manually
-            </button>
-            <button type="submit" className="primary" disabled={creating || !prompt.trim()}>
-              {creating ? "Creating…" : "Create bot"}
-            </button>
-          </div>
-        </div>
-        {creationError && <p className="bot-create-error" role="alert">{creationError}</p>}
-      </form>
+          {creationError && <p className="bot-create-error" role="alert">{creationError}</p>}
+        </form>
+      )}
 
       <section className="bot-directory-roster" aria-label="Your bots">
         <div className="bot-directory-roster-head">
-          <h2>Your bots</h2>
-          <span className="bot-roster-count">{query.trim() ? `${matches.length} shown` : `${totalBots} ${totalBots === 1 ? "bot" : "bots"}`}</span>
+          <label className="bot-directory-search">
+            <Search size={16} aria-hidden />
+            <input type="search" value={query} onChange={event => setQuery(event.target.value)}
+              placeholder="Search bots" aria-label="Search bots" />
+          </label>
+          {data && <span className="bot-roster-count" role="status">
+            {query.trim() ? `${matches.length} shown` : `${totalBots} ${totalBots === 1 ? "bot" : "bots"}`}
+          </span>}
         </div>
       {isPending && <Loading label="Loading bots" />}
       {error && (
@@ -417,24 +353,22 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
           ) : (
             <>
               <span>No bots yet.</span>
-              <button type="button" className="ghost" onClick={() => promptRef.current?.focus()}>Describe a bot</button>
+              <button type="button" className="ghost" onClick={() => expanded ? promptRef.current?.focus() : setExpanded(true)}>Describe a bot</button>
             </>
           )}
         </div>
       )}
       {matches.length > 0 && (
         <ul className="bot-directory-list" aria-label="Bots">
-          {matches.map((bot, idx) => {
+          {matches.map((bot) => {
             const session = activity.error ? undefined : sessions.get(bot.id);
             const status = activity.error ? "" : activity.isPending ? "Checking activity…" : activityLabel(bot, session);
-            const featured = idx === 0 && bot.id === "taskmaster-pa" && !query.trim() && matches.length >= 3;
             return (
               <BotRow
                 key={bot.id}
                 bot={bot}
                 session={session}
                 status={status}
-                featured={featured}
                 onEdit={() => setEditor(bot)}
               />
             );

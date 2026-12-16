@@ -181,6 +181,7 @@ test("a bot stays available in chat and the switcher until deleted", async ({ op
   const directory = page.getByTestId("bots-page");
   await expect(directory.getByRole("link", { name: "Chat with Taskmaster" })).toBeVisible();
   await expect(directory.locator("canvas").first()).toBeVisible();
+  await page.getByTestId("bots-page").getByRole("button", { name: "New bot" }).click();
   await directory.getByRole("button", { name: "Set up manually" }).click();
   await page.getByTestId("bot-name-input").fill("E2E Ops Bot");
   await page.getByTestId("bot-instructions-input").fill("Reply concisely.");
@@ -644,6 +645,7 @@ test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer pop
 
   // Voice choices belong to a bot and do not require avatar customization.
   await open("/bots");
+  await page.getByTestId("bots-page").getByRole("button", { name: "New bot" }).click();
   await page.getByRole("button", { name: "Set up manually" }).click();
   await page.getByTestId("bot-name-input").fill("Orb Assistant");
   await page.getByText("Model and voice", { exact: true }).click();

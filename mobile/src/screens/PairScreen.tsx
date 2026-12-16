@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -10,7 +10,7 @@ import {
 } from "react-native";
 import type { ThemePalette } from "../theme";
 import type { MachineProfile, MachineRole } from "../types";
-import { normalizeBaseUrl, parsePairingUri } from "../store/machines";
+import { normalizeBaseUrl, parsePairingUri, redactPairingInput } from "../store/machines";
 import { TaskmasterClient } from "../transport/client";
 
 interface PairScreenProps {
@@ -32,6 +32,9 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
   const [supabaseAnonKey, setSupabaseAnonKey] = useState("");
   const [supabaseMachineId, setSupabaseMachineId] = useState("");
   const [supabasePhoneToken, setSupabasePhoneToken] = useState("");
+  const [relayAccount, setRelayAccount] = useState("");
+  const emailRef = useRef("");
+  const passwordRef = useRef("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -41,9 +44,11 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
   }, [initialLink]);
 
   function applyLink(raw: string) {
-    setPasteInput(raw);
     const parsed = parsePairingUri(raw);
-    if (!parsed) return;
+    if (!parsed) {
+      setPasteInput(raw);
+      return;
+    }
     if (parsed.name) setName(parsed.name);
     if (parsed.role) setRole(parsed.role);
     if (parsed.directUrl) setDirectUrl(parsed.directUrl);
@@ -54,7 +59,19 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
     if (parsed.supabaseAnonKey) setSupabaseAnonKey(parsed.supabaseAnonKey);
     if (parsed.supabaseMachineId) setSupabaseMachineId(parsed.supabaseMachineId);
     if (parsed.supabasePhoneToken) setSupabasePhoneToken(parsed.supabasePhoneToken);
+    emailRef.current = parsed.email ?? "";
+    passwordRef.current = parsed.password ?? "";
+    setRelayAccount(parsed.email ?? "");
+    const hidesSecret = Boolean(parsed.password) || /[#?&]pair=/i.test(raw);
+    setPasteInput(hidesSecret ? redactPairingInput(raw) : raw);
     setError(null);
+  }
+
+  function safeError(err: unknown): string {
+    let message = err instanceof Error ? err.message : String(err);
+    const secrets = [passwordRef.current, supabaseAnonKey, token].filter((value) => value.length > 3);
+    for (const secret of secrets) message = message.split(secret).join("");
+    return message.trim() || "Could not connect.";
   }
 
   async function handleConnect() {
@@ -86,14 +103,22 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         online: false,
       };
       const client = new TaskmasterClient(draft);
-      await client.refreshTier();
-      if (!client.profile.token && code.trim() && (cleanDirect || cleanTailscale)) {
+      const relayPassword = passwordRef.current;
+      if (relayPassword && emailRef.current && hasSupabase) {
+        await client.pairSupabasePhone({
+          email: emailRef.current,
+          password: relayPassword,
+          code: code.trim(),
+          label: "Taskmaster Mobile",
+        });
+        passwordRef.current = "";
+      } else if (!draft.token && code.trim() && (cleanDirect || cleanTailscale)) {
         await client.pairWithCode(code.trim(), "Taskmaster Mobile");
       }
       const probed = await client.refreshTier();
       onPaired(probed);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(safeError(err));
     } finally {
       setBusy(false);
     }
@@ -247,6 +272,11 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
           secureTextEntry
           style={[styles.input, { color: theme.ink, borderColor: theme.line }]}
         />
+        {relayAccount ? (
+          <Text style={{ color: theme.muted, fontSize: 12 }}>
+            Phone account {relayAccount}. The link password is used to sign in and is not shown or saved.
+          </Text>
+        ) : null}
         <TextInput
           value={supabasePhoneToken}
           onChangeText={setSupabasePhoneToken}

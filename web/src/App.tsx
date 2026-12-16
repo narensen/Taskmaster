@@ -279,7 +279,7 @@ function Page({ path }: { path: string }) {
 function PhonePairPage() {
   const fragment = typeof window !== "undefined" ? window.location.hash : "";
   const params = new URLSearchParams(fragment.startsWith("#") ? fragment.slice(1) : fragment);
-  const hasPayload = params.has("offer") || params.has("code") || params.has("url");
+  const hasPayload = params.has("offer") || params.has("code") || params.has("url") || params.has("pair");
   const deepLink = `taskmaster://pair${fragment}`;
   const [copied, setCopied] = useState(false);
 

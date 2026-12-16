@@ -31,6 +31,10 @@ import {
   isTailscaleHost,
   probeMachineTier,
   detectLidCloseFailover,
+  redactPairingInput,
+  signInSupabasePhone,
+  claimPhonePairing,
+  ensureSupabaseSession,
 } from "../src/store/machineLogic.ts";
 import { buildRepoSymbolIndex, groundVoiceTranscript } from "../src/voice/symbolGrounding.ts";
 import { classifySpokenTurn, formatVoiceStateLine, splitSpeechSentences as mobileSplitSpeechSentences } from "../src/voice/voiceRouting.ts";
@@ -39,6 +43,50 @@ import {
   splitSpeechSentences,
 } from "../../web/src/voiceRouting.ts";
 const { TaskmasterClient } = await import("../src/transport/client.ts");
+
+test("TaskmasterClient pairSupabasePhone stores the session and not the password", async () => {
+  const password = "pw-fake-1";
+  const client = new TaskmasterClient(
+    {
+      id: "m-pair",
+      name: "ThinkPad",
+      role: "laptop",
+      supabaseUrl: "https://abc.supabase.co",
+      supabaseAnonKey: "sb_publishable_test",
+      supabaseMachineId: "mach-9",
+      tier: "offline",
+      online: false,
+    },
+    async (url, init) => {
+      const target = String(url);
+      if (target.includes("grant_type=password")) {
+        return new Response(
+          JSON.stringify({ access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600 }),
+          { status: 200 }
+        );
+      }
+      if (target.includes("claim_phone_pairing")) {
+        assert.equal(init?.headers?.Authorization, "Bearer access-1");
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (target.includes("/rest/v1/tm_machines")) {
+        return new Response(JSON.stringify([{ id: "mach-9", online: true }]), { status: 200 });
+      }
+      return new Response("[]", { status: 200 });
+    }
+  );
+  const paired = await client.pairSupabasePhone({
+    email: "phone@example.com",
+    password,
+    code: "ABCD-9999",
+  });
+  assert.equal(paired.supabasePhoneToken, "access-1");
+  assert.equal(paired.supabaseRefreshToken, "refresh-1");
+  assert.equal(JSON.stringify(paired).includes(password), false);
+  const probed = await client.refreshTier();
+  assert.equal(probed.online, true);
+  assert.equal(probed.tier, "realtime");
+});
 
 test("parsePairingUri parses taskmaster:// deep links, Tailscale URLs, and Oracle VM JSON", () => {
   const ts = parsePairingUri("http://100.88.12.5:8737/pair#code=ABCD-1234");
@@ -68,6 +116,131 @@ test("parsePairingUri parses taskmaster:// deep links, Tailscale URLs, and Oracl
   assert.equal(jsonPayload.token, "tok-123");
   assert.equal(isTailscaleHost("http://100.64.0.1:8737"), true);
   assert.equal(isTailscaleHost("http://192.168.1.5:8737"), false);
+});
+
+test("parsePairingUri decodes a Supabase #pair= link and redacts the password", () => {
+  const password = "pw-fake-1";
+  const payload = {
+    v: 1,
+    url: "https://abc.supabase.co",
+    anonKey: "sb_publishable_test",
+    machineId: "mach-9",
+    machineName: "ThinkPad",
+    email: "phone@example.com",
+    password,
+    code: "ABCD-9999",
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const link = `http://192.168.1.20:8737/phone#pair=${encoded}`;
+  const parsed = parsePairingUri(link);
+  assert.ok(parsed);
+  assert.equal(parsed.supabaseUrl, "https://abc.supabase.co");
+  assert.equal(parsed.supabaseAnonKey, "sb_publishable_test");
+  assert.equal(parsed.supabaseMachineId, "mach-9");
+  assert.equal(parsed.name, "ThinkPad");
+  assert.equal(parsed.role, "laptop");
+  assert.equal(parsed.email, "phone@example.com");
+  assert.equal(parsed.password, password);
+  assert.equal(parsed.code, "ABCD-9999");
+  assert.equal(parsed.directUrl, "http://192.168.1.20:8737");
+  const shown = redactPairingInput(link);
+  assert.equal(shown, "http://192.168.1.20:8737/phone#pair=…");
+  assert.equal(shown.includes(password), false);
+  assert.equal(shown.includes(encoded), false);
+
+  const padded = Buffer.from(JSON.stringify(payload)).toString("base64");
+  const deep = parsePairingUri(`taskmaster://pair#pair=${padded}`);
+  assert.ok(deep);
+  assert.equal(deep.supabaseMachineId, "mach-9");
+  assert.equal(deep.directUrl, undefined);
+  assert.equal(redactPairingInput(`taskmaster://pair#pair=${padded}`).includes(password), false);
+});
+
+test("Supabase sign-in claims the phone and an empty relay probe stays offline", async () => {
+  const password = "pw-fake-1";
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const target = String(url);
+    calls.push({ url: target, method: init?.method, headers: init?.headers, body: init?.body });
+    if (target.includes("grant_type=password")) {
+      const sent = JSON.parse(String(init?.body));
+      assert.equal(sent.email, "phone@example.com");
+      assert.equal(sent.password, password);
+      return new Response(
+        JSON.stringify({ access_token: "access-1", refresh_token: "refresh-1", expires_in: 3600 }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("claim_phone_pairing")) {
+      assert.equal(init?.headers?.Authorization, "Bearer access-1");
+      assert.equal(init?.headers?.apikey, "sb_publishable_test");
+      const sent = JSON.parse(String(init?.body));
+      assert.equal(sent.p_machine_id, "mach-9");
+      assert.equal(sent.p_code, "ABCD-9999");
+      return new Response(JSON.stringify({ ok: true, phone_id: "ph-1" }), { status: 200 });
+    }
+    if (target.includes("grant_type=refresh_token")) {
+      return new Response(
+        JSON.stringify({ access_token: "access-2", refresh_token: "refresh-2", expires_in: 3600 }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/rest/v1/tm_machines")) {
+      return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response("{}", { status: 404 });
+  };
+
+  const session = await signInSupabasePhone(
+    {
+      supabaseUrl: "https://abc.supabase.co",
+      anonKey: "sb_publishable_test",
+      email: "phone@example.com",
+      password,
+    },
+    fetchImpl
+  );
+  assert.equal(session.accessToken, "access-1");
+  await claimPhonePairing(
+    {
+      supabaseUrl: "https://abc.supabase.co",
+      anonKey: "sb_publishable_test",
+      accessToken: session.accessToken,
+      machineId: "mach-9",
+      code: "ABCD-9999",
+    },
+    fetchImpl
+  );
+
+  const machine = {
+    id: "m-phone",
+    name: "ThinkPad",
+    role: "laptop",
+    supabaseUrl: "https://abc.supabase.co",
+    supabaseAnonKey: "sb_publishable_test",
+    supabaseMachineId: "mach-9",
+    supabasePhoneToken: session.accessToken,
+    supabaseRefreshToken: session.refreshToken,
+    supabaseTokenExpiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    tier: "offline",
+    online: false,
+  };
+  const empty = await probeMachineTier(machine, fetchImpl);
+  assert.equal(empty.online, false);
+  assert.equal(empty.tier, "relay");
+
+  const stale = {
+    ...machine,
+    supabaseTokenExpiresAt: new Date(Date.now() - 1000).toISOString(),
+  };
+  const refreshed = await ensureSupabaseSession(stale, fetchImpl);
+  assert.equal(refreshed.supabasePhoneToken, "access-2");
+  assert.equal(refreshed.supabaseRefreshToken, "refresh-2");
+  assert.equal(JSON.stringify(refreshed).includes(password), false);
+
+  const fresh = await ensureSupabaseSession(refreshed, fetchImpl);
+  assert.equal(fresh.supabasePhoneToken, "access-2");
+  assert.equal(calls.filter((call) => String(call.url).includes("grant_type=refresh_token")).length, 1);
 });
 
 test("probeMachineTier prefers direct LAN/Tailscale and falls back to Supabase Realtime", async () => {

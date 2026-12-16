@@ -16,7 +16,12 @@ export interface MachineProfile {
   supabaseUrl?: string;
   supabaseAnonKey?: string;
   supabaseMachineId?: string;
+  /** Supabase Auth access token for the paired phone. Never a password. */
   supabasePhoneToken?: string;
+  /** Rotating Supabase Auth refresh token. Never a password or API key. */
+  supabaseRefreshToken?: string;
+  /** ISO time when `supabasePhoneToken` should be refreshed. */
+  supabaseTokenExpiresAt?: string;
   /** Selected repository path sent in X-Taskmaster-Project header */
   activeProject?: string;
   /** Cached probe metrics */

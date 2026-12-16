@@ -10,7 +10,7 @@ import { themeForScheme, type ThemePalette } from "./src/theme";
 import { Action, Notice, Pressable, Text, Typography, ui, useBack } from "./src/components/UI";
 import type { MachineProfile } from "./src/types";
 import {
-  type LidCloseFailover, detectLidCloseFailover, loadMachines, probeMachineTier, saveMachines,
+  type LidCloseFailover, detectLidCloseFailover, ensureSupabaseSession, loadMachines, probeMachineTier, saveMachines,
 } from "./src/store/machines";
 import { TaskmasterClient } from "./src/transport/client";
 import {
@@ -57,7 +57,26 @@ function Devices({ theme }: { theme: ThemePalette }) {
   const [incomingLink, setIncomingLink] = useState<string | null>(null);
   const [failover, setFailover] = useState<LidCloseFailover | null>(null);
   const probeId = useRef(0);
+  const machinesRef = useRef(machines);
+  machinesRef.current = machines;
   const active = machines.find((m) => m.id === activeId) ?? machines[0];
+  const activeIdRef = useRef(active?.id ?? null);
+  activeIdRef.current = active?.id ?? null;
+  const onSession = useCallback((next: MachineProfile) => {
+    const curr = machinesRef.current;
+    const list = curr.map((m) => m.id === next.id ? {
+      ...m,
+      supabasePhoneToken: next.supabasePhoneToken,
+      supabaseRefreshToken: next.supabaseRefreshToken,
+      supabaseTokenExpiresAt: next.supabaseTokenExpiresAt,
+    } : m);
+    const changed = list.some((m, index) => m.supabasePhoneToken !== curr[index]?.supabasePhoneToken
+      || m.supabaseRefreshToken !== curr[index]?.supabaseRefreshToken
+      || m.supabaseTokenExpiresAt !== curr[index]?.supabaseTokenExpiresAt);
+    if (!changed) return;
+    setMachines(list);
+    void saveMachines(list, activeIdRef.current);
+  }, []);
 
   function closePairing() {
     setPairingOpen(false);
@@ -94,9 +113,10 @@ function Devices({ theme }: { theme: ThemePalette }) {
     if (!active) return;
     const id = ++probeId.current;
     const next = await Promise.all(machines.map(async (m) => {
-      const result = await probeMachineTier(m);
-      return { ...m, ...result, activeEndpoint: result.activeEndpoint, latencyMs: result.latencyMs,
-        lastSeenAt: result.online ? new Date().toISOString() : m.lastSeenAt };
+      const prepared = await ensureSupabaseSession(m);
+      const result = await probeMachineTier(prepared);
+      return { ...prepared, tier: result.tier, activeEndpoint: result.activeEndpoint, latencyMs: result.latencyMs,
+        online: result.online, lastSeenAt: result.online ? new Date().toISOString() : prepared.lastSeenAt };
     }));
     if (probeId.current !== id) return;
     const updated = next.find((m) => m.id === active.id);
@@ -127,13 +147,14 @@ function Devices({ theme }: { theme: ThemePalette }) {
     dismissFailover={() => setFailover(null)} add={() => setPairingOpen(true)}
     switchMachine={(id) => select(machines, id)}
     switchProject={(path) => select(machines.map((m) => m === active ? { ...m, activeProject: path } : m), active.id)}
+    onSession={onSession}
     remove={(id) => {
       const next = machines.filter((m) => m.id !== id);
       select(next, id === active.id ? next[0]?.id ?? null : active.id);
     }} />;
 }
 
-function Workspace({ theme, machines, active, probe, failover, dismissFailover, add, switchMachine, switchProject, remove }: {
+function Workspace({ theme, machines, active, probe, failover, dismissFailover, add, switchMachine, switchProject, remove, onSession }: {
   theme: ThemePalette;
   machines: MachineProfile[];
   active: MachineProfile;
@@ -144,13 +165,14 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   switchMachine: (id: string) => void;
   switchProject: (path: string) => void;
   remove: (id: string) => void;
+  onSession: (machine: MachineProfile) => void;
 }) {
   const [screen, setScreen] = useState<Destination>("Bots");
   const [showCoding, setShowCoding] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
   const [prompt, setPrompt] = useState("");
-  const client = useMemo(() => new TaskmasterClient(active, fetch, streamFetch), [active]);
+  const client = useMemo(() => new TaskmasterClient(active, fetch, streamFetch, onSession), [active, onSession]);
   const runs = useResource(useCallback(() => client.listRuns(), [client]), []);
   const approvals = useResource(useCallback(() => client.listApprovals(), [client]), []);
   const projects = useResource(useCallback(async () => (await client.listProjects()).projects, [client]), []);

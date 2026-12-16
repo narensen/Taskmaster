@@ -1,1 +1,5 @@
 target/
+.taskmaster/devices.json
+ANRF_Venture_Scale_Researchers.docx
+**/__pycache__/
+*.pyc

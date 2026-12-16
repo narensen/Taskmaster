@@ -180,6 +180,7 @@ pub struct ComputerCapabilities {
     pub chrome_extension_connected: bool,
     pub chrome_extension_paused: bool,
     pub chrome_extension_tabs: usize,
+    pub dexter: crate::dexter::DexterStatus,
 }
 
 pub(crate) fn parse_xrdb_dpi_scale(out: &str) -> Option<f64> {
@@ -484,6 +485,7 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         chrome_extension_connected: ext.connected,
         chrome_extension_paused: ext.paused,
         chrome_extension_tabs: ext.tab_count,
+        dexter: crate::dexter::status(),
     }
 }
 
@@ -3357,6 +3359,15 @@ pub(crate) fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<
             .and_then(Value::as_u64)
             .unwrap_or(12)
             .clamp(1, 25) as usize;
+        if let Some(target_app) = args
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = run_computer_action("switch_app", &json!({ "app": target_app }));
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
         let caps = detect_capabilities(true);
         let backend = caps
             .screenshot_backend
@@ -4272,20 +4283,49 @@ impl Extension for ComputerTools {
         if !matches!(role, WebRole::Planner | WebRole::Worker) {
             return Vec::new();
         }
-        let mut act_enum = vec![
+        let dexter_ready = crate::dexter::is_server_running() || crate::dexter::is_installed();
+        let mut act_enum = Vec::new();
+        if dexter_ready {
+            act_enum.push("dexter");
+        }
+        act_enum.extend([
             "switch_app", "click_text", "find_text", "ui_tree", "batch", "move", "click", "drag",
             "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "list_apps", "open_url",
-        ];
+        ]);
         if crate::virtual_desktop::active_virtual_display().is_some()
             || crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
         {
             act_enum.push("open_chrome_cdp");
         }
-        if crate::dexter::is_server_running() || crate::dexter::is_installed() {
-            act_enum.push("dexter");
-        }
         act_enum.extend(["cursor_pos", "clipboard_read", "clipboard_write"]);
-        vec![
+        let mut tools = Vec::new();
+        if dexter_ready {
+            tools.push(json!({
+                "name": "dexter_act",
+                "description": "PRIMARY native desktop motor control powered by SteelmanLabs Dexter-1 0.8B local GPU (~1.2s closed-loop). Use for NATIVE desktop apps (NOT websites when Chrome Extension `browser_*` is connected!). ALWAYS pass `app` (e.g. 'Google Chrome', 'T3 Code', 'Slack') or focus the target window first so Dexter never clicks the wrong foreground app (like File Explorer).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["instruction"],
+                    "properties": {
+                        "instruction": {
+                            "type": "string",
+                            "description": "Short, concrete visual-motor instruction for a visible target on screen (e.g. 'Click the Settings button', 'Click the Send icon', 'Drag the slider right')"
+                        },
+                        "app": {
+                            "type": "string",
+                            "description": "Target application/window name to focus before Dexter acts (e.g. 'Google Chrome', 'T3 Code') so Dexter acts on the right window"
+                        },
+                        "max_steps": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 25,
+                            "description": "Optional max closed-loop motor steps (default 12)"
+                        }
+                    }
+                }
+            }));
+        }
+        tools.extend([
             json!({
                 "name": "computer_screen",
                 "description": "Capture the desktop screen overlaid with a normalized 0–1000 coordinate grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right) plus a text map of visible UI labels & exact 0–1000 coordinates. Do NOT call before `open_url` or `switch_app` when the target app/URL is known, and do NOT call again if `capture_after` already returned the latest frame. Optionally pass `region` in 0–1000 units to zoom with a 50-unit grid.",
@@ -4366,7 +4406,8 @@ impl Extension for ComputerTools {
                     }
                 }
             }),
-        ]
+        ]);
+        tools
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
@@ -4378,6 +4419,15 @@ impl Extension for ComputerTools {
             return None;
         }
         match tm_dictionary::strip_dict_prefix(name) {
+            "dexter_act" => {
+                let mut merged = args.clone();
+                if let Some(obj) = merged.as_object_mut() {
+                    obj.insert("action".into(), json!("dexter"));
+                } else {
+                    merged = json!({ "action": "dexter" });
+                }
+                Some(self.handle_act(grant, &merged).await)
+            }
             "computer_screen" => Some(self.handle_screen(grant, args).await),
             "computer_act" => Some(self.handle_act(grant, args).await),
             _ => None,
@@ -4405,7 +4455,12 @@ mod tests {
 
         let on = ComputerTools::new(true, live);
         let names: Vec<String> = on.tools(&master).into_iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
-        assert_eq!(names, vec!["computer_screen", "computer_act"]);
+        let expected = if crate::dexter::is_installed() {
+            vec!["dexter_act", "computer_screen", "computer_act"]
+        } else {
+            vec!["computer_screen", "computer_act"]
+        };
+        assert_eq!(names, expected);
         assert!(on.tools(&verifier).is_empty());
     }
 

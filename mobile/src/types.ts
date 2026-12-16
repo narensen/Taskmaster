@@ -395,6 +395,7 @@ export interface ComputerStatusSummary {
   chrome_extension_paused?: boolean;
   chrome_extension_tabs?: number;
   chrome_extension?: ChromeExtensionStatusSummary | null;
+  dexter?: DexterStatusSummary | null;
 }
 
 export interface ComputerScreenSnapshot {

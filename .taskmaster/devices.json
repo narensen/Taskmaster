@@ -141,5 +141,18 @@
       "approve",
       "admin"
     ]
+  },
+  {
+    "hash": "d7ed15c7648254cb341fd17034544da467588e9055b70f10a81331529d400abb",
+    "label": "Phone Test",
+    "kind": "phone",
+    "created": "2026-12-16T06:23:02Z",
+    "last_seen": "2026-12-16T06:23:02Z",
+    "scopes": [
+      "read",
+      "runs:write",
+      "approve",
+      "admin"
+    ]
   }
 ]

@@ -2024,6 +2024,22 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 .map_err(|e| format!("{e}"))?;
             Ok(json!({ "stopped": stopped, "dexter": dexter }))
         }
+        "computer.act" => {
+            let action = payload["action"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dexter")
+                .to_string();
+            let args = payload.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::computer_use::run_computer_action(&action, &args)
+            })
+            .await
+            .map_err(|e| format!("{e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+            Ok(json!({ "ok": true, "result": res }))
+        }
         "card.answer" => {
             let bot_id = payload["bot_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("bot_id is required")?.to_string();
             let card_id = payload["card_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("card_id is required")?.to_string();

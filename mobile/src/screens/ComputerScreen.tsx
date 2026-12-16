@@ -37,6 +37,8 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
   const [capturing, setCapturing] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
+  const [dexterCmd, setDexterCmd] = useState("");
+  const [dexterTrace, setDexterTrace] = useState<string | null>(null);
   const [replyNotes, setReplyNotes] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
 
@@ -50,7 +52,7 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
       ]);
       setStatus(st);
       setSessions(sess);
-      setDexter(dex);
+      setDexter(st.dexter ?? dex);
       setT3Code(t3);
       setError(null);
     } catch (err) {
@@ -214,6 +216,35 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
             />
           )}
         </View>
+        {dexter?.installed && (
+          <View style={{ gap: 6, marginTop: 8 }}>
+            <TextInput
+              value={dexterCmd}
+              onChangeText={setDexterCmd}
+              placeholder="Direct Dexter-1 instruction (e.g. Click Settings)…"
+              placeholderTextColor={theme.muted}
+              style={[styles.input, { color: theme.ink, borderColor: theme.line, backgroundColor: theme.surface }]}
+            />
+            <View style={styles.actionsRow}>
+              <Action
+                theme={theme}
+                label={busyAction === "dexter-run" ? "Running Dexter…" : "Run with Dexter"}
+                disabled={busyAction !== null || !dexterCmd.trim()}
+                onPress={() =>
+                  void runControl("dexter-run", async () => {
+                    const inst = dexterCmd.trim();
+                    const res = await client.runDexterAction(inst);
+                    setDexterTrace(res.result || "Dexter action completed.");
+                    setDexterCmd("");
+                  })
+                }
+              />
+            </View>
+            {dexterTrace && (
+              <Text style={[ui.meta, { color: theme.muted }]}>{dexterTrace}</Text>
+            )}
+          </View>
+        )}
       </View>
 
       {waitingSessions.length > 0 && (

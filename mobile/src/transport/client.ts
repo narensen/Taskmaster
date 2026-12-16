@@ -27,7 +27,7 @@ import type {
   T3PromptResult,
   TransportTier,
 } from "../types";
-import { normalizeBaseUrl, probeMachineTier } from "../store/machineLogic";
+import { normalizeBaseUrl, probeMachineTier, supabaseAuthHeaders } from "../store/machineLogic";
 
 class DaemonError extends Error {}
 
@@ -205,12 +205,14 @@ export class TaskmasterClient {
       throw new Error("Supabase Cloud Relay is not configured for this machine.");
     }
     const base = normalizeBaseUrl(this.machine.supabaseUrl!);
-    const headers = {
-      "Content-Type": "application/json",
-      apikey: this.machine.supabaseAnonKey!,
-      Authorization: `Bearer ${this.machine.supabasePhoneToken || this.machine.supabaseAnonKey!}`,
-      Prefer: "return=representation",
-    };
+    const headers = supabaseAuthHeaders(
+      this.machine.supabaseAnonKey!,
+      this.machine.supabasePhoneToken,
+      {
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      }
+    );
     const scopedPayload =
       this.machine.activeProject && !payload.project && kind !== "project.open"
         ? { ...payload, project: this.machine.activeProject }
@@ -579,10 +581,7 @@ export class TaskmasterClient {
   // ---- Bot Sessions & Voice Sync (Voice Plan Phase 2) ----
 
   private supabaseRestHeaders(): Record<string, string> {
-    return {
-      apikey: this.machine.supabaseAnonKey!,
-      Authorization: `Bearer ${this.machine.supabasePhoneToken || this.machine.supabaseAnonKey!}`,
-    };
+    return supabaseAuthHeaders(this.machine.supabaseAnonKey!, this.machine.supabasePhoneToken);
   }
 
   async listBots(): Promise<BotSummary[]> {
@@ -710,6 +709,14 @@ export class TaskmasterClient {
         const res = await this.sendRelayCommand<{ dexter?: DexterStatusSummary }>("dexter.stop", {});
         return res.dexter ?? null;
       }
+    );
+  }
+
+  async runDexterAction(instruction: string): Promise<{ ok?: boolean; result?: string }> {
+    const payload = { action: "dexter", instruction };
+    return this.withAutoFallback(
+      () => this.directJson<{ ok?: boolean; result?: string }>("/api/computer/act", { method: "POST", body: payload }),
+      () => this.sendRelayCommand<{ ok?: boolean; result?: string }>("computer.act", payload, 45000)
     );
   }
 

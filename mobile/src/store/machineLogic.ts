@@ -156,6 +156,24 @@ async function probeDirectEndpoint(
   }
 }
 
+/** Build Supabase PostgREST headers compatible with both legacy JWT anon keys and `sb_publishable_*` keys. */
+export function supabaseAuthHeaders(
+  anonKey: string,
+  phoneToken?: string,
+  extra?: Record<string, string>
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    apikey: anonKey,
+    ...extra,
+  };
+  const bearer = (phoneToken || "").trim() || anonKey.trim();
+  // Modern Supabase `sb_publishable_*` / `sb_secret_*` keys are NOT JWTs and cause HTTP 401 if sent as Bearer.
+  if (bearer && !bearer.startsWith("sb_publishable_") && !bearer.startsWith("sb_secret_")) {
+    headers.Authorization = `Bearer ${bearer}`;
+  }
+  return headers;
+}
+
 export async function probeMachineTier(
   machine: MachineProfile,
   fetchImpl: typeof fetch = fetch
@@ -167,14 +185,11 @@ export async function probeMachineTier(
       const timer = setTimeout(() => controller.abort(), 3000);
       const start = Date.now();
       const res = await fetchImpl(
-        `${normalizeBaseUrl(machine.supabaseUrl)}/rest/v1/tm_machines?machine_id=eq.${encodeURIComponent(
+        `${normalizeBaseUrl(machine.supabaseUrl)}/rest/v1/tm_machines?id=eq.${encodeURIComponent(
           machine.supabaseMachineId
-        )}&select=machine_id,online,last_seen_at`,
+        )}&select=id,online,last_seen_at`,
         {
-          headers: {
-            apikey: machine.supabaseAnonKey,
-            Authorization: `Bearer ${machine.supabasePhoneToken || machine.supabaseAnonKey}`,
-          },
+          headers: supabaseAuthHeaders(machine.supabaseAnonKey, machine.supabasePhoneToken),
           signal: controller.signal,
         }
       );

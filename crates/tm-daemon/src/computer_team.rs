@@ -2630,14 +2630,14 @@ impl ComputerTeamManager {
             let cdp_act = if has_virtual || cdp_up { "`open_chrome_cdp`, " } else { "" };
             let dexter_act = if dexter_available { "`dexter(instruction)`, " } else { "" };
             let dexter_line = if dexter_available {
-                "               • **Dexter-first motor control**: Default to `computer_act(action='dexter', instruction='Click ...')` for clicking/selecting visible UI targets (closed-loop local GPU, ~1.2s, zero coordinate guessing). Only if Dexter gets stuck (`impossible`, misses, or you need to read text), take ONE `computer_screen` to unstick that step, then resume back with `dexter`.\n"
+                "               • **`dexter_act(instruction, app?)` (MAIN native desktop motor)**: For NATIVE desktop apps (NOT websites when Chrome Extension `browser_*` is connected — always use `browser_*` for LinkedIn, Gmail, WhatsApp Web, and all web tabs!), default to `dexter_act(app='<Target App>', instruction='Click ...')` FIRST. ALWAYS pass `app` (or call `switch_app` first) so Dexter focuses the target window and never clicks a background/wrong app like File Explorer. Only if Dexter gets stuck (`impossible`, misses, or you need to read dense text), take ONE `computer_screen` to unstick that single step, then resume back with `dexter_act`.\n"
             } else {
                 ""
             };
             format!(
-                "{t3_code_doc}             - **Desktop GUI Automation (`computer_screen`, `computer_act` — ONLY use when desktop GUI interaction is actually needed, NEVER on pure chat/doc/web/MCP tasks):**\n\
-               • `computer_act(action, ...)`: {dexter_act}`list_apps`, `ui_tree`, `windows`, `focus_window`, {cdp_act}`switch_app`, `open_app`, `open_url`, `click_text`, `click(x, y | box)`, `type(text, press_enter?)`, `press(key)`, `scroll`, `drag`, `wait`, `batch(steps)` (up to 12).\n\
+                "{t3_code_doc}             - **Desktop GUI Automation (`dexter_act`, `computer_act`, `computer_screen` — ONLY use when desktop GUI interaction is actually needed, NEVER on pure chat/doc/web/MCP tasks):**\n\
 {dexter_line}\
+               • `computer_act(action, ...)`: {dexter_act}`list_apps`, `ui_tree`, `windows`, `focus_window`, {cdp_act}`switch_app`, `open_app`, `open_url`, `click_text`, `click(x, y | box)`, `type(text, press_enter?)`, `press(key)`, `scroll`, `drag`, `wait`, `batch(steps)` (up to 12).\n\
                • `computer_screen(region?)`: fallback screenshot with `0–1000` grid + `Visible UI elements` (use only when Dexter is stuck or you need to read screen text).\n\
                • `request_human_intervention(category, reason, instructions, options?)`: pause and ask the user for clarification/confirmation/login.\n"
             )
@@ -3307,13 +3307,13 @@ impl TeamTools {
         let spec_web_fetch = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "web_fetch");
         let spec_use_terminal = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "use_terminal");
         let spec_dexter_hint = if crate::dexter::is_installed() || crate::dexter::is_server_running() {
-            "Default to `computer_act(action='dexter', instruction='Click ...')` for visible desktop clicks/toggles (closed-loop local GPU). Only if Dexter gets stuck (`impossible`, misses, or you need to read text), take ONE `computer_screen` to unstick that single step, then resume back with `dexter`. "
+            "For websites when Chrome Extension `browser_*` is connected (LinkedIn, Gmail, WhatsApp Web, portals), ALWAYS use `browser_*` tools — NEVER `dexter_act`. For native desktop apps, default to `dexter_act(app='<Target App>', instruction='Click ...')` FIRST (always passing `app` or focusing the window first so Dexter never clicks the wrong foreground app). Only if Dexter gets stuck, take ONE `computer_screen` to unstick that step, then resume with `dexter_act`. "
         } else {
             ""
         };
         let brief = format!(
             "You are `{name}` (role: {role}), a specialist agent on Taskmaster's Computer Team.\n\
-             Complete ONLY your assigned task using `{spec_use_terminal}` (ALWAYS use this directly for shell commands, package/skill installs, scripts, and CLI checks instead of GUI terminals/notepads), `computer_screen`, `computer_act` (`dexter`, `ui_tree`, `move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`, `batch`), `computer_files`, `computer_inspect_point`, `computer_macro`, `computer_clipboard_history`, `computer_system`, `doc_create_xlsx`, `computer_pdf`, `request_human_intervention`, `{spec_web_search}`, or `{spec_web_fetch}`.{cdp_hint}\n\
+             Complete ONLY your assigned task using `{spec_use_terminal}` (ALWAYS use this directly for shell commands, package/skill installs, scripts, and CLI checks instead of GUI terminals/notepads), `dexter_act`, `computer_act` (`dexter`, `ui_tree`, `move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`, `batch`), `computer_screen`, `computer_files`, `computer_inspect_point`, `computer_macro`, `computer_clipboard_history`, `computer_system`, `doc_create_xlsx`, `computer_pdf`, `request_human_intervention`, `{spec_web_search}`, or `{spec_web_fetch}`.{cdp_hint}\n\
              ASK THE HUMAN WHENEVER UNCERTAIN OR BLOCKED: Never guess when multiple contacts, chats, accounts, videos, links, or files match (e.g. unsure who to message, whether the video/person on screen is the right one), or when encountering login/2FA/CAPTCHA/payment. Call `request_human_intervention(category='clarification'|'confirm_target'|'login', reason=..., instructions=..., options=[...])` immediately and wait for the human's answer.\n\
              When desktop interaction is part of your task, {spec_dexter_hint}never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`, use `ui_tree` for fast zero-screenshot native UI inspection, and use `click_text` / `0–1000` coordinates only when falling back from Dexter. Prefer `type(..., press_enter=true)` / `press('Enter')` to submit/send, `press('Esc')` to dismiss popups/modals, and chain intermediate steps in a single `batch` (up to 12) with `capture_after: true` only at the end.\n\
              STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\

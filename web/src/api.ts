@@ -2627,6 +2627,10 @@ export const api = {
       verified_sha256: boolean;
     }>("POST", "/api/update/apply", body ?? {}),
   computerStatus: () => call<ComputerCapabilities>("GET", "/api/computer/status"),
+  startDexter: () =>
+    call<{ dexter: NonNullable<ComputerCapabilities["dexter"]> }>("POST", "/api/dexter/start", {}),
+  stopDexter: () =>
+    call<{ stopped: boolean; dexter: NonNullable<ComputerCapabilities["dexter"]> }>("POST", "/api/dexter/stop", {}),
   setComputerUse: (enabled: boolean) =>
     call<ComputerCapabilities>("POST", "/api/computer/toggle", { enabled }),
   setComputerMode: (mode: "host" | "virtual") =>
@@ -4007,6 +4011,13 @@ export interface ComputerCapabilities {
   chrome_extension_connected?: boolean;
   chrome_extension_paused?: boolean;
   chrome_extension_tabs?: number;
+  dexter?: {
+    installed: boolean;
+    running: boolean;
+    server_url: string;
+    model: string;
+    install_dir: string;
+  };
 }
 
 export interface ComputerLimit {

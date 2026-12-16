@@ -3420,6 +3420,38 @@ export function AssistantWorkspace({
                     <summary>Desktop tools</summary>
                     <div className="stack small" style={{ gap: 6, marginTop: 8 }}>
                       <div className="row between gap">
+                        <span className="muted">Dexter-1 motor</span>
+                        <span className="row gap" style={{ alignItems: "center" }}>
+                          <span className="mono">
+                            {caps.dexter?.running
+                              ? "running · Dexter-1-0.8B"
+                              : caps.dexter?.installed
+                                ? "ready · auto-starts"
+                                : "not installed"}
+                          </span>
+                          {caps.dexter?.installed && (
+                            <button
+                              type="button"
+                              className="ghost tiny"
+                              onClick={async () => {
+                                try {
+                                  if (caps.dexter?.running) {
+                                    await api.stopDexter();
+                                  } else {
+                                    await api.startDexter();
+                                  }
+                                  setCaps(await api.computerStatus());
+                                } catch (e) {
+                                  setError(e instanceof Error ? e.message : String(e));
+                                }
+                              }}
+                            >
+                              {caps.dexter.running ? "Stop" : "Start"}
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                      <div className="row between gap">
                         <span className="muted">Chrome extension</span>
                         <span className="mono">
                           {caps.chrome_extension_connected

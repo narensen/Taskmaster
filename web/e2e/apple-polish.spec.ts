@@ -76,3 +76,19 @@ test("reduced motion closes the drawer without springing or transitions", async 
   await page.mouse.up();
   await expect(page.locator(".side.open")).toHaveCount(0);
 });
+test("headings use size-aware negative tracking and balanced wrapping", async ({ open, page }) => {
+  await open("/runs");
+  const h1 = page.locator(".gallery-page h1, [data-testid='home-heading']").first();
+  await expect(h1).toBeVisible();
+  const styles = await h1.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      letterSpacing: parseFloat(cs.letterSpacing),
+      fontSize: parseFloat(cs.fontSize),
+      textWrap: cs.getPropertyValue("text-wrap"),
+    };
+  });
+  expect(styles.fontSize).toBeGreaterThan(16);
+  expect(styles.letterSpacing).toBeLessThan(0);
+  expect(styles.textWrap).toBe("balance");
+});

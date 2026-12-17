@@ -28039,3 +28039,55 @@ a,
       visibility 0s linear 0s;
   }
 }
+/* Optical sizing and tracking that tightens as headings grow. */
+.shell { font-optical-sizing: auto; }
+.home-above > h1,
+.home-above > h2,
+.gallery-page .home-above h1,
+.ask-page .ask-head-row h1,
+.ask-hero h1,
+.page-head h1,
+.page-head h2,
+.run-head h1,
+.comp-hero-title {
+  text-wrap: balance;
+}
+.home-above > h1,
+.gallery-page .home-above h1,
+.ask-page .ask-head-row h1,
+.ask-hero h1,
+.page-head h1,
+.run-head h1,
+.comp-hero-title { letter-spacing: -0.022em; }
+.home-above > h2,
+.page-head h2 { letter-spacing: -0.015em; }
+.page-lede,
+.ask-sub,
+.comp-hero-sub,
+.comp-bot-reply,
+.comp-msg-user-text { text-wrap: pretty; }
+
+/* Reduced transparency: replace scrim translucency with near-solid dimming. */
+@media (prefers-reduced-transparency: reduce) {
+  .dlg-back,
+  .showall-back,
+  .palette-back,
+  .sheet-back,
+  .drawer-back { background: rgba(0, 0, 0, 0.88); }
+  .theme-light .dlg-back,
+  .theme-light .showall-back,
+  .theme-light .palette-back,
+  .theme-light .sheet-back,
+  .theme-light .drawer-back { background: rgba(24, 24, 27, 0.58); }
+}
+
+/* Increased contrast: firmer hairlines, stronger muted ink, heavier focus ring. */
+@media (prefers-contrast: more) {
+  .shell {
+    --line: color-mix(in srgb, var(--ink) 30%, var(--bg));
+    --line-strong: color-mix(in srgb, var(--ink) 52%, var(--bg));
+    --muted: color-mix(in srgb, var(--ink) 72%, var(--bg));
+  }
+  .shell :is(:focus-visible) { outline-width: 3px; }
+  .shell :is(input, textarea, select) { border-color: var(--line-strong); }
+}

@@ -2247,6 +2247,7 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
             body_of(crate::api::ops::computer_mode(State(app.clone()), Json(body)).await).await
         }
+        "computer.providers" => Ok(crate::api::phone_providers(app).await),
         "computer.start" => {
             let body: crate::api::ops::StartComputerSessionBody =
                 serde_json::from_value(payload.clone())

@@ -525,6 +525,15 @@ export class TaskmasterClient {
     return res.entry;
   }
 
+  async botProviders() {
+    type Catalog = { providers: import("../types").BotProvider[] };
+    const result = await this.withAutoFallback(
+      () => this.directJson<Catalog>("/api/providers"),
+      () => this.sendRelayCommand<Catalog>("computer.providers", {}, 30000)
+    );
+    return result.providers.filter(p => p.installed);
+  }
+
   async installedProviders() {
     const res = await this.directJson<{ providers: { id: string; name: string; installed: boolean }[] }>(
       "/api/providers"
@@ -1250,6 +1259,8 @@ export class TaskmasterClient {
   }
 
   async startComputerSession(input: {
+    harness?: string;
+    model?: string;
     task: string;
     bot_id?: string;
     parent_session_id?: string;

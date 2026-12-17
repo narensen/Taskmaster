@@ -237,7 +237,16 @@ export interface ConnectorStatus {
   health: string;
 }
 
+export interface BotProvider {
+  id: string;
+  name: string;
+  installed: boolean;
+  models: { id: string; name: string; default?: boolean }[];
+}
+
 export interface BotSummary {
+  harness?: string;
+  model?: string | null;
   custom_mcps?: string[];
   connectors?: ConnectorStatus[];
   id: string;
@@ -277,6 +286,8 @@ export interface BotJobState {
 }
 
 export interface ComputerSessionSummary {
+  harness?: string;
+  model?: string | null;
   id: string;
   bot_id?: string;
   bot_name?: string;

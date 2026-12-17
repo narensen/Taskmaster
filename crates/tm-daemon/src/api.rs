@@ -3391,6 +3391,16 @@ pub(crate) async fn cancel_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath
 
 // What the project knows.
 
+/// Only fetch the cached CLI catalog on explicit phone requests. Do not
+/// include shell commands or provider diagnostics in the relay response.
+pub(crate) async fn phone_providers(app: &App) -> Value {
+    let reports = app.providers.reports(false).await;
+    let providers: Vec<_> = reports.into_iter().filter(|p| p.installed)
+        .map(|p| json!({"id": p.id, "name": p.name, "installed": true, "models": p.models}))
+        .collect();
+    json!({"providers": providers})
+}
+
 async fn providers(State(app): State<Arc<App>>, Query(query): Query<HashMap<String, String>>) -> Reply {
     // `fresh=1` asks the CLIs now; otherwise a recent list is answered at once.
     let fresh = query.get("fresh").is_some_and(|v| v == "1" || v == "true");

@@ -804,7 +804,7 @@ impl SupabaseBridge {
             if !claimed {
                 continue;
             }
-            let clear_payload = matches!(cmd.kind.as_str(), "t3_code.auth.finish" | "push.phone");
+            let clear_payload = matches!(cmd.kind.as_str(), "t3_code.auth.finish" | "push.phone" | "voice.conversation");
             let outcome = if cmd.kind == "t3_code.auth.finish" || cmd.kind == "t3_code.auth.start" {
                 let relay = client.clone();
                 let machine = cfg.machine_id.clone();
@@ -2846,6 +2846,9 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
             let body: crate::api::ops::VoiceTranscribeBody = serde_json::from_value(payload.clone())
                 .map_err(|e| format!("invalid voice.transcribe payload: {e}"))?;
             body_of(crate::api::ops::computer_voice_transcribe(State(app.clone()), Json(body)).await).await
+        }
+        "voice.conversation" => {
+            body_of(crate::api::ops::voice_conversation(Json(payload.clone())).await).await
         }
         "voice.speak" => {
             let text = payload["text"]

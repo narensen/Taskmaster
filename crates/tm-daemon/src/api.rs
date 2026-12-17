@@ -915,6 +915,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/macros/{name}/run", post(ops::run_computer_macro))
         .route("/api/computer/macros/{name}/remove", post(ops::remove_computer_macro))
         .route("/api/computer/open-file", post(ops::open_computer_file))
+        .route("/api/voice/conversation", post(ops::voice_conversation))
         .route("/api/computer/voice/speak", post(ops::computer_voice_speak))
         .route(
             "/api/computer/voice/transcribe",

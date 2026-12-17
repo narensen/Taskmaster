@@ -390,7 +390,7 @@ fn read_ollama_stream(reader: impl std::io::BufRead, mut emit: impl FnMut(&str) 
     None
 }
 
-async fn fast_local_ollama_chat(
+pub(crate) async fn fast_local_ollama_chat(
     system_prompt: &str,
     user_prompt: &str,
     preferred_model: &str,

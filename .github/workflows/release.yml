@@ -351,3 +351,22 @@ jobs:
           rm -f SHA256SUMS.txt
           sha256sum -- * > SHA256SUMS.txt
           gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt --repo "$REPO" --clobber
+
+  mobile-update:
+    needs: release
+    if: vars.EXPO_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      EXPO_PROJECT_ID: ${{ vars.EXPO_PROJECT_ID }}
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --legacy-peer-deps
+      - run: npm run typecheck && npm run test:logic
+      - run: npx --yes eas-cli@16.28.0 update --channel production --platform all --message "$GITHUB_REF_NAME" --non-interactive

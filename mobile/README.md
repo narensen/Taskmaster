@@ -37,3 +37,14 @@ cd mobile && npm run typecheck
 # Pure logic smoke suite (Node 24+, zero external deps):
 cd mobile && npm run test:logic
 ```
+
+## Production updates and bot alerts
+
+The initial install requires a signed Android or iOS build. Expo Go is insufficient for testing remote notifications. Use the same Expo project for the builds and the release workflow.
+
+1. Create or select the Taskmaster Mobile project in Expo. Set `EXPO_PROJECT_ID` to its UUID locally, in the EAS production environment and as a GitHub Actions repository variable. Store an Expo access token as the Actions secret `EXPO_TOKEN`.
+2. Configure FCM v1 credentials for Android and APNs credentials for iOS in EAS. Set the Android Firebase configuration as an EAS file variable named `GOOGLE_SERVICES_JSON`. The application ID on both platforms is `dev.taskmaster.mobile`.
+3. From `mobile/`, run `npm ci --legacy-peer-deps`, then `npx eas-cli@16.28.0 build --profile production --platform all` with an authenticated Expo account. Distribute the signed builds through Google Play and TestFlight or the App Store.
+4. A published v* release runs the mobile-update job when the project variable is present. Installed production apps check on launch and normally use the downloaded JavaScript and assets on the next launch. Keep the app version unchanged for compatible updates. For native code, permissions or SDK changes, bump the version in app.json and distribute new signed builds. Older runtimes stay on their compatible update.
+
+Keep the updated daemon running, pair the phone, then select **Bots → Alerts → Turn on**. Use **Turn off** before removing a computer. Push registration is separate from pairing. Expo receives the device token and alert text, including T3 thread titles. Check delivery with the phone locked by completing a background bot task, then a T3 run. The daemon checks the latest 50 threads on the connected T3 instance every 15 seconds while notifications are configured. The first successful check establishes a baseline. Runs finished before that check or outside this window may be missed.

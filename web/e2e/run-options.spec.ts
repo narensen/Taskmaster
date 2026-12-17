@@ -128,7 +128,9 @@ test("New Run and Gallery are centered, and Computer is one chat for the open bo
       sp: rr(sp), spKids: [...sp.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
       heroKids: [...hero.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
       pad: [cs.paddingTop, cs.paddingBottom], heroMargin: [hc.marginTop, hc.marginBottom], scroll: [sp.scrollTop, sp.scrollHeight, sp.clientHeight],
-      banner: q(".connection-banner")?.textContent ?? null, vp: [innerWidth, innerHeight], ua: navigator.userAgent };
+      banner: q(".connection-banner")?.textContent ?? null,
+      hcKids: [...q(".home-composer")!.querySelectorAll("*")].map(c => { const b = c.getBoundingClientRect(); const st = getComputedStyle(c); return b.height > 40 || b.height === 0 ? ((c.className && String(c.className.baseVal ?? c.className).slice(0,40)) || c.tagName) + " " + c.tagName + " " + JSON.stringify(rr(c)) + " disp=" + st.display + " minH=" + st.minHeight + " h=" + st.height + (c.hasAttribute("hidden") ? " HIDDEN" : "") : null; }).filter(Boolean).slice(0, 60),
+      hcText: q(".home-composer")!.textContent!.slice(0, 300), vp: [innerWidth, innerHeight], ua: navigator.userAgent };
   })));
   expect(Math.abs(newRunCenters.h1MidX - newRunCenters.mainMidX)).toBeLessThan(8);
   expect(Math.abs(newRunCenters.heroMidY - newRunCenters.mainMidY)).toBeLessThan(60);

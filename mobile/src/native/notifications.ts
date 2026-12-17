@@ -24,7 +24,7 @@ export interface LockScreenActionHandlers {
  * Configure APNs / FCM notification categories so approvals and rate-limit pauses can be
  * acted on directly from the iOS/Android lock screen without opening the app.
  */
-export async function registerActionableNotifications(): Promise<boolean> {
+export async function registerActionableNotifications(requestPermission = true): Promise<boolean> {
   Notifications.setNotificationHandler({
     handleNotification: async () => ({
       shouldShowBanner: true,
@@ -34,9 +34,14 @@ export async function registerActionableNotifications(): Promise<boolean> {
     }),
   });
 
+  if (Platform.OS === "android") {
+    await Notifications.setNotificationChannelAsync("bots", {
+      name: "Bot notifications", importance: Notifications.AndroidImportance.HIGH,
+    });
+  }
   const existing = await Notifications.getPermissionsAsync();
   let status = existing.status;
-  if (status !== "granted") {
+  if (requestPermission && status !== "granted") {
     const req = await Notifications.requestPermissionsAsync();
     status = req.status;
   }

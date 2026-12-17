@@ -391,6 +391,13 @@ export class TaskmasterClient {
     );
   }
 
+  async phonePush(body: Record<string, unknown>) {
+    return this.withAutoFallback(
+      () => this.directJson<{ key?: string }>("/api/push/phone", { method: "POST", body }),
+      () => this.sendRelayCommand<{ key?: string }>("push.phone", body, 30000)
+    );
+  }
+
   // ---- Runs & Steering ----
 
   async listRuns(): Promise<RunSummary[]> {

@@ -1,7 +1,8 @@
+import { togglePush } from "./push";
 import { readLogin, startLogin } from "./t3";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { ChevronRight, Clock3, History as HistoryIcon, Inbox, LogOut, RefreshCw, Search } from "lucide-react";
+import { Bell, ChevronRight, Clock3, History as HistoryIcon, Inbox, LogOut, RefreshCw, Search } from "lucide-react";
 import type { ApprovalItem, ComputerSessionSummary, MachineProfile, MobileRoutineSummary, RunSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { BotAvatar, TaskmasterMark } from "../src/components/BotAvatar";
@@ -441,6 +442,10 @@ function Workspace({ profile }: { profile: MachineProfile }) {
           <i aria-hidden />
           {status}
         </span>
+        <button className="cloud-icon" aria-label="Bot notifications" disabled={!online}
+          onClick={() => void togglePush(client).then(setNotice, (error) => setNotice(message(error)))}>
+          <Bell size={17} />
+        </button>
         <button className="cloud-icon" aria-label="Refresh" onClick={() => refresh((n) => n + 1)}>
           <RefreshCw size={17} />
         </button>

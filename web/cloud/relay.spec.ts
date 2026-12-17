@@ -100,6 +100,11 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
     }
     if (path === "tm_commands" && req.method() === "POST") {
       const { kind, payload_json } = req.postDataJSON();
+      if (kind === "push.phone") {
+        if (payload_json.action === "key") return json([{ id: "vapid" }]);
+        expect(payload_json.subscription).toMatchObject({ endpoint: "https://fcm.googleapis.com/test", auth: "auth", p256dh: "public" });
+        return json([{ id: "registered" }]);
+      }
       if (kind === "t3_code.auth.start") {
         expect(payload_json.origin).toBe(origin);
         return json([{ id: "start" }]);
@@ -122,6 +127,8 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       });
       return json([{ id: "one" }]);
     }
+    if (path === "tm_commands" && req.url().includes("id=eq.vapid"))
+      return json([{ status: "done", result_json: { key: "test-key" } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.providers"))
       return json([{ status: "done", result_json: { providers: [
         { id: "codex", installed: true, name: "Codex", models: [{ id: "example", name: "Example" }] },
@@ -159,6 +166,21 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   // The directory reuses the main app's bots screen: main assistant first, then bots.
   await expect(page.getByRole("button", { name: "Chat with Taskmaster" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Chat with Scout" })).toContainText("Waiting for you");
+  await page.evaluate(() => {
+    Object.defineProperty(Notification, "requestPermission", { value: async () => "granted" });
+    Object.defineProperty(navigator, "serviceWorker", { value: {
+      register: async () => {},
+      ready: Promise.resolve({ pushManager: {
+        getSubscription: async () => null,
+        subscribe: async ({ applicationServerKey }: PushSubscriptionOptionsInit) => {
+          if (applicationServerKey !== "test-key") throw new Error("Wrong push key");
+          return { endpoint: "https://fcm.googleapis.com/test", toJSON: () => ({ keys: { auth: "auth", p256dh: "public" } }) };
+        },
+      } }),
+    } });
+  });
+  await page.getByRole("button", { name: "Bot notifications" }).click();
+  await expect(page.getByText("Bot notifications on")).toBeVisible();
   // History keeps earlier conversations out of the bots home. Inbox surfaces handoffs.
   await page.getByRole("button", { name: /Inbox$/ }).click();
   await expect(page.getByText("Which card should I use?")).toBeVisible();

@@ -25,3 +25,9 @@ Use a desktop build with the phone origin configured above and publish the match
 3. Return in the same browser tab. Wait for **T3 Code connected and tools verified**. If the request expires, start again from Inbox. A new request replaces the previous one for that phone.
 
 The computer keeps the PKCE verifier and MCP token. The paired relay carries a one-time authorization code, which the daemon clears from the command on completion. Taskmaster tests the new grant against local T3 Code before replacing the saved connection. Disabling phone sign-in prevents new sign-ins. Revoke existing grants in T3 Code and revoke lost phones under Devices.
+
+## Bot notifications
+
+Deploy the cloud build over HTTPS with /phone-sw.js at the origin root. Pair with an updated daemon and tap the bell to allow notifications. On iPhone, first add the site to the Home Screen and open it there. Tap the bell again to unsubscribe before forgetting the computer. Push subscriptions are independent of pairing.
+
+Keep the computer online. The daemon sends approval requests, background bot results, Taskmaster run outcomes and T3 completion or failure alerts. Connect T3 as described above and allow one 15-second check before starting a test run. Close the phone app and confirm the notification arrives. Tapping it opens the cloud app.

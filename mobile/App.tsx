@@ -1,3 +1,4 @@
+import * as Notifications from "expo-notifications";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert, AppState, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, View, useColorScheme,
@@ -97,7 +98,7 @@ function Devices({ theme }: { theme: ThemePalette }) {
     }
     void Linking.getInitialURL().then(openLink);
     const sub = Linking.addEventListener("url", ({ url }) => openLink(url));
-    void registerActionableNotifications().catch(() => false);
+    void registerActionableNotifications(false).catch(() => false);
     return () => sub.remove();
   }, []);
 
@@ -173,6 +174,19 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const [menu, setMenu] = useState(false);
   const [prompt, setPrompt] = useState("");
   const client = useMemo(() => new TaskmasterClient(active, fetch, streamFetch, onSession), [active, onSession]);
+  async function setBotAlerts(enabled: boolean) {
+    try {
+      if (enabled && !(await registerActionableNotifications())) {
+        throw new Error("Allow notifications in your phone settings.");
+      }
+      const { data: token } = await Notifications.getExpoPushTokenAsync();
+      await client.phonePush({ action: "native", token, enabled });
+      Alert.alert(enabled ? "Bot notifications on" : "Bot notifications off", active.name);
+    } catch (error) {
+      Alert.alert("Could not change notifications", error instanceof Error ? error.message : "Try again.");
+    }
+  }
+
   const runs = useResource(useCallback(() => client.listRuns(), [client]), []);
   const approvals = useResource(useCallback(() => client.listApprovals(), [client]), []);
   const projects = useResource(useCallback(async () => (await client.listProjects()).projects, [client]), []);
@@ -263,6 +277,12 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
           <Text style={[ui.title, { color: theme.ink }]}>{screen}</Text>
           <Text numberOfLines={1} style={[ui.meta, { color: theme.muted }]}>{context}</Text>
         </Pressable>
+        {screen === "Bots" && <Action theme={theme} label="Alerts" onPress={() =>
+          Alert.alert("Bot notifications", "Receive approvals and run updates from " + active.name + " through Expo, including thread titles.", [
+            { text: "Cancel", style: "cancel" },
+            { text: "Turn off", onPress: () => void setBotAlerts(false) },
+            { text: "Turn on", onPress: () => void setBotAlerts(true) },
+          ])} />}
         {decisions.length > 0 && screen !== "Inbox" &&
           <Action theme={theme} label="Inbox" onPress={() => navigate("Inbox")} />}
       </View>}

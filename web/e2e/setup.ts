@@ -32,7 +32,7 @@ export default async function setup() {
     detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
     // Its own holder (H3), so a test run's builders never share the person's.
-    env: { ...process.env, XDG_DATA_HOME: join(base, "data"), TASKMASTER_SKILLS: skills, TASKMASTER_HOLD: join(base, "hold/hold.sock"), ...(process.env.SHOTS ? {} : { HOME: join(base, "home") }) },
+    env: { ...process.env, TM_OLLAMA_URL: "http://127.0.0.1:9", XDG_DATA_HOME: join(base, "data"), TASKMASTER_SKILLS: skills, TASKMASTER_HOLD: join(base, "hold/hold.sock"), ...(process.env.SHOTS ? {} : { HOME: join(base, "home") }) },
   });
   const line = await new Promise<string>((ok, fail) => {
     let said = "";

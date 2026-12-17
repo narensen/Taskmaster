@@ -1,6 +1,6 @@
 import { Activity, ChevronDown, ArrowLeft, ArrowUp, Monitor, Square, SquarePen } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import type { BotAside, BotProvider, ComputerSessionSummary } from "../../mobile/src/types";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { BotAside, BotMessageRow, BotProvider, ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { Avatar, type Portrait } from "./Directory";
 import { statusWord, waiting } from "./model";
@@ -52,12 +52,36 @@ function Handoff({ s, act, client, disabled }: { s: ComputerSessionSummary; act:
   );
 }
 
+// One subscription per open chat. A partial reply only invalidates its own
+// turn, even when the command acknowledgement arrives after the first words.
+function replyStore() {
+  const rows = new Map<string, BotMessageRow>();
+  const listeners = new Map<string, () => void>();
+  return {
+    receive(row: BotMessageRow) {
+      if (row.role !== "assistant" || row.message_key !== row.session_id + ":reply") return;
+      const prev = rows.get(row.session_id);
+      if (prev && prev.via !== "local-stream" && row.via === "local-stream") return;
+      if (rows.size >= 32 && !prev) rows.delete(rows.keys().next().value!);
+      rows.set(row.session_id, row);
+      listeners.get(row.session_id)?.();
+    },
+    subscribe(id: string, notify: () => void) {
+      listeners.set(id, notify);
+      return () => { listeners.delete(id); };
+    },
+    read: (id: string) => rows.get(id),
+  };
+}
+
 function Turn({
+  replies,
   s,
   act,
   client,
   disabled,
 }: {
+  replies: ReturnType<typeof replyStore>;
   s: ComputerSessionSummary;
   act: Act;
   client: TaskmasterClient;
@@ -85,7 +109,10 @@ function Turn({
     }
   }
   const steps = s.job?.milestones ?? [];
-  const live = s.status === "running";
+  const row = useSyncExternalStore(notify => replies.subscribe(s.id, notify), () => replies.read(s.id));
+  const preview = s.status === "running" && !s.final_reply ? row : undefined;
+  const live = s.status === "running" && (!preview || preview.via === "local-stream");
+  const local = preview?.via === "local-stream" || s.model?.startsWith("ollama/");
   return (
     <article className="cloud-turn" data-status={s.status}>
       <p className="cloud-msg-user">{s.task}</p>
@@ -93,9 +120,15 @@ function Turn({
         <div className="cloud-author">
           <strong>{s.bot_name || "Assistant"}</strong>
           <time>{time(s.created_at)}</time>
-          {s.harness && <span>{[s.harness, s.model].filter(Boolean).join(" · ")}</span>}
+          {local ? <span>Local · {s.model?.startsWith("ollama/") ? s.model.slice(7) : "Ollama"}</span>
+            : s.harness && <span>{[s.harness, s.model].filter(Boolean).join(" · ")}</span>}
         </div>
-        {live && (
+        {preview && <div className="cloud-reply" aria-busy={live}>{preview.text}</div>}
+        {preview && live && <button className="cloud-ghost cloud-stop-reply" disabled={disabled}
+          onClick={() => void act(() => client.cancelComputerSession(s.id), "Stop requested")}>
+          <Square size={13} /> Stop reply
+        </button>}
+        {live && !preview && (
           <div className="cloud-job">
             <div className="cloud-job-head">
               <span className="cloud-job-glyph" aria-hidden />
@@ -139,7 +172,7 @@ function Turn({
             {s.error}
           </p>
         )}
-        {!live && !waiting(s) && !s.final_reply && !s.error && <p className="cloud-muted">{statusWord(s)}.</p>}
+        {!live && !preview && !waiting(s) && !s.final_reply && !s.error && <p className="cloud-muted">{statusWord(s)}.</p>}
       </div>
     </article>
   );
@@ -166,6 +199,11 @@ export function Chat({
   fresh: () => void;
   started: (s: ComputerSessionSummary) => void;
 }) {
+  const replies = useMemo(replyStore, [bot.id, client]);
+  useEffect(() => {
+    const sub = client.subscribeBotMessages(bot.id, { onMessage: replies.receive });
+    return () => sub.close();
+  }, [bot.id, client, replies]);
   const [draft, setDraft] = useState("");
   const [screen, setScreen] = useState("");
   const [catalog, setCatalog] = useState<BotProvider[]>();
@@ -255,7 +293,7 @@ export function Chat({
           <ChevronDown size={15} aria-hidden />
         </summary>
         <div className="cloud-provider-fields">
-          <small>Applies to the next task in this chat. Running tasks keep their provider.</small>
+          <small>For new tasks. Everyday chat can use Ollama on your computer.</small>
           {loading ? <p role="status">Loading providers…</p> : !catalog?.length ? <>
             <p>{!online ? "Computer offline" : providerError || "No installed providers found."}</p>
             <button className="cloud-ghost" disabled={!online} onClick={() => void loadProviders()}>Retry</button>
@@ -278,7 +316,7 @@ export function Chat({
       )}
       <div className="cloud-thread">
         {thread.length ? (
-          thread.map((s) => <Turn key={s.id} s={s} act={act} client={client} disabled={disabled} />)
+          thread.map((s) => <Turn key={s.id} replies={replies} s={s} act={act} client={client} disabled={disabled} />)
         ) : (
           <div className="cloud-hero">
             <Avatar bot={bot} size={120} />

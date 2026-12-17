@@ -34,6 +34,12 @@ export function ComputerSettingsPanel(props: SettingsProps) {
 
 function SettingsForm({ compact, onSaved, initial, reload }: SettingsProps & { initial: ComputerSettings; reload: () => void }) {
   const providers = useProviders();
+  const ollama = useQuery({
+    queryKey: ["computer-ollama-models"],
+    queryFn: async () => (await api.nativeProviders(true)).find(p => p.id === "ollama")?.local_models
+      ?.filter(name => !name.toLowerCase().includes("cloud")) ?? [],
+    staleTime: 60_000, retry: false, refetchOnWindowFocus: false,
+  });
   const installed = useMemo(
     () => (providers.data ?? []).filter((p) => p.installed),
     [providers.data],
@@ -109,6 +115,37 @@ function SettingsForm({ compact, onSaved, initial, reload }: SettingsProps & { i
             <Save size={12} /> {saving ? "Saving…" : "Save"}
           </button>
         </div>
+      </div>
+
+      <div className="comp-settings-group">
+        <div className="comp-settings-title">Bot conversations</div>
+        <div className="comp-settings-grid">
+          <label className="comp-settings-field">
+            <span className="small muted">Chat routing</span>
+            <select value={form.fast_chat_enabled === false ? "provider" : form.fast_chat_fallback === false ? "local" : "auto"}
+              onChange={e => {
+                const mode = e.target.value;
+                setForm(f => ({ ...f, fast_chat_enabled: mode !== "provider", fast_chat_fallback: mode === "auto" }));
+              }}>
+              <option value="local">Local chat only</option>
+              <option value="auto">Local first, allow provider fallback</option>
+              <option value="provider">Always use provider</option>
+            </select>
+          </label>
+          <label className="comp-settings-field">
+            <span className="small muted">Ollama model</span>
+            <select disabled={form.fast_chat_enabled === false} value={form.fast_chat_model ?? ""}
+              onChange={e => setForm({ ...form, fast_chat_model: e.target.value })}>
+              <option value="">Auto · prefer Llama 3.2 3B</option>
+              {form.fast_chat_model && !ollama.data?.includes(form.fast_chat_model) &&
+                <option value={form.fast_chat_model}>{form.fast_chat_model} (saved)</option>}
+              {ollama.data?.map(name => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+        </div>
+        <p className="small muted">Applies to everyday conversation. Coding, attachments and tool requests still use your task provider or T3 MCP. Paired phones receive replies through the configured relay.</p>
+        {form.fast_chat_enabled !== false && !ollama.isPending && !ollama.data?.length &&
+          <p className="small muted" role="status">No local models detected. Start Ollama on this computer. <button type="button" className="ghost small" onClick={() => void ollama.refetch()}>Check again</button></p>}
       </div>
 
       <div className="comp-settings-group">

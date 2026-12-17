@@ -170,6 +170,9 @@ pub struct ComputerSettings {
     /// Preferred small local Ollama model for quick voice/chat turns (blank = auto-detect installed 1B-4B Ollama model).
     #[serde(default)]
     pub fast_chat_model: String,
+    /// Allow ordinary conversation to leave Ollama if it fails before replying.
+    #[serde(default = "default_true")]
+    pub fast_chat_fallback: bool,
 }
 
 impl Default for ComputerSettings {
@@ -199,6 +202,7 @@ impl Default for ComputerSettings {
             voice_wake_word: String::new(),
             fast_chat_enabled: true,
             fast_chat_model: String::new(),
+            fast_chat_fallback: true,
         }
     }
 }
@@ -235,15 +239,15 @@ impl ComputerSettings {
     }
 }
 
-/// Detect whether a short prompt is pure conversational banter / simple direct Q&A that
-/// needs zero tools, browsing, files, or computer actions (ideal for a fast local 3B-4B LLM).
+/// Text-only conversation without tool, current data, or workspace requests.
 pub(crate) fn is_pure_small_talk(task: &str) -> bool {
     let trimmed = task.trim();
-    if trimmed.is_empty() || trimmed.len() > 160 || trimmed.contains('\n') {
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains("```") {
         return false;
     }
     let low = trimmed.to_ascii_lowercase();
-    if low.contains("http://")
+    if requests_action(&low)
+        || low.contains("http://")
         || low.contains("https://")
         || low.contains("www.")
         || low.contains('/')
@@ -265,10 +269,18 @@ pub(crate) fn is_pure_small_talk(task: &str) -> bool {
         "create ", "write ", "edit ", "build ", "fix ", "run ", "execute ", "install ",
         "schedule ", "remind ", "watch ", "routine", "draft ", "send ", "reply ",
         "read ", "file", "folder", "terminal", "command", "screenshot", "capture",
-        "remember ", "forget ", "memory", "patent", "startup", "research ", "analyze ",
-        "t3code", "mcp", "map out", "summarize this", "summarize the page", "bot ", "connector",
+        "remember ", "forget ", "patent", "research ", "analyze ", "analyse ",
+        "latest ", "today’s ", "current price", "weather", "live data", "real-time", "news ",
+        "debug", "implement", "refactor", "deploy", "commit ", "push ", "pull request",
+        "codebase", "repository", "my repo", "my project", "deep dive", "detailed report",
+        "benchmark", "audit ", "test ", "generate code", "generate an image", "my computer",
+        "check ", "inspect ", "review ", "download ", "upload ", "use the ", "call ",
+        "translate the file", "attached", "attachment", "continue the task", "resume ",
+        "stop ", "cancel ", "steer ", "make a ", "make me ", "generate a ", "turn on ", "turn off ",
+        "t3code", "mcp", "map out", "summarize the page", "bot ", "connector",
     ];
-    if low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "t3")
+    if matches!(low.trim_end_matches(['.', '!']), "do it" | "do that" | "continue" | "proceed" | "go ahead" | "retry" | "try again" | "keep going" | "progress" | "status" | "go on")
+        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| matches!(word, "t3" | "code" | "coding" | "pdf" | "pptx" | "xlsx" | "docx" | "ssh" | "sql" | "bash" | "python" | "git" | "research" | "perf"))
         || TOOL_SIGNALS.iter().any(|kw| low.contains(kw))
     {
         return false;
@@ -291,8 +303,10 @@ fn resolve_fast_ollama_model_blocking(preferred: &str) -> Option<String> {
         return None;
     }
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(900))
+        .redirects(0).timeout(Duration::from_millis(900))
         .build();
+    let base = url::Url::parse(&ollama_base_url()).ok()?;
+    if !matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) { return None; }
     let url = format!("{}/api/tags", ollama_base_url());
     let resp = agent.get(&url).call().ok()?;
     let body: Value = resp.into_json().ok()?;
@@ -300,7 +314,9 @@ fn resolve_fast_ollama_model_blocking(preferred: &str) -> Option<String> {
         .get("models")
         .and_then(Value::as_array)?
         .iter()
+        .filter(|m| m["remote_model"].is_null() && m["remote_host"].is_null())
         .filter_map(|m| m.get("name").and_then(Value::as_str).map(str::to_string))
+        .filter(|name| !name.to_ascii_lowercase().contains("cloud"))
         .collect();
     if names.is_empty() {
         return None;
@@ -310,12 +326,8 @@ fn resolve_fast_ollama_model_blocking(preferred: &str) -> Option<String> {
         if let Some(exact) = names.iter().find(|n| n.eq_ignore_ascii_case(pref)) {
             return Some(exact.clone());
         }
-        if let Some(prefix) = names
-            .iter()
-            .find(|n| n.to_ascii_lowercase().starts_with(&pref.to_ascii_lowercase()))
-        {
-            return Some(prefix.clone());
-        }
+        let prefix = format!("{}:", pref.to_ascii_lowercase());
+        return names.into_iter().find(|n| n.to_ascii_lowercase().starts_with(&prefix));
     }
     // Prefer compact, fast general chat models (1B-4B) over heavy 7B+ coding models.
     const PREFERRED_SMALL: &[&str] = &[
@@ -343,55 +355,73 @@ fn resolve_fast_ollama_model_blocking(preferred: &str) -> Option<String> {
         .cloned()
 }
 
+pub(crate) fn local_conversation(task: &str, bot: &crate::bots::Bot, cfg: &ComputerSettings) -> bool {
+    cfg.fast_chat_enabled && !bot.is_t3_assistant() && is_pure_small_talk(task)
+}
+
+// Ollama sends NDJSON. Only message.content is user-visible. Stop previewing
+// at a possible inline thought tag and let the final sanitizer handle it.
+fn read_ollama_stream(reader: impl std::io::BufRead, mut emit: impl FnMut(&str) -> bool) -> Option<String> {
+    let mut text = String::new();
+    let mut sent = 0;
+    let mut last = Instant::now();
+    let mut preview = true;
+    for line in reader.lines() {
+        let line = line.ok()?;
+        if line.trim().is_empty() { continue; }
+        let frame: Value = serde_json::from_str(&line).ok()?;
+        if frame.get("error").is_some() { return None; }
+        let part = frame["message"]["content"].as_str().unwrap_or_default();
+        if text.len() + part.len() > 48 * 1024 { return None; }
+        preview &= !part.contains('<');
+        text.push_str(part);
+        let done = frame["done"] == true;
+        // Active chats × generated tokens. Append once, emit at most 20 batches/s.
+        if preview && sent < text.len() && (sent == 0 || done || last.elapsed() >= Duration::from_millis(50)) {
+            if !emit(&text[sent..]) { return None; }
+            sent = text.len();
+            last = Instant::now();
+        }
+        if done {
+            let clean = sanitize_final_reply(&text);
+            return (!clean.is_empty()).then_some(clean);
+        }
+    }
+    None
+}
+
 async fn fast_local_ollama_chat(
     system_prompt: &str,
     user_prompt: &str,
     preferred_model: &str,
+    mut on_chunk: impl FnMut(&str, &str),
 ) -> Option<(String, String)> {
     let sys = system_prompt.to_string();
     let user = user_prompt.to_string();
     let pref = preferred_model.to_string();
-    tokio::task::spawn_blocking(move || -> Option<(String, String)> {
+    let (tx, mut rx) = mpsc::channel::<(String, String)>(8);
+    let worker = tokio::task::spawn_blocking(move || {
         let model = resolve_fast_ollama_model_blocking(&pref)?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(6))
-            .build();
-        let url = format!("{}/api/chat", ollama_base_url());
+        let agent = ureq::AgentBuilder::new().redirects(0)
+            .timeout(Duration::from_secs(60)).build();
         let payload = json!({
-            "model": model,
-            "stream": false,
-            "keep_alive": "10m",
-            "options": { "temperature": 0.4, "num_predict": 220 },
+            "model": model, "stream": true, "think": false, "keep_alive": "10m",
+            "options": { "temperature": 0.4, "num_predict": 768, "num_ctx": 4096 },
             "messages": [
                 { "role": "system", "content": sys },
                 { "role": "user", "content": user }
             ]
         });
-        let resp = agent.post(&url).send_json(payload).ok()?;
-        let body: Value = resp.into_json().ok()?;
-        let text = body
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_str)?
-            .trim()
-            .to_string();
-        if text.is_empty() {
-            return None;
-        }
+        let resp = agent.post(&format!("{}/api/chat", ollama_base_url())).send_json(payload).ok()?;
+        let text = read_ollama_stream(std::io::BufReader::new(resp.into_reader()), |part| {
+            tx.blocking_send((model.clone(), part.to_owned())).is_ok()
+        })?;
         Some((text, model))
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-fn has_loopback_provider_override(harness_id: &str) -> bool {
-    let canon = crate::usage::canonical_provider(harness_id);
-    tm_harness::native_agent::all_profiles().iter().any(|p| {
-        (p.id == harness_id || p.id == canon)
-            && (p.base_url.contains("127.0.0.1") || p.base_url.contains("localhost"))
-            && !p.base_url.contains(":11434")
-    })
+    });
+    while let Some((model, part)) = rx.recv().await {
+        on_chunk(&model, &part);
+    }
+    worker.await.ok().flatten()
 }
 
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -722,6 +752,7 @@ pub struct ComputerTeamManager {
     paused_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
     /// Steers waiting to ride along with the worker's next Taskmaster tool result.
     steer_inbox: Mutex<HashMap<String, Vec<String>>>,
+    pub(crate) local_chats: broadcast::Sender<String>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
 }
 
@@ -771,6 +802,7 @@ impl ComputerTeamManager {
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             steer_inbox: Mutex::new(HashMap::new()),
+            local_chats: broadcast::channel(32).0,
             stream_tx,
         }
     }
@@ -787,6 +819,7 @@ impl ComputerTeamManager {
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             steer_inbox: Mutex::new(HashMap::new()),
+            local_chats: broadcast::channel(32).0,
             stream_tx,
         }
     }
@@ -987,6 +1020,15 @@ impl ComputerTeamManager {
         s.job.status_line = compute_status_line(&s);
         strip_session_for_relay(&mut s);
         Some(s)
+    }
+
+    pub(crate) fn local_preview(&self, id: &str) -> Option<(String, String)> {
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(id)?;
+        if s.status != "running" || !s.model.as_deref()?.starts_with("ollama/") { return None; }
+        // Hold back the unfinished word so partial credentials never bypass redaction.
+        let end = s.stream_text.rfind(char::is_whitespace).unwrap_or(0);
+        Some((s.bot_id.clone(), s.stream_text[..end].to_string()))
     }
 
     pub fn session_statuses(&self) -> HashMap<String, String> {
@@ -1482,6 +1524,7 @@ impl ComputerTeamManager {
                 "You answer brief user questions about a running Taskmaster bot job in 1-2 crisp, spoken-friendly sentences using only the facts provided.",
                 &prompt,
                 &comp_cfg.fast_chat_model,
+                |_, _| {},
             )
             .await
         {
@@ -1489,6 +1532,9 @@ impl ComputerTeamManager {
             if !clean.is_empty() {
                 return Some(self.record_aside(id, question, clean, "local-fast"));
             }
+        }
+        if comp_cfg.fast_chat_enabled && !comp_cfg.fast_chat_fallback {
+            return self.ask_digest(id, question);
         }
         let Ok(harness) = tm_harness::harness(&crate::usage::canonical_provider(&harness_id)) else {
             return self.ask_digest(id, question);
@@ -1913,14 +1959,17 @@ impl ComputerTeamManager {
         // One bot, one chat. Callers that omit a parent continue this bot's latest turn
         // instead of opening another conversation beside it.
         let parent_session_id = parent_session_id.or_else(|| self.latest_session_id_for_bot(&bot.id));
-        let harness = tm_harness::harness(&harness_id)
-            .with_context(|| format!("unknown provider `{harness_id}`"))?;
+        let local = chain_depth == 0 && attachment_ids.is_empty()
+            && local_conversation(&task, &bot, &load_computer_settings());
+        if !local && tm_harness::harness(&harness_id).is_err() {
+            anyhow::bail!("unknown provider `{harness_id}`");
+        }
         let attachments: Vec<DocArtifact> = attachment_ids
             .iter()
             .filter_map(|aid| crate::doc_tools::get_artifact(aid))
             .collect();
         let open_t3 = attachment_ids.is_empty() && crate::t3_code::wants_workspace(&task);
-        let needs_job = !open_t3 && crate::bot_cards::triage_needs_background_job(&task, !attachments.is_empty());
+        let needs_job = !local && !open_t3 && crate::bot_cards::triage_needs_background_job(&task, !attachments.is_empty());
         let ack_line = needs_job.then(|| crate::bot_cards::instant_acknowledgement_line(&bot.name, &task));
         let id = format!("comp-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into()));
         let task_id = if needs_job {
@@ -1941,7 +1990,7 @@ impl ComputerTeamManager {
             bot_name: bot.name.clone(),
             bot_avatar: bot.avatar.clone(),
             task: task.clone(),
-            harness: harness.id().to_string(),
+            harness: harness_id.clone(),
             model: model.clone(),
             status: "running".into(),
             created_at: now,
@@ -1951,7 +2000,7 @@ impl ComputerTeamManager {
                 name: "Main Agent".into(),
                 role: "coordinator".into(),
                 task: task.clone(),
-                harness: harness.id().to_string(),
+                harness: harness_id.clone(),
                 model: model.clone(),
                 status: "working".into(),
                 activity: Vec::new(),
@@ -2023,7 +2072,7 @@ impl ComputerTeamManager {
             let outcome = if open_t3 {
                 mgr.open_t3_workspace(&run_id, bot.has_capability("code")).await
             } else {
-                mgr.drive_session(&run_id, bot, task, history_ctx, attachments, harness, model, project, live, records, chain_depth).await
+                mgr.drive_session(&run_id, bot, task, history_ctx, attachments, harness_id, model, project, live, records, chain_depth, local).await
             };
             if let Err(err) = outcome {
                 let msg = format!("{err:#}");
@@ -2037,6 +2086,11 @@ impl ComputerTeamManager {
                         }
                     }
                 });
+            }
+            if local && mgr.sessions.lock().unwrap().get(&run_id).is_some_and(|s| s.status == "failed") {
+                let mut done = ComputerStreamEvent::of(&run_id, "done");
+                done.status = Some("failed".into());
+                mgr.emit_stream(done);
             }
             mgr.persist_history();
             mgr.handles.lock().unwrap().remove(&run_id);
@@ -2084,12 +2138,13 @@ impl ComputerTeamManager {
         task: String,
         history_ctx: String,
         attachments: Vec<DocArtifact>,
-        harness: Arc<dyn Harness>,
+        harness_id: String,
         model: Option<String>,
         project: PathBuf,
         live: Arc<Live>,
         records: Records,
         chain_depth: u32,
+        local: bool,
     ) -> Result<()> {
         let mut bot = bot;
         // Scope only this turn. A T3 request must not fall back to screen,
@@ -2101,14 +2156,7 @@ impl ComputerTeamManager {
         }
         let settings = Settings::load(&project).unwrap_or_default();
         let comp_cfg = load_computer_settings();
-        if comp_cfg.fast_chat_enabled
-            && attachments.is_empty()
-            && chain_depth == 0
-            && !bot.is_t3_assistant()
-            && is_pure_small_talk(&task)
-            && !requests_action(&task.to_ascii_lowercase())
-            && !has_loopback_provider_override(harness.id())
-        {
+        if local {
             let bot_bio = if bot.instructions.trim().is_empty() {
                 format!("You are {}, Taskmaster's personal assistant.", bot.name)
             } else {
@@ -2118,42 +2166,46 @@ impl ComputerTeamManager {
                     bot.instructions.trim().chars().take(400).collect::<String>()
                 )
             };
-            let sys = format!(
-                "{bot_bio} Reply concisely and naturally in 1-3 short sentences (suitable for voice playback). If the user is asking for live web/desktop actions, say you'll handle it."
-            );
-            let prompt_with_ctx = if history_ctx.trim().is_empty() {
-                task.clone()
-            } else {
-                let tail: String = history_ctx.chars().rev().take(900).collect::<String>().chars().rev().collect();
-                format!("Recent context:\n{tail}\n\nUser: {task}")
-            };
-            if let Some((reply, fast_model)) =
-                fast_local_ollama_chat(&sys, &prompt_with_ctx, &comp_cfg.fast_chat_model).await
-            {
-                let clean = sanitize_final_reply(&reply);
-                if !clean.is_empty() {
-                    let mut delta = ComputerStreamEvent::of(session_id, "text_delta");
-                    delta.text = Some(clean.clone());
-                    self.emit_stream(delta);
-                    self.update_session(session_id, |s| {
-                        s.model = Some(format!("ollama/{fast_model}"));
-                        s.stream_text = clean.clone();
-                        s.final_reply = clean.clone();
-                        s.status = "done".into();
-                        if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
-                            main.status = "done".into();
-                            main.report = clean.clone();
-                        }
-                    });
-                    let mut done_ev = ComputerStreamEvent::of(session_id, "done");
-                    done_ev.status = Some("done".into());
-                    done_ev.text = Some(clean);
-                    self.emit_stream(done_ev);
-                    crate::log::note(&format!("computer {session_id}: fast-local reply via ollama/{fast_model}"));
-                    return Ok(());
+            let memory = if bot.has_capability("memory") {
+                crate::user_memory::UserMemoryStore::global().render_prompt_block(8).chars().take(1200).collect()
+            } else { String::new() };
+            let sys = format!("{bot_bio} Answer naturally and directly. You have no tools in this conversation. Never claim you performed an action or accessed live data. {memory}");
+            let tail: String = history_ctx.chars().rev().take(3200).collect::<String>().chars().rev().collect();
+            let prompt = format!("{tail}\nUser: {task}");
+            let mut started = false;
+            let result = fast_local_ollama_chat(&sys, &prompt, &comp_cfg.fast_chat_model, |name, part| {
+                if !started {
+                    started = true;
+                    self.update_session(session_id, |s| s.model = Some(format!("ollama/{name}")));
+                    let _ = self.local_chats.send(session_id.to_owned());
                 }
+                self.append_stream_text(session_id, part);
+            }).await;
+            if let Some((clean, fast_model)) = result {
+                self.update_session(session_id, |s| {
+                    s.model = Some(format!("ollama/{fast_model}"));
+                    s.harness = "ollama".into();
+                    s.stream_text = clean.clone();
+                    s.final_reply = clean.clone();
+                    s.status = "done".into();
+                    if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                        main.status = "done".into();
+                        main.report = clean.clone();
+                    }
+                });
+                let mut done_ev = ComputerStreamEvent::of(session_id, "done");
+                done_ev.status = Some("done".into());
+                done_ev.text = Some(clean);
+                self.emit_stream(done_ev);
+                crate::log::note(&format!("computer {session_id}: fast-local reply via ollama/{fast_model}"));
+                return Ok(());
+            }
+            if started || !comp_cfg.fast_chat_fallback {
+                anyhow::bail!("Local chat interrupted. Check Ollama and the selected model, then retry. No provider was called.");
             }
         }
+        let harness = tm_harness::harness(&harness_id)
+            .with_context(|| format!("unknown provider `{harness_id}`"))?;
         let scratch = std::env::temp_dir().join(format!("tm-computer-{session_id}"));
         let _ = std::fs::create_dir_all(&scratch);
         let dict_dir = scratch.join("dict");
@@ -7037,7 +7089,24 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn local_stream_needs_completion_and_hides_reasoning() {
+        let data = r#"{"message":{"thinking":"hidden","content":"Hi"}}
+{"message":{"content":" there"}}
+{"done":true}"#;
+        let mut chunks = Vec::new();
+        let text = read_ollama_stream(data.as_bytes(), |chunk| { chunks.push(chunk.to_owned()); true });
+        assert_eq!(text.as_deref(), Some("Hi there"));
+        assert_eq!(chunks, ["Hi", " there"]);
+        assert!(read_ollama_stream(data.lines().next().unwrap().as_bytes(), |_| true).is_none());
+    }
+
+    #[test]
     fn small_talk_classifier_keeps_tool_and_url_tasks_on_primary_provider() {
+        assert!(is_pure_small_talk("Explain tides in simple terms.\nInclude an analogy."));
+        assert!(is_pure_small_talk(&"Tell me about clouds. ".repeat(12)));
+        assert!(!is_pure_small_talk("do it"));
+        assert!(!is_pure_small_talk("Implement a dashboard"));
+        assert!(!is_pure_small_talk("Run a perf audit"));
         assert!(is_pure_small_talk("Hey, how are you?"));
         assert!(is_pure_small_talk("What is the capital of Japan?"));
         assert!(is_pure_small_talk("Thanks, that helps"));

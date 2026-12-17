@@ -68,6 +68,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [routineBusyId, setRoutineBusyId] = useState<string | null>(null);
   const [activeBotId, setActiveBotId] = useState<string>("taskmaster-pa");
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
+  const [liveReply, setLiveReply] = useState<BotMessageRow | null>(null);
   const [messages, setMessages] = useState<BotMessageRow[]>([]);
   const [draft, setDraft] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -171,7 +172,14 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       if (version !== loadVersion.current) return;
       setBots(botsList);
       setSessions(sessList);
-      setMessages(msgRows);
+      setMessages(msgRows.filter(row => row.via !== "local-stream"));
+      setLiveReply(previous => {
+        const latest = msgRows.find(row => row.via === "local-stream" &&
+          sessList.some(session => session.id === row.session_id && session.status === "running"));
+        if (previous && sessList.some(s => s.id === previous.session_id && s.status === "running")
+            && (!latest || latest.text.length < previous.text.length)) return previous;
+        return latest ?? null;
+      });
       setCards(
         cardRows.filter(
           (c) => c.status === "open" || c.kind === "result" || c.kind === "team",
@@ -207,8 +215,15 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       if (!stopped) timer = setTimeout(poll, 6000);
     }
     void poll();
+    setLiveReply(null);
     const sub = client.subscribeBotMessages(activeBot.id, {
       onMessage: (row) => {
+        // Partial text updates the footer without copying the message history.
+        if (row.via === "local-stream") {
+          setLiveReply(row);
+          return;
+        }
+        setLiveReply(prev => prev?.message_key === row.message_key ? null : prev);
         setMessages((prev) =>
           prev.some((m) => m.message_key === row.message_key) ? prev : [...prev, row]
         );
@@ -1109,7 +1124,12 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
           );
         }}
         ListFooterComponent={
-          pendingAside ? (
+          liveReply?.bot_id === activeBot.id ? (
+            <View style={styles.msgCard}>
+              <Text style={[styles.msgRole, { color: theme.muted }]}>{activeBot.name} · Local</Text>
+              <Text style={[styles.msgText, { color: theme.ink }]}>{liveReply.text}</Text>
+            </View>
+          ) : pendingAside ? (
             <View
               style={[
                 styles.msgCard,

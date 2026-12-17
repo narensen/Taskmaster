@@ -782,3 +782,9 @@ body {
   color: var(--bg); background: var(--ink); font-weight: 750; font-style: italic;
 }
 .cloud-t3 .cloud-primary { min-height: 44px; padding-inline: 14px; gap: 8px; }
+.cloud-reply { overflow-wrap: anywhere; }
+.cloud-reply[aria-busy=true]::after {
+  content: ""; display: inline-block; width: 6px; height: 1em; margin-left: 3px;
+  vertical-align: text-bottom; border-radius: 2px; background: var(--brand-mark);
+}
+.cloud-stop-reply { align-self: flex-start; min-height: 44px; }

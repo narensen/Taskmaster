@@ -2289,6 +2289,7 @@ export interface ComputerSettings {
   voice_endpoint_ms?: number;
   voice_wake_word?: string;
   fast_chat_enabled?: boolean;
+  fast_chat_fallback?: boolean;
   fast_chat_model?: string;
 }
 

@@ -627,11 +627,56 @@ impl SupabaseBridge {
         self.wake.notify_one();
     }
 
+    // At most one outstanding write per active chat. Coalesce partial text into
+    // the normal reply row, never replay the full workspace for individual tokens.
+    async fn relay_local_chat(app: Arc<App>, cfg: SupabaseConfig, id: String) {
+        let mut previous = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let bridge = &app.supabase;
+            if *bridge.in_memory_config.lock().unwrap() != cfg { return; }
+            let Some(client) = bridge.cached_client.lock().unwrap().as_ref()
+                .filter(|(url, _, _)| *url == cfg.url).map(|(_, _, c)| c.clone()) else { return };
+            let preview = app.computer_team.local_preview(&id);
+            let finished = preview.is_none();
+            if finished { bridge.wake_sync(); }
+            let (bot, text) = preview.unwrap_or_default();
+            if !finished && text.len() == previous { continue; }
+            let first = previous == 0;
+            if finished && first { return; }
+            previous = text.len();
+            let machine = cfg.machine_id.clone();
+            let session = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                client.publish_preview(&machine, &session, &bot, &text, first, finished)
+            }).await;
+            if finished || !matches!(result, Ok(Ok(()))) { return; }
+        }
+    }
+
     /// Start background heartbeat, snapshot push, and phone command poll loop.
     pub(crate) fn spawn(app: Arc<App>) {
         if !app.supabase.is_available() {
             return;
         }
+        // One notification per local turn, independent of token count and phone count.
+        let mut chats = app.computer_team.local_chats.subscribe();
+        let owner = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            loop {
+                match chats.recv().await {
+                    Ok(id) => {
+                        let Some(app) = owner.upgrade() else { break };
+                        let cfg = app.supabase.in_memory_config.lock().unwrap().clone();
+                        if cfg.enabled && app.supabase.runtime.lock().unwrap().online {
+                            tokio::spawn(Self::relay_local_chat(app, cfg, id));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
         let weak = Arc::downgrade(&app);
         tokio::spawn(async move {
             loop {
@@ -1121,6 +1166,32 @@ impl SupabaseClient {
             }
             Err(e) => bail!("{}", redact_text(&format!("bucket check failed: {e}"))),
         }
+    }
+
+    // A slow preview must never overwrite or delete the final reply. Normal
+    // snapshot sync upserts the same key with via=typed on completion.
+    fn publish_preview(&self, machine: &str, session: &str, bot: &str, text: &str, first: bool, finished: bool) -> anyhow::Result<()> {
+        let key = format!("{session}:reply");
+        if first {
+            let req = self.req("POST", "/rest/v1/tm_bot_messages?on_conflict=machine_id,message_key")
+                .set("prefer", "resolution=ignore-duplicates,return=minimal");
+            self.call_json(req, Some(&json!({
+                "machine_id": machine, "message_key": key, "bot_id": bot, "session_id": session,
+                "role": "assistant", "text": redact_text(text), "via": "local-stream",
+            })))?;
+        } else {
+            let filter = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("machine_id", &format!("eq.{machine}"))
+                .append_pair("message_key", &format!("eq.{key}"))
+                .append_pair("via", "eq.local-stream").finish();
+            let path = format!("/rest/v1/tm_bot_messages?{filter}");
+            if finished {
+                self.call_json(self.req("DELETE", &path), None)?;
+            } else {
+                self.call_json(self.req("PATCH", &path), Some(&json!({"text": redact_text(text)})))?;
+            }
+        }
+        Ok(())
     }
 
     fn upsert_rows(&self, table: &str, conflict: &str, rows: &[Value]) -> anyhow::Result<()> {

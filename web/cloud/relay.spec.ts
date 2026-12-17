@@ -15,6 +15,20 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await serveBuild(page, origin);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 360, height: 780 });
+  let emit: ((text: string, via: string) => void) | undefined;
+  await page.routeWebSocket("wss://fixture.supabase.co/**", socket => {
+    socket.onMessage(raw => {
+      const msg = JSON.parse(String(raw));
+      if (msg.event !== "phx_join") return;
+      expect(msg.payload.access_token).toBe("phone-session");
+      emit = (text, via) => socket.send(JSON.stringify({
+        event: "postgres_changes", payload: { data: { table: "tm_bot_messages", record: {
+          machine_id: "tm-fixture", session_id: "job", bot_id: "tester", role: "assistant",
+          message_key: "job:reply", text, via, seq: 42,
+        } } },
+      }));
+    });
+  });
   const issuer = "https://connect.test";
   const consent = new URL("/oauth/mcp/authorize", issuer);
   consent.search = new URLSearchParams({ state: "test-state", redirect_uri: origin + "/", resource: issuer + "/mcp" }).toString();
@@ -170,6 +184,14 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await page.getByLabel("Guidance", { exact: true }).fill("Keep this draft");
   await page.getByRole("button", { name: "Check progress" }).click();
   await expect(page.getByText("Reading the fixture.")).toBeVisible();
+  await expect.poll(() => Boolean(emit)).toBe(true);
+  emit!("The first words", "local-stream");
+  await expect(page.getByText("The first words", { exact: true })).toBeVisible();
+  emit!("The first words and more", "local-stream");
+  await expect(page.getByText("The first words and more")).toBeVisible();
+  emit!("The final answer", "typed");
+  await expect(page.getByText("The final answer", { exact: true })).toHaveCount(1);
+  await expect(page.getByText("The first words and more")).toHaveCount(0);
   await expect(page.locator(".cloud-chat-head")).toHaveCSS("background-color", "rgb(18, 18, 18)");
   await expect.poll(async () => {
     const update = await page.getByText("Reading the fixture.").boundingBox();

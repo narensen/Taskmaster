@@ -930,6 +930,10 @@ pub(crate) async fn start_computer_session(
     let model = crate::computer_team::resolve_default_model(req_model.as_deref());
     let model = if body.attachments.is_empty() && crate::t3_code::wants_workspace(&task) {
         None
+    } else if body.attachments.is_empty()
+        && crate::computer_team::local_conversation(&task, &bot, &crate::computer_team::load_computer_settings())
+    {
+        model
     } else {
         let offered = crate::computer_team::model_if_still_offered(Some(&app.providers), &harness, model).await;
         crate::computer_team::drop_saved_if_unlisted(&app.providers, &harness).await;

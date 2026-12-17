@@ -1406,83 +1406,109 @@ export class TaskmasterClient {
     let heartbeat: ReturnType<typeof setInterval> | null = null;
     let closed = false;
 
-    try {
-      ws = new WebSocket(wsUrl);
-      const topic = `realtime:public:tm_bot_messages:machine_id=eq.${this.machine.supabaseMachineId}`;
-      ws.onopen = () => {
-        if (closed || !ws) return;
-        void this.refreshSupabaseIfNeeded().finally(() => {
-          if (closed || !ws || ws.readyState !== 1) return;
-          ws.send(
-          JSON.stringify({
-            topic,
-            event: "phx_join",
-            payload: {
-              access_token: this.machine.supabasePhoneToken,
-              config: {
-                postgres_changes: [
-                  {
-                    event: "*",
-                    schema: "public",
-                    table: "tm_bot_messages",
-                    filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
-                  },
-                  {
-                    event: "*",
-                    schema: "public",
-                    table: "tm_computer_state",
-                    filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
-                  },
-                ],
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let backoff = 1000;
+    const reconnect = () => {
+      if (heartbeat) clearInterval(heartbeat);
+      if (closed) return;
+      retry = setTimeout(connect, backoff);
+      backoff = Math.min(30000, backoff * 2);
+    };
+    const connect = () => {
+      if (closed) return;
+      try {
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+        socket.onclose = reconnect;
+        const topic = `realtime:public:tm_bot_messages:machine_id=eq.${this.machine.supabaseMachineId}`;
+        socket.onopen = () => {
+          if (closed || !ws) return;
+          void this.refreshSupabaseIfNeeded().then(() => {
+            if (closed || ws !== socket || socket.readyState !== 1) return;
+            socket.send(
+            JSON.stringify({
+              topic,
+              event: "phx_join",
+              payload: {
+                access_token: this.machine.supabasePhoneToken,
+                config: {
+                  postgres_changes: [
+                    {
+                      event: "*",
+                      schema: "public",
+                      table: "tm_bot_messages",
+                      filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
+                    },
+                    {
+                      event: "*",
+                      schema: "public",
+                      table: "tm_computer_state",
+                      filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
+                    },
+                  ],
+                },
               },
-            },
-            ref: "bot-sync-1",
-          })
-          );
-          heartbeat = setInterval(() => {
-            if (ws && ws.readyState === 1) {
-              ws.send(
-                JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" })
-              );
-            }
-          }, 25_000);
-        });
-      };
-      ws.onmessage = (msg) => {
-        try {
-          const parsed = JSON.parse(String(msg.data)) as {
-            payload?: {
-              data?: {
-                table?: string;
-                record?: {
-                  bot_id?: string;
-                  sessions_json?: ComputerSessionSummary[];
-                } & Partial<BotMessageRow>;
+              ref: "bot-sync-1",
+            })
+            );
+            heartbeat = setInterval(() => {
+              if (socket.readyState === 1) {
+                socket.send(
+                  JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" })
+                );
+              }
+            }, 25_000);
+          }).catch(() => socket.close());
+        };
+        socket.onmessage = (msg) => {
+          try {
+            const parsed = JSON.parse(String(msg.data)) as {
+              event?: string;
+              payload?: {
+                status?: string;
+                data?: {
+                  table?: string;
+                  record?: {
+                    machine_id?: string;
+                    bot_id?: string;
+                    sessions_json?: ComputerSessionSummary[];
+                  } & Partial<BotMessageRow>;
+                };
               };
             };
-          };
-          const rec = parsed.payload?.data?.record;
-          const tbl = parsed.payload?.data?.table;
-          if (!rec) return;
-          if (tbl === "tm_bot_messages" && rec.bot_id === botId && rec.message_key) {
-            handlers.onMessage?.(rec as BotMessageRow);
-          } else if (tbl === "tm_computer_state" && Array.isArray(rec.sessions_json)) {
-            handlers.onComputerState?.(rec.sessions_json);
+            if (closed || ws !== socket) return;
+            if (parsed.event === "phx_error" || parsed.event === "phx_close" ||
+              (parsed.event === "phx_reply" && parsed.payload?.status === "error")) {
+              socket.close();
+              return;
+            }
+            const rec = parsed.payload?.data?.record;
+            const tbl = parsed.payload?.data?.table;
+            if (!rec || rec.machine_id !== this.machine.supabaseMachineId) return;
+            backoff = 1000;
+            if (tbl === "tm_bot_messages" && rec.bot_id === botId && rec.message_key) {
+              handlers.onMessage?.(rec as BotMessageRow);
+            } else if (tbl === "tm_computer_state" && Array.isArray(rec.sessions_json)) {
+              handlers.onComputerState?.(rec.sessions_json);
+            }
+          } catch {
+            // Ignore malformed Phoenix frames.
           }
-        } catch {
-          // Ignore malformed Phoenix frames.
-        }
-      };
-      ws.onerror = () => {
-        if (!closed) handlers.onError?.(new Error("Supabase bot realtime error"));
-      };
-    } catch (err) {
-      handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
-    }
+        };
+        socket.onerror = () => {
+          if (!closed) handlers.onError?.(new Error("Supabase bot realtime error"));
+        };
+      } catch (err) {
+        handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+        reconnect();
+      }
+    };
+    connect();
 
     return {
       close: () => {
         closed = true;
+        clearTimeout(retry);
         if (heartbeat) clearInterval(heartbeat);
         try {
           ws?.close();

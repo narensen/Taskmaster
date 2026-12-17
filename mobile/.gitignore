@@ -3,3 +3,8 @@ node_modules/
 dist/
 
 google-services.json
+
+/android/
+/ios/
+
+/modules/*/android/build/

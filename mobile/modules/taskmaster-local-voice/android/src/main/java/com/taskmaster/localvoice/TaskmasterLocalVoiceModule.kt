@@ -1,5 +1,10 @@
 package com.taskmaster.localvoice
 
+import android.app.AlarmManager
+import android.content.Intent
+import android.provider.AlarmClock
+import android.provider.CalendarContract
+import expo.modules.kotlin.functions.Queues
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -22,6 +27,7 @@ import kotlin.math.sqrt
  * low-latency 16 kHz AudioRecord capture & AudioTrack playback with <150 ms barge-in.
  */
 class TaskmasterLocalVoiceModule : Module() {
+  private var live: LiveVoice? = null
   private val listening = AtomicBoolean(false)
   private val speaking = AtomicBoolean(false)
   @Volatile private var audioTrack: AudioTrack? = null
@@ -43,7 +49,57 @@ class TaskmasterLocalVoiceModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("TaskmasterLocalVoice")
 
-    Events("onVoiceLevel", "onInterimText", "onBargeIn")
+    Events("onVoiceLevel", "onInterimText", "onBargeIn", "onLiveVoice")
+
+    AsyncFunction("startLive") {
+      live?.close()
+      live = LiveVoice(requireNotNull(appContext.reactContext)) { kind, text ->
+        sendEvent("onLiveVoice", mapOf("kind" to kind, "text" to text))
+      }
+      live?.start()
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("endLive") { live?.close(); live = null }.runOnQueue(Queues.MAIN)
+    AsyncFunction("interruptLive") { live?.interrupt() }.runOnQueue(Queues.MAIN)
+    AsyncFunction("sayLive") { text: String -> live?.speak(text) }.runOnQueue(Queues.MAIN)
+    OnActivityEntersBackground {
+      live?.close()
+      live = null
+    }
+    OnDestroy {
+      val current = live
+      android.os.Handler(android.os.Looper.getMainLooper()).post { current?.close() }
+    }
+
+    AsyncFunction("openClock") { hour: Int, minute: Int, seconds: Int, label: String ->
+      val action = if (seconds > 0) AlarmClock.ACTION_SET_TIMER else AlarmClock.ACTION_SET_ALARM
+      val intent = Intent(action).apply {
+        if (seconds > 0) putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+        else {
+          putExtra(AlarmClock.EXTRA_HOUR, hour)
+          putExtra(AlarmClock.EXTRA_MINUTES, minute)
+        }
+        putExtra(AlarmClock.EXTRA_MESSAGE, label)
+        putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+      }
+      requireNotNull(appContext.currentActivity).startActivity(intent)
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("nextAlarm") {
+      requireNotNull(appContext.reactContext).getSystemService(AlarmManager::class.java).nextAlarmClock?.triggerTime?.toDouble()
+    }
+
+    AsyncFunction("agenda") {
+      val now = System.currentTimeMillis()
+      val events = mutableListOf<Map<String, Any>>()
+      val cols = arrayOf(CalendarContract.Instances.TITLE, CalendarContract.Instances.BEGIN, CalendarContract.Instances.ALL_DAY)
+      CalendarContract.Instances.query(requireNotNull(appContext.reactContext).contentResolver, cols, now, now + 86400000L).use { rows ->
+        while (rows != null && events.size < 8 && rows.moveToNext()) {
+          events.add(mapOf("title" to (rows.getString(0) ?: "Busy").take(100), "at" to rows.getLong(1).toDouble(), "allDay" to (rows.getInt(2) == 1)))
+        }
+      }
+      events
+    }
 
     AsyncFunction("getStatus") {
       val root = modelsRoot()

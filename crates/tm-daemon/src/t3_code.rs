@@ -807,6 +807,7 @@ pub fn list_threads(
                 "status": status,
                 "link": link,
                 "updated_at": updated_at,
+                "run_id": it.get("latestRunId"),
             }))
         })
         .collect();

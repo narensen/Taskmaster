@@ -804,8 +804,8 @@ impl SupabaseBridge {
             if !claimed {
                 continue;
             }
-            let clear_payload = cmd.kind == "t3_code.auth.finish";
-            let outcome = if clear_payload || cmd.kind == "t3_code.auth.start" {
+            let clear_payload = matches!(cmd.kind.as_str(), "t3_code.auth.finish" | "push.phone");
+            let outcome = if cmd.kind == "t3_code.auth.finish" || cmd.kind == "t3_code.auth.start" {
                 let relay = client.clone();
                 let machine = cfg.machine_id.clone();
                 tokio::task::spawn_blocking(move || {
@@ -2398,6 +2398,9 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
             let body: crate::api::ops::ConverseBotBody =
                 serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
             body_of(crate::api::ops::create_bot_converse(State(app.clone()), Json(body)).await).await
+        }
+        "push.phone" => {
+            body_of(crate::api::alerts::phone(State(app.clone()), Json(payload.clone())).await).await
         }
         "t3_code.status" => {
             let project = app.project();

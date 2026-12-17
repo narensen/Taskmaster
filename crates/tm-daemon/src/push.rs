@@ -62,6 +62,7 @@ struct Saved {
     /// The VAPID signing key, PKCS#8, base64url.
     vapid: String,
     subscriptions: Vec<Subscription>,
+    expo: Vec<String>,
     ntfy: Option<Ntfy>,
 }
 
@@ -69,6 +70,7 @@ struct Saved {
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Sent {
     pub web: usize,
+    pub native: usize,
     pub ntfy: bool,
     pub errors: Vec<String>,
 }
@@ -140,6 +142,25 @@ impl Push {
         json!({ "public_key": self.public_key(), "subscriptions": subscriptions, "ntfy": ntfy })
     }
 
+    pub fn has_targets(&self) -> bool {
+        let s = self.saved.lock().unwrap();
+        !s.expo.is_empty() || !s.subscriptions.is_empty() || s.ntfy.is_some()
+    }
+
+    pub fn native(&self, token: &str, enabled: bool) -> anyhow::Result<()> {
+        let id = token.strip_prefix("ExponentPushToken[").or_else(|| token.strip_prefix("ExpoPushToken["))
+            .and_then(|s| s.strip_suffix(']')).context("Invalid Expo push token")?;
+        if !(8..=200).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            bail!("Invalid Expo push token");
+        }
+        {
+            let mut saved = self.saved.lock().unwrap();
+            saved.expo.retain(|t| t != token);
+            if enabled { saved.expo.push(token.to_owned()); }
+        }
+        self.save()
+    }
+
     pub fn subscribe(&self, mut sub: Subscription) -> anyhow::Result<()> {
         check_endpoint(&sub.endpoint)?;
         let key = B64.decode(sub.p256dh.trim_end_matches('=')).context("p256dh is not base64url")?;
@@ -192,11 +213,32 @@ impl Push {
     /// Send `note` to every subscription and to ntfy. `base` is the address a phone opens
     /// the page at (ntfy needs a whole URL; a browser opens the path on its own origin).
     pub async fn send(&self, note: &Note, base: &str) -> Sent {
-        let (subs, ntfy) = {
+        let (subs, ntfy, native) = {
             let saved = self.saved.lock().unwrap();
-            (saved.subscriptions.clone(), saved.ntfy.clone())
+            (saved.subscriptions.clone(), saved.ntfy.clone(), saved.expo.clone())
         };
         let mut sent = Sent::default();
+        // One request per registered phone per alert, outside the store lock.
+        for token in native {
+            // Approval reasons may contain shell commands. Leave them on the daemon.
+            let body = if note.body.starts_with("Needs approval for ") { "Approval needed. Open Taskmaster to review." } else { &note.body };
+            let message = json!({
+                "to": token, "title": note.title, "body": body, "sound": "default",
+                "channelId": "bots", "data": { "runId": note.path.strip_prefix("/runs/") }
+            });
+            let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                let response = ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).build()
+                    .post("https://exp.host/--/api/v2/push/send").send_json(message)?;
+                Ok(response.into_json()?)
+            }).await;
+            match result {
+                Ok(Ok(reply)) if reply["data"]["status"] == "ok" => sent.native += 1,
+                Ok(Ok(reply)) if reply["data"]["details"]["error"] == "DeviceNotRegistered" => {
+                    let _ = self.native(&token, false);
+                }
+                _ => sent.errors.push("Expo did not accept the notification".into()),
+            }
+        }
         if !subs.is_empty() {
             match self.key() {
                 Ok(key) => {
@@ -382,6 +424,23 @@ mod tests {
         let plain = key.open_in_place(ring::aead::Nonce::try_assume_unique_for_key(&nonce).unwrap(), ring::aead::Aad::empty(), &mut record).unwrap();
         assert_eq!(plain.last(), Some(&2), "one last record");
         plain[..plain.len() - 1].to_vec()
+    }
+
+    #[test]
+    fn native_registration_is_private_durable_and_reversible() {
+        let dir = std::env::temp_dir().join(format!("tm-expo-{}", std::process::id()));
+        let path = dir.join("push.json");
+        let push = Push::open(&path).unwrap();
+        let token = "ExponentPushToken[example-device_123]";
+        assert!(push.native("invalid", true).is_err());
+        push.native(token, true).unwrap();
+        push.native(token, true).unwrap();
+        let push = Push::open(&path).unwrap();
+        assert_eq!(push.saved.lock().unwrap().expo.len(), 1);
+        assert!(!push.view().to_string().contains(token));
+        push.native(token, false).unwrap();
+        assert!(!Push::open(&path).unwrap().has_targets());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

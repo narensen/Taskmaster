@@ -752,6 +752,7 @@ pub struct ComputerTeamManager {
     paused_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
     /// Steers waiting to ride along with the worker's next Taskmaster tool result.
     steer_inbox: Mutex<HashMap<String, Vec<String>>>,
+    pub(crate) bot_alerts: broadcast::Sender<crate::push::Note>,
     pub(crate) local_chats: broadcast::Sender<String>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
 }
@@ -802,6 +803,7 @@ impl ComputerTeamManager {
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             steer_inbox: Mutex::new(HashMap::new()),
+            bot_alerts: broadcast::channel(64).0,
             local_chats: broadcast::channel(32).0,
             stream_tx,
         }
@@ -819,6 +821,7 @@ impl ComputerTeamManager {
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             steer_inbox: Mutex::new(HashMap::new()),
+            bot_alerts: broadcast::channel(64).0,
             local_chats: broadcast::channel(32).0,
             stream_tx,
         }
@@ -3292,6 +3295,12 @@ impl ComputerTeamManager {
                 } else {
                     resume_note.chars().take(200).collect()
                 };
+                let _ = self.bot_alerts.send(crate::push::Note {
+                    title: title.clone(),
+                    body: "Open Taskmaster to see the result.".into(),
+                    path: format!("/?bot={}", snap.bot_id),
+                    tag: format!("bot-{session_id}"),
+                });
                 crate::notify::push_inbox(
                     if snap.status == "done" { "bot_done" } else { "bot_failed" },
                     &title,

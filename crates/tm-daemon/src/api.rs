@@ -212,7 +212,7 @@ use tm_harness::{HARNESSES, Harness};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 
-mod alerts;
+pub(crate) mod alerts;
 pub(crate) mod auth_api;
 pub(crate) mod connect;
 pub(crate) mod desk;
@@ -1013,6 +1013,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/push/subscribe", post(alerts::subscribe))
         .route("/api/push/unsubscribe", post(alerts::unsubscribe))
         .route("/api/push/ntfy", post(alerts::set_ntfy))
+        .route("/api/push/phone", post(alerts::phone))
         .route("/api/push/test", post(alerts::test))
         .route("/api/pairing", post(connect::create_pairing))
         .route("/api/devices", get(connect::devices))
@@ -1992,6 +1993,14 @@ impl App {
                         .ok()
                         .and_then(|ev| ev.last().cloned())
                         == Some(tm_core::Event::Cancelled);
+                    if !cancelled && !app.is_active(&id) {
+                        app.send_completion(crate::push::Note {
+                            title: "Taskmaster".into(),
+                            body: format!("Run {id} {}.", if replayed.phase == RunPhase::Done { "finished" } else { "failed" }),
+                            path: format!("/runs/{id}"),
+                            tag: format!("run-{id}"),
+                        });
+                    }
                     ops::fire_event_workflows(
                         &app,
                         "run_done",

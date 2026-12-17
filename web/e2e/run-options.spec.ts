@@ -86,6 +86,12 @@ test("enabling Computer on New Run persists computer_use and opens the RunView C
 });
 
 test("New Run and Gallery are centered, and Computer is one chat for the open bot", async ({ open, page }) => {
+  // With no provider installed the page adds the tall "Connect a model" setup panel,
+  // which makes the hero taller than the viewport so it starts at the top instead of
+  // being centred. Report one installed provider so the check measures the normal form
+  // on machines with or without provider CLIs.
+  await page.route("**/api/providers*", (route) =>
+    route.fulfill({ json: { providers: [{ id: "grok", name: "Grok", installed: true, models: [] }] } }));
   await open("/runs");
 
   await expect(page.getByTestId("project-switcher")).toHaveCount(0);
@@ -118,20 +124,6 @@ test("New Run and Gallery are centered, and Computer is one chat for the open bo
       heroMidY: hero.top + hero.height / 2,
     };
   });
-  console.log("DIAGC", JSON.stringify(await page.evaluate(() => {
-    const q = (s: string) => document.querySelector(s);
-    const rr = (el: Element | null) => { if (!el) return null; const b = el.getBoundingClientRect(); return [+b.top.toFixed(1), +b.bottom.toFixed(1), +b.height.toFixed(1)]; };
-    const main = q(".main")!; const sp = q(".start-page") as HTMLElement; const hero = q(".ask-hero")!;
-    const cs = getComputedStyle(sp); const hc = getComputedStyle(hero);
-    return { url: location.pathname, cls: sp.className, main: rr(main), mainKids: [...main.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
-      routeKids: [...q(".route")!.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
-      sp: rr(sp), spKids: [...sp.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
-      heroKids: [...hero.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
-      pad: [cs.paddingTop, cs.paddingBottom], heroMargin: [hc.marginTop, hc.marginBottom], scroll: [sp.scrollTop, sp.scrollHeight, sp.clientHeight],
-      banner: q(".connection-banner")?.textContent ?? null,
-      hcKids: [...q(".home-composer")!.querySelectorAll("*")].map(c => { const b = c.getBoundingClientRect(); const st = getComputedStyle(c); return b.height > 40 || b.height === 0 ? ((c.className && String(c.className.baseVal ?? c.className).slice(0,40)) || c.tagName) + " " + c.tagName + " " + JSON.stringify(rr(c)) + " disp=" + st.display + " minH=" + st.minHeight + " h=" + st.height + (c.hasAttribute("hidden") ? " HIDDEN" : "") : null; }).filter(Boolean).slice(0, 60),
-      hcText: q(".home-composer")!.textContent!.slice(0, 300), vp: [innerWidth, innerHeight], ua: navigator.userAgent };
-  })));
   expect(Math.abs(newRunCenters.h1MidX - newRunCenters.mainMidX)).toBeLessThan(8);
   expect(Math.abs(newRunCenters.heroMidY - newRunCenters.mainMidY)).toBeLessThan(60);
 

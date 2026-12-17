@@ -2636,6 +2636,7 @@ export const api = {
       t3_code: {
         installed: boolean;
         mcp_reachable: boolean;
+        phone_login?: { mcp_url: string; phone_origin: string } | null;
         configured: boolean;
         endpoint: string;
         connector_version: string;
@@ -2646,6 +2647,8 @@ export const api = {
         projects: string[];
       };
     }>("GET", "/api/t3-code/status"),
+  configureT3Phone: (mcp_url: string, phone_origin: string) =>
+    call<{ ok: boolean }>("POST", "/api/t3-code/connect", { phone_login: { mcp_url, phone_origin } }),
   signInLocalT3: () =>
     call<{ authorize_url: string }>("POST", "/api/t3-code/connect", { local_sign_in: true }),
   connectT3Code: (body: { endpoint?: string; authorization?: string }) =>

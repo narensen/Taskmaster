@@ -1,3 +1,4 @@
+import { readLogin, startLogin } from "./t3";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Bot, ChevronRight, Clock3, History as HistoryIcon, Inbox, LogOut, RefreshCw, Search } from "lucide-react";
@@ -205,7 +206,29 @@ function History({
 
 function Workspace({ profile }: { profile: MachineProfile }) {
   const [client] = useState(() => clientFor(profile));
-  const [tab, setTab] = useState<Tab>("Bots");
+  const [tab, setTab] = useState<Tab>(callback ? "Inbox" : "Bots");
+  const [loginMessage, setLoginMessage] = useState(callback?.error || "");
+  const [signingIn, setSigningIn] = useState(Boolean(callback?.reply));
+  useEffect(() => {
+    const reply = callback?.reply;
+    callback = undefined;
+    if (!reply) return;
+    void client.finishT3Login(reply).then((result) => {
+      setLoginMessage(result.connected ? "T3 Code connected and tools verified." : "Could not verify T3 Code.");
+    }).catch((e) => setLoginMessage(message(e))).finally(() => setSigningIn(false));
+  }, [client]);
+
+  async function connectT3() {
+    setSigningIn(true);
+    setLoginMessage("");
+    try {
+      await startLogin(client, profile.supabaseMachineId!);
+    } catch (e) {
+      setLoginMessage(message(e));
+    } finally {
+      setSigningIn(false);
+    }
+  }
   const [snap, setSnap] = useState<Snapshot>();
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
@@ -472,6 +495,14 @@ function Workspace({ profile }: { profile: MachineProfile }) {
 
       {snap && tab === "Inbox" && (
         <>
+          <section className="cloud-card">
+            <strong>T3 Code</strong>
+            <p role="status">{signingIn ? "Connecting to your computer…" : loginMessage ||
+              "Review Taskmaster’s access in T3 Connect, then return here."}</p>
+            <button className="cloud-ghost" disabled={!online || signingIn || busy} onClick={() => void connectT3()}>
+              Connect T3 Code <ChevronRight size={16} />
+            </button>
+          </section>
           {!needsYou.length && !approvals.length && <p className="cloud-empty">Nothing needs you right now.</p>}
           {needsYou.length > 0 && (
             <ul className="cloud-list">
@@ -565,6 +596,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
 let initial = location.hash.startsWith("#pair=") ? location.href : "";
 if (location.hash) history.replaceState(null, "", location.pathname);
 const saved = restore();
+let callback = readLogin(saved?.supabaseMachineId);
 createRoot(document.getElementById("root")!).render(
   <Shell>{saved && !initial ? <Workspace profile={saved} /> : <Pair initial={initial} />}</Shell>,
 );

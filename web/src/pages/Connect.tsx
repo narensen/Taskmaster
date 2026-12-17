@@ -1547,6 +1547,22 @@ function T3CodeCard() {
   const [busy, setBusy] = useState(false);
 
   const info = status.data?.t3_code;
+  const [phoneUrl, setPhoneUrl] = useState<string>();
+  const phoneOrigin = import.meta.env.VITE_TASKMASTER_PHONE_ORIGIN as string | undefined;
+  async function savePhone(url: string) {
+    setBusy(true);
+    setFailure("");
+    try {
+      await api.configureT3Phone(url.trim(), phoneOrigin || "");
+      await status.reload();
+      setPhoneUrl(undefined);
+      toast(url.trim() ? "Phone sign-in enabled" : "Phone sign-in disabled");
+    } catch (e) {
+      setFailure(e instanceof Error ? e.message : "Could not save phone settings.");
+    } finally {
+      setBusy(false);
+    }
+  }
   const [login, setLogin] = useState("");
   const [failure, setFailure] = useState("");
   async function signIn() {
@@ -1629,6 +1645,22 @@ function T3CodeCard() {
           </button>
         </div>
         {failure && <p role="alert">{failure}</p>}
+        {(phoneOrigin || info?.phone_login) && (
+          <details>
+            <summary>Phone sign-in · {info?.phone_login ? "Enabled" : "Off"}</summary>
+            <div className="stack" style={{ gap: 8 }}>
+              <p className="small muted">Paste this computer’s HTTPS MCP URL from T3 Connect. Paired phones can start sign-in from Inbox at {phoneOrigin || info?.phone_login?.phone_origin}.</p>
+              <input type="url" aria-label="T3 Connect MCP URL" placeholder="https://…/mcp"
+                value={phoneUrl ?? info?.phone_login?.mcp_url ?? ""} onChange={(e) => setPhoneUrl(e.target.value)} />
+              <div className="row gap wrap">
+                <button type="button" className="small" disabled={busy || !phoneOrigin || !phoneUrl?.trim()}
+                  onClick={() => void savePhone(phoneUrl || "")}>Save phone sign-in</button>
+                {info?.phone_login && <button type="button" className="small ghost" disabled={busy}
+                  onClick={() => void savePhone("")}>Disable</button>}
+              </div>
+            </div>
+          </details>
+        )}
         {endpoint.trim() === "http://127.0.0.1:3773/mcp" && (
           <div className="row gap wrap">
             <button className="small" type="button" disabled={busy} onClick={() => void signIn()}>

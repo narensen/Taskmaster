@@ -14,6 +14,11 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   const origin = process.env.CLOUD_TEST_ORIGIN || "https://phone.test";
   await serveBuild(page, origin);
   await page.setViewportSize({ width: 360, height: 780 });
+  const issuer = "https://connect.test";
+  const consent = new URL("/oauth/mcp/authorize", issuer);
+  consent.search = new URLSearchParams({ state: "test-state", redirect_uri: origin + "/", resource: issuer + "/mcp" }).toString();
+  await page.route(issuer + "/**", route => route.fulfill({ body: "Review access" }));
+  let finishes = 0;
   let claims = 0,
     posts = 0,
     revoked = false,
@@ -79,6 +84,16 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       ]);
     }
     if (path === "tm_commands" && req.method() === "POST") {
+      const { kind, payload_json } = req.postDataJSON();
+      if (kind === "t3_code.auth.start") {
+        expect(payload_json.origin).toBe(origin);
+        return json([{ id: "start" }]);
+      }
+      if (kind === "t3_code.auth.finish") {
+        expect(payload_json).toMatchObject({ state: "test-state", code: "once", iss: issuer });
+        finishes++;
+        return json([{ id: "finish" }]);
+      }
       posts++;
       expect(req.postDataJSON()).toMatchObject({
         machine_id: "tm-fixture",
@@ -87,6 +102,10 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       });
       return json([{ id: "one" }]);
     }
+    if (path === "tm_commands" && req.url().includes("id=eq.start"))
+      return json([{ status: "done", result_json: { authorize_url: consent.href } }]);
+    if (path === "tm_commands" && req.url().includes("id=eq.finish"))
+      return json([{ status: "done", result_json: { connected: true } }]);
     if (path === "tm_commands")
       return json([{ status: "done", result_json: { id: "job", task: "Check fixture", status: "running", created_at: Date.now() / 1000 } }]);
     if (path === "tm_runs") return json([]);
@@ -139,6 +158,20 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
     await expect(page.getByRole("heading", { name: tab, exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
+  await page.getByRole("button", { name: /Inbox$/ }).click();
+  for (const [query, message] of [
+    ["state=invalid&code=wrong", "Sign-in expired"],
+    ["state=test-state&error=access_denied", "sign-in cancelled"],
+    ["state=test-state&code=once&iss=" + encodeURIComponent(issuer), "tools verified"],
+  ] as const) {
+    await page.getByRole("button", { name: "Connect T3 Code" }).click();
+    await expect(page).toHaveURL(consent.href);
+    await page.goto(origin + "/?" + query);
+    await expect(page.getByText(message)).toBeVisible();
+    expect(page.url()).toBe(origin + "/");
+  }
+  expect(finishes).toBe(1);
+  await page.getByRole("button", { name: /Bots$/ }).click();
   offline = true;
   await page.getByLabel("Refresh").click();
   await expect(page.getByText(/Laptop is offline/)).toBeVisible();

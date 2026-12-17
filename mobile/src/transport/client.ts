@@ -271,6 +271,14 @@ export class TaskmasterClient {
     return parsed as T;
   }
 
+  startT3Login(origin: string) {
+    return this.sendRelayCommand<{ authorize_url: string }>("t3_code.auth.start", { origin }, 30000);
+  }
+
+  finishT3Login(reply: { state: string; code: string; iss: string | null }) {
+    return this.sendRelayCommand<{ connected: boolean }>("t3_code.auth.finish", reply, 45000);
+  }
+
   /** Tier 3 durable Supabase command queue (`tm_commands` insert + poll result). */
   private async sendRelayCommand<T>(
     kind: string,

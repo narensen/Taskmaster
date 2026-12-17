@@ -22,6 +22,7 @@ export function Assistant({ theme, client, context, close }: {
   const native = getLocalVoiceNative();
   const [draft, setDraft] = useState("");
   const [phase, setPhase] = useState("Ready");
+  const [duplex, setDuplex] = useState(false);
   const [live, setLive] = useState(false);
   const [partial, setPartial] = useState("");
   const [history, setHistory] = useState<string[]>([]);
@@ -38,6 +39,7 @@ export function Assistant({ theme, client, context, close }: {
   function end() {
     generation.current++;
     active.current = false;
+    setDuplex(false);
     setLive(false);
     setPartial("");
     setPhase("Ready");
@@ -52,6 +54,7 @@ export function Assistant({ theme, client, context, close }: {
     });
     const sub = native?.addListener?.("onLiveVoice", ({ kind, text }) => {
       if (!active.current) return;
+      if (kind === "duplex") setPhase("PersonaPlex · microphone on");
       if (kind === "error") { end(); setError(text); }
       if (kind === "partial") { generation.current++; setPartial(text); setPhase("Listening"); }
       if (kind === "turn") { setPartial(""); handler.current(text); }
@@ -67,19 +70,27 @@ export function Assistant({ theme, client, context, close }: {
     };
   }, [native]);
 
-  async function start() {
+  async function start(fullDuplex = false) {
     setError("");
     const ticket = ++generation.current;
     try {
       if (!native?.startLive) throw new Error("Install the updated Android app to use Live.");
+      const peer = fullDuplex ? client?.duplexEndpoint() : undefined;
+      if (fullDuplex && (!peer || !native.startDuplex)) throw new Error("Install the new Android build and pair directly.");
       const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
       if (ticket !== generation.current) return;
       if (granted !== "granted") throw new Error("Allow microphone access to start Live.");
       active.current = true;
       setLive(true);
+      if (peer) {
+        setDuplex(true);
+        setPhase("Loading PersonaPlex on your computer…");
+        await native.startDuplex(peer.url, peer.authorization);
+        return;
+      }
       setPhase("Starting microphone");
       await native.startLive();
-    } catch (e) { end(); report(e); }
+    } catch (e) { if (ticket === generation.current) { end(); report(e); } }
   }
 
   async function submit(input: string) {
@@ -182,6 +193,16 @@ export function Assistant({ theme, client, context, close }: {
           <Text style={{ color: theme.ink, fontSize: 24, fontWeight: "600" }}>Assistant</Text>
           {button("Close", close)}
         </View>
+        {duplex ? <View style={{ flex: 1, justifyContent: "center", gap: 20 }}>
+          <Text style={{ color: theme.ink, fontSize: 26, fontWeight: "600" }}>PersonaPlex</Text>
+          <Text style={{ color: theme.muted, lineHeight: 22 }}>Audio goes directly to your computer. Speak anytime, even during a reply. Use headphones to reduce echo. Switch back to Assistant for reminders and actions.</Text>
+          <Text accessibilityLiveRegion="polite" style={{ color: theme.ink }}>{phase}</Text>
+          {button("End call", end, true)}
+        </View> : <>
+        {client && !live && <View style={{ gap: 6 }}>
+          {button("Call PersonaPlex", () => void start(true))}
+          <Text style={{ color: theme.muted }}>Streams microphone audio to your computer for voice-only conversation.</Text>
+        </View>}
         <Text style={{ color: theme.muted, lineHeight: 19 }}>{client
           ? "Questions and recent work go to your computer, via the relay when needed. Calendar, alarms and reminders stay here unless you share them."
           : "Phone commands work without pairing. Connect your computer for general conversation."} Live listens while this screen is open.</Text>
@@ -219,6 +240,7 @@ export function Assistant({ theme, client, context, close }: {
           {draft.trim() ? button("Send", () => void submit(draft), true) : null}
           {button(live ? "End live" : "Go live", live ? end : () => void start(), !live)}
         </View>
+        </>}
       </KeyboardAvoidingView>
     </SafeAreaView>
   </Modal>;

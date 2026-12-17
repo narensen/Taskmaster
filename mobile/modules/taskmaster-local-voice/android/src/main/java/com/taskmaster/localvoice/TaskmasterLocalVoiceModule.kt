@@ -27,6 +27,7 @@ import kotlin.math.sqrt
  * low-latency 16 kHz AudioRecord capture & AudioTrack playback with <150 ms barge-in.
  */
 class TaskmasterLocalVoiceModule : Module() {
+  private var duplex: DuplexCall? = null
   private var live: LiveVoice? = null
   private val listening = AtomicBoolean(false)
   private val speaking = AtomicBoolean(false)
@@ -51,7 +52,19 @@ class TaskmasterLocalVoiceModule : Module() {
 
     Events("onVoiceLevel", "onInterimText", "onBargeIn", "onLiveVoice")
 
+    AsyncFunction("startDuplex") { url: String, authorization: String ->
+      live?.close()
+      live = null
+      duplex?.close()
+      duplex = DuplexCall { kind, text ->
+        sendEvent("onLiveVoice", mapOf("kind" to kind, "text" to text))
+      }
+      duplex?.start(url, authorization)
+    }.runOnQueue(Queues.MAIN)
+
     AsyncFunction("startLive") {
+      duplex?.close()
+      duplex = null
       live?.close()
       live = LiveVoice(requireNotNull(appContext.reactContext)) { kind, text ->
         sendEvent("onLiveVoice", mapOf("kind" to kind, "text" to text))
@@ -59,14 +72,22 @@ class TaskmasterLocalVoiceModule : Module() {
       live?.start()
     }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("endLive") { live?.close(); live = null }.runOnQueue(Queues.MAIN)
+    AsyncFunction("endLive") {
+      duplex?.close()
+      duplex = null
+      live?.close()
+      live = null
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("interruptLive") { live?.interrupt() }.runOnQueue(Queues.MAIN)
     AsyncFunction("sayLive") { text: String -> live?.speak(text) }.runOnQueue(Queues.MAIN)
     OnActivityEntersBackground {
+      duplex?.close()
+      duplex = null
       live?.close()
       live = null
     }
     OnDestroy {
+      duplex?.close()
       val current = live
       android.os.Handler(android.os.Looper.getMainLooper()).post { current?.close() }
     }

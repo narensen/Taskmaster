@@ -11,6 +11,7 @@ export interface LocalVoiceNativeStatus {
 
 export interface TaskmasterLocalVoiceInterface {
   startLive(): Promise<void>;
+  startDuplex(url: string, authorization: string): Promise<void>;
   endLive(): Promise<void>;
   sayLive(text: string): Promise<void>;
   interruptLive(): Promise<void>;

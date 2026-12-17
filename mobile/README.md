@@ -60,3 +60,26 @@ Android runtime 2.3.0 adds a native speech module and needs a new install. Open 
 - **Share my day with the model** adds event titles, times, alarms and reminders to general questions during this session. Closing the assistant clears conversation history and sharing. When paired via Supabase, text and context travel through the relay. The daemon clears the command payload after processing. Replies can remain in command results. Avoid speaking credentials.
 
 Live uses Android's on-device recognizer while offline speech plays. A recognized interruption stops playback and supersedes pending replies. The model generates a reply after the final transcript arrives. Recognition restarts between utterances, so gaps and echo are possible. Test speech overlap on the physical phone with and without headphones. Voice control runs only in the foreground.
+
+## PersonaPlex on a Pixel
+
+Android 2.4.0 adds **Bots → Assistant → Call PersonaPlex**. This separate voice-only mode sends live microphone audio to a directly paired Linux computer. It uses the NATF0 stock voice, cannot call tools and does not receive your calendar or Taskmaster history. Use **Go live** for context, reminders and commands. Closing the screen or backgrounding the app ends the call. Use headphones to limit echo.
+
+### Laptop setup
+
+The worker uses the [moshi.cpp v0.8.0-beta runtime](https://github.com/Codes4Fun/moshi.cpp/releases/tag/v0.8.0-beta), the [Codes4Fun Q4_K conversion](https://huggingface.co/Codes4Fun/personaplex-7b-v1-q4_k-GGUF), and the [NVIDIA PersonaPlex weights and license](https://huggingface.co/nvidia/personaplex-7b-v1). It needs Linux x86-64, a compatible NVIDIA driver, approximately 6 GiB of free GPU memory, 6 GB of disk space, Git, curl, g++, xz and libsonic0. Let other GPU models unload before connecting. The worker exits after each call.
+
+Run from the project root:
+
+```sh
+scripts/personaplex/install.sh
+cargo build --locked -p tm-daemon --bin tm-daemon
+```
+
+For a directly paired HTTPS daemon, forward WebSocket upgrades at `/api/voice/duplex` and preserve the bearer authorization header. The relay does not carry live audio. For the USB preview, install the ARM64 preview APK, connect one authorized USB debugging device and run `scripts/personaplex/pixel-preview.sh`. This starts a separate loopback daemon with an empty project and forwards port 18737. Pair with `http://127.0.0.1:18737` and the code from the terminal. Keep the terminal open during calls. Ctrl+C stops the preview and removes the port forward.
+
+### Verify the audio path
+
+After installing mobile dependencies, run `node scripts/personaplex/check.cjs` from the project root. It creates a temporary paired daemon, checks access and exclusivity, then runs 250 frames as quickly as possible. Set `TM_VOICE_PACED=1` for a 60-second test at phone cadence. Optionally supply input and output paths for raw 24 kHz signed 16-bit mono PCM. No microphone is used.
+
+The laptop profile adjusts pitch-preserving time stretching to the measured GPU processing time. The speed factor ranges from 1.15 to 1.95. Incoming speech sounds faster to the model and its replies sound slower to you. Set `TM_PERSONAPLEX_NATIVE_RATE=1` on a faster host to disable stretching. The phone stops when more than six audio packets would be outstanding. Test interruptions on the device before relying on call quality.

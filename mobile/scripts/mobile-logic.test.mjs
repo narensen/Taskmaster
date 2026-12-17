@@ -1110,3 +1110,14 @@ test("spoken questions use read-only conversation on direct and paired relay tra
     assert.deepEqual(await client.conversation("How did it go?", "tests passed"), reply);
   }
 });
+
+test("voice calls require a paired direct endpoint and keep tokens out of the URL", () => {
+  for (const machine of [connection, { ...connection, tier: "relay" }, { ...connection, token: "" }]) {
+    assert.throws(() => new TaskmasterClient(machine).duplexEndpoint());
+  }
+  for (const url of ["https://host.test", "http://127.0.0.1:8737"]) {
+    assert.deepEqual(new TaskmasterClient({ ...connection, directUrl: url }).duplexEndpoint(), {
+      url: url + "/api/voice/duplex", authorization: "Bearer fixture",
+    });
+  }
+});

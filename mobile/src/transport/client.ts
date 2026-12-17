@@ -391,6 +391,15 @@ export class TaskmasterClient {
     );
   }
 
+  duplexEndpoint() {
+    const base = this.directBase();
+    if (!this.canDirect() || !base) throw new Error("Pair directly with your computer to use PersonaPlex.");
+    if (!/^https:\/\//i.test(base) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(base)) {
+      throw new Error("Use a direct HTTPS connection or a USB loopback connection for voice audio.");
+    }
+    return { url: base + "/api/voice/duplex", authorization: "Bearer " + this.machine.token };
+  }
+
   async conversation(text: string, context: string) {
     const body = { text, context };
     type Reply = { answer: string; model: string };

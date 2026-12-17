@@ -3,6 +3,11 @@ import { expectNeutral } from "./appearance";
 import type { Page } from "@playwright/test";
 
 async function checkLayout(page: Page) {
+  // Opening the form turns the red "New review" button into "Close"; sample colours
+  // only after that background transition ends, not partway through it.
+  await page.evaluate(() => Promise.all(document.getAnimations()
+    .filter(a => a.playState === "running" && a.effect?.getComputedTiming().iterations !== Infinity)
+    .map(a => a.finished.catch(() => undefined))));
   const view = page.locator(".reviews-page");
   expect(await view.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await expectNeutral(page, ".reviews-page, .reviews-page *");

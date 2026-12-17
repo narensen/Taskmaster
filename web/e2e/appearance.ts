@@ -1,11 +1,12 @@
 import { expect, type Page } from "@playwright/test";
 
-// Keep unexpected hues out while allowing the two charcoal surfaces and brand reds.
+// Keep unexpected hues out while allowing the charcoal surfaces and the Taskmaster red
+// accents, including the dark-mode brand mark (#ff6978).
 export const themeRgb = [
   "131316", "0d0d10", "09090c", "1d1d22", "26262d", "24242a", "303037",
   "f6f5f7", "d5d4da", "abaab5", "323239", "53535f", "202126", "18191e",
   "141519", "292b32", "32343d", "343640", "3c3e48", "40424c",
-  "cd2436", "b6192b", "cf2035", "ff6372",
+  "cd2436", "b6192b", "cf2035", "ff6372", "ff6978",
 ].map(hex => hex.match(/../g)!.map(pair => parseInt(pair, 16)).join(","));
 
 export async function expectNeutral(page: Page, surfaces: string) {

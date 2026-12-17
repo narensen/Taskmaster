@@ -86,6 +86,12 @@ test("enabling Computer on New Run persists computer_use and opens the RunView C
 });
 
 test("New Run and Gallery are centered, and Computer is one chat for the open bot", async ({ open, page }) => {
+  // With no provider installed the page adds the tall "Connect a model" setup panel,
+  // which makes the hero taller than the viewport so it starts at the top instead of
+  // being centred. Report one installed provider so the check measures the normal form
+  // on machines with or without provider CLIs.
+  await page.route("**/api/providers*", (route) =>
+    route.fulfill({ json: { providers: [{ id: "grok", name: "Grok", installed: true, models: [] }] } }));
   await open("/runs");
 
   await expect(page.getByTestId("project-switcher")).toHaveCount(0);

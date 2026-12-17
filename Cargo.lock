@@ -1874,6 +1874,8 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "globset",
+ "hyper",
+ "hyper-util",
  "ring",
  "rusqlite",
  "serde",

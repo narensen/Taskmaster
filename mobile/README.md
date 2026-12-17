@@ -2,6 +2,12 @@
 
 Expo / React Native (TypeScript) companion app for steering Taskmaster runs from iOS and Android across both your laptop and an always-on Oracle Cloud Always-Free ARM64 VM.
 
+## Pair by QR
+
+On a computer with the relay connected, open **Connect → Pair a cloud phone → Create pairing QR**. In Taskmaster Mobile, tap **Scan QR code**, allow the camera and point it at your own computer. The app signs in and claims the one-time code automatically. Keep the QR private. If the offer expires, create a new one.
+
+For direct access, scan a reachable HTTPS device link from **Pair a device**. Android blocks plain HTTP except on loopback, where a USB tunnel is needed to reach a computer. Cloud pairing supports assistant chat. PersonaPlex requires direct access.
+
 ## Architecture
 
 - **3-Tier Smart Auto-Connect (`src/transport/client.ts`):**

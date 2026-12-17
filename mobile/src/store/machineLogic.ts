@@ -1,3 +1,4 @@
+import { toByteArray } from "base64-js";
 import type { MachineProfile, MachineRole, TransportTier } from "../types";
 
 export interface ParsedPairingPayload {
@@ -106,8 +107,7 @@ export function decodePairPayload(encoded: string): ParsedPairingPayload | null 
   try {
     const b64 = trimmed.replace(/-/g, "+").replace(/_/g, "/");
     const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-    const binary = globalThis.atob(padded);
-    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const bytes = toByteArray(padded);
     const json = new TextDecoder().decode(bytes);
     const obj = JSON.parse(json) as unknown;
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
@@ -540,4 +540,19 @@ export function detectLidCloseFailover(
     targetVm: oracleVm,
     message: `${activeMachine.name} went offline (lid closed?). Switch to ${oracleVm.name}?`,
   };
+}
+
+// Only accept one-time offers. Never import a bearer token from a camera frame.
+export function scanOffer(raw: string): ParsedPairingPayload | null {
+  if (raw.length > 8192) return null;
+  const offer = parsePairingUri(raw);
+  if (!offer?.code?.trim() || offer.token || offer.supabasePhoneToken) return null;
+  if (offer.supabaseUrl) {
+    if (!/^https:\/\/[a-z0-9.-]+(:\d+)?\/?$/i.test(offer.supabaseUrl) ||
+        !offer.email || !offer.password || !offer.supabaseAnonKey || !offer.supabaseMachineId) return null;
+    // A hosted phone page is not a daemon.
+    return { ...offer, directUrl: undefined, tailscaleUrl: undefined };
+  }
+  if (!/^https?:\/\/[^/?#@]+\/pair#code=[^&]+$/i.test(raw)) return null;
+  return offer;
 }

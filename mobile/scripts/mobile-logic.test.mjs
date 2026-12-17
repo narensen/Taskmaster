@@ -28,6 +28,7 @@ import { parseUnifiedDiff, classifyFlowLayer, detectRiskTag } from "../src/compo
 import { parseDesignMessage, formatDesignSteeringNote } from "../src/components/PreviewDesignBridge.ts";
 import {
   parsePairingUri,
+  scanOffer,
   isTailscaleHost,
   probeMachineTier,
   detectLidCloseFailover,
@@ -1120,4 +1121,16 @@ test("voice calls require a paired direct endpoint and keep tokens out of the UR
       url: url + "/api/voice/duplex", authorization: "Bearer fixture",
     });
   }
+});
+
+test("scanner accepts one-time desktop offers and rejects unrelated or reusable credentials", () => {
+  assert.equal(scanOffer("https://desk.example/pair#code=A123").directUrl, "https://desk.example");
+  assert.equal(scanOffer("https://desk.example/#code=A123"), null);
+  assert.equal(scanOffer("https://desk.example/pair#code=A123&token=secret"), null);
+  assert.equal(scanOffer("taskmaster://pair#pair=broken"), null);
+  const payload = { v: 1, url: "https://abc.supabase.co", anonKey: "key", machineId: "desk",
+    email: "phone@example.com", password: "test", code: "A123" };
+  const qr = "https://phone.example/#pair=" + Buffer.from(JSON.stringify(payload)).toString("base64url");
+  assert.equal(scanOffer(qr).supabaseMachineId, "desk");
+  assert.equal(scanOffer(qr).directUrl, undefined);
 });

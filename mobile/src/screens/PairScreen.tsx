@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -9,6 +10,8 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { CameraView, useCameraPermissions } from "expo-camera";
+import { scanOffer } from "../store/machineLogic";
 import type { ThemePalette } from "../theme";
 import type { MachineProfile, MachineRole } from "../types";
 import { normalizeBaseUrl, parsePairingUri, redactPairingInput } from "../store/machines";
@@ -23,6 +26,10 @@ interface PairScreenProps {
 }
 
 export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScreenProps) {
+  const [permission, requestPermission] = useCameraPermissions();
+  const [scanning, setScanning] = useState(false);
+  const [manual, setManual] = useState(Boolean(initialLink));
+  const claimed = useRef(false);
   const [assistant, setAssistant] = useState(false);
   const [pasteInput, setPasteInput] = useState(initialLink ?? "");
   const [name, setName] = useState("Oracle ARM64 VM");
@@ -43,8 +50,64 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
 
   useEffect(() => {
     if (!initialLink) return;
+    setManual(true);
     applyLink(initialLink);
   }, [initialLink]);
+
+  async function openScanner() {
+    setError(null);
+    setManual(false);
+    try {
+      const camera = permission?.granted ? permission : await requestPermission();
+      if (!camera.granted) {
+        setError("Allow camera access to scan, or use a pairing link below.");
+        return;
+      }
+      claimed.current = false;
+      setScanning(true);
+    } catch {
+      setError("Camera unavailable. Use a pairing link below.");
+    }
+  }
+
+  async function scan(data: string) {
+    // One scanner × repeated frame callbacks. Claim the first result synchronously.
+    if (claimed.current) return;
+    claimed.current = true;
+    setScanning(false);
+    const offer = scanOffer(data);
+    if (!offer?.code) {
+      setError("Scan a fresh pairing QR from Taskmaster on your computer.");
+      return;
+    }
+    const base = offer.directUrl || offer.tailscaleUrl;
+    if (Platform.OS === "android" && base?.startsWith("http://") &&
+        !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(base)) {
+      setError("Android blocks this HTTP link. In Connect, use Pair a cloud phone or a secure HTTPS link.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const client = new TaskmasterClient({
+        id: `m-${Date.now().toString(36)}`,
+        name: offer.name || (base ? new URL(base).hostname : "Computer"),
+        role: offer.role || "laptop", tier: "offline", online: false,
+        directUrl: offer.directUrl, tailscaleUrl: offer.tailscaleUrl,
+        supabaseUrl: offer.supabaseUrl, supabaseAnonKey: offer.supabaseAnonKey,
+        supabaseMachineId: offer.supabaseMachineId,
+      });
+      if (offer.email && offer.password) {
+        await client.pairSupabasePhone({ email: offer.email, password: offer.password, code: offer.code });
+      } else {
+        await client.pairWithCode(offer.code);
+      }
+      onPaired(await client.refreshTier());
+    } catch {
+      setError("Couldn’t pair. Check the computer is online and scan a new QR code.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   function applyLink(raw: string) {
     const parsed = parsePairingUri(raw);
@@ -136,9 +199,9 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       {assistant && <Assistant theme={theme} context={() => ""} close={() => setAssistant(false)} />}
       <View style={styles.headerRow}>
         <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: theme.ink }]}>Pair a Machine</Text>
+          <Text style={[styles.title, { color: theme.ink }]}>Pair your computer</Text>
           <Text style={[styles.subtitle, { color: theme.muted }]}>
-            Connect your laptop or always-on Oracle ARM64 VM over LAN, Tailscale (&lt;25ms), or Supabase Cloud Relay.
+            Open Connect in Taskmaster on your computer and create a pairing QR code.
           </Text>
         </View>
         {onCancel ? (
@@ -148,12 +211,33 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         ) : null}
       </View>
 
-      {!onCancel && Platform.OS === "android" && (
+      {scanning && (
+        <CameraView style={{ width: "100%", aspectRatio: 1 }} facing="back"
+          barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+          onMountError={() => { setScanning(false); setError("Camera unavailable. Use a pairing link below."); }}
+          onBarcodeScanned={({ data }) => void scan(data)} />
+      )}
+      <Pressable accessibilityRole="button" disabled={busy}
+        onPress={() => scanning ? setScanning(false) : void openScanner()}
+        style={[styles.primaryBtn, { backgroundColor: theme.accentBg }]}>
+        <Text style={[styles.primaryBtnText, { color: theme.accentInk }]}>
+          {busy ? "Pairing…" : scanning ? "Cancel scan" : "Scan QR code"}
+        </Text>
+      </Pressable>
+      {error && !manual && <Text accessibilityRole="alert" style={{ color: theme.ink }}>{error}</Text>}
+      {permission?.canAskAgain === false && !permission.granted &&
+        <Pressable onPress={() => void Linking.openSettings()}><Text style={{ color: theme.ink }}>Open camera settings</Text></Pressable>}
+      {!scanning && !busy && <Pressable accessibilityRole="button" style={styles.primaryBtn}
+        onPress={() => { setManual(!manual); setError(null); }}>
+        <Text style={{ color: theme.ink }}>{manual ? "Hide manual setup" : "Use a link or enter details"}</Text>
+      </Pressable>}
+      {!scanning && !busy && !onCancel && Platform.OS === "android" && (
         <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant(true)}>
           <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>Use Assistant on this phone</Text>
           <Text style={{ color: theme.muted }}>Alarms, reminders and calendar without pairing</Text>
         </Pressable>
       )}
+      {manual && <>
       <View style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]}>
         <Text style={[styles.label, { color: theme.muted }]}>
           Paste QR / Pairing Link (`taskmaster://pair#...` or `http://100.x.y.z:8737/pair#code=...`)
@@ -316,6 +400,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
           <Text style={[styles.primaryBtnText, { color: theme.accentInk }]}>Connect Machine</Text>
         )}
       </Pressable>
+      </>}
     </ScrollView>
   );
 }

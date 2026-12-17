@@ -36,7 +36,11 @@ trap 'rm -rf "$headers"' EXIT
 cp -r "$src/include/moshi" "$headers/"
 sed -i -e 's/^#include <ggml.h>/struct ggml_backend;/' -e '/^#include <ggml-/d' \
   -e '/^#include <sentencepiece_processor.h>/d' "$headers/moshi/moshi.h"
-g++ -std=c++20 -O2 -I"$headers" "$here/worker.cpp" -L"$dest" -lmoshi -l:libggml.so.0 -l:libsonic.so.0 \
+fetch https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz "$cache/opus-1.6.1.tar.gz" \
+  6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
+tar -xzf "$cache/opus-1.6.1.tar.gz" -C "$headers" opus-1.6.1/include
+g++ -I"$headers/opus-1.6.1/include" -I"$here/../../mobile/modules/taskmaster-local-voice/android" \
+  -std=c++20 -O2 -I"$headers" "$here/worker.cpp" -L"$dest" -lmoshi -l:libggml.so.0 -l:libsonic.so.0 -l:libopus.so.0 \
   -Wl,-rpath,'$ORIGIN' -o "$dest/tm-voice.new"
 while read -r line; do
   case "$line" in

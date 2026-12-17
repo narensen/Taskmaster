@@ -10,6 +10,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
+private class VoiceOpus {
+  companion object { init { System.loadLibrary("taskmaster_opus") } }
+  private external fun create(): Long
+  private external fun destroy(handle: Long)
+  private external fun convert(handle: Long, encode: Boolean, input: ByteArray, output: ByteArray): Boolean
+  private var handle = create().also { check(it != 0L) }
+  @Synchronized fun process(encode: Boolean, input: ByteArray, output: ByteArray) =
+    convert(handle, encode, input, output)
+  @Synchronized fun close() { destroy(handle); handle = 0 }
+}
+
 /** PCM never crosses the JS bridge. Capture and playback run on separate threads. */
 class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener() {
   companion object {
@@ -20,6 +31,8 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
       .retryOnConnectionFailure(false).readTimeout(100, TimeUnit.SECONDS).build()
   }
 
+  private lateinit var codec: VoiceOpus
+  private val playback = ByteArray(FRAME)
   private val closed = AtomicBoolean()
   private val pending = AtomicInteger()
   private var socket: WebSocket? = null
@@ -28,7 +41,8 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
   private var echo: AcousticEchoCanceler? = null
 
   @Synchronized fun start(url: String, authorization: String) {
-    val request = Request.Builder().url(url).header("Authorization", authorization).build()
+    val request = Request.Builder().url(url).header("Authorization", authorization)
+      .header("X-Taskmaster-Audio", "opus-v1").build()
     require(request.isHttps || request.url.host in setOf("localhost", "127.0.0.1", "::1")) {
       "Connect to your computer over HTTPS to stream audio."
     }
@@ -37,11 +51,16 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
 
   @Synchronized override fun onMessage(webSocket: WebSocket, text: String) {
     if (closed.get()) return
-    if (text != "ready" || mic != null) {
+    if (text == "ready") {
+      close("Update the computer daemon and PersonaPlex worker for Opus calls.")
+      return
+    }
+    if (text != "opus-v1" || mic != null) {
       close("PersonaPlex could not start. Check free GPU memory on your computer.")
       return
     }
     try {
+      codec = VoiceOpus()
       val format = AudioFormat.ENCODING_PCM_16BIT
       val input = AudioFormat.CHANNEL_IN_MONO
       val output = AudioFormat.CHANNEL_OUT_MONO
@@ -69,13 +88,15 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
 
   private fun capture(recorder: AudioRecord, webSocket: WebSocket) {
     val frame = ByteArray(FRAME)
+    val wire = ByteArray(320)
     try {
       // 12.5 ticks/s × one call. Cap queued audio at six ticks even if inference stalls.
       while (!closed.get()) {
         val n = recorder.read(frame, 0, FRAME, AudioRecord.READ_BLOCKING)
         if (closed.get()) return
         if (n != FRAME) { close("Microphone disconnected."); return }
-        if (pending.incrementAndGet() > 6 || !webSocket.send(frame.toByteString())) {
+        check(codec.process(true, frame, wire))
+        if (pending.incrementAndGet() > 6 || !webSocket.send(wire.toByteString())) {
           close("Audio fell behind. Check your connection or use Go live.")
           return
         }
@@ -86,8 +107,9 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
   override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
     if (closed.get()) return
     try {
-      check(bytes.size == FRAME && pending.decrementAndGet() >= 0)
-      check(speaker?.write(bytes.toByteArray(), 0, FRAME, AudioTrack.WRITE_BLOCKING) == FRAME)
+      check(bytes.size == 320 && pending.decrementAndGet() >= 0)
+      check(codec.process(false, bytes.toByteArray(), playback))
+      check(speaker?.write(playback, 0, FRAME, AudioTrack.WRITE_BLOCKING) == FRAME)
     } catch (_: Exception) { close("Audio playback interrupted.") }
   }
 
@@ -104,6 +126,7 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
   @Synchronized fun close(error: String? = null) {
     if (!closed.compareAndSet(false, true)) return
     socket?.cancel()
+    if (::codec.isInitialized) codec.close()
     runCatching { mic?.stop() }
     echo?.release()
     mic?.release()

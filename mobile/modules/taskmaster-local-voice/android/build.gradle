@@ -6,6 +6,7 @@ group = 'com.taskmaster.localvoice'
 version = '0.1.0'
 
 android {
+  externalNativeBuild { cmake { path file("CMakeLists.txt"); version "3.22.1" } }
   namespace "com.taskmaster.localvoice"
   defaultConfig {
     versionCode 1

@@ -8,3 +8,4 @@ google-services.json
 /ios/
 
 /modules/*/android/build/
+/modules/*/android/.cxx/

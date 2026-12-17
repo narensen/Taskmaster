@@ -10,9 +10,14 @@ const repo = path.resolve(__dirname, "../..");
 const WebSocket = require(require.resolve("ws", { paths: [path.join(repo, "mobile")] }));
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "tm-duplex-"));
 const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-const input = process.argv[2] ? fs.readFileSync(process.argv[2]) : Buffer.alloc(0);
+const opus = process.env.TM_VOICE_OPUS === "1";
+const codec = path.join(temp, "codec");
+function convert(mode, input) {
+  return execFileSync(codec, [mode], { input, maxBuffer: 4 * 1024 * 1024 });
+}
+let input = process.argv[2] ? fs.readFileSync(process.argv[2]) : Buffer.alloc(0);
 const paced = process.env.TM_VOICE_PACED === "1";
-const count = paced ? 750 : 250, bytes = 3840;
+const count = paced ? 750 : 250, bytes = opus ? 320 : 3840;
 const output = Buffer.alloc(count * bytes);
 execFileSync("git", ["init", "-q", temp]);
 fs.mkdirSync(path.join(temp, "taskmaster"));
@@ -24,6 +29,19 @@ const daemon = spawn(path.join(repo, "target/debug/tm-daemon"), ["serve", temp, 
 const deadline = setTimeout(() => { daemon.kill(); throw new Error("Call timed out"); }, 120000);
 
 async function test() {
+  if (opus) {
+    const cache = process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
+    execFileSync("tar", ["-xzf", path.join(cache, "taskmaster/opus-1.6.1.tar.gz"), "-C", temp, "opus-1.6.1/include"]);
+    execFileSync("g++", ["-std=c++20", "-I" + path.join(temp, "opus-1.6.1/include"),
+      "-I" + path.join(repo, "mobile/modules/taskmaster-local-voice/android"),
+      path.join(__dirname, "codec-check.cpp"), "-l:libopus.so.0", "-o", codec]);
+    const pcm = Buffer.alloc(3840 * 250);
+    input.copy(pcm);
+    input = convert("encode", pcm);
+    assert.equal(input.length, 250 * bytes);
+    assert.equal(convert("decode", input).length, pcm.length);
+    console.log("Audio payload per direction:", bytes * 8 / 80, "kbps");
+  }
   const lines = require("node:readline").createInterface({ input: daemon.stdout });
   const [line] = await once(lines, "line");
   const [, origin, code] = line.match(/api (\S+)  code (\S+)/);
@@ -43,10 +61,12 @@ async function test() {
     assert.equal(response.statusCode, status);
   }
   await rejected({}, 401);
+  await rejected({headers: {...headers, "X-Taskmaster-Audio": "invalid"}}, 400);
+  if (opus) headers["X-Taskmaster-Audio"] = "opus-v1";
   const start = performance.now();
   const ws = new WebSocket(url, { headers });
   const [ready] = await once(ws, "message");
-  assert.equal(ready.toString(), "ready");
+  assert.equal(ready.toString(), opus ? "opus-v1" : "ready");
   console.log("Ready in", Math.round(performance.now() - start), "ms");
   await rejected({ headers }, 409);
   const times = [];
@@ -89,11 +109,13 @@ async function test() {
   }
   ws.send(Buffer.alloc(7));
   await once(ws, "close");
-  if (process.argv[3]) fs.writeFileSync(process.argv[3], output);
+  const decoded = opus ? convert("decode", output) : output;
+  assert.equal(decoded.length, count * 3840);
+  if (process.argv[3]) fs.writeFileSync(process.argv[3], decoded);
   const mean = times.reduce((x, y) => x + y, 0) / count;
   times.sort((a,b) => a - b);
   console.log({ frames: count, meanMs: mean, p95Ms: times[Math.ceil(count * 0.95) - 1], maxMs: times.at(-1), ...(paced ? {} : { fps: 1000 / mean }) });
-  assert.ok(output.some(sample => sample !== 0), "No audio output");
+  assert.ok(decoded.some(sample => sample !== 0), "No audio output");
   if (!paced) assert.ok(mean < 80, "Slower than live audio");
 }
 

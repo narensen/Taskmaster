@@ -71,9 +71,13 @@ Live uses Android's on-device recognizer while offline speech plays. A recognize
 
 Android 2.4.0 adds **Bots → Assistant → Call PersonaPlex**. This separate voice-only mode sends live microphone audio to a directly paired Linux computer. It uses the NATF0 stock voice, cannot call tools and does not receive your calendar or Taskmaster history. Use **Go live** for context, reminders and commands. Closing the screen or backgrounding the app ends the call. Use headphones to limit echo.
 
+Android 2.5.0 requires a new APK and an updated daemon and worker. Calls use 32 kbps constant-rate Opus in each direction. Four 20 ms packets share one 80 ms WebSocket message (320 bytes). Audio payload totals 28.8 MB per hour before network overhead. Older clients can still request raw PCM by omitting the codec header. The new app waits for explicit Opus acknowledgement before opening the microphone.
+
+Android builds fetch checksum-pinned libopus 1.6.1 through CMake 3.22.1. The Linux worker links the system libopus and the installer caches the pinned headers.
+
 ### Laptop setup
 
-The worker uses the [moshi.cpp v0.8.0-beta runtime](https://github.com/Codes4Fun/moshi.cpp/releases/tag/v0.8.0-beta), the [Codes4Fun Q4_K conversion](https://huggingface.co/Codes4Fun/personaplex-7b-v1-q4_k-GGUF), and the [NVIDIA PersonaPlex weights and license](https://huggingface.co/nvidia/personaplex-7b-v1). It needs Linux x86-64, a compatible NVIDIA driver, approximately 6 GiB of free GPU memory, 6 GB of disk space, Git, curl, g++, xz and libsonic0. Taskmaster checks for 6 GiB free on the first GPU with `nvidia-smi` before starting the worker. Let cached models unload before connecting. Starting a Taskmaster fast local Ollama chat ends the call to free GPU memory. Other programs can still allocate GPU memory during a call. The worker exits after each call.
+The worker uses the [moshi.cpp v0.8.0-beta runtime](https://github.com/Codes4Fun/moshi.cpp/releases/tag/v0.8.0-beta), the [Codes4Fun Q4_K conversion](https://huggingface.co/Codes4Fun/personaplex-7b-v1-q4_k-GGUF), and the [NVIDIA PersonaPlex weights and license](https://huggingface.co/nvidia/personaplex-7b-v1). It needs Linux x86-64, a compatible NVIDIA driver, approximately 6 GiB of free GPU memory, 6 GB of disk space, Git, curl, g++, xz, libopus0 and libsonic0. Taskmaster checks for 6 GiB free on the first GPU with `nvidia-smi` before starting the worker. Let cached models unload before connecting. Starting a Taskmaster fast local Ollama chat ends the call to free GPU memory. Other programs can still allocate GPU memory during a call. The worker exits after each call.
 
 Run from the project root:
 
@@ -82,10 +86,10 @@ scripts/personaplex/install.sh
 cargo build --locked -p tm-daemon --bin tm-daemon
 ```
 
-For a directly paired HTTPS daemon, forward WebSocket upgrades at `/api/voice/duplex` and preserve the bearer authorization header. The relay does not carry live audio. For the USB preview, install the ARM64 preview APK, connect one authorized USB debugging device and run `scripts/personaplex/pixel-preview.sh`. This starts a separate loopback daemon with an empty project and forwards port 18737. Pair with `http://127.0.0.1:18737` and the code from the terminal. Keep the terminal open during calls. Ctrl+C stops the preview and removes the port forward.
+For a directly paired HTTPS daemon, forward WebSocket upgrades at `/api/voice/duplex` and preserve the bearer authorization and `X-Taskmaster-Audio: opus-v1` headers. The relay does not carry live audio. For the USB preview, install the ARM64 preview APK, connect one authorized USB debugging device and run `scripts/personaplex/pixel-preview.sh`. This starts a separate loopback daemon with an empty project and forwards port 18737. Pair with `http://127.0.0.1:18737` and the code from the terminal. Keep the terminal open during calls. Ctrl+C stops the preview and removes the port forward.
 
 ### Verify the audio path
 
-After installing mobile dependencies, run `node scripts/personaplex/check.cjs` from the project root. It creates a temporary paired daemon, checks access and exclusivity, then runs 250 frames as quickly as possible. Set `TM_VOICE_PACED=1` for a 60-second test at phone cadence. Optionally supply input and output paths for raw 24 kHz signed 16-bit mono PCM. No microphone is used.
+After installing mobile dependencies, run `TM_VOICE_OPUS=1 node scripts/personaplex/check.cjs` from the project root. It creates a temporary paired daemon, checks access and exclusivity, then runs 250 frames as quickly as possible. Set `TM_VOICE_PACED=1` for a 60-second test at phone cadence. Optionally supply input and output paths for raw 24 kHz signed 16-bit mono PCM. No microphone is used. Omit `TM_VOICE_OPUS` to test older PCM clients.
 
 The laptop profile adjusts pitch-preserving time stretching to the measured GPU processing time. The speed factor ranges from 1.15 to 1.95. Incoming speech sounds faster to the model and its replies sound slower to you. Set `TM_PERSONAPLEX_NATIVE_RATE=1` on a faster host to disable stretching. The phone stops when more than six audio packets would be outstanding. Test interruptions on the device before relying on call quality.

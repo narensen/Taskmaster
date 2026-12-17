@@ -14,6 +14,8 @@ use super::{ApiError, bearer, fail};
 
 // One call × 12.5 frames/sec. 24 kHz mono signed PCM16, constant space per frame.
 const FRAME: usize = 1920 * 2;
+// Four 20 ms constant-rate Opus packets per 80 ms model tick.
+const OPUS_FRAME: usize = 4 * 80;
 static CALL: Semaphore = Semaphore::const_new(1);
 type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 
@@ -22,6 +24,11 @@ pub(super) async fn connect(mut req: Request) -> Result<Response, ApiError> {
     if bearer(req.headers()).is_none() || req.headers().contains_key("cookie") {
         return Err(fail(StatusCode::UNAUTHORIZED, "Pair the phone directly to use live audio."));
     }
+    let opus = match req.headers().get("x-taskmaster-audio") {
+        None => false,
+        Some(value) if value == "opus-v1" => true,
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "Unsupported audio format.")),
+    };
     let response = create_response_with_body(&req, Body::empty)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "Expected a WebSocket upgrade."))?;
     let dir = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
@@ -34,9 +41,10 @@ pub(super) async fn connect(mut req: Request) -> Result<Response, ApiError> {
     tokio::spawn(async move {
         let _slot = permit;
         let Ok(Ok(io)) = timeout(Duration::from_secs(5), upgrade).await else { return };
-        let config = WebSocketConfig::default().max_message_size(Some(FRAME)).max_frame_size(Some(FRAME));
+        let limit = if opus { OPUS_FRAME } else { FRAME };
+        let config = WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit));
         let mut socket = WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
-        let result = conversation(&mut socket, dir).await;
+        let result = conversation(&mut socket, dir, opus).await;
         if result.is_err() {
             let _ = timeout(Duration::from_secs(2), socket.send(Message::text("unavailable"))).await;
         }
@@ -45,7 +53,7 @@ pub(super) async fn connect(mut req: Request) -> Result<Response, ApiError> {
     Ok(response)
 }
 
-async fn conversation(socket: &mut Socket, dir: PathBuf) -> anyhow::Result<()> {
+async fn conversation(socket: &mut Socket, dir: PathBuf, opus: bool) -> anyhow::Result<()> {
     use crate::computer_team::{CHAT_REQUESTED, LOCAL_GPU};
     let mut chat = CHAT_REQUESTED.subscribe();
     let _gpu = LOCAL_GPU.try_write()?;
@@ -53,18 +61,18 @@ async fn conversation(socket: &mut Socket, dir: PathBuf) -> anyhow::Result<()> {
         _ = chat.changed() => anyhow::bail!("Local chat needs the GPU"),
         result = check_gpu() => result?,
     }
-    let mut worker = Command::new(dir.join("tm-voice")).current_dir(dir)
+    let mut worker = Command::new(dir.join("tm-voice")).current_dir(dir).args(opus.then_some("--opus"))
         .kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let result = tokio::select! {
         _ = chat.changed() => Err(anyhow::anyhow!("Local chat needs the GPU")),
-        result = stream_audio(socket, &mut worker) => result,
+        result = stream_audio(socket, &mut worker, opus) => result,
     };
     // Reap the process before releasing the GPU lock to a waiting chat.
     timeout(Duration::from_secs(3), worker.kill()).await??;
     result
 }
 
-async fn stream_audio(socket: &mut Socket, worker: &mut tokio::process::Child) -> anyhow::Result<()> {
+async fn stream_audio(socket: &mut Socket, worker: &mut tokio::process::Child, opus: bool) -> anyhow::Result<()> {
     let mut input = worker.stdin.take().unwrap();
     let mut output = worker.stdout.take().unwrap();
     let mut ready = [0; 5];
@@ -72,16 +80,16 @@ async fn stream_audio(socket: &mut Socket, worker: &mut tokio::process::Child) -
         result = timeout(Duration::from_secs(90), output.read_exact(&mut ready)) => { result??; },
         _ = socket.next() => return Ok(()),
     }
-    anyhow::ensure!(&ready == b"READY");
-    socket.send(Message::text("ready")).await?;
-    let mut pcm = [0; FRAME];
+    anyhow::ensure!(&ready == if opus { b"OPUS1" } else { b"READY" });
+    socket.send(Message::text(if opus { "opus-v1" } else { "ready" })).await?;
+    let mut reply = vec![0; if opus { OPUS_FRAME } else { FRAME }];
     loop {
         match timeout(Duration::from_secs(10), socket.next()).await? {
-            Some(Ok(Message::Binary(data))) if data.len() == FRAME => {
+            Some(Ok(Message::Binary(data))) if data.len() == reply.len() => {
                 timeout(Duration::from_secs(3), async {
                     input.write_all(&data).await?;
-                    output.read_exact(&mut pcm).await?;
-                    socket.send(Message::Binary(pcm.to_vec().into())).await?;
+                    output.read_exact(&mut reply).await?;
+                    socket.send(Message::Binary(reply.clone().into())).await?;
                     Ok::<_, anyhow::Error>(())
                 }).await??;
             }

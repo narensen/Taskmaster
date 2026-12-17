@@ -1,5 +1,7 @@
 // Single-use Linux worker for the pinned moshi.cpp shared library.
-// stdin/stdout: 24 kHz mono, 1920 little-endian signed 16-bit samples per tick.
+// stdin/stdout: 80 ms of 24 kHz mono PCM or four 20 ms Opus packets per tick.
+#include "voice_opus.hpp"
+#include <string_view>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -22,7 +24,10 @@ void ggml_backend_load_all();
 ggml_backend *ggml_backend_init_by_name(const char *, const char *);
 }
 
-int main() {
+int main(int argc, char **argv) {
+    const bool opus = argc == 2 && std::string_view(argv[1]) == "--opus";
+    VoiceOpus transport;
+    if (opus && !transport.init()) return 13;
     // Reserve the pipe for binary audio even if a backend writes to stdout.
     FILE *out = fdopen(dup(STDOUT_FILENO), "wb");
     if (!out || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
@@ -72,7 +77,7 @@ int main() {
     };
     // Warm up before opening the mic. Never feed speaker output into the encoder.
     step();
-    if (fwrite("READY", 1, 5, out) != 5 || fflush(out)) return 7;
+    if (fwrite(opus ? "OPUS1" : "READY", 1, 5, out) != 5 || fflush(out)) return 7;
 
     // Pitch-preserving time stretching keeps capture and playback on the same clock.
     // Faster hardware can opt into the original 12.5 model steps/s.
@@ -85,7 +90,11 @@ int main() {
     sonicSetSpeed(input, ratio);
     sonicSetSpeed(output, 1.f / ratio);
     constexpr int frame = 1920;
-    while (fread(pcm.data(), sizeof(pcm), 1, stdin) == 1) {
+    unsigned char wire[VoiceOpus::bytes];
+    void *buffer = opus ? static_cast<void *>(wire) : static_cast<void *>(pcm.data());
+    const size_t size = opus ? sizeof(wire) : sizeof(pcm);
+    while (fread(buffer, size, 1, stdin) == 1) {
+        if (opus && !transport.decode(wire, pcm.data())) return 14;
         if (native) {
             step();
         } else {
@@ -109,7 +118,8 @@ int main() {
             const int got = sonicReadShortFromStream(output, pcm.data(), frame);
             std::fill(pcm.begin() + got, pcm.end(), 0);
         }
-        if (fwrite(pcm.data(), sizeof(pcm), 1, out) != 1 || fflush(out)) return 12;
+        if (opus && !transport.encode(pcm.data(), wire)) return 15;
+        if (fwrite(buffer, size, 1, out) != 1 || fflush(out)) return 12;
     }
     return 0;
 }

@@ -2,6 +2,11 @@ import { useState } from "react";
 import { Check, ChevronDown, ChevronRight, Edit3, FileText, Plug, Repeat, Send, X } from "lucide-react";
 import type { BotCard } from "../api";
 
+// Saved results belong in Pages even when their card still has status "open".
+export function isConversationCard(card: BotCard) {
+  return card.kind !== "result" && (card.status === "open" || card.kind === "team");
+}
+
 export interface BotCardViewProps {
   card: BotCard;
   busy?: boolean;
@@ -10,7 +15,6 @@ export interface BotCardViewProps {
     body: { choice?: string[]; text?: string; skipped?: boolean; via?: string; action?: string },
   ) => Promise<boolean | void> | void;
   onSendDraft: (card: BotCard) => Promise<boolean | void> | void;
-  onOpenPage?: (pageId: string) => void;
   onOpenConnectors?: () => void;
 }
 
@@ -19,7 +23,6 @@ export function BotCardView({
   busy = false,
   onAnswer,
   onSendDraft,
-  onOpenPage,
   onOpenConnectors,
 }: BotCardViewProps) {
   const [selected, setSelected] = useState<string[]>([]);
@@ -67,7 +70,6 @@ export function BotCardView({
   }
 
   if (card.kind === "result") {
-    const pageId = String(payload.page_id ?? "");
     const title = String(payload.title ?? "Result page");
     const summary = String(payload.summary ?? card.prompt ?? "");
     return (
@@ -77,17 +79,6 @@ export function BotCardView({
           <span className="strong small">{title}</span>
         </div>
         {summary && <p className="small muted">{summary}</p>}
-        {pageId && onOpenPage && (
-          <div className="bot-card-actions">
-            <button
-              type="button"
-              className="primary small"
-              onClick={() => onOpenPage(pageId)}
-            >
-              Open Page
-            </button>
-          </div>
-        )}
       </div>
     );
   }

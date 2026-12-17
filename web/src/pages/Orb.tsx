@@ -3,7 +3,7 @@ import { ArrowUpRight, Mic, MicOff, Send, Square, Volume2, X } from "lucide-reac
 import { api, type Bot, type BotCard, type ComputerSession, type ComputerSettings } from "../api";
 import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
 import type { BotModel3D, BotMood } from "../components/BotScene3D";
-import { BotCardView } from "../components/BotCard";
+import { BotCardView, isConversationCard } from "../components/BotCard";
 import { isOrbWindow, openMainRoute, windowControls } from "../desktop";
 import { navigate } from "../router";
 import { Problem } from "../ui";
@@ -70,7 +70,7 @@ export function OrbCompanion() {
       setBot(picked);
       if (picked) {
         void api.botCards(picked.id).then(
-          (r) => setOpenCards(r.cards.filter((c) => c.status === "open" || c.kind === "result" || c.kind === "team").slice(0, 3)),
+          (r) => setOpenCards(r.cards.filter(isConversationCard).slice(0, 3)),
           () => {},
         );
       }
@@ -143,7 +143,7 @@ export function OrbCompanion() {
     try {
       await submit();
       const res = await api.botCards(botId, "open");
-      setOpenCards(res.cards);
+      setOpenCards(res.cards.filter(isConversationCard).slice(0, 3));
       return true;
     } catch {
       setCardError("Couldn’t confirm the change. Check your Inbox before trying again.");
@@ -336,7 +336,7 @@ export function OrbCompanion() {
         setSession((prev) =>
           prev ? applyComputerStreamEvent(prev, eventName, data).next : prev,
         );
-        if (effCard) {
+        if (effCard && isConversationCard(effCard)) {
           setOpenCards((prev) => [...prev.filter((x) => x.id !== effCard.id), effCard]);
           speakShort(effCard.prompt);
         }
@@ -347,7 +347,7 @@ export function OrbCompanion() {
           });
           if (bot?.id) {
             void api.botCards(bot.id).then(
-              (r) => setOpenCards(r.cards.filter((c) => c.status === "open" || c.kind === "result" || c.kind === "team").slice(0, 3)),
+              (r) => setOpenCards(r.cards.filter(isConversationCard).slice(0, 3)),
               () => {},
             );
           }
@@ -581,9 +581,6 @@ export function OrbCompanion() {
               updateCard(bot.id, () =>
                 api.sendBotDraftCard(bot.id, card.id, { via: "tap", reviewed_payload: card.payload }),
               )
-            }
-            onOpenPage={(pageId) =>
-              void openMainRoute(`/bots?bot=${encodeURIComponent(bot.id)}&page=${encodeURIComponent(pageId)}`)
             }
           />
         </div>

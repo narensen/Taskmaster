@@ -74,7 +74,7 @@ import { welcomeCards } from "./botWelcome";
 import { BotEditorModal } from "./BotEditorModal";
 import { BotMarkdown } from "./BotMarkdown";
 import { BotJobCard } from "./BotJobCard";
-import { BotCardView } from "./BotCard";
+import { BotCardView, isConversationCard } from "./BotCard";
 import { PageView } from "./PageView";
 import { isLiveJob, isNaturalSteer, jobStatusLine, parseSteerCommand } from "../botJob";
 import { ComputerLogsPanel } from "./ComputerLogsPanel";
@@ -466,7 +466,7 @@ export function AssistantWorkspace({
       (r) => {
         if (botWorkSeqRef.current !== seq || currentBotIdRef.current !== targetBotId) return;
         setBotCards(
-          r.cards.filter(c => c.kind !== "result" && (c.status === "open" || c.kind === "team")),
+          r.cards.filter(isConversationCard),
         );
       },
       () => {},
@@ -1038,7 +1038,7 @@ export function AssistantWorkspace({
           if (streamRaf === null) {
             streamRaf = window.requestAnimationFrame(flushStreamBatch);
           }
-          if (effCard && effCard.kind !== "result") {
+          if (effCard && isConversationCard(effCard)) {
             setBotCards((prev) => [...prev.filter((x) => x.id !== effCard.id), effCard]);
             if (effCard.kind === "draft" && shouldSpeak) {
               lastReadbackAtRef.current = Date.now();

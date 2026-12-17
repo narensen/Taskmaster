@@ -59,3 +59,17 @@ test("Wake word setting propagates to Runs dictation button", async ({ open, pag
   await expect(dictate).toHaveAttribute("data-wake-word", "hey taskmaster");
   await expect(dictate).toHaveAttribute("aria-label", /hey taskmaster/);
 });
+
+test("Orb skips saved Pages before and after answering a question", async ({ open, page }) => {
+  const result = { id: "report", kind: "result", status: "open", payload: { page_id: "p1", title: "Candidate shortlist" } };
+  const question = { id: "q1", kind: "question", status: "open", prompt: "Which period?", options: ["This week"], payload: {} };
+  await page.route("**/api/bots/*/cards", route => route.fulfill({ json: { cards: [result, question] } }));
+  await page.route("**/api/bots/*/cards/q1/answer", route => route.fulfill({ json: { ok: true } }));
+  await page.route("**/api/bots/*/cards?status=open", route => route.fulfill({ json: { cards: [result] } }));
+  await open("/orb?bot=taskmaster-pa");
+  await expect(page.getByTestId("bot-card-q1")).toBeVisible();
+  await expect(page.getByText("Candidate shortlist")).toHaveCount(0);
+  await page.getByRole("button", { name: "This week" }).click();
+  await expect(page.locator(".orb-companion-card")).toHaveCount(0);
+  await expect(page.getByPlaceholder("Ask anything…")).toBeVisible();
+});

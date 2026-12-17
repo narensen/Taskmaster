@@ -390,6 +390,36 @@ fn read_ollama_stream(reader: impl std::io::BufRead, mut emit: impl FnMut(&str) 
     None
 }
 
+// Shared by local chats. A new chat can interrupt the optional audio worker.
+pub(crate) static LOCAL_GPU: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+pub(crate) static CHAT_REQUESTED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
+
+fn reserve_chat_gpu<'a>(
+    gpu: &'a tokio::sync::RwLock<()>,
+    requested: &tokio::sync::watch::Sender<()>,
+) -> tokio::sync::RwLockReadGuard<'a, ()> {
+    gpu.try_read().unwrap_or_else(|_| {
+        requested.send_replace(());
+        gpu.blocking_read()
+    })
+}
+
+#[tokio::test]
+async fn personaplex_yields_before_chat_starts() {
+    let gpu = std::sync::Arc::new(tokio::sync::RwLock::new(()));
+    let (tx, mut rx) = tokio::sync::watch::channel(());
+    let voice = gpu.clone().try_write_owned().unwrap();
+    let chat = tokio::task::spawn_blocking(move || {
+        let _guard = reserve_chat_gpu(&gpu, &tx);
+    });
+    let interrupted = tokio::time::timeout(Duration::from_secs(3), rx.changed()).await;
+    assert!(!chat.is_finished());
+    drop(voice);
+    interrupted.unwrap().unwrap();
+    chat.await.unwrap();
+}
+
 pub(crate) async fn fast_local_ollama_chat(
     system_prompt: &str,
     user_prompt: &str,
@@ -402,6 +432,7 @@ pub(crate) async fn fast_local_ollama_chat(
     let (tx, mut rx) = mpsc::channel::<(String, String)>(8);
     let worker = tokio::task::spawn_blocking(move || {
         let model = resolve_fast_ollama_model_blocking(&pref)?;
+        let _gpu = reserve_chat_gpu(&LOCAL_GPU, &CHAT_REQUESTED);
         let agent = ureq::AgentBuilder::new().redirects(0)
             .timeout(Duration::from_secs(60)).build();
         let payload = json!({

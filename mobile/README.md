@@ -67,7 +67,7 @@ Android 2.4.0 adds **Bots → Assistant → Call PersonaPlex**. This separate vo
 
 ### Laptop setup
 
-The worker uses the [moshi.cpp v0.8.0-beta runtime](https://github.com/Codes4Fun/moshi.cpp/releases/tag/v0.8.0-beta), the [Codes4Fun Q4_K conversion](https://huggingface.co/Codes4Fun/personaplex-7b-v1-q4_k-GGUF), and the [NVIDIA PersonaPlex weights and license](https://huggingface.co/nvidia/personaplex-7b-v1). It needs Linux x86-64, a compatible NVIDIA driver, approximately 6 GiB of free GPU memory, 6 GB of disk space, Git, curl, g++, xz and libsonic0. Let other GPU models unload before connecting. The worker exits after each call.
+The worker uses the [moshi.cpp v0.8.0-beta runtime](https://github.com/Codes4Fun/moshi.cpp/releases/tag/v0.8.0-beta), the [Codes4Fun Q4_K conversion](https://huggingface.co/Codes4Fun/personaplex-7b-v1-q4_k-GGUF), and the [NVIDIA PersonaPlex weights and license](https://huggingface.co/nvidia/personaplex-7b-v1). It needs Linux x86-64, a compatible NVIDIA driver, approximately 6 GiB of free GPU memory, 6 GB of disk space, Git, curl, g++, xz and libsonic0. Taskmaster checks for 6 GiB free on the first GPU with `nvidia-smi` before starting the worker. Let cached models unload before connecting. Starting a Taskmaster fast local Ollama chat ends the call to free GPU memory. Other programs can still allocate GPU memory during a call. The worker exits after each call.
 
 Run from the project root:
 

@@ -46,8 +46,25 @@ pub(super) async fn connect(mut req: Request) -> Result<Response, ApiError> {
 }
 
 async fn conversation(socket: &mut Socket, dir: PathBuf) -> anyhow::Result<()> {
+    use crate::computer_team::{CHAT_REQUESTED, LOCAL_GPU};
+    let mut chat = CHAT_REQUESTED.subscribe();
+    let _gpu = LOCAL_GPU.try_write()?;
+    tokio::select! {
+        _ = chat.changed() => anyhow::bail!("Local chat needs the GPU"),
+        result = check_gpu() => result?,
+    }
     let mut worker = Command::new(dir.join("tm-voice")).current_dir(dir)
         .kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let result = tokio::select! {
+        _ = chat.changed() => Err(anyhow::anyhow!("Local chat needs the GPU")),
+        result = stream_audio(socket, &mut worker) => result,
+    };
+    // Reap the process before releasing the GPU lock to a waiting chat.
+    timeout(Duration::from_secs(3), worker.kill()).await??;
+    result
+}
+
+async fn stream_audio(socket: &mut Socket, worker: &mut tokio::process::Child) -> anyhow::Result<()> {
     let mut input = worker.stdin.take().unwrap();
     let mut output = worker.stdout.take().unwrap();
     let mut ready = [0; 5];
@@ -72,4 +89,36 @@ async fn conversation(socket: &mut Socket, dir: PathBuf) -> anyhow::Result<()> {
             _ => return Ok(()),
         }
     }
+}
+
+// The installed quantized worker peaked at 5.7 GiB. Leave room for startup buffers.
+fn has_headroom(report: &[u8]) -> bool {
+    std::str::from_utf8(report).ok()
+        .and_then(|s| s.lines().next())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|mib| mib >= 6144)
+}
+
+async fn check_gpu() -> anyhow::Result<()> {
+    let mut probe = Command::new("nvidia-smi");
+    probe.args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        .kill_on_drop(true);
+    match timeout(Duration::from_secs(3), probe.output()).await? {
+        // Other backends do their own allocation checks.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => {
+            let output = result?;
+            anyhow::ensure!(output.status.success() && has_headroom(&output.stdout));
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn personaplex_requires_headroom_on_the_first_gpu() {
+    assert!(has_headroom(b" 6144\n"));
+    assert!(!has_headroom(b"6143\n8192\n"));
+    assert!(!has_headroom(b"3020\n"));
+    assert!(!has_headroom(b"N/A\n"));
+    assert!(!has_headroom(b""));
 }

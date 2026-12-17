@@ -1077,6 +1077,41 @@ const AppearanceTab = memo(function AppearanceTab() {
   const p = usePrefs();
   return (
     <>
+      <Section title="Theme">
+        <div className="theme-gallery" role="radiogroup" aria-label="Theme">
+          {([["dark", "Dark"], ["light", "Light"], ["gold", "White Gold"]] as const).map(([id, label]) => {
+            const selected = p.theme === "dark" ? id === "dark" : id === (p.lightFinish === "gold" ? "gold" : "light");
+            return (
+              <button key={id} type="button" role="radio" aria-checked={selected}
+                onClick={() => setPrefs({ theme: id === "dark" ? "dark" : "light", lightFinish: id === "dark" ? p.lightFinish : id === "gold" ? "gold" : "plain" })}>
+                <span aria-hidden className={`theme-scene scene-${id}`}><i /><i /><i /></span>
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </Section>
+
+      <Section title="Dark surface tone" note="Choose a near-black background or a softer charcoal gray.">
+        <div className="seg" role="radiogroup" aria-label="Dark surface tone" data-testid="surface-tone-picker">
+          {([
+            ["obsidian", "Obsidian"],
+            ["slate", "Soft Slate"],
+          ] as const).map(([tone, label]) => (
+            <button
+              key={tone}
+              role="radio"
+              aria-checked={(p.surfaceTone ?? "obsidian") === tone}
+              className={(p.surfaceTone ?? "obsidian") === tone ? "on" : ""}
+              onClick={() => setPrefs({ surfaceTone: tone })}
+            >
+              <span className={`tone-sample surface-${tone}`} aria-hidden />
+              {label}
+            </button>
+          ))}
+        </div>
+      </Section>
+
       <Section title="Chat" note="What Enter does in a running run's composer. Ctrl/Cmd+Enter always does the other.">
         <div className="seg" role="radiogroup" aria-label="While a run works">
           {([
@@ -1109,36 +1144,6 @@ const AppearanceTab = memo(function AppearanceTab() {
           {(["comfortable", "compact"] as const).map((d) => (
             <button key={d} role="radio" aria-checked={p.density === d} className={p.density === d ? "on" : ""} onClick={() => setPrefs({ density: d })}>
               {d}
-            </button>
-          ))}
-        </div>
-      </Section>
-
-      <Section title="Theme" note="Dark is the default. Bots keep their colors in both themes.">
-        <div className="seg" role="radiogroup" aria-label="Theme">
-          {(["dark", "light"] as const).map((t) => (
-            <button key={t} role="radio" aria-checked={p.theme === t} className={p.theme === t ? "on" : ""} onClick={() => setPrefs({ theme: t })}>
-              {t}
-            </button>
-          ))}
-        </div>
-      </Section>
-
-      <Section title="Dark surface tone" note="Choose a near-black background or a softer charcoal gray.">
-        <div className="seg" role="radiogroup" aria-label="Dark surface tone" data-testid="surface-tone-picker">
-          {([
-            ["obsidian", "Obsidian"],
-            ["slate", "Soft Slate"],
-          ] as const).map(([tone, label]) => (
-            <button
-              key={tone}
-              role="radio"
-              aria-checked={(p.surfaceTone ?? "obsidian") === tone}
-              className={(p.surfaceTone ?? "obsidian") === tone ? "on" : ""}
-              onClick={() => setPrefs({ surfaceTone: tone })}
-            >
-              <span className={`tone-sample surface-${tone}`} aria-hidden />
-              {label}
             </button>
           ))}
         </div>

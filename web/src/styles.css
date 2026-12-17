@@ -27911,3 +27911,76 @@ a,
   .shell .comp-bot-page .job-card { padding: 2px 10px 8px; border-radius: 13px; }
   .shell .comp-bot-page .job-card .job-action { min-height: 44px; padding-inline: 8px; font-size: 13px; }
 }
+
+/* Keep the dark surfaces neutral, with red for interaction. */
+:root.theme-dark, .shell.theme-dark {
+  --brand-action: #cd2436;
+  --brand-hover: #b6192b;
+  --brand-mark: #ff6978;
+  --cta-ink: white;
+}
+.shell.theme-dark .bot-directory-hero .bot-directory-controls button.primary:not(:disabled) {
+  background: var(--brand-action) !important;
+  color: var(--cta-ink) !important;
+}
+.shell.theme-dark .bot-directory-hero .bot-directory-controls button.primary:not(:disabled):hover {
+  background: var(--brand-hover) !important;
+}
+
+/* White Gold. Keep the seam artwork at the edges of the workspace. */
+:root.finish-gold, .shell.theme-light.finish-gold {
+  --bg: #fffefb; --bg-side: #f8f5ed; --bg-sunken: #f1ede4;
+  --bg-elev: #fff; --bg-elev-2: #faf7ef;
+  --bg-hover: #f6f1e5; --bg-active: #f1ead8;
+  --ink: #272219; --ink-2: #484134; --muted: #6d6352;
+  --line: #e8dfcc; --line-strong: #cab995;
+  --brand-action: #866019; --brand-hover: #684711; --brand-mark: #886118;
+  --accent: var(--brand-mark); --cta-ink: white;
+}
+.shell.theme-light.finish-gold :is(.main,.bots-chat-shell .comp-hero-wrap) {
+  background-image: url(/gold-seams.svg);
+  background-position: right top;
+  background-size: clamp(132px, 23vw, 354px) auto;
+  background-repeat: no-repeat;
+}
+.shell.theme-light.finish-gold .side {
+  background-image: url(/gold-seams.svg);
+  background-position: right bottom -60px;
+  background-size: 145px auto;
+  background-repeat: no-repeat;
+}
+.shell.theme-light.finish-gold .bots-chat-shell .comp-msg-user { background: var(--bg-active); color: var(--ink); }
+.shell.theme-light.finish-gold :is(.comp-composer-box,.bot-directory-row) {
+  border-color: var(--line-strong);
+  box-shadow: 0 4px 18px #75501209;
+}
+.shell:is(.theme-dark,.finish-gold) .side > .nav.destinations a.on[aria-current="page"] {
+  box-shadow: inset 3px 0 var(--brand-mark) !important;
+  background: color-mix(in srgb,var(--brand-mark) 10%,var(--bg-side)) !important;
+}
+.shell:is(.theme-dark,.finish-gold) .side > .nav.destinations a.on[aria-current="page"] svg {
+  color: var(--brand-mark) !important;
+}
+.shell:is(.theme-dark,.finish-gold) :is(.comp-composer-box,.bot-directory-search):focus-within {
+  border-color: var(--brand-mark);
+  box-shadow: 0 0 0 3px color-mix(in srgb,var(--brand-mark) 10%,transparent);
+}
+.shell:is(.theme-dark,.finish-gold) .bot-directory-list .bot-directory-row:hover {
+  border-color: color-mix(in srgb,var(--brand-mark) 45%,var(--line));
+}
+.shell:is(.theme-dark,.finish-gold) .mobile-bottom-bar .mbar-item.on,
+.shell:is(.theme-dark,.finish-gold) .bot-ideas button:hover .idea-add,
+.shell:is(.theme-dark,.finish-gold) .bot-starters button:is(:hover,:focus-visible) .starter-icon {
+  color: var(--brand-mark) !important;
+}
+.shell:is(.theme-dark,.finish-gold) .bot-views a[aria-current] { border-color: var(--brand-mark); }
+.shell:is(.theme-dark,.finish-gold) .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-open-chat {
+  background: var(--brand-action); color: white;
+}
+.shell:is(.theme-dark,.finish-gold) .bot-directory-row[data-bot-id="taskmaster-pa"] .bot-directory-chat:hover .bot-open-chat {
+  background: var(--brand-hover); box-shadow: 0 0 0 3px color-mix(in srgb,var(--brand-mark) 12%,transparent);
+}
+.shell.finish-gold .side > .nav.destinations a.on[aria-current="page"] {
+  color: var(--ink) !important;
+  background: var(--bg-active) !important;
+}

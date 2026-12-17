@@ -80,6 +80,7 @@ export interface Prefs {
   showCoding: boolean;
   /** Dark surface tone: near-black Obsidian or charcoal Soft Slate. */
   surfaceTone: SurfaceTone;
+  lightFinish: "plain" | "gold";
   /** Workspace complexity preset: full Studio vs streamlined Builder/Focused view. */
   workspaceMode: WorkspaceModePref;
   /** UI language locale (11 locales supported). */
@@ -120,6 +121,7 @@ const DEFAULTS: Prefs = {
   showBots: true,
   showCoding: false,
   surfaceTone: "obsidian",
+  lightFinish: "plain",
   workspaceMode: "studio",
   locale: "en",
 };

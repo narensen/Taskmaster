@@ -1384,10 +1384,11 @@ export function App() {
     document.documentElement.classList.toggle("theme-dark", dark);
     const scale = p.fontScale ?? 14;
     document.documentElement.style.fontSize = `${scale}px`;
+    document.documentElement.classList.toggle("finish-gold", signedIn && !dark && p.lightFinish === "gold");
     document.documentElement.classList.toggle("surface-slate", dark && p.surfaceTone === "slate");
     const color = dark ? getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() : "#ffffff";
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", color);
-  }, [p.theme, p.surfaceTone, p.fontScale, signedIn]);
+  }, [p.theme, p.lightFinish, p.surfaceTone, p.fontScale, signedIn]);
 
   useEffect(() => {
     if (signedIn && path === "/signed-in") navigate("/", true);
@@ -1576,7 +1577,7 @@ export function App() {
     <TipProvider>
       <StudioContext.Provider value={studioState}>
         <RunsContext.Provider value={runsState}>
-          <div className={`shell theme-${p.theme} surface-${p.surfaceTone ?? "obsidian"} mode-${p.workspaceMode ?? "studio"} density-${p.density} ${motionOn ? "" : "no-motion"} ${term ? "term-open" : ""} ${isDesktop() && isMac ? "desktop-mac" : ""}`}>
+          <div className={`shell theme-${p.theme} ${p.theme === "light" && p.lightFinish === "gold" ? "finish-gold" : ""} surface-${p.surfaceTone ?? "obsidian"} mode-${p.workspaceMode ?? "studio"} density-${p.density} ${motionOn ? "" : "no-motion"} ${term ? "term-open" : ""} ${isDesktop() && isMac ? "desktop-mac" : ""}`}>
             <TitleBar
               crumbs={crumbs}
               onPalette={() => setPalette({ open: true, mode: "all" })}

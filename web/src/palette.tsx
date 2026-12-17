@@ -140,6 +140,7 @@ export function Palette({ state, onClose }: { state: PaletteState; onClose: () =
       { id: "files-panel", label: "Open the files panel", group: "Actions", hint: `${MOD} ⇧ E`, run: () => emit("files-toggle", null) },
       { id: "shortcuts", label: "Keyboard shortcuts", group: "Actions", hint: "?", run: () => emit("shortcuts", null) },
       { id: "theme", label: theme === "dark" ? "Switch to the light theme" : "Switch to the dark theme", group: "Actions", hint: "", run: () => setPrefs({ theme: prefs().theme === "dark" ? "light" : "dark" }) },
+      { id: "white-gold", label: "Switch to White Gold", group: "Actions", hint: "Theme", run: () => setPrefs({ theme: "light", lightFinish: "gold" }) },
       ...cmd.filter((c) => c.group === "Devices"),
     ];
     const modeActions = cmd.filter((c) => c.group === "Mode");

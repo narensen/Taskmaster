@@ -83,3 +83,28 @@
   .settings-modern #tool-approvals .seg button { min-height: 44px; text-align: left; }
   .shell .settings-modern .role-line button { min-height: 44px; }
 }
+
+.shell .theme-gallery {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(6px, 1vw, 12px);
+  width: min(100%, 460px);
+}
+.shell .theme-gallery button {
+  display: grid; grid-template-columns: minmax(0,1fr); justify-items: stretch; gap: 8px; padding: 4px 4px 8px; border-radius: 13px; min-width: 0;
+  background: var(--bg-elev); border: 1px solid var(--line); font-size: 12px;
+  color: var(--ink); white-space: normal; line-height: 1.25;
+}
+.shell .theme-gallery button[aria-checked=true] {
+  border-color: var(--brand-mark); box-shadow: 0 0 0 1px var(--brand-mark); font-weight: 650;
+}
+.theme-scene {
+  --sample: #fff; --rail: #eee; --sample-action: #cd2436;
+  display: block; position: relative; height: clamp(54px, 7vw, 78px); border-radius: 9px;
+  background: linear-gradient(to right,var(--rail) 24%,transparent 24%), var(--texture,none) top right / 80% auto no-repeat var(--sample);
+  box-shadow: inset 0 0 0 1px #8882;
+}
+.scene-dark { --sample: #191919; --rail: #0c0c0c; }
+.scene-gold { --sample: #fffefa; --rail: #f3eee3; --sample-action: #966813; --texture: url(/gold-seams.svg); }
+.theme-scene i { position: absolute; border-radius: 6px; background: var(--sample-action); }
+.theme-scene i:first-child { left: 5%; top: 15%; width: 14%; height: 5%; box-shadow: 0 9px #8885, 0 18px #8885; }
+.theme-scene i:nth-child(2) { bottom: 15%; left: 32%; width: 60%; height: 24%; background: var(--sample); border: 1px solid #8885; }
+.theme-scene i:last-child { bottom: 20%; right: 11%; height: 14%; aspect-ratio: 1; }

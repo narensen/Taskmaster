@@ -155,11 +155,11 @@ test("? opens the keyboard sheet", async ({ open, page }) => {
   await expect(page.getByRole("dialog", { name: "Keyboard" })).toBeVisible();
 });
 
-for (const theme of ["dark", "light"] as const) {
+for (const theme of ["dark", "light", "gold"] as const) {
   test(`every text on the main screens reads at 4.5:1 or better, ${theme}`, async ({ open, page }) => {
     await page.addInitScript((t) => {
       const p = JSON.parse(localStorage.getItem("taskmaster.prefs") ?? "{}");
-      localStorage.setItem("taskmaster.prefs", JSON.stringify({ ...p, theme: t, motion: false }));
+      localStorage.setItem("taskmaster.prefs", JSON.stringify({ ...p, theme: t === "gold" ? "light" : t, lightFinish: t === "gold" ? "gold" : "plain", motion: false }));
     }, theme);
     for (const path of ["/", "/bots", "/computer", "/runs/new", "/settings", "/files?path=README.md"]) {
       await open(path);

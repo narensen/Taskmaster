@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 360" fill="none">
+  <defs>
+    <linearGradient id="foil" gradientUnits="userSpaceOnUse" x1="68" y1="0" x2="368" y2="210">
+      <stop stop-color="#97701f"/><stop offset=".23" stop-color="#eace84"/><stop offset=".41" stop-color="#b68d34"/>
+      <stop offset=".58" stop-color="#f5df94"/><stop offset=".8" stop-color="#b78c2c"/><stop offset="1" stop-color="#e4c26b"/>
+    </linearGradient>
+  </defs>
+  <g stroke="url(#foil)" stroke-linejoin="round" stroke-linecap="round">
+    <path stroke-width="2.2" d="M58-3l31 22 16-1 9 6 26-2 21 12 12-1 19 21 17 5 13 16 28 10 13 17 18-2 26 22 29 6 9 16 24 6 32 21"/>
+    <path stroke-width="1.5" d="M315-3l-13 35-17 17-2 19-20 34-7 21-17 13-5 20-22 23-5 26-10 15"/>
+    <path stroke-width=".95" d="M401 24l-30 28-18-1-17 14-19 4-32-20M345 144l-3 35 10 20-4 15 6 27-9 42 7 12-4 29M348 214l-30 24-13-1-27 15-11 2M140 22l17-13 2-10M192 54l-16 18-19 3-7 9-25 8-12 12-21 3M222 75l-5 24-12 13-14 3-6 8"/>
+    <path stroke-width=".6" d="M234 156l12 15 7 34 13 17M352 199l22-17 16 3 12-7M336 65l9 29 18 8 9 14M150 84l1 18-11 25M302 32l-18-3-9-11-19-8"/>
+  </g>
+</svg>

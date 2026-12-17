@@ -309,6 +309,7 @@ export function AssistantWorkspace({
   const [windows, setWindows] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
   const [launching, setLaunching] = useState(false);
+  const [sendingPrompt, setSendingPrompt] = useState<string | null>(null);
   const [pendingAside, setPendingAside] = useState<{ sessionId: string; question: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState("");
@@ -1474,6 +1475,8 @@ export function AssistantWorkspace({
     const isRunning = activeSession?.status === "running";
     if (!prompt || launching || isRunning) return;
     setLaunching(true);
+    setSendingPrompt(prompt);
+    setDraft("");
     setError(null);
     try {
       if (activeSession?.status === "needs_human" && parentOverride === undefined) {
@@ -1527,8 +1530,10 @@ export function AssistantWorkspace({
       loadSessions();
       loadBotWork(currentBotId);
     } catch (err) {
+      setDraft((cur) => cur || prompt);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setSendingPrompt(null);
       setLaunching(false);
     }
   };
@@ -2190,6 +2195,71 @@ export function AssistantWorkspace({
     </form>
   );
 
+  const desktopModeControl = showDesktopChrome ? (
+    <div className="comp-mode-seg" role="group" aria-label="Desktop mode">
+      <button
+        type="button"
+        className={`comp-mode-btn ${isVirtual ? "is-on" : ""}`}
+        disabled={switchingMode}
+        onClick={() => void switchMode("virtual")}
+        title="Run inside an isolated virtual 1920×1080 desktop so your real laptop mouse & windows stay untouched"
+      >
+        <Monitor size={12} aria-hidden />
+        <span>
+          {switchingMode && !isVirtual
+            ? "Booting…"
+            : isVirtual
+              ? `Virtual ${caps?.virtual_desktop?.display ?? ""}`
+              : "Virtual"}
+        </span>
+      </button>
+      <button
+        type="button"
+        className={`comp-mode-btn ${!isVirtual ? "is-on" : ""}`}
+        disabled={switchingMode}
+        onClick={() => void switchMode("host")}
+        title="Control your real desktop directly"
+      >
+        <Laptop size={12} aria-hidden />
+        <span>My Screen</span>
+      </button>
+    </div>
+  ) : null;
+
+  const desktopSignInControl =
+    showDesktopChrome && isVirtual && activeBotHasBrowserOrMeet ? (
+      <button
+        type="button"
+        className="comp-head-pill"
+        disabled={openingVirtualLogin}
+        onClick={() => void openVirtualChromeLogin()}
+        title="Open Virtual Chrome on your screen to sign in once for private Google Meets"
+        data-testid="virtual-chrome-signin-btn"
+      >
+        <ExternalLink size={12} aria-hidden />
+        <span>{openingVirtualLogin ? "Opening…" : "Virtual Chrome Sign-In"}</span>
+      </button>
+    ) : null;
+
+  const desktopWaylandControl = showDesktopChrome && caps?.wayland ? (
+    <button
+      type="button"
+      className={`comp-head-pill ${caps.wayland_remote_connected ? "is-ready" : ""}`}
+      disabled={!caps.enabled || connectingWayland}
+      onClick={() => void connectWayland()}
+      title="Native GNOME Wayland RemoteDesktop cursor & keyboard control"
+    >
+      <MousePointer2 size={12} aria-hidden />
+      <span>
+        {connectingWayland
+          ? "Approving…"
+          : caps.wayland_remote_connected
+            ? "Wayland cursor"
+            : "Grant cursor"}
+      </span>
+    </button>
+  ) : null;
+
   return (
     <div
       className={`comp-bot-page mode-bots ${inSandbox ? "comp-bot-live" : ""}`}
@@ -2252,7 +2322,7 @@ export function AssistantWorkspace({
                 {activeBot?.name || "Taskmaster"}
               </span>
             </div>
-            {inSandbox && activeSession?.is_inline && (
+            {!narrow && inSandbox && activeSession?.is_inline && (
               <span className="comp-live-status small" role="status" aria-live="polite" data-testid="bot-live-status">
                 {jobStatusLine(activeSession, Math.floor(Date.now() / 1000))}
               </span>
@@ -2272,73 +2342,13 @@ export function AssistantWorkspace({
               </span>
             </div>
 
-            {showDesktopChrome && (
-              <div className="comp-mode-seg" role="group" aria-label="Desktop mode">
-                <button
-                  type="button"
-                  className={`comp-mode-btn ${isVirtual ? "is-on" : ""}`}
-                  disabled={switchingMode}
-                  onClick={() => void switchMode("virtual")}
-                  title="Run inside an isolated virtual 1920×1080 desktop so your real laptop mouse & windows stay untouched"
-                >
-                  <Monitor size={12} aria-hidden />
-                  <span>
-                    {switchingMode && !isVirtual
-                      ? "Booting…"
-                      : isVirtual
-                        ? `Virtual ${caps?.virtual_desktop?.display ?? ""}`
-                        : "Virtual"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className={`comp-mode-btn ${!isVirtual ? "is-on" : ""}`}
-                  disabled={switchingMode}
-                  onClick={() => void switchMode("host")}
-                  title="Control your real desktop directly"
-                >
-                  <Laptop size={12} aria-hidden />
-                  <span>My Screen</span>
-                </button>
-              </div>
-            )}
-
-            {showDesktopChrome && isVirtual && activeBotHasBrowserOrMeet && (
-              <button
-                type="button"
-                className="comp-head-pill"
-                disabled={openingVirtualLogin}
-                onClick={() => void openVirtualChromeLogin()}
-                title="Open Virtual Chrome on your screen to sign in once for private Google Meets"
-                data-testid="virtual-chrome-signin-btn"
-              >
-                <ExternalLink size={12} aria-hidden />
-                <span>{openingVirtualLogin ? "Opening…" : "Virtual Chrome Sign-In"}</span>
-              </button>
-            )}
-
-            {showDesktopChrome && caps?.wayland && (
-              <button
-                type="button"
-                className={`comp-head-pill ${caps.wayland_remote_connected ? "is-ready" : ""}`}
-                disabled={!caps.enabled || connectingWayland}
-                onClick={() => void connectWayland()}
-                title="Native GNOME Wayland RemoteDesktop cursor & keyboard control"
-              >
-                <MousePointer2 size={12} aria-hidden />
-                <span>
-                  {connectingWayland
-                    ? "Approving…"
-                    : caps.wayland_remote_connected
-                      ? "Wayland cursor"
-                      : "Grant cursor"}
-                </span>
-              </button>
-            )}
+            {!narrow && desktopModeControl}
+            {!narrow && desktopSignInControl}
+            {!narrow && desktopWaylandControl}
 
             {showDesktopChrome && (
               <button
-                className="comp-head-pill"
+                className="comp-head-pill comp-head-screen"
                 type="button"
                 aria-label="View computer screen"
                 onClick={() => {
@@ -2346,47 +2356,22 @@ export function AssistantWorkspace({
                   if (!isVirtual || !liveFeed) void capture(false);
                 }}
               >
-                <Monitor size={16} aria-hidden /> Screen
+                <Monitor size={16} aria-hidden />
+                <span className="comp-head-pill-label">Screen</span>
               </button>
             )}
             <button
               type="button"
               ref={toolsButton}
-              className="comp-head-pill"
+              className={`comp-head-pill comp-head-tools ${drawerOpen ? "is-open" : ""}`}
+              aria-label="Tools"
               aria-expanded={drawerOpen}
               aria-controls={drawerOpen ? "bot-tools" : undefined}
               onClick={() => setDrawerOpen(open => !open)}
             >
               <PanelRight size={16} aria-hidden />
-              Tools
+              <span className="comp-head-pill-label">Tools</span>
             </button>
-            {activeBot && (
-              <button
-                type="button"
-                className="comp-icon-btn"
-                onClick={() => {
-                  setEditingBot(activeBot);
-                  setEditorSection("general");
-                }}
-                title="Customize bot"
-                aria-label="Customize bot"
-              >
-                <Edit3 size={14} aria-hidden />
-              </button>
-            )}
-            {visibleTurns.length > 0 && (
-              <button
-                type="button"
-                className="comp-icon-btn"
-                disabled={inSandbox}
-                onClick={() => void clearActiveBotChat()}
-                title={`Clear ${activeBot?.name || "bot"} chat`}
-                aria-label="Clear active bot chat"
-                data-testid="computer-clear-chat-btn"
-              >
-                <Trash2 size={14} />
-              </button>
-            )}
           </div>
         </header>
 
@@ -2418,7 +2403,7 @@ export function AssistantWorkspace({
           </div>
         )}
 
-        {visibleTurns.length === 0 && !openPage ? (
+        {visibleTurns.length === 0 && !sendingPrompt && !openPage ? (
           <div className="comp-hero-wrap">
             <div className="comp-hero">
               <div className="comp-hero-identity">
@@ -2606,8 +2591,13 @@ export function AssistantWorkspace({
                           </div>
 
                           {isWorking && !showProgress && turn.id === activeSession?.id && (
-                            <button className="job-progress-btn" disabled={!!pendingAside}
-                              onClick={() => void askJob("How is it going?", true)}>
+                            <button
+                              type="button"
+                              className="job-progress-btn"
+                              data-testid="comp-inline-progress-btn"
+                              disabled={!!pendingAside}
+                              onClick={() => void askJob("How is it going?", true)}
+                            >
                               <Activity size={15} aria-hidden /> {pendingAside ? "Checking…" : "Check progress"}
                             </button>
                           )}
@@ -3007,6 +2997,15 @@ export function AssistantWorkspace({
                     </div>
                   );
                 })}
+                {sendingPrompt && (
+                  <div className="comp-turn is-sending" data-testid="bot-sending-turn">
+                    <div className="comp-msg-user-row">
+                      <div className="comp-msg-user">
+                        <div className="comp-msg-user-text">{sendingPrompt}</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
                 {notedLines.length > 0 && (
                   <div className="bot-noted-stack" data-testid="bot-noted-list">
                     {notedLines.map((line, i) => (
@@ -3175,6 +3174,16 @@ export function AssistantWorkspace({
           </div>
 
           <div className="comp-drawer-body">
+            {narrow && drawerTab === "screen" && showDesktopChrome && (desktopModeControl || desktopSignInControl || desktopWaylandControl) && (
+              <div className="comp-drawer-section comp-drawer-desktop" data-testid="drawer-desktop-controls">
+                <div className="small muted">Desktop mode</div>
+                <div className="comp-drawer-desktop-row">
+                  {desktopModeControl}
+                  {desktopSignInControl}
+                  {desktopWaylandControl}
+                </div>
+              </div>
+            )}
             {drawerTab === "canvas" ? (
               <MuseCanvasPanel previews={sessionCanvasPreviews} />
             ) : drawerTab === "pages" ? (
@@ -3605,6 +3614,37 @@ export function AssistantWorkspace({
                   </details>
                 )}
               </>
+            )}
+            {(activeBot || visibleTurns.length > 0) && (
+              <div className="comp-drawer-section comp-drawer-chat-actions">
+                <div className="small muted">Chat</div>
+                <div className="comp-drawer-desktop-row">
+                  {activeBot && (
+                    <button
+                      type="button"
+                      className="ghost small"
+                      onClick={() => {
+                        setEditingBot(activeBot);
+                        setEditorSection("general");
+                        closeTools();
+                      }}
+                    >
+                      <Edit3 size={13} aria-hidden /> Customize bot
+                    </button>
+                  )}
+                  {visibleTurns.length > 0 && (
+                    <button
+                      type="button"
+                      className="ghost small"
+                      disabled={inSandbox}
+                      onClick={() => void clearActiveBotChat()}
+                      data-testid="computer-clear-chat-btn"
+                    >
+                      <Trash2 size={13} aria-hidden /> Clear chat
+                    </button>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         </aside>

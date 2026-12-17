@@ -28091,3 +28091,518 @@ a,
   .shell :is(:focus-visible) { outline-width: 3px; }
   .shell :is(input, textarea, select) { border-color: var(--line-strong); }
 }
+
+/* ==========================================================================
+   Apple-design polish: bot run surfaces (phone + web)
+   - One calm header on desktop; compact single row on phone with secondary
+     desktop controls and chat actions living in the Tools drawer
+   - Inline, thumb-friendly progress action instead of a stretched block
+   - Tactile press feedback, smooth disclosure, safe-area-aware composer
+   ========================================================================== */
+
+/* 1. Header: left identity and right controls share one row. The right cluster
+   wraps right-aligned only when the main column is genuinely tight (drawer open). */
+.shell .comp-bot-page.comp-bot-page .comp-chat-head {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: 52px;
+  padding: 8px 16px;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-head-left {
+  flex: 1 0 auto;
+  flex-wrap: nowrap;
+  min-width: 0;
+  gap: 8px;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-head-right {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  gap: 6px;
+  row-gap: 6px;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-head-screen,
+.shell .comp-bot-page.comp-bot-page .comp-head-tools {
+  gap: 5px;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-head-tools.is-open {
+  background: var(--bg-active);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+/* 2. Press feedback: compact scale on compact controls only. */
+.shell .comp-bot-page.comp-bot-page :is(
+  .comp-head-pill,
+  .comp-icon-btn,
+  .comp-send-btn,
+  .comp-info-btn,
+  .comp-mode-btn,
+  .job-action,
+  .ghost.small
+) {
+  transition:
+    background-color 140ms ease-out,
+    border-color 140ms ease-out,
+    color 140ms ease-out,
+    opacity 120ms ease-out,
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.shell .comp-bot-page.comp-bot-page :is(
+  .comp-head-pill,
+  .comp-icon-btn,
+  .comp-send-btn,
+  .comp-info-btn,
+  .comp-mode-btn,
+  .job-action,
+  .ghost.small
+):active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-send-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+/* 3. Inline "Check progress" action: quiet chip at the start of the message column. */
+.shell .comp-bot-page.comp-bot-page .comp-msg-bot > .job-progress-btn {
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg-elev);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: none;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-msg-bot > .job-progress-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+}
+
+/* 4. Job card: smooth chevron, disclosure entrance, tactile row. */
+.shell .comp-bot-page.comp-bot-page .job-card .job-card-chev {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease-out;
+}
+
+.shell .comp-bot-page.comp-bot-page .job-card .job-card-toggle {
+  border-radius: 10px;
+  transition: opacity 120ms ease-out;
+}
+
+.shell .comp-bot-page.comp-bot-page .job-card .job-card-toggle:active {
+  opacity: 0.78;
+}
+
+.shell .comp-bot-page.comp-bot-page .job-details-body {
+  animation: tm-bot-disclosure-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes tm-bot-disclosure-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -3px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 5. Reasoning disclosure: height + opacity, no jump. */
+.shell .comp-bot-page.comp-bot-page .comp-reasoning-drop {
+  interpolate-size: allow-keywords;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-reasoning-drop::details-content {
+  block-size: 0;
+  overflow: clip;
+  opacity: 0;
+  transition:
+    block-size 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms ease-out,
+    content-visibility 220ms allow-discrete;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-reasoning-drop[open]::details-content {
+  block-size: auto;
+  opacity: 1;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-reasoning-summary {
+  padding: 4px 2px;
+  min-height: 28px;
+  border-radius: 6px;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-reasoning-summary:active {
+  opacity: 0.72;
+}
+
+/* 6. Tools drawer: tidy select, comfortable rows, desktop controls on phone. */
+.shell .comp-bot-page.comp-bot-page .comp-drawer {
+  border-left: 1px solid var(--line);
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-head {
+  height: auto;
+  min-height: 50px;
+  padding: 8px 10px 8px 12px;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-head > .row {
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-head select {
+  height: 32px;
+  min-height: 32px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg-elev);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-head select:focus-visible {
+  border-color: var(--line-strong);
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-head button.ghost.small {
+  min-height: 32px;
+  border-radius: 9px;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-head .comp-icon-btn {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  border-radius: 9px;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-body {
+  padding: 14px;
+  gap: 14px;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-body > .comp-drawer-section:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-desktop-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-desktop-row .comp-mode-seg {
+  max-width: 100%;
+}
+
+.shell .comp-bot-page.comp-bot-page .comp-drawer-desktop-row .comp-mode-btn {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+/* 7. Phone: compact header, reachable tools, safe areas, larger touch targets. */
+@media (max-width: 900px) {
+  .shell .comp-bot-page.comp-bot-page .comp-chat-head {
+    gap: 6px;
+    min-height: 50px;
+    padding: 6px 8px 6px 8px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-head-left {
+    flex: 1 1 auto;
+    gap: 4px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-head-right {
+    flex-wrap: nowrap;
+    gap: 2px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .bot-chat-identity {
+    gap: 6px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .bot-chat-name {
+    font-size: 14.5px;
+    max-width: clamp(68px, 24vw, 146px);
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-enable-switch {
+    min-width: 44px;
+    min-height: 40px;
+    padding: 0 3px;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-enable-state {
+    display: none;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-chat-head .comp-icon-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+    border-radius: 10px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-head-screen,
+  .shell .comp-bot-page.comp-bot-page .comp-head-tools {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+    padding: 0;
+    justify-content: center;
+    border-color: transparent;
+    background: transparent;
+    border-radius: 10px;
+    color: var(--ink-2);
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-head-screen .comp-head-pill-label,
+  .shell .comp-bot-page.comp-bot-page .comp-head-tools .comp-head-pill-label {
+    display: none;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-head-tools.is-open {
+    background: var(--bg-active);
+    border-color: var(--line-strong);
+    color: var(--ink);
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-msg-bot > .job-progress-btn {
+    height: 40px;
+    min-height: 40px;
+    padding: 0 14px;
+    font-size: 14px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-reasoning-summary {
+    min-height: 40px;
+    padding: 6px 2px;
+    gap: 7px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-messages {
+    padding: 16px 14px 12px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-messages-inner {
+    gap: 22px;
+    padding: 4px 0 18px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-turn {
+    gap: 10px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-msg-user {
+    max-width: 88%;
+    padding: 10px 14px;
+    border-radius: 16px 16px 5px 16px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-msg-user-text {
+    font-size: 15px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-bot-reply {
+    font-size: 15px;
+    line-height: 1.62;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-composer-dock {
+    padding: 8px 12px max(12px, env(safe-area-inset-bottom));
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-composer {
+    padding: 10px 10px 8px 14px;
+    border-radius: 16px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-composer-input {
+    font-size: 16px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-composer-bar .comp-icon-btn,
+  .shell .comp-bot-page.comp-bot-page .comp-icon-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-send-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+    border-radius: 12px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-info-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+    border-radius: 10px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-reply-meta-foot {
+    gap: 4px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-drawer {
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+    width: 100%;
+    max-width: none;
+    border-left: 0;
+    border-radius: 0;
+    background: var(--bg);
+    animation: tm-bot-drawer-in 260ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-drawer-head {
+    min-height: 56px;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-drawer-head select {
+    flex: 1 1 auto;
+    height: 40px;
+    min-height: 40px;
+    font-size: 14px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-drawer-head button.ghost.small {
+    min-height: 40px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-drawer-head .comp-icon-btn {
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-drawer-body {
+    padding: 14px max(14px, env(safe-area-inset-right))
+      max(18px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+    gap: 16px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-drawer-body :is(button.small, button.ghost.small) {
+    min-height: 40px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-drawer-body :is(input, select) {
+    min-height: 40px;
+    font-size: 16px;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-drawer-desktop-row .comp-mode-btn {
+    height: 40px;
+    min-height: 40px;
+    font-size: 13.5px;
+  }
+}
+
+@keyframes tm-bot-drawer-in {
+  from {
+    opacity: 0.7;
+    transform: translate3d(28px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 8. Reduced motion: no spring, no scale, no disclosure height animation. */
+@media (prefers-reduced-motion: reduce) {
+  .shell .comp-bot-page.comp-bot-page *,
+  .shell .comp-bot-page.comp-bot-page *::before,
+  .shell .comp-bot-page.comp-bot-page *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .shell .comp-bot-page.comp-bot-page :is(
+    .comp-head-pill,
+    .comp-icon-btn,
+    .comp-send-btn,
+    .comp-info-btn,
+    .comp-mode-btn,
+    .job-action,
+    .ghost.small
+  ):active:not(:disabled) {
+    transform: none;
+  }
+
+  .shell .comp-bot-page.comp-bot-page .comp-reasoning-drop::details-content {
+    transition: none;
+  }
+  .shell .comp-bot-page.comp-bot-page .job-details-body {
+    animation: none;
+  }
+  .shell .comp-bot-page.comp-bot-page .comp-drawer {
+    animation: none;
+  }
+}
+
+.shell.no-motion .comp-bot-page :is(
+  .comp-head-pill,
+  .comp-icon-btn,
+  .comp-send-btn,
+  .comp-info-btn,
+  .comp-mode-btn,
+  .job-action,
+  .ghost.small
+):active:not(:disabled) {
+  transform: none;
+}
+.shell.no-motion .comp-bot-page .comp-reasoning-drop::details-content {
+  transition: none;
+}
+.shell.no-motion .comp-bot-page .job-details-body {
+  animation: none;
+}

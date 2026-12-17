@@ -3865,6 +3865,9 @@ pub(super) struct T3CodeConnectBody {
     #[serde(default)]
     local_sign_in: bool,
     #[serde(default)]
+    open_browser: bool,
+    login_id: Option<String>,
+    #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
     authorization: Option<String>,
@@ -3876,10 +3879,15 @@ pub(super) async fn t3_code_connect(Json(body): Json<T3CodeConnectBody>) -> Repl
         settings.configure().map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
         return ok(json!({"ok":true}));
     }
+    if let Some(id) = body.login_id {
+        return ok(json!({"state": crate::t3_code::oauth::wait_for_login(&id).await}));
+    }
     if body.local_sign_in {
-        let url = crate::t3_code::oauth::start().await
+        let (url, id) = crate::t3_code::oauth::start().await
             .map_err(|e| fail(StatusCode::BAD_GATEWAY, e.to_string()))?;
-        return ok(json!({ "authorize_url": url }));
+        // Only launch the URL built by the local OAuth client.
+        let opened = body.open_browser && !cfg!(windows) && spawn_system_open(&url).is_ok();
+        return ok(json!({ "authorize_url": url, "login_id": id, "opened": opened }));
     }
     let res = tokio::task::spawn_blocking(move || {
         crate::t3_code::save_config(body.endpoint.as_deref(), body.authorization.as_deref())

@@ -22,6 +22,7 @@ struct Login {
 #[derive(Deserialize)]
 struct Callback {
     state: String,
+    #[serde(default)]
     code: String,
     iss: Option<String>,
 }
@@ -64,7 +65,7 @@ impl Login {
     }
 
     fn finish(&self, reply: Callback) -> Result<()> {
-        ensure!(reply.state == self.state && reply.iss.as_deref().is_none_or(|i| i == self.issuer), "Invalid T3 login");
+        ensure!(!reply.code.is_empty() && reply.state == self.state && reply.iss.as_deref().is_none_or(|i| i == self.issuer), "Invalid T3 login");
         let result: Value = agent().post(&format!("{}/oauth/mcp/token", self.issuer))
             .send_form(&[
                 ("grant_type", "authorization_code"),
@@ -148,41 +149,83 @@ pub fn phone(owner: Owner, kind: &str, body: &Value) -> Result<Value> {
     Ok(json!({"connected":true}))
 }
 
+// Keep only the current desktop attempt. A status request waits for the
+// callback without re-probing T3 or exposing the verifier to the renderer.
+type Attempt = (String, tokio::sync::watch::Sender<&'static str>);
+static ACTIVE: std::sync::Mutex<Option<Attempt>> = std::sync::Mutex::new(None);
+
+pub async fn wait_for_login(id: &str) -> &'static str {
+    let Some(mut rx) = ACTIVE.lock().unwrap().as_ref()
+        .filter(|(key, _)| key == id).map(|(_, tx)| tx.subscribe()) else {
+        return "expired";
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(20), rx.wait_for(|s| *s != "pending")).await;
+    *rx.borrow()
+}
+
 /// One short-lived, loopback-only callback. No credentials pass through the web app.
-pub async fn start() -> Result<String> {
+pub async fn start() -> Result<(String, String)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let redirect = format!("http://{}/callback", listener.local_addr()?);
     let login = tokio::task::spawn_blocking(move || Login::register(ISSUER, redirect)).await??;
     let url = login.url();
+    let id = crate::secret::random_hex(16)?;
+    let (tx, _) = tokio::sync::watch::channel("pending");
+    if let Some((_, previous)) = ACTIVE.lock().unwrap().replace((id.clone(), tx.clone())) {
+        previous.send_replace("expired");
+    }
     let login = Arc::new(std::sync::Mutex::new(Some(login)));
-    let done = Arc::new(tokio::sync::Notify::new());
-    let stop = done.clone();
+    let complete = tx.clone();
     let router = Router::new().route("/callback", get(move |Query(reply): Query<Callback>| {
         let login = login.clone();
-        let done = done.clone();
+        let complete = complete.clone();
         async move {
+            if *complete.borrow() != "pending" {
+                return "This sign-in has expired. Return to Taskmaster.";
+            }
             let Some(login) = login.lock().unwrap().take_if(|l| l.state == reply.state) else {
                 return "Invalid or expired T3 Code sign-in.";
             };
-            let result = tokio::task::spawn_blocking(move || login.finish(reply)).await;
-            done.notify_one();
-            match result {
-                Ok(Ok(())) => "T3 Code connected. Return to Taskmaster and select Sync.",
-                _ => "T3 Code could not be verified. Reconnect from Taskmaster Devices.",
+            if reply.code.is_empty() {
+                complete.send_replace("cancelled");
+                return "Sign-in cancelled. You can return to Taskmaster.";
+            }
+            match tokio::task::spawn_blocking(move || login.finish(reply)).await {
+                Ok(Ok(())) => {
+                    complete.send_replace("connected");
+                    "T3 Code connected. You can close this tab and return to Taskmaster."
+                }
+                _ => {
+                    complete.send_replace("failed");
+                    "T3 Code could not be verified. Reconnect from Taskmaster Devices."
+                }
             }
         }
     }));
     tokio::spawn(async move {
+        let mut monitor = tx.subscribe();
         let _ = axum::serve(listener, router).with_graceful_shutdown(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(600), stop.notified()).await;
+            if tokio::time::timeout(Duration::from_secs(600), monitor.wait_for(|s| *s != "pending")).await.is_err() {
+                tx.send_replace("expired");
+            }
         }).await;
     });
-    Ok(url)
+    Ok((url, id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn t3_sign_in_result_is_scoped_to_the_current_attempt() {
+        let (tx, _) = tokio::sync::watch::channel("pending");
+        *ACTIVE.lock().unwrap() = Some(("active".into(), tx.clone()));
+        assert_eq!(wait_for_login("old").await, "expired");
+        tx.send_replace("cancelled");
+        assert_eq!(wait_for_login("active").await, "cancelled");
+        *ACTIVE.lock().unwrap() = None;
+    }
 
     #[test]
     fn t3_phone_login_pins_origins_and_consumes_once() {

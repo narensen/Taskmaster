@@ -166,7 +166,7 @@ export function useDrawerSwipe({
       return ((last.x - first.x) / dt) * 1000;
     };
 
-    function beginDrag(clientX: number, clientY: number, pointerId: number) {
+    function beginDrag(clientX: number, pointerId: number) {
       dragging = true;
       stopSpring();
       const cs = getComputedStyle(panel!);
@@ -191,9 +191,6 @@ export function useDrawerSwipe({
         backdrop.style.opacity = Number.isFinite(currentOpacity) ? String(currentOpacity) : "1";
       }
       if (pointerId >= 0) panel!.setPointerCapture?.(pointerId);
-      // Keep the down position available for vertical-scroll handoff, though once
-      // dragging starts we track from the engagement point.
-      void clientY;
     }
 
     function onPointerDown(e: PointerEvent) {
@@ -219,7 +216,7 @@ export function useDrawerSwipe({
           resetTracking();
           return;
         }
-        beginDrag(e.clientX, e.clientY, e.pointerId);
+        beginDrag(e.clientX, e.pointerId);
       }
       if (e.cancelable) e.preventDefault();
       const dx = e.clientX - anchorX;

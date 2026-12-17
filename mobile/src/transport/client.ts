@@ -813,10 +813,15 @@ export class TaskmasterClient {
     files?: string[];
     environment_id?: string;
   }): Promise<T3PromptResult> {
-    return this.withAutoFallback(
-      () => this.directJson<T3PromptResult>("/api/t3-code/prompt", { method: "POST", body: req }),
-      () => this.sendRelayCommand<T3PromptResult>("t3_code.prompt", req)
-    );
+    // A dropped response can follow a successful launch. Choose a transport
+    // once so a lost acknowledgement never queues a second coding task.
+    if (!this.canDirect()) return this.sendRelayCommand<T3PromptResult>("t3_code.prompt", req);
+    try {
+      return await this.directJson<T3PromptResult>("/api/t3-code/prompt", { method: "POST", body: req });
+    } catch (error) {
+      if (error instanceof DaemonError) throw error;
+      throw new Error("Delivery unconfirmed. Check the T3 Code thread before sending again.");
+    }
   }
 
   async getDexterStatus(): Promise<DexterStatusSummary | null> {

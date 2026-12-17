@@ -1055,3 +1055,13 @@ test("T3 sign-in backs off on a stalled relay without delaying the first check",
     assert.ok(checks.length <= (timeout === 30000 ? 17 : 24));
   }
 });
+
+test("a lost T3 response never queues the coding prompt on another transport", async () => {
+  const calls = [];
+  const client = new TaskmasterClient(connection, async url => {
+    calls.push(url);
+    throw new Error("dropped after dispatch");
+  });
+  await assert.rejects(client.promptT3Code({ goal: "Review the fixture" }), /Delivery unconfirmed/);
+  assert.deepEqual(calls, ["http://host.test/api/t3-code/prompt"]);
+});

@@ -435,6 +435,7 @@ export interface DexterStatusSummary {
 export interface T3CodeStatusSummary {
   installed: boolean;
   mcp_reachable: boolean;
+  connection_error?: string;
   configured: boolean;
   endpoint: string;
   connector_version?: string;

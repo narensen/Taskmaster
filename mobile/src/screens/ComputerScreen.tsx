@@ -42,18 +42,18 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
   const [replyNotes, setReplyNotes] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
 
-  const loadStatus = useCallback(async () => {
+  const loadStatus = useCallback(async (checkT3 = true) => {
     try {
       const [st, sess, dex, t3] = await Promise.all([
         client.getComputerStatus(),
         client.listComputerSessions().catch(() => []),
         client.getDexterStatus().catch(() => null),
-        client.getT3CodeStatus().catch(() => null),
+        checkT3 ? client.getT3CodeStatus().catch(() => null) : null,
       ]);
       setStatus(st);
       setSessions(sess);
       setDexter(st.dexter ?? dex);
-      setT3Code(t3);
+      if (checkT3) setT3Code(t3);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not reach computer status.");
@@ -87,7 +87,7 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
     let active = true;
     const tick = async () => {
       if (!active) return;
-      await Promise.all([loadStatus(), captureFrame(source)]);
+      await Promise.all([loadStatus(false), captureFrame(source)]);
     };
     const id = setInterval(() => void tick(), 4000);
     return () => {
@@ -170,7 +170,7 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
         )}
         {t3Code && (
           <Text style={[ui.meta, { color: theme.muted }]}>
-            {`T3 Code: ${t3Code.mcp_reachable ? "MCP live" : t3Code.installed ? "Installed" : "Not detected"}`}
+            {`T3 Code: ${t3Code.connection_error || (t3Code.mcp_reachable && t3Code.discovered_tools?.length ? "MCP verified" : t3Code.installed ? "Installed" : "Not detected")}`}
           </Text>
         )}
 

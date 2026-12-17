@@ -95,6 +95,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [newBotOpen, setNewBotOpen] = useState(false);
   const [newBotPrompt, setNewBotPrompt] = useState("");
   const [t3Open, setT3Open] = useState(false);
+  const [t3Error, setT3Error] = useState("");
   const [t3Status, setT3Status] = useState<T3CodeStatusSummary | null>(null);
   const [t3Threads, setT3Threads] = useState<T3ThreadSummary[]>([]);
   const [t3ThreadId, setT3ThreadId] = useState<string>("");
@@ -433,6 +434,28 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   }
 
   const voiceLine = formatVoiceStateLine(voicePhase, cloudFallback);
+  useEffect(() => {
+    if (!t3Open) return;
+    let current = true;
+    setT3Error("");
+    setT3Status(null);
+    setT3Threads([]);
+    setT3ThreadId("");
+    setT3Result(null);
+    void client.getT3CodeStatus().then(async (st) => {
+      if (!current) return;
+      setT3Status(st);
+      if (st.connection_error || !st.mcp_reachable) return;
+      setT3Project(previous => previous || st.projects[0] || "");
+      const threads = await client.listT3Threads({ limit: 12 });
+      if (current) setT3Threads(threads);
+    }).catch(err => {
+      if (current) setT3Error(err instanceof Error ? err.message : "Could not reach T3 Code.");
+    });
+    return () => { current = false; };
+  }, [client, t3Open]);
+  const t3Ready = Boolean(t3Status?.mcp_reachable && t3Status.discovered_tools?.length && !t3Status.connection_error);
+
   const liveJob =
     activeSession &&
     (activeSession.status === "running" ||
@@ -525,20 +548,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
             </Pressable>
             <Pressable
               onPress={() => {
-                setT3Open((prev) => {
-                  const next = !prev;
-                  if (next && !t3Status) {
-                    void client.getT3CodeStatus().then((st) => {
-                      setT3Status(st);
-                      const first = st.projects[0];
-                      if (!t3Project && first) setT3Project(first);
-                    }).catch(() => {});
-                  }
-                  if (next) {
-                    void client.listT3Threads({ limit: 12 }).then(setT3Threads).catch(() => {});
-                  }
-                  return next;
-                });
+                setT3Open(!t3Open);
               }}
               style={[
                 styles.botTab,
@@ -598,13 +608,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                 Send coding task to T3 Code
               </Text>
               <Text style={{ color: theme.muted, fontSize: 12 }}>
-                {t3Status
-                  ? t3Status.mcp_reachable
-                    ? `T3 Code${t3Status.t3_app_version ? ` v${t3Status.t3_app_version}` : ""} · MCP live${t3Status.connector_version ? ` · connector v${t3Status.connector_version}` : ""}`
-                    : t3Status.installed
-                      ? `T3 Code${t3Status.t3_app_version ? ` v${t3Status.t3_app_version}` : ""} · clipboard handoff ready`
-                      : "T3 Code not detected on this host"
-                  : "Checking T3 Code…"}
+                {t3Error || t3Status?.connection_error || (t3Ready ? "T3 Code MCP verified"
+                  : t3Status ? "Check T3 Code MCP in Devices on your computer." : "Checking T3 Code…")}
               </Text>
               {t3Status && t3Status.projects.length > 0 ? (
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
@@ -676,7 +681,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
               />
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Pressable
-                  disabled={t3Busy || !t3Goal.trim()}
+                  disabled={!t3Ready || t3Busy || !t3Goal.trim()}
                   onPress={async () => {
                     const goal = t3Goal.trim();
                     if (!goal || t3Busy) return;
@@ -702,7 +707,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                     {
                       borderColor: theme.ink,
                       backgroundColor: theme.surfaceElevated,
-                      opacity: t3Busy || !t3Goal.trim() ? 0.5 : 1,
+                      opacity: !t3Ready || t3Busy || !t3Goal.trim() ? 0.5 : 1,
                     },
                   ]}
                 >
@@ -718,7 +723,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                 <Text style={{ color: theme.muted, fontSize: 12 }}>
                   {t3Result.mode === "mcp"
                     ? `Launched in T3 Code${t3Result.link ? ` · ${t3Result.link}` : t3Result.thread_id ? ` · ${t3Result.thread_id}` : ""}`
-                    : t3Result.note || "Crafted prompt copied to desktop clipboard for T3 Code."}
+                    : t3Result.mode === "mcp_send" ? "Sent to the selected T3 Code thread." : t3Result.note || "Delivery unconfirmed."}
                 </Text>
               ) : null}
             </View>

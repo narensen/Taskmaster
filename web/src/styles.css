@@ -27984,3 +27984,11 @@ a,
   color: var(--ink) !important;
   background: var(--bg-active) !important;
 }
+
+/* The navigation mark shares the avatar's native colours in every theme. */
+.shell:is(.theme-light,.theme-dark) .side > .side-brand-row .side-brand-mark {
+  filter: none !important;
+  mix-blend-mode: normal;
+}
+.shell .side-brand-mark .taskmaster-mark { width: 100%; height: 100%; }
+.shell .nav.destinations a .taskmaster-mark { scale: 1.22; }

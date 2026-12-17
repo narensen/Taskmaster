@@ -264,6 +264,16 @@ function FlatBotSvg({ model, primary, size }: { model: BotModel; primary: string
   );
 }
 
+export function TaskmasterMark({ size, monochrome = false }: { size: number; monochrome?: boolean }) {
+  return (
+    <svg className="taskmaster-mark" viewBox="0 0 100 100" width={size} height={size} aria-hidden>
+      <path fill={monochrome ? "#eee" : "#ff692c"} d="M24 13h52q15 0 15 15v12q0 15-15 15H60v4q6 1 6 10v8q0 12-12 12h-8q-12 0-12-12v-8q0-9 6-10v-4H24Q9 55 9 40V28q0-15 15-15Z" />
+      <rect x="22" y="20" width="56" height="28" rx="8" fill="#14131a" />
+      <path d="M40 30v8m20-8v8" stroke="#fffdf5" strokeWidth="6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export function BotAvatar({
   avatar,
   model3d,
@@ -399,11 +409,7 @@ export function BotAvatar({
         aria-label={`${name} avatar`}
       >
         {resolvedModel === "chad" ? (
-          <svg viewBox="0 0 100 100" width={size} height={size} aria-hidden>
-            <path fill={monochrome ? "#eee" : "#ff692c"} d="M24 13h52q15 0 15 15v12q0 15-15 15h-9v22q0 12-12 12H45q-12 0-12-12V55h-9Q9 55 9 40V28q0-15 15-15Z" />
-            <rect x="22" y="20" width="56" height="28" rx="8" fill="#14131a" />
-            <path d="M40 30v8m20-8v8" stroke="#fffdf5" strokeWidth="6" strokeLinecap="round" />
-          </svg>
+          <TaskmasterMark size={size} monochrome={monochrome} />
         ) : (
           <FlatBotSvg model={resolvedModel} primary={paint.primary} size={size} />
         )}

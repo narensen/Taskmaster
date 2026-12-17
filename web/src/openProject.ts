@@ -12,11 +12,13 @@ export function projectChanged(path: string) {
   void queryClient.invalidateQueries();
 }
 
-export function openProject(path: string, name: string) {
+export function openProject(path: string, name: string, mode: "select" | "restore" = "select") {
   void api
     .openProject(path)
     .then(() => {
       projectChanged(path);
+      // Background restoration must leave Bots and explicit deep links in place.
+      if (mode === "restore") return;
       navigate("/runs");
       toast(`Opened ${name}`, path, 3000);
     })

@@ -1,10 +1,10 @@
 import { readLogin, startLogin } from "./t3";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Bot, ChevronRight, Clock3, History as HistoryIcon, Inbox, LogOut, RefreshCw, Search } from "lucide-react";
+import { ChevronRight, Clock3, History as HistoryIcon, Inbox, LogOut, RefreshCw, Search } from "lucide-react";
 import type { ApprovalItem, ComputerSessionSummary, MachineProfile, MobileRoutineSummary, RunSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
-import { BotAvatar } from "../src/components/BotAvatar";
+import { BotAvatar, TaskmasterMark } from "../src/components/BotAvatar";
 import { clientFor, forget, parseLink, restore } from "./session";
 import { Avatar, Directory, type Portrait } from "./Directory";
 import { Chat } from "./Chat";
@@ -12,7 +12,7 @@ import { MAIN_BOT, ago, botOf, sessionLabel, statusWord, threadOf, waiting } fro
 import "@fontsource-variable/geist";
 import "./style.css";
 
-const tabs = { Bots: Bot, Inbox, History: HistoryIcon, Routines: Clock3 };
+const tabs = { Bots: TaskmasterMark, Inbox, History: HistoryIcon, Routines: Clock3 };
 type Tab = keyof typeof tabs;
 type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>>;
 const message = (e: unknown) => (e instanceof Error ? e.message : "Connection failed.");

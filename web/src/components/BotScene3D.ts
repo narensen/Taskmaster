@@ -282,13 +282,16 @@ function buildTaskmasterMark(monochrome = false): RigHandle {
   const visor = new THREE.MeshStandardMaterial({ color: "#14131A", roughness: 0.4 });
   const ivory = new THREE.MeshBasicMaterial({ color: "#FFFDF5" });
   root.add(body);
-  const stem = new THREE.Mesh(new RoundedBoxGeometry(0.78, 1.24, 0.68, 4, 0.27), shell);
-  stem.position.y = -0.26;
+  // Recess the join between the rounded shoulders, keeping the full silhouette centered.
+  const neck = new THREE.Mesh(new RoundedBoxGeometry(0.46, 0.32, 0.42, 3, 0.09), shell);
+  neck.position.y = -0.15;
+  const stem = new THREE.Mesh(new RoundedBoxGeometry(0.72, 0.70, 0.66, 4, 0.23), shell);
+  stem.position.y = -0.53;
   const crown = new THREE.Mesh(new RoundedBoxGeometry(1.83, 0.94, 0.78, 5, 0.34), shell);
   crown.position.y = 0.36;
   const face = new THREE.Mesh(new RoundedBoxGeometry(1.22, 0.59, 0.22, 4, 0.11), visor);
   face.position.set(0, 0.35, 0.33);
-  body.add(stem, crown, face, eyeGroup);
+  body.add(stem, neck, crown, face, eyeGroup);
   const blinkTargets = [-0.22, 0.22].map(x => {
     const eye = new THREE.Mesh(new THREE.CapsuleGeometry(0.073, 0.14, 5, 12), ivory);
     eye.position.x = x;

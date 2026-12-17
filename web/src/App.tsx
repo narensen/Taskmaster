@@ -2,7 +2,6 @@ import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useR
 import {
   Archive,
   ArchiveRestore,
-  Bot,
   ChevronDown,
   ChevronRight,
   Circle,
@@ -33,7 +32,6 @@ import {
   Square,
   Trash2,
   X,
-  type LucideIcon,
 } from "lucide-react";
 import { api, setToken, token, tokenFromRedirect, type Bot as BotRecord, type ComputerSession, type RunSummary } from "./api";
 import { Link, match, navigate, usePath, useSearch } from "./router";
@@ -43,7 +41,7 @@ import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toas
 import { openRunInEditor } from "./paths";
 import { useNarrow } from "./shell/useNarrow";
 import { RunInteractionPopup, useWaitingRunInteractions } from "./components/RunInteractionPopup";
-import { BotAvatar, DEFAULT_MODEL_COLORS } from "./components/BotAvatar";
+import { BotAvatar, DEFAULT_MODEL_COLORS, TaskmasterMark } from "./components/BotAvatar";
 import { applySavedCustomTheme } from "./components/ThemeEditorPanel";
 import { applyLocaleDocument, type LocaleCode } from "./i18n";
 import type { BotModel3D, BotMood } from "./components/BotScene3D";
@@ -80,10 +78,10 @@ const OrbCompanionLazy = lazy(() => import("./pages/Orb").then((m) => ({ default
 
 export { typing };
 
-type NavItem = { to: string; label: string; icon: LucideIcon; active?: (p: string) => boolean };
+type NavItem = { to: string; label: string; icon: ComponentType<{ size: number; strokeWidth?: number }>; active?: (p: string) => boolean };
 
 const BOT_DESTINATIONS: NavItem[] = [
-  { to: "/", label: "Bots", icon: Bot, active: (p) => p === "/" || p === "/bots" || p.startsWith("/bots/") },
+  { to: "/", label: "Bots", icon: TaskmasterMark, active: (p) => p === "/" || p === "/bots" || p.startsWith("/bots/") },
   { to: "/routines", label: "Routines", icon: Clock },
   { to: "/inbox", label: "Inbox", icon: Inbox },
   { to: "/connectors", label: "Connectors", icon: Plug },
@@ -386,7 +384,7 @@ const PAGE_NAMES: Record<string, string> = {
 
 /** Project, then the run or page: parents dimmed, the current one in full ink. */
 function crumbsFor(path: string, project: string): Crumb[] {
-  const home: Crumb = { label: project, to: "/runs" };
+  const home: Crumb = { label: project, to: "/" };
   if (path === "/" || path === "/pair" || path === "/bots") return [{ label: "Bots" }];
   if (path === "/runs") return [{ label: "Runs" }];
   if (path === "/inbox") return [{ label: "Inbox" }];
@@ -740,7 +738,7 @@ function useLastProject(project: string | undefined) {
         .projects()
         .then((r) => {
           const hit = r.projects.find((x) => x.path === last);
-          if (hit) openProject(hit.path, hit.name);
+          if (hit) openProject(hit.path, hit.name, "restore");
           else setPrefs({ lastProject: project });
         })
         .catch(() => undefined);
@@ -1675,7 +1673,7 @@ export function App() {
                 className={`mbar-item ${path === "/" || path.startsWith("/bots") ? "on" : ""}`}
                 onClick={closeDrawer}
               >
-                <Bot size={16} strokeWidth={1.7} />
+                <TaskmasterMark size={20} />
                 <span>Bots</span>
                 {waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
               </Link>

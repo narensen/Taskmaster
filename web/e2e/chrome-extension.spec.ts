@@ -157,3 +157,29 @@ test("Home opens native Bots with collapsible ADE Studio on the left sidebar", a
   await expect(page.getByTestId("nav-ade-studio-items")).toHaveCount(0);
   await expect(page.getByTestId("bots-page")).toBeVisible();
 });
+
+test("restoring the last project keeps Bots home and preserves explicit routes", async ({ page, open }) => {
+  const last = "/tmp/previous-taskmaster-project";
+  await page.addInitScript((lastProject) => {
+    localStorage.setItem("taskmaster.prefs", JSON.stringify({ lastProject, motion: false }));
+  }, last);
+  await page.route("**/api/projects", route => route.fulfill({ json: {
+    projects: [{ path: last, name: "Previous" }], workspace: "/tmp",
+  } }));
+  await page.route("**/api/projects/open", route => route.fulfill({ json: { project: last } }));
+  await page.addInitScript(() => {
+    window.addEventListener("taskmaster-project-changed", () => document.body.dataset.restored = "yes");
+  });
+  for (const path of ["/", "/settings", "/runs"]) {
+    await open(path);
+    await expect(page.locator("body")).toHaveAttribute("data-restored", "yes");
+    expect(new URL(page.url()).pathname).toBe(path);
+    if (path === "/") {
+      await expect(page.getByTestId("bots-page")).toBeVisible();
+      await expect(page.locator(".nav.destinations a[aria-current=page] .taskmaster-mark")).toBeVisible();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(page.locator(".mobile-bottom-bar a.on .taskmaster-mark")).toBeVisible();
+      await page.setViewportSize({ width: 1360, height: 860 });
+    }
+  }
+});

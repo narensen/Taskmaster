@@ -32,7 +32,7 @@ export default async function setup() {
     detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
     // Its own holder (H3), so a test run's builders never share the person's.
-    env: { ...process.env, TM_OLLAMA_URL: "http://127.0.0.1:9", XDG_DATA_HOME: join(base, "data"), TASKMASTER_SKILLS: skills, TASKMASTER_HOLD: join(base, "hold/hold.sock"), ...(process.env.SHOTS ? {} : { HOME: join(base, "home") }) },
+    env: { ...isolatedEnv(), TM_OLLAMA_URL: "http://127.0.0.1:9", XDG_DATA_HOME: join(base, "data"), TASKMASTER_SKILLS: skills, TASKMASTER_HOLD: join(base, "hold/hold.sock"), ...(process.env.SHOTS ? {} : { HOME: join(base, "home") }) },
   });
   const line = await new Promise<string>((ok, fail) => {
     let said = "";
@@ -101,4 +101,11 @@ export default async function setup() {
     f.unref();
   }
   writeFileSync(STATE, JSON.stringify({ url, token, pid: child.pid, base, project, fixture }));
+}
+
+// A test daemon never talks to the person's compositor, portals or local models.
+function isolatedEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of ["WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DISPLAY"]) delete env[key];
+  return env;
 }

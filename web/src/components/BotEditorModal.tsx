@@ -9,6 +9,7 @@ import {
   type BotUpsertPayload,
   type ColorThemePreset,
 } from "../api";
+import { welcomeCards } from "./botWelcome";
 import { BotAvatar } from "./BotAvatar";
 import { toast } from "../overlay";
 import { keys, refreshProvider, useProviders } from "../query";
@@ -19,6 +20,7 @@ interface BotEditorProps {
   bot: Bot | null;
   bots?: Bot[];
   initialInstructions?: string;
+  focusWelcome?: boolean;
   capabilities?: BotCapabilityMeta[];
   avatars?: AvatarPreset[];
   colorPresets?: ColorThemePreset[];
@@ -42,13 +44,15 @@ function toggle(items: string[], id: string) {
 const voices = ["alloy", "nova", "echo", "onyx"];
 
 function BotEditor({
-  bot, bots, initialInstructions, avatars = [], capabilities = [], onClose, onSaved, onDeleted,
+  bot, bots, initialInstructions, focusWelcome, avatars = [], capabilities = [], onClose, onSaved, onDeleted,
 }: BotEditorProps) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const promptField = useRef<HTMLTextAreaElement>(null);
   const nameField = useRef<HTMLInputElement>(null);
   const [saving, setSaving] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState("");
+  const [prompts, setPrompts] = useState(() => bot ? welcomeCards(bot).map(card => card.prompt).join("\n") : "");
   const [showAccess, setShowAccess] = useState(false);
   // The daemon merges a partial update. Only send fields the person touched.
   // Creation must opt out explicitly because omitted capabilities default to all.
@@ -91,9 +95,9 @@ function BotEditor({
   useLayoutEffect(() => {
     const modal = dialog.current!;
     modal.showModal();
-    nameField.current?.focus();
+    (focusWelcome ? promptField : nameField).current?.focus();
     return () => modal.close();
-  }, []);
+  }, [focusWelcome]);
 
   function update(fields: BotUpsertPayload) {
     setPatch((prev) => ({ ...prev, ...fields }));
@@ -212,6 +216,28 @@ function BotEditor({
               data-testid="bot-instructions-input"
             />
           </label>
+
+          <details open={focusWelcome}>
+            <summary><ChevronRight size={15} aria-hidden /> Welcome screen</summary>
+            <label>
+              Greeting
+              <input maxLength={240} value={patch.greeting ?? bot?.greeting ?? ""}
+                placeholder="How can I help?" onChange={event => update({ greeting: event.target.value })} />
+            </label>
+            <label>
+              Suggested prompts
+              <textarea ref={promptField} rows={5} value={prompts} aria-describedby="bot-prompts-help"
+                onChange={event => {
+                  const value = event.target.value;
+                  setPrompts(value);
+                  const lines = value.split("\n").map(line => line.trim()).filter(Boolean);
+                  event.target.setCustomValidity(lines.length > 6 || lines.some(line => [...line].length > 240)
+                    ? "Use up to six prompts of 240 characters each." : "");
+                  update({ starters: lines });
+                }} />
+            </label>
+            <p className="muted small" id="bot-prompts-help">One per line, up to six. Leave blank for suggestions based on this bot’s role and access.</p>
+          </details>
 
           <details onToggle={(event) => setShowAccess(event.currentTarget.open)}>
             <summary>

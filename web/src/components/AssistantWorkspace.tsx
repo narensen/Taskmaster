@@ -70,6 +70,7 @@ import { SelectMenu } from "./SelectMenu";
 
 import { BotAvatar, DEFAULT_MODEL_COLORS } from "./BotAvatar";
 import type { BotModel3D, BotMood } from "./BotScene3D";
+import { welcomeCards } from "./botWelcome";
 import { BotEditorModal } from "./BotEditorModal";
 import { BotMarkdown } from "./BotMarkdown";
 import { BotJobCard } from "./BotJobCard";
@@ -101,12 +102,6 @@ const QUICK_APPS = [
   { id: "code", label: "VS Code" },
   { id: "google-chrome", label: "Chrome" },
   { id: "firefox", label: "Firefox" },
-];
-
-const QUICK_TASKS = [
-  "Turn my notes into a checklist",
-  "Draft a project update for my team",
-  "Help me compare two approaches",
 ];
 
 const SLASH_COMMANDS = [
@@ -380,7 +375,7 @@ export function AssistantWorkspace({
   const [botCaps, setBotCaps] = useState<BotCapabilityMeta[]>([]);
   const [skillsList, setSkillsList] = useState<Skill[]>([]);
   const [selectedBotId, setSelectedBotId] = useState(initialBotId);
-  const [botEditorOpen, setBotEditorOpen] = useState(false);
+  const [editorSection, setEditorSection] = useState<"general" | "welcome" | null>(null);
   const [editingBot, setEditingBot] = useState<Bot | null>(null);
   const [voiceModeOn, setVoiceModeOn] = useState(false);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
@@ -1876,6 +1871,7 @@ export function AssistantWorkspace({
     loadSessions();
   };
 
+  const cards = useMemo(() => activeBot ? welcomeCards(activeBot) : [], [activeBot]);
   const greeting = activeBot?.greeting?.trim();
   const tabCount = caps?.chrome_extension_tabs ?? 0;
   const chatSubtitle = caps?.chrome_extension_connected
@@ -2370,7 +2366,7 @@ export function AssistantWorkspace({
                 className="comp-icon-btn"
                 onClick={() => {
                   setEditingBot(activeBot);
-                  setBotEditorOpen(true);
+                  setEditorSection("general");
                 }}
                 title="Customize bot"
                 aria-label="Customize bot"
@@ -2477,25 +2473,37 @@ export function AssistantWorkspace({
 
               <div className="comp-hero-composer">{composerElement}</div>
 
-              <details className="chat-suggestions" open>
-                <summary>Suggested tasks <ChevronDown size={15} aria-hidden /></summary>
-                <div className="bot-starters" role="group" aria-label="Suggested tasks">
-                  {(activeBot?.starters?.length ? activeBot.starters : QUICK_TASKS).map((task, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      className="bot-starter-card"
-                      onClick={() => {
-                        setDraft(current => current ? current + "\n" + task : task);
-                        textareaRef.current?.focus();
-                      }}
-                    >
-                      <span className="bot-starter-text">{task}</span>
-                      <CornerLeftUp size={15} className="bot-starter-arrow" aria-hidden />
-                    </button>
-                  ))}
-                </div>
-              </details>
+              {activeBot && <div className="chat-welcome">
+                <button className="edit-welcome" type="button" onClick={() => {
+                  setEditingBot(activeBot);
+                  setEditorSection("welcome");
+                }}>
+                  <Edit3 size={13} aria-hidden /> Edit prompts
+                </button>
+                <details className="chat-suggestions" open>
+                  <summary>Suggested tasks <ChevronDown size={15} aria-hidden /></summary>
+                  <div className="bot-starters" role="group" aria-label="Suggested tasks">
+                    {cards.map(({ title, prompt: task, icon: Icon }, i) => (
+                      <button
+                        key={i}
+                        type="button"
+                        className="bot-starter-card"
+                        onClick={() => {
+                          setDraft(current => current ? current + "\n" + task : task);
+                          textareaRef.current?.focus();
+                        }}
+                      >
+                        <Icon size={18} className="starter-icon" aria-hidden />
+                        <span className="bot-starter-text">
+                          {title && <strong>{title}</strong>}
+                          {task}
+                        </span>
+                        <CornerLeftUp size={15} className="bot-starter-arrow" aria-hidden />
+                      </button>
+                    ))}
+                  </div>
+                </details>
+              </div>}
             </div>
           </div>
         ) : (
@@ -3728,12 +3736,13 @@ export function AssistantWorkspace({
       )}
 
       <BotEditorModal
-        open={botEditorOpen}
+        open={editorSection !== null}
+        focusWelcome={editorSection === "welcome"}
         bot={editingBot}
         avatars={botAvatars}
         colorPresets={botColorPresets}
         capabilities={botCaps}
-        onClose={() => setBotEditorOpen(false)}
+        onClose={() => setEditorSection(null)}
         onSaved={(saved) => {
           loadBots();
           if (saved.id !== selectedBotId) navigate(`/bots?bot=${encodeURIComponent(saved.id)}`, true);

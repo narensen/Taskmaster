@@ -8,7 +8,7 @@
 // inside the transition, so nothing flashes empty. Other route changes skip it, because a
 // view transition snapshots the whole window, and take a short opacity fade instead.
 
-import { createContext, useContext, useEffect, useState, type AnchorHTMLAttributes, type ReactNode } from "react";
+import { startTransition, createContext, useContext, useEffect, useState, type AnchorHTMLAttributes, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { motionOn } from "./prefs";
 
@@ -87,7 +87,10 @@ export function Router({ children }: { children: ReactNode }) {
       // Back and forward come from the browser: between the gallery and a run they morph.
       const morph = (isHome(shown) && isRun(next)) || (isRun(shown) && isHome(next));
       shown = next;
-      if (ours) setLoc({ pathname: next, search: nextSearch });
+      // Keep the directory visible while the chat chunk loads, avoiding a second Suspense fallback.
+      if (ours && next === "/bots" && new URLSearchParams(nextSearch).has("bot")) {
+        startTransition(() => setLoc({ pathname: next, search: nextSearch }));
+      } else if (ours) setLoc({ pathname: next, search: nextSearch });
       else transition(() => setLoc({ pathname: next, search: nextSearch }), morph);
     };
     const mark = () => (ours = true);

@@ -803,3 +803,23 @@
   color: var(--muted) !important;
   opacity: 1;
 }
+.bot-starter-card .starter-icon { flex: none; align-self: flex-start; margin-top: 2px; color: var(--muted); }
+.bot-starter-card .bot-starter-text { flex: 1; min-width: 0; font-size: 13px; color: var(--muted); }
+.bot-starter-text strong { display: block; color: var(--ink); font-weight: 580; font-size: 14px; margin-bottom: 3px; }
+.bot-starter-card:is(:hover,:focus-visible) .starter-icon { color: var(--ink); }
+.chat-welcome { position: relative; width: 100%; }
+.chat-welcome .chat-suggestions summary { width: fit-content; min-height: 40px; }
+.shell .chat-welcome .edit-welcome {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-height: 40px;
+  padding: 0 4px;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+.shell .chat-welcome .edit-welcome:hover { color: var(--ink); }

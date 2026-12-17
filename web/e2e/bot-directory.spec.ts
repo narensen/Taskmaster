@@ -330,3 +330,34 @@ test("run history searches outcomes and Inbox replies only to the selected older
   await expect.poll(() => answered).toBe("/api/computer/sessions/waiting/resume Work");
   await expect(form).toHaveCount(0);
 });
+
+test("T3 welcome cards use coding access, respect custom prompts and never auto-send", async ({ page, open }) => {
+  const bot = {
+    ...scout, name: "T3", capabilities: ["code"], greeting: "What should we check?",
+    starters: ["Research & monitor", "Draft replies", "Daily briefing", "Something else"],
+  };
+  await page.route("**/api/bots", route => route.fulfill({ json: { ...roster, bots: [assistant, bot] } }));
+  await page.route("**/api/bots/scout", route => {
+    Object.assign(bot, route.request().postDataJSON());
+    return route.fulfill({ json: { bot } });
+  });
+  await open("/bots?bot=scout");
+  const cards = page.getByRole("group", { name: "Suggested tasks" });
+  await cards.getByRole("button", { name: /Recent threads/ }).click();
+  await expect(page.getByLabel("Bot message")).toHaveValue(/recent T3 Code threads/);
+  await page.getByRole("button", { name: "Edit prompts" }).click();
+  const editor = page.getByTestId("bot-editor-modal");
+  await expect(editor.getByLabel("Suggested prompts")).toBeFocused();
+  await editor.getByLabel("Greeting").fill("Ready for review?");
+  await editor.getByLabel("Suggested prompts").fill("Review my patch\nSummarize the changes");
+  await editor.getByTestId("bot-save-btn").click();
+  await expect(page.getByRole("heading", { name: "Ready for review?" })).toBeVisible();
+  await expect(cards.getByRole("button")).toHaveCount(2);
+  await expect(cards.getByText("Review my patch")).toBeVisible();
+  await expect(page.getByLabel("Bot message")).toHaveValue(/recent T3 Code threads/);
+  bot.capabilities = [];
+  bot.starters = [];
+  await page.reload();
+  await expect(cards).toBeVisible();
+  await expect(cards.getByText("Recent threads")).toHaveCount(0);
+});

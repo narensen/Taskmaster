@@ -391,6 +391,15 @@ export class TaskmasterClient {
     );
   }
 
+  async conversation(text: string, context: string) {
+    const body = { text, context };
+    type Reply = { answer: string; model: string };
+    return this.withAutoFallback(
+      () => this.directJson<Reply>("/api/voice/conversation", { method: "POST", body }),
+      () => this.sendRelayCommand<Reply>("voice.conversation", body, 65000)
+    );
+  }
+
   async phonePush(body: Record<string, unknown>) {
     return this.withAutoFallback(
       () => this.directJson<{ key?: string }>("/api/push/phone", { method: "POST", body }),

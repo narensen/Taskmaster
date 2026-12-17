@@ -288,7 +288,10 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
       </View>}
       {runId ? <RunDetailScreen key={runId} theme={theme} client={client} runId={runId}
         repoFiles={files.data} approvals={approvals.data} approvalError={approvals.error} onBack={() => setRunId(null)} onRefreshParent={refresh} />
-      : screen === "Bots" ? <BotsScreen theme={theme} client={client} repoFiles={files.data} />
+      : screen === "Bots" ? <BotsScreen key={hostKey} theme={theme} client={client} repoFiles={files.data} runContext={() => [
+          context, approvals.data.length + " pending approvals",
+          ...runs.data.slice(0, 4).map(r => r.state + " " + (r.prompt_head || r.id).slice(0, 100)),
+        ].join("\n")} />
       : screen === "Computer" ? <ComputerScreen theme={theme} client={client} onOpenBots={() => navigate("Bots")} />
       : screen === "Issues" ? <IssuesScreen theme={theme} client={client} onStartFixRun={async (issue) => {
           const created = await client.createRun({ prompt: `Fix issue ${issue.key}: ${issue.title}\n${issue.url}`, mode: "auto" });

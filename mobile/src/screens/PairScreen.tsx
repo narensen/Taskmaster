@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,6 +12,7 @@ import {
 import type { ThemePalette } from "../theme";
 import type { MachineProfile, MachineRole } from "../types";
 import { normalizeBaseUrl, parsePairingUri, redactPairingInput } from "../store/machines";
+import { Assistant } from "./Assistant";
 import { TaskmasterClient } from "../transport/client";
 
 interface PairScreenProps {
@@ -21,6 +23,7 @@ interface PairScreenProps {
 }
 
 export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScreenProps) {
+  const [assistant, setAssistant] = useState(false);
   const [pasteInput, setPasteInput] = useState(initialLink ?? "");
   const [name, setName] = useState("Oracle ARM64 VM");
   const [role, setRole] = useState<MachineRole>("oracle-vm");
@@ -130,6 +133,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       contentContainerStyle={styles.container}
       keyboardShouldPersistTaps="handled"
     >
+      {assistant && <Assistant theme={theme} context={() => ""} close={() => setAssistant(false)} />}
       <View style={styles.headerRow}>
         <View style={{ flex: 1 }}>
           <Text style={[styles.title, { color: theme.ink }]}>Pair a Machine</Text>
@@ -144,6 +148,12 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         ) : null}
       </View>
 
+      {!onCancel && Platform.OS === "android" && (
+        <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant(true)}>
+          <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>Use Assistant on this phone</Text>
+          <Text style={{ color: theme.muted }}>Alarms, reminders and calendar without pairing</Text>
+        </Pressable>
+      )}
       <View style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]}>
         <Text style={[styles.label, { color: theme.muted }]}>
           Paste QR / Pairing Link (`taskmaster://pair#...` or `http://100.x.y.z:8737/pair#code=...`)

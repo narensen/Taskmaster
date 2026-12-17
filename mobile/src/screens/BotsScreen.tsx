@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Platform,
   FlatList,
   Modal,
   Pressable,
@@ -27,6 +28,7 @@ import type {
   T3ThreadSummary,
 } from "../types";
 import type { TaskmasterClient } from "../transport/client";
+import { Assistant } from "./Assistant";
 import { BotCardMobile } from "../components/BotCardMobile";
 import { PageReaderScreen } from "./PageReaderScreen";
 import {
@@ -54,9 +56,11 @@ interface BotsScreenProps {
   theme: ThemePalette;
   client: TaskmasterClient;
   repoFiles: string[];
+  runContext: () => string;
 }
 
-export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
+export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenProps) {
+  const [assistant, setAssistant] = useState(false);
   const [bots, setBots] = useState<BotSummary[]>([{ id: "taskmaster-pa", name: "Taskmaster" }]);
   const [showConnectors, setShowConnectors] = useState(false);
   const [showRoutines, setShowRoutines] = useState(false);
@@ -240,7 +244,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
 
   // Speak blocked / handoff / done / failed events once per event when autoSpeak is on.
   useEffect(() => {
-    if (!autoSpeak || !activeSession) return;
+    if (assistant || !autoSpeak || !activeSession) return;
     const key = `${activeSession.id}:${activeSession.status}:${activeSession.handoff?.id ?? ""}`;
     if (spokenEventsRef.current.has(key)) return;
     if (activeSession.status === "needs_human") {
@@ -259,7 +263,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
         activeSession.error ? `Job failed: ${activeSession.error}` : "The job failed."
       );
     }
-  }, [autoSpeak, activeSession, speakLine]);
+  }, [assistant, autoSpeak, activeSession, speakLine]);
 
   async function dispatchText(rawText: string, fromVoice: boolean) {
     const clean = rawText.trim();
@@ -505,6 +509,11 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
 
   return (
     <View style={[styles.root, { backgroundColor: theme.bg }]}>
+      {assistant && <Assistant theme={theme} client={client} close={() => setAssistant(false)} context={() => [
+        runContext(), activeBot.name,
+        ...botSessions.slice(0, 3).map(s => s.status + " " + s.task.slice(0, 120)),
+        ...messages.slice(-4).filter(m => m.role === "user" || m.role === "assistant").map(m => m.role + ": " + m.text.slice(0, 180)),
+      ].join("\n")} />}
       {openPage ? (
         <PageReaderScreen page={openPage} theme={theme} onClose={() => setOpenPage(null)} />
       ) : null}
@@ -524,6 +533,12 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                 {liveJob ? " · one is working" : " · ready when you are"}
               </Text>
             </View>
+            {Platform.OS === "android" && <Pressable accessibilityRole="button" onPress={() => {
+              void stopMobileSpeech();
+              setAssistant(true);
+            }} style={[styles.ghostBtn, { borderColor: theme.line, minHeight: 44, justifyContent: "center" }]}>
+              <Text style={{ color: theme.ink, fontWeight: "600" }}>Assistant</Text>
+            </Pressable>}
           </View>
           <View style={[styles.rule, { backgroundColor: theme.line }]} accessibilityElementsHidden>
             <View style={{ width: "28%", height: 2, backgroundColor: accent }} />

@@ -1065,3 +1065,48 @@ test("a lost T3 response never queues the coding prompt on another transport", a
   await assert.rejects(client.promptT3Code({ goal: "Review the fixture" }), /Delivery unconfirmed/);
   assert.deepEqual(calls, ["http://host.test/api/t3-code/prompt"]);
 });
+
+import { phoneCommand } from "../src/voice/assistant.ts";
+test("Pixel clock commands distinguish midnight, noon, timers and ambiguous times", () => {
+  assert.deepEqual(phoneCommand("Set an alarm for 12:30 a.m."), { kind: "alarm", hour: 0, minute: 30 });
+  assert.deepEqual(phoneCommand("Alarm at 12 pm"), { kind: "alarm", hour: 12, minute: 0 });
+  assert.deepEqual(phoneCommand("Start a 5 minute timer"), { kind: "timer", seconds: 300 });
+  for (const text of ["Alarm at 7", "Alarm at 27:20", "Timer for 0 minutes", "Remind me tomorrow"]) {
+    assert.equal(phoneCommand(text).kind, "clarify");
+  }
+  assert.equal(phoneCommand("Explain how an alarm works"), undefined);
+});
+test("Phone reminders use local time and preserve the label", () => {
+  const now = new Date(2026, 4, 3, 18);
+  assert.deepEqual(phoneCommand("Remind me to call Ana at 9 am", now), {
+    kind: "reminder", label: "call Ana", at: new Date(2026, 4, 4, 9).getTime(),
+  });
+  assert.deepEqual(phoneCommand("Remind me in 10 minutes to take a break", now), {
+    kind: "reminder", label: "take a break", at: now.getTime() + 600000,
+  });
+});
+test("tomorrow always advances the local calendar date", () => {
+  const now = new Date(2026, 11, 31, 8);
+  assert.deepEqual(phoneCommand("Remind me tomorrow at 10 am to call Sam", now), {
+    kind: "reminder", at: new Date(2027, 0, 1, 10).getTime(), label: "call Sam",
+  });
+});
+
+test("spoken questions use read-only conversation on direct and paired relay transports", async () => {
+  const reply = { answer: "The tests passed.", model: "local" };
+  for (const tier of ["direct", "relay"]) {
+    const client = new TaskmasterClient(tier === "relay" ? { ...connection, tier } : connection, async (url, init) => {
+      if (init.method !== "POST") return Response.json([{ status: "done", result_json: reply }]);
+      const data = JSON.parse(init.body);
+      if (tier === "relay") {
+        assert.equal(data.kind, "voice.conversation");
+        assert.equal(data.payload_json.context, "tests passed");
+        return Response.json([{ id: "voice" }]);
+      }
+      assert.equal(url, "http://host.test/api/voice/conversation");
+      assert.deepEqual(data, { text: "How did it go?", context: "tests passed" });
+      return Response.json(reply);
+    });
+    assert.deepEqual(await client.conversation("How did it go?", "tests passed"), reply);
+  }
+});

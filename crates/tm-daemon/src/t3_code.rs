@@ -21,6 +21,8 @@ pub const T3_CONNECTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct T3CodeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_login: Option<oauth::PhoneLogin>,
     #[serde(default)]
     pub endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +43,7 @@ pub struct T3CodeConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct T3CodeStatus {
+    pub phone_login: Option<oauth::PhoneLogin>,
     pub installed: bool,
     pub mcp_reachable: bool,
     pub configured: bool,
@@ -358,6 +361,7 @@ pub fn status(current_project: Option<&Path>) -> T3CodeStatus {
     let live_app_version = detect_t3_app_version();
     let version_synced = !needs_version_sync(&cfg, live_app_version.as_deref());
     T3CodeStatus {
+        phone_login: cfg.phone_login,
         installed: is_installed(),
         mcp_reachable: is_mcp_reachable(),
         configured: cfg.authorization.as_deref().is_some_and(|s| !s.trim().is_empty()),

@@ -209,6 +209,8 @@ struct SnapshotPushPlan {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SupabaseCommand {
+    #[serde(default)]
+    user_id: String,
     id: String,
     kind: String,
     #[serde(default)]
@@ -757,12 +759,27 @@ impl SupabaseBridge {
             if !claimed {
                 continue;
             }
-            let outcome = execute_command(app, &cmd.kind, &cmd.payload_json).await;
+            let clear_payload = cmd.kind == "t3_code.auth.finish";
+            let outcome = if clear_payload || cmd.kind == "t3_code.auth.start" {
+                let relay = client.clone();
+                let machine = cfg.machine_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let paired = !cmd.user_id.is_empty() && relay.list_phones(&machine)
+                        .is_ok_and(|phones| phones.iter().any(|p| p.user_id == cmd.user_id));
+                    if !paired {
+                        return Err("Phone pairing could not be verified.".to_string());
+                    }
+                    crate::t3_code::oauth::phone((machine, cmd.user_id), &cmd.kind, &cmd.payload_json)
+                        .map_err(|e| e.to_string())
+                }).await.unwrap_or_else(|_| Err("Phone sign-in interrupted.".into()))
+            } else {
+                execute_command(app, &cmd.kind, &cmd.payload_json).await
+            };
             let finish_client = client.clone();
             let cid = cmd.id;
             let _ = tokio::task::spawn_blocking(move || match outcome {
-                Ok(val) => finish_client.finish_command(&cid, true, Some(redact_json_value(val)), None),
-                Err(err) => finish_client.finish_command(&cid, false, None, Some(redact_text(&err))),
+                Ok(val) => finish_client.finish_command(&cid, clear_payload, true, Some(redact_json_value(val)), None),
+                Err(err) => finish_client.finish_command(&cid, clear_payload, false, None, Some(redact_text(&err))),
             })
             .await;
         }
@@ -1216,7 +1233,7 @@ impl SupabaseClient {
 
     fn fetch_pending_commands(&self, machine_id: &str) -> anyhow::Result<Vec<SupabaseCommand>> {
         let path = format!(
-            "/rest/v1/tm_commands?machine_id=eq.{machine_id}&status=eq.pending&select=id,kind,payload_json&order=created_at.asc&limit=10"
+            "/rest/v1/tm_commands?machine_id=eq.{machine_id}&status=eq.pending&select=id,user_id,kind,payload_json&order=created_at.asc&limit=10"
         );
         let value = self.call_json(self.req("GET", &path), None)?;
         Ok(serde_json::from_value(value).unwrap_or_default())
@@ -1236,17 +1253,19 @@ impl SupabaseClient {
     fn finish_command(
         &self,
         cmd_id: &str,
+        clear_payload: bool,
         ok: bool,
         result: Option<Value>,
         error: Option<String>,
     ) -> anyhow::Result<()> {
         let path = format!("/rest/v1/tm_commands?id=eq.{cmd_id}");
-        let body = json!({
+        let mut body = json!({
             "status": if ok { "done" } else { "failed" },
             "result_json": result,
             "error": error,
             "completed_at": rfc3339_now(),
         });
+        if clear_payload { body["payload_json"] = json!({}); }
         let _ = self.call_json(self.req("PATCH", &path), Some(&body))?;
         Ok(())
     }

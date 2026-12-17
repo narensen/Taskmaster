@@ -3856,6 +3856,7 @@ pub(super) async fn t3_code_status(State(app): State<Arc<App>>) -> Reply {
 
 #[derive(Deserialize)]
 pub(super) struct T3CodeConnectBody {
+    phone_login: Option<crate::t3_code::oauth::PhoneLogin>,
     #[serde(default)]
     local_sign_in: bool,
     #[serde(default)]
@@ -3866,6 +3867,10 @@ pub(super) struct T3CodeConnectBody {
 
 /// `POST /api/t3-code/connect` — save T3 Code MCP endpoint / bearer token locally (0600 perms).
 pub(super) async fn t3_code_connect(Json(body): Json<T3CodeConnectBody>) -> Reply {
+    if let Some(settings) = body.phone_login {
+        settings.configure().map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
+        return ok(json!({"ok":true}));
+    }
     if body.local_sign_in {
         let url = crate::t3_code::oauth::start().await
             .map_err(|e| fail(StatusCode::BAD_GATEWAY, e.to_string()))?;

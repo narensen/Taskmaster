@@ -1,13 +1,14 @@
 <div align="center">
 
-<img src=".github/readme/hero.gif" width="100%" alt="Taskmaster: grey orbital rings circle the Taskmaster emblem while a typed line cycles through asking by chat or voice, watches, draft review, and coding runs across several repos" />
+<img src=".github/readme/hero.gif" width="100%" alt="Taskmaster: grey orbital rings circle the Taskmaster emblem while a typed line cycles through asking by chat or voice, watching feeds, reviewing drafts, and coding runs across several repos" />
 
 <br />
 
 # Taskmaster
 
 **A roster of assistant bots on your own machine.**<br />
-They chat, watch feeds on a schedule, and prepare drafts that wait for your approval. Underneath sits a parallel coding studio that plans, builds, reviews, and verifies.
+They chat, watch what you care about, and prepare drafts that wait for your approval.<br />
+Everyday chat can stay local. Heavy work goes to your coding CLIs. One local daemon ties it together.
 
 [![CI](https://github.com/narensen/Taskmaster/actions/workflows/ci.yml/badge.svg)](https://github.com/narensen/Taskmaster/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/narensen/Taskmaster?display_name=tag&style=flat&color=1f1f1f&labelColor=0a0a0a)](https://github.com/narensen/Taskmaster/releases/latest)
@@ -16,7 +17,9 @@ They chat, watch feeds on a schedule, and prepare drafts that wait for your appr
 [![Rust](https://img.shields.io/badge/rust-1.93.1%20%C2%B7%202024%20edition-1f1f1f.svg?style=flat&labelColor=0a0a0a)](Cargo.toml)
 
 <p>
+  <a href="#local-first-by-default">Local-first</a> ·
   <a href="#bots">Bots</a> ·
+  <a href="#themes">Themes</a> ·
   <a href="#drafts-and-inbox">Drafts &amp; Inbox</a> ·
   <a href="#routines-and-watches">Routines &amp; Watches</a> ·
   <a href="#connectors">Connectors</a> ·
@@ -39,14 +42,39 @@ Everything runs on your machine through one local daemon. The web app, the Tauri
 
 <table>
   <tr>
-    <td width="74%"><img src=".github/readme/bots-desktop.png" alt="The Bots landing page on desktop: a New bot panel beside the roster of Taskmaster, Archivist, Operator, and Scout" /></td>
-    <td width="26%"><img src=".github/readme/bots-phone.png" alt="The Bots landing page at phone width, with the roster stacked and a bottom bar for Bots, Devices, Routines, and Search" /></td>
+    <td valign="top" width="33%">
+      <strong>Talk locally</strong><br />
+      <sub>Bots answer everyday chat with a local Ollama model, streaming live to desktop and phone.</sub>
+    </td>
+    <td valign="top" width="33%">
+      <strong>Decide once</strong><br />
+      <sub>Drafts, questions, and approvals collect in Inbox. Nothing outbound leaves until you approve exactly what you reviewed.</sub>
+    </td>
+    <td valign="top" width="34%">
+      <strong>Build in parallel</strong><br />
+      <sub>The same daemon still runs the coding studio: locked plans, sandboxed worktrees, cross-model review, and verification.</sub>
+    </td>
   </tr>
 </table>
 
-<p align="center"><sub>The Bots landing page at <code>/</code>, on desktop and at phone width.</sub></p>
+---
 
-<br />
+## Local-first by default
+
+<img src=".github/readme/local-first.svg" width="100%" alt="Diagram: desktop, phone, voice and Orb talk to the Taskmaster daemon on your machine. Everyday chat stays local on Ollama, preferring Llama 3.2 3B, and streams back token by token. Heavy work routes to Claude Code, Codex, Grok Build, OpenCode, OpenRouter, or T3 Code over MCP." />
+
+Bots are provider-independent for conversation. They keep the same personality, memory, skills, and permissions whether a message is answered locally or sent to a cloud model.
+
+| Route | What happens |
+| --- | --- |
+| **Local chat brain** | Everyday chat that needs no tools runs through Ollama on your PC. Taskmaster prefers **Llama 3.2 3B**, falls back to installed compact models, and lets you pin any installed Ollama model in Settings. |
+| **Live streaming everywhere** | Replies stream live as they generate on the desktop app and on paired phones through the relay. Updates are batched so a long answer does not flood the phone or hit the database per token. |
+| **Heavy work escalates** | Coding, attachments, tools, live data, T3 Code, and workspace tasks route to your selected provider or T3 MCP instead of the local model. |
+| **You choose the fallback** | **Settings → Computer → Computer & Routines → Bot conversations** offers **Local chat only**, **Local first, allow provider fallback**, or **Always use provider**. With local-only on, a missing model fails plainly and never silently calls a provider. |
+
+> The PC running the model stays awake and connected; the phone is the chat surface. Audio stays on the device and only text moves between them.
+
+---
 
 ## How a bot works with you
 
@@ -64,7 +92,7 @@ Everything runs on your machine through one local daemon. The web app, the Tauri
   </tr>
 </table>
 
-| | |
+| Step | What happens |
 | --- | --- |
 | **Ask** | Message a bot in chat or by voice. Longer work runs as a background job with milestones, and you can ask how it is going, steer it, or stop it while it runs. |
 | **Watch** | Give a bot a schedule, a file change, or a feed watch. It scans while you are away and stays quiet when nothing is new. |
@@ -75,12 +103,41 @@ Everything runs on your machine through one local daemon. The web app, the Tauri
 
 ## Bots
 
-- **A default assistant.** The built-in Taskmaster bot always exists and cannot be deleted. Other bots are optional, and each bot has its own chat, greeting, instructions, skills, and avatar.
+<table>
+  <tr>
+    <td width="74%"><img src=".github/readme/bots-desktop.png" alt="The Bots directory on desktop: the Taskmaster assistant featured above Archivist, Operator, and Scout in Obsidian dark theme" /></td>
+    <td width="26%"><img src=".github/readme/bots-phone.png" alt="The Bots directory at phone width with bottom navigation for Bots, Routines, Inbox, Devices, and Search" /></td>
+  </tr>
+</table>
+
+<p align="center"><sub>The Bots directory on desktop and at phone width, in Obsidian dark theme.</sub></p>
+
+- **A default assistant.** The built-in Taskmaster bot always exists and cannot be deleted. Other bots are optional, and each bot has its own chat, greeting, editable welcome prompts, instructions, skills, and avatar.
 - **Describe a new bot.** Write what it should watch, which tools it uses, and how it should help, or set it up manually. Bot names are unique, and bots stay linked by a stable ID when you rename them.
+- **Progress while it runs.** Running bot jobs show their milestones, and **Check progress** asks for a live status update without interrupting the worker or clearing your draft. **Steer** and **Stop** stay separate actions.
 - **One memory, shared.** User memory keeps facts, preferences, and recurring habits across bots, workspaces, and sessions. Secrets are never stored there.
 - **Results as private pages.** Longer results can land as private, local markdown pages with citations instead of a wall of chat.
 - **Hand-offs.** When a bot meets a login, 2FA, a CAPTCHA, a payment form, or a secret field, it pauses and asks you to finish that step.
 - **Computer access is a capability, not the product.** It stays off until you turn on **Local computer use** in Settings. Then a bot can work on **My Screen** or inside an isolated `Xvfb` **Virtual Computer**, and **Stop** is always available.
+
+---
+
+## Themes
+
+Three themes — **Dark**, **Light**, and **White Gold** — plus a dark-mode surface choice. Dark uses near-black **Obsidian** surfaces, white ink, and red accents; **Soft Slate** swaps Obsidian for a softer charcoal. White Gold is warm white traced with fine metallic gold seams.
+
+<table>
+  <tr>
+    <td width="50%"><img src=".github/readme/chat-obsidian.png" alt="The bot chat welcome screen in Dark theme with Obsidian surfaces, white ink, and red accents" /></td>
+    <td width="50%"><img src=".github/readme/chat-white-gold.png" alt="The bot chat welcome screen in White Gold theme with warm white surfaces and fine gold seams" /></td>
+  </tr>
+  <tr>
+    <td align="center"><strong>Dark · Obsidian</strong> · <sub>near-black surfaces, white ink, red accents</sub></td>
+    <td align="center"><strong>White Gold</strong> · <sub>warm white surfaces traced with fine metallic gold seams</sub></td>
+  </tr>
+</table>
+
+Pick a theme from the top bar or under **Settings → Appearance**; the choice persists per browser.
 
 ---
 
@@ -152,8 +209,8 @@ Voice is opt-in. Talk to a bot from the web app, the desktop app, the floating *
 </table>
 
 - **Pair a phone** with a one-time link or QR code from Devices. It works once and expires in 10 minutes. The phone connects directly over local Wi-Fi or Tailscale, or through the Supabase Cloud Relay when you are away.
+- **T3 Code bridge.** Connect T3 over MCP from Devices with one-click sign-in and automatic verification. From the paired phone's Inbox, **Connect T3 Code** carries the sign-in request and one-time approval back to your computer; the verifier and MCP token stay on the PC.
 - **Chrome extension bridge.** Bots can inspect and act in your signed-in Chrome tabs, with approval gates for sensitive actions such as checkout, send, delete, and publish, a blocked-domains list, and a **Pause bot control** switch. See [extension/README.md](extension/README.md).
-- **T3 Code bridge.** Bots and the phone can connect to T3 Code over its MCP endpoint, start coding threads, and list or continue existing ones.
 - **Dexter controls.** Optionally install, start, and stop the local Dexter desktop model from the web app or the phone, including through the relay.
 - **Paired devices** can be revoked from the same page.
 
@@ -187,10 +244,10 @@ The same daemon still runs Taskmaster's parallel coding studio. Start a run from
 | **Code Mode and warm LSP** | Workers batch edits in a sandboxed `run_code` runtime, while `tsserver`, `pyright`, and `rust-analyzer` report diagnostics on save. |
 | **`.flow` code graph** | A local repo graph (BM25, subtokens, trigrams, AST) answers queries, token-budgeted context, blast radius, and static taint, also through `tm-flow mcp`. |
 | **Run views** | **Plan**, **Activity**, **Agents**, **Review**, and **Usage** on every run. Review starts at the changed files, and Undo reverts a merged run. |
-| **Providers** | Claude Code, Codex, Grok Build, Antigravity (ACP), OpenCode, OpenRouter over HTTPS, and the built-in Native Agent. Mix providers per role, race them, or pass `--worker auto` to route from the local scorecard. |
+| **Providers** | Claude Code, Codex, Grok Build, Antigravity (ACP), OpenCode, OpenRouter over HTTPS, the built-in Native Agent, and local Ollama chat. Mix providers per role, race them, or pass `--worker auto` to route from the local scorecard. |
 
 <details>
-<summary><strong>Earlier coding-run screenshots</strong></summary>
+<summary><strong>More coding-run screenshots</strong></summary>
 
 <br />
 
@@ -283,14 +340,14 @@ Taskmaster is a Rust 2024 workspace with a React + Vite web app, a Tauri v2 desk
 | Crate / Directory | Role |
 | --- | --- |
 | [`crates/tm-core`](crates/tm-core) | Pure I/O-free domain logic: run state machine, event log, token ledger, scorecard, session tree |
-| [`crates/tm-daemon`](crates/tm-daemon) | HTTP/SSE API, bots, bot jobs, cards and drafts, user memory, watch engine, scheduler, connectors, Devices and relay, Computer access, multi-repo runs |
+| [`crates/tm-daemon`](crates/tm-daemon) | HTTP/SSE API, bots, bot jobs, cards and drafts, user memory, watch engine, scheduler, connectors, Devices and relay, Computer access, local Ollama chat, multi-repo runs |
 | [`crates/tm-harness`](crates/tm-harness) | Adapters for Claude Code, Codex, Grok Build, Antigravity (ACP), OpenCode, OpenRouter, and Native Agent + sandbox gates |
 | [`crates/tm-flow`](crates/tm-flow) | Local hybrid code graph & standalone stdio MCP (`tm-flow mcp`) |
 | [`crates/tm-tui`](crates/tm-tui) | Native terminal interface wired to daemon SSE + HTTP API |
 | [`crates/tm-review`](crates/tm-review) | Cross-model PR and diff reviewer (CLI & CI ready) |
 | [`crates/tm-commons`](crates/tm-commons) | Commons sync & server integration |
 | [`crates/tm-dictionary`](crates/tm-dictionary), [`tm-token`](crates/tm-token), [`tm-verify`](crates/tm-verify), [`tm-launcher`](crates/tm-launcher) | Contract Dictionary MCP router, auth/token utilities, smoke/browser verifier, and daemon sidecar launcher |
-| [`web/`](web/) | React 19 + TypeScript web app (Vite, Playwright E2E) |
+| [`web/`](web/) | React 19 + TypeScript web app (Vite, Playwright E2E), including the static phone web app in [`web/cloud/`](web/cloud/) |
 | [`desktop/src-tauri/`](desktop/src-tauri/) | Tauri v2 desktop wrapper with tray controls, floating Orb window, and updater |
 | [`mobile/`](mobile/) | Expo phone app with direct, Supabase Realtime, and durable queue transports |
 | [`extension/`](extension/) | Chrome extension bridge for signed-in browser tabs |
@@ -306,6 +363,7 @@ Taskmaster is a Rust 2024 workspace with a React + Vite web app, a Tauri v2 desk
 - **Worktree isolation:** Coding workers are confined to isolated worktrees behind OS sandboxes; the merge queue commits strictly within each unit's declared `owned_glob`.
 - **Network & offline mode:** Web fetches go through the daemon SSRF guard and are treated as untrusted content. Pass `--offline` or `TASKMASTER_OFFLINE=1` to cut external search, fetch, and advisory lookups.
 - **Computer access:** Off by default. Supervise early **My Screen** sessions or prefer **Virtual Computer**, and use **Stop** whenever needed.
+- **Local model traffic:** Local chat talks only to the Ollama endpoint on loopback. **Local chat only** fails plainly if the model is missing and never calls a provider; **Local first, allow provider fallback** uses your provider only when local chat cannot start. Tool, attachment, coding, and live-data requests always go to your task provider or T3 MCP.
 
 ---
 
@@ -320,7 +378,7 @@ Single hidden-test runs (caveats in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); la
 | `calcx` (v2.0, offline, isolated) | Grok Build, Code Mode | **24/24** | **599s** | Down from 1,122s pre-2.0 with 38% less uncached input. |
 | `calcx` (v2.0, offline, isolated) | Grok Build, standard | **24/24** | **867–1,086s** | Extra duration came from model generation rather than Taskmaster overhead. |
 
-> *Figures reflect v2.0.0 / v2.0.2 `calcx` runs prior to Computer Access, OpenRouter, and v2.1+ additions.*
+> *Figures reflect v2.0.0 / v2.0.2 `calcx` runs prior to Computer Access, OpenRouter, local chat, and v2.1+ additions.*
 
 ---
 
@@ -335,6 +393,9 @@ cargo test --workspace
 npm run typecheck --prefix web && npm run build --prefix web
 cargo build -p tm-daemon --bins --example ui_fixture
 cd web && npm run e2e
+
+# Static phone web app
+npm run build:cloud --prefix web && npm run test:cloud --prefix web
 
 # Website build & tests
 npm test --prefix site && npm run build:offline --prefix site

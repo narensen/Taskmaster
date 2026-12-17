@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-label="Local-first chat: desktop, phone and voice talk to the Taskmaster daemon on your machine. Everyday chat stays local on Ollama, preferring Llama 3.2 3B, and streams back live. Heavy work routes to Claude Code, Codex, Grok Build, OpenCode, OpenRouter or T3 Code over MCP.">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#08080a"/>
+      <stop offset="0.55" stop-color="#0b0b0e"/>
+      <stop offset="1" stop-color="#0e0b0b"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.85" cy="-0.1" r="0.9">
+      <stop offset="0" stop-color="#cd2436" stop-opacity="0.16"/>
+      <stop offset="0.45" stop-color="#cd2436" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#cd2436" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gold" cx="0.72" cy="0.9" r="0.65">
+      <stop offset="0" stop-color="#d5a04a" stop-opacity="0.1"/>
+      <stop offset="1" stop-color="#d5a04a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17171b"/>
+      <stop offset="1" stop-color="#111114"/>
+    </linearGradient>
+    <linearGradient id="cardGold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a1714"/>
+      <stop offset="1" stop-color="#121110"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="12" stdDeviation="18" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <style>
+      .sans { font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: "Ubuntu Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="420" rx="18" fill="url(#bg)"/>
+  <rect width="1280" height="420" rx="18" fill="url(#glow)"/>
+  <rect width="1280" height="420" rx="18" fill="url(#gold)"/>
+  <rect x="0.5" y="0.5" width="1279" height="419" rx="17.5" fill="none" stroke="#222226"/>
+
+  <!-- faint orbit detail -->
+  <g opacity="0.4" fill="none" stroke="#2a2a30">
+    <circle cx="120" cy="370" r="150"/>
+    <circle cx="120" cy="370" r="94"/>
+    <circle cx="1220" cy="20" r="180"/>
+    <circle cx="1220" cy="20" r="120"/>
+  </g>
+
+  <text x="64" y="72" class="mono" font-size="13" letter-spacing="2.6" fill="#cd2436">LOCAL-FIRST, BY DEFAULT</text>
+
+  <text x="64" y="138" class="sans" font-size="42" font-weight="700" fill="#f4f2ee">A local brain</text>
+  <text x="64" y="186" class="sans" font-size="42" font-weight="700" fill="#f4f2ee">for every bot.</text>
+
+  <text x="64" y="234" class="sans" font-size="16" fill="#a5a29c">Everyday chat stays local on Ollama,</text>
+  <text x="64" y="258" class="sans" font-size="16" fill="#a5a29c">preferring Llama 3.2 3B, and streams live</text>
+  <text x="64" y="282" class="sans" font-size="16" fill="#a5a29c">to the desktop and paired phones.</text>
+
+  <circle cx="70" cy="316" r="3.5" fill="#d5a04a"/>
+  <text x="86" y="321" class="sans" font-size="14" fill="#cbc7bf">Provider-independent bots, one shared memory.</text>
+  <circle cx="70" cy="342" r="3.5" fill="#cd2436"/>
+  <text x="86" y="347" class="sans" font-size="14" fill="#cbc7bf">Coding and tools route to the provider or T3 MCP you choose.</text>
+
+  <!-- diagram -->
+  <g filter="url(#shadow)">
+    <rect x="532" y="126" width="146" height="124" rx="16" fill="url(#card)" stroke="#26262c"/>
+    <rect x="708" y="126" width="222" height="124" rx="16" fill="url(#card)" stroke="#26262c"/>
+    <rect x="964" y="54" width="272" height="132" rx="16" fill="url(#cardGold)" stroke="#4a3a22"/>
+    <rect x="964" y="218" width="272" height="132" rx="16" fill="url(#card)" stroke="#26262c"/>
+  </g>
+
+  <!-- You card -->
+  <text x="552" y="158" class="mono" font-size="11" letter-spacing="1.8" fill="#7d7b76">YOU</text>
+  <text x="552" y="188" class="sans" font-size="18" font-weight="650" fill="#f4f2ee">Desktop</text>
+  <text x="552" y="211" class="sans" font-size="15" fill="#a5a29c">Phone · Voice</text>
+  <text x="552" y="231" class="sans" font-size="15" fill="#a5a29c">Orb</text>
+
+  <!-- arrows You -> daemon -->
+  <g stroke="#4a4a52" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M678 188 H704"/>
+    <path d="M696 181 L705 188 L696 195"/>
+  </g>
+
+  <!-- Taskmaster card -->
+  <text x="730" y="158" class="mono" font-size="11" letter-spacing="1.8" fill="#cd2436">TASKMASTER</text>
+  <text x="730" y="188" class="sans" font-size="17" font-weight="650" fill="#f4f2ee">One local daemon</text>
+  <text x="730" y="211" class="sans" font-size="14" fill="#a5a29c">runs on your machine</text>
+  <text x="730" y="231" class="sans" font-size="14" fill="#a5a29c">approvals · memory · tools</text>
+
+  <!-- arrows daemon -> branches -->
+  <g stroke="#4a4a52" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M930 188 H942 Q952 188 952 178 V132 Q952 120 954 120 H954"/>
+    <path d="M954 113 L963 120 L954 127"/>
+    <path d="M930 188 H942 Q952 188 952 198 V272 Q952 284 954 284 H954"/>
+    <path d="M954 277 L963 284 L954 291"/>
+  </g>
+
+  <!-- local card -->
+  <text x="986" y="86" class="mono" font-size="11" letter-spacing="1.8" fill="#d5a04a">LOCAL CHAT</text>
+  <text x="986" y="115" class="sans" font-size="17" font-weight="650" fill="#f4f2ee">Ollama · prefers Llama 3.2 3B</text>
+  <text x="986" y="139" class="sans" font-size="14" fill="#a5a29c">Streams live as it generates</text>
+  <text x="986" y="158" class="sans" font-size="14" fill="#a5a29c">on desktop and paired phone</text>
+
+  <!-- heavy card -->
+  <text x="986" y="248" class="mono" font-size="11" letter-spacing="1.8" fill="#8f8d88">WHEN WORK GETS BIG</text>
+  <text x="986" y="276" class="sans" font-size="17" font-weight="650" fill="#f4f2ee">Claude Code · Codex</text>
+  <text x="986" y="298" class="sans" font-size="14" fill="#a5a29c">Grok Build · OpenCode · OpenRouter</text>
+  <text x="986" y="320" class="sans" font-size="14" fill="#a5a29c">T3 Code over MCP</text>
+
+  <text x="64" y="393" class="mono" font-size="12" letter-spacing="0.4" fill="#77756f">Settings → Computer → Computer &amp; Routines → Bot conversations  ·  Local chat only  ·  Local first, allow provider fallback  ·  Always use provider</text>
+</svg>

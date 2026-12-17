@@ -213,6 +213,7 @@ test("phone chat keeps Send beside attachments and preserves drafts when hiding 
   await openFixture("/bots?bot=taskmaster-pa");
   const chat = page.getByTestId("bots-chat-page");
   const message = chat.getByLabel("Bot message");
+  await expect(chat.getByRole("button", { name: "Provider", exact: true })).toBeVisible();
   const suggestions = chat.getByRole("group", { name: "Suggested tasks" });
   await suggestions.getByRole("button").first().click();
   await expect(message).toBeFocused();

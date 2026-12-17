@@ -958,6 +958,11 @@ test("stress-tests live SSE streaming, asking mid-run, slide revision, secret ma
 
   // Asking mid-run is answered in the chat without interrupting the worker.
   const composer = page.getByLabel("Bot message");
+  await composer.fill("Keep this draft");
+  await page.getByRole("button", { name: "Check progress" }).click();
+  await expect(page.getByTestId("bot-job-asides")).toContainText("Progress update");
+  await expect(composer).toHaveValue("Keep this draft");
+  expect(queuedSubmittedTask).toBeNull();
   await composer.fill("progress?");
   await page.getByTestId("comp-ask-btn").click();
   await expect.poll(() => askedQuestion).toBe("progress?");

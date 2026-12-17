@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { ChevronDown, CornerDownRight, Play, Square, ArrowLeftRight } from "lucide-react";
+import { Activity, ChevronDown, CornerDownRight, Play, Square, ArrowLeftRight } from "lucide-react";
 import type { ComputerSession } from "../api";
 import { jobStatusLine, latestMilestone } from "../botJob";
 
@@ -13,12 +13,16 @@ export function BotJobCard({
   turn,
   onSteer,
   onInspect,
+  onProgress,
+  checking,
   onStop,
   onResume,
   onSwitchProvider,
   voiceStateLine,
 }: {
   turn: ComputerSession;
+  onProgress?: () => void;
+  checking?: boolean;
   onInspect?: (screen: NonNullable<ComputerSession["latest_screen"]>) => void;
   onSteer: (text: string) => Promise<void>;
   onStop: () => Promise<void>;
@@ -150,6 +154,11 @@ export function BotJobCard({
       )}
 
       <div className="job-card-actions">
+        {onProgress && !steering && (
+          <button type="button" className="job-action job-progress-btn" onClick={onProgress} disabled={checking}>
+            <Activity size={15} aria-hidden /> {checking ? "Checking…" : "Check progress"}
+          </button>
+        )}
         {paused ? (
           <>
             {onResume && (

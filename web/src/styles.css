@@ -27853,3 +27853,61 @@ a,
   border: 1px solid var(--line-strong);
   background: linear-gradient(90deg, var(--bg-side) 33%, var(--bg) 33% 66%, var(--bg-active) 66%);
 }
+
+/* Runs use the workspace canvas. Elevation separates requests and actions. */
+.shell.theme-dark .run-main,
+.shell.theme-dark .run-main :is(.flow-top, .run-thread, .composer-bar),
+.shell.theme-dark .comp-bot-page :is(.comp-chat-main, .comp-chat-head, .comp-messages, .comp-composer-dock) {
+  background: var(--bg);
+  border-color: var(--line);
+}
+.shell:is(.theme-dark,.theme-light) .run-main .flow-note,
+.shell .bots-chat-shell .comp-bot-page .comp-msg-user {
+  color: var(--ink);
+  background: var(--bg-elev-2);
+  border: 0;
+  box-shadow: none;
+  padding: 11px 16px;
+  border-radius: 18px 18px 5px 18px;
+  overflow-wrap: anywhere;
+}
+.shell:is(.theme-dark,.theme-light) .run-main :is(.flow-ask, .flow-end) {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: clamp(14px, 2vw, 22px);
+}
+.shell:is(.theme-dark,.theme-light) .run-main .flow-ask { border-inline-start: 3px solid var(--ink); }
+.shell:is(.theme-dark,.theme-light) .run-main .flow-said,
+.shell:is(.theme-dark,.theme-light) .comp-bot-page .comp-bot-reply { color: var(--ink); line-height: 1.65; }
+.shell .bots-chat-shell .comp-msg-bot { min-width: 0; }
+.shell .bots-chat-shell .comp-bot-meta { gap: 9px; align-items: center; }
+.shell .bots-chat-shell .comp-bot-author { font-size: 14px; font-weight: 600; }
+.shell .comp-bot-page .job-card {
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  border-radius: 16px;
+  padding: 4px 16px 10px;
+}
+.shell .job-card .job-card-actions { padding: 9px 0 0; border-top: 1px solid var(--line); gap: 4px; }
+.shell .job-card .job-action { border-radius: 10px; }
+.shell .comp-bot-page .job-progress-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  background: var(--bg-active); color: var(--ink); border: 1px solid var(--line-strong);
+  border-radius: 10px; padding: 8px 12px; font-weight: 550;
+}
+.shell .comp-bot-page .job-progress-btn:hover:not(:disabled) { background: var(--bg-hover); }
+.shell .job-card .job-card-actions [data-testid="bot-job-stop"] { margin-inline-start: auto; }
+.shell .comp-bot-page .job-aside { padding: 3px 0 3px 14px; border-inline-start: 2px solid var(--line-strong); }
+.shell .job-aside .job-label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+.shell .job-aside :is(.job-aside-q,.job-aside-a) {
+  background: transparent; padding: 0; margin: 0; max-width: 100%; overflow-wrap: anywhere; line-height: 1.55;
+}
+.shell .job-aside .job-aside-q { color: var(--muted); }
+@container (max-width: 620px) {
+  .shell .bots-chat-shell .comp-composer-bar { flex-wrap: wrap; }
+  .shell .bots-chat-shell .chat-models { display: flex; width: 100%; min-width: 0; }
+  .shell .bots-chat-shell .chat-models > :not(.muted) { max-width: 48%; min-width: 0; }
+  .shell .comp-bot-page .job-card { padding: 2px 10px 8px; border-radius: 13px; }
+  .shell .comp-bot-page .job-card .job-action { min-height: 44px; padding-inline: 8px; font-size: 13px; }
+}

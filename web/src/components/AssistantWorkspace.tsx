@@ -1823,13 +1823,13 @@ export function AssistantWorkspace({
   };
 
   /** Ask the running job a question. The worker keeps going; the chat side answers. */
-  const askJob = async (question: string): Promise<string | null> => {
+  const askJob = async (question: string, checkpoint = false): Promise<string | null> => {
     if (!activeSession) return null;
     const sid = activeSession.id;
-    setDraft("");
+    if (!checkpoint) setDraft("");
     setPendingAside({ sessionId: sid, question });
     try {
-      const res = await api.askComputerSession(sid, question);
+      const res = await api.askComputerSession(sid, question, !checkpoint);
       setTurns((prev) =>
         prev.map((t) => {
           if (t.id !== sid) return t;
@@ -2604,9 +2604,17 @@ export function AssistantWorkspace({
                             )}
                           </div>
 
+                          {isWorking && !showProgress && turn.id === activeSession?.id && (
+                            <button className="job-progress-btn" disabled={!!pendingAside}
+                              onClick={() => void askJob("How is it going?", true)}>
+                              <Activity size={15} aria-hidden /> {pendingAside ? "Checking…" : "Check progress"}
+                            </button>
+                          )}
                           {showProgress && (
                             <BotJobCard
                               turn={turn}
+                              onProgress={isWorking ? () => void askJob("How is it going?", true) : undefined}
+                              checking={!!pendingAside}
                               onInspect={narrow ? inspectFrame : undefined}
                               onSteer={text => steerJob(text, turn)}
                               onStop={() => stopSession(turn)}
@@ -2621,15 +2629,17 @@ export function AssistantWorkspace({
 
                           {(asides.length > 0 || (turn.job?.steers?.length ?? 0) > 0 || pendingAside?.sessionId === turn.id) && (
                             <div className="job-asides" data-testid="bot-job-asides">
-                              {asides.map((a) => (
-                                <div key={`${a.ts}-${a.question}`} className="job-aside">
-                                  <div className="job-aside-q">{a.question}</div>
+                              {asides.map((a, index) => (
+                                <div key={`${a.ts}-${index}`} className="job-aside">
+                                  <span className="job-label">{a.question === "How is it going?" ? "Progress update" : "Quick answer"}</span>
+                                  {a.question !== "How is it going?" && <div className="job-aside-q">{a.question}</div>}
                                   <div className="job-aside-a">{a.answer}</div>
                                 </div>
                               ))}
                               {(turn.job?.steers ?? []).map((st, idx) => (
                                 <div key={`steer-${st.ts}-${idx}`} className="job-aside">
-                                  <div className="job-aside-q">Steer: {st.text}</div>
+                                  <span className="job-label">Guidance</span>
+                                  <div className="job-aside-q">{st.text}</div>
                                   <div className="job-aside-a muted small">
                                     {st.state === "queued" ? "Queued for next step" : st.state}
                                   </div>

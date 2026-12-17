@@ -2646,6 +2646,8 @@ export const api = {
         projects: string[];
       };
     }>("GET", "/api/t3-code/status"),
+  signInLocalT3: () =>
+    call<{ authorize_url: string }>("POST", "/api/t3-code/connect", { local_sign_in: true }),
   connectT3Code: (body: { endpoint?: string; authorization?: string }) =>
     call<{ t3_code: Record<string, unknown> }>("POST", "/api/t3-code/connect", body),
   syncT3Code: () =>

@@ -1547,6 +1547,20 @@ function T3CodeCard() {
   const [busy, setBusy] = useState(false);
 
   const info = status.data?.t3_code;
+  const [login, setLogin] = useState("");
+  const [failure, setFailure] = useState("");
+  async function signIn() {
+    setBusy(true);
+    setFailure("");
+    try {
+      const result = await api.signInLocalT3();
+      setLogin(result.authorize_url);
+    } catch {
+      setFailure("Open T3 Code on this computer and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
   useEffect(() => {
     if (info?.endpoint) setEndpoint(info.endpoint);
   }, [info?.endpoint]);
@@ -1559,9 +1573,12 @@ function T3CodeCard() {
         authorization: token.trim() || undefined,
       });
       setToken("");
+      setFailure("");
+      setLogin("");
       await status.reload();
       toast("T3 Code MCP saved");
     } catch (e) {
+      setFailure(e instanceof Error ? e.message : "Reconnect to T3 Code.");
       await status.reload();
       toast("Could not verify the T3 Code connection", e instanceof Error ? e.message : String(e));
     } finally {
@@ -1573,9 +1590,12 @@ function T3CodeCard() {
     setBusy(true);
     try {
       await api.syncT3Code();
+      setFailure("");
+      setLogin("");
       await status.reload();
       toast("T3 Code MCP synced");
     } catch (e) {
+      setFailure(e instanceof Error ? e.message : "Reconnect to T3 Code.");
       await status.reload();
       toast("Could not sync T3 Code MCP", e instanceof Error ? e.message : String(e));
     } finally {
@@ -1597,7 +1617,7 @@ function T3CodeCard() {
       id="t3-code"
       icon={<Plug size={15} strokeWidth={1.7} aria-hidden />}
       title="T3 Code MCP"
-      status={status.error ? "Unavailable" : !info ? "Checking…" : !info.mcp_reachable ? "Offline" : info.discovered_tools.length ? "Reachable" : "Needs sync"}
+      status={failure ? "Check connection" : status.error ? "Unavailable" : !info ? "Checking…" : !info.mcp_reachable ? "Offline" : info.discovered_tools.length ? "Reachable" : "Needs sync"}
       note="Only bots with coding access can use these tools. Review each prompt before it runs. Use a local endpoint or HTTPS."
     >
       <div className="stack" style={{ gap: 10 }}>
@@ -1608,6 +1628,15 @@ function T3CodeCard() {
             Sync
           </button>
         </div>
+        {failure && <p role="alert">{failure}</p>}
+        {endpoint.trim() === "http://127.0.0.1:3773/mcp" && (
+          <div className="row gap wrap">
+            <button className="small" type="button" disabled={busy} onClick={() => void signIn()}>
+              {login ? "Restart sign-in" : "Connect local T3 Code"}
+            </button>
+            {login && <a href={login} target="_blank" rel="noreferrer">Authorize in T3 Code, then select Sync</a>}
+          </div>
+        )}
         <div className="connect-form">
           <div className="connect-field">
             <input
@@ -1624,7 +1653,7 @@ function T3CodeCard() {
               aria-label="T3 Code MCP bearer token"
               value={token}
               onChange={(e) => setToken(e.target.value)}
-              placeholder={info?.configured ? "Paste new token to refresh after T3 restart…" : "Bearer token (T3_ACP_MCP_AUTHORIZATION)"}
+              placeholder={info?.configured ? "Paste new token to refresh after T3 restart…" : "T3 Code MCP token"}
             />
           </div>
           <button type="button" className="small" disabled={busy} onClick={() => void save()}>

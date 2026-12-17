@@ -203,3 +203,23 @@ test("T3 Code distinguishes a listening endpoint from successful discovery", asy
   await panel.getByRole("button", { name: "Sync", exact: true }).click();
   await expect(panel).toContainText("2 tools");
 });
+
+test("T3 Code sign-in opens the local authorization page without a pasted credential", async ({ page, open }) => {
+  const endpoint = "http://127.0.0.1:3773/mcp";
+  const authorize = "http://127.0.0.1:3773/oauth/mcp/authorize?client_id=test";
+  await page.route("**/api/t3-code/status", route => route.fulfill({ json: { t3_code: {
+    endpoint, mcp_reachable: true, configured: true, discovered_tools: ["t3_thread_read"],
+  } } }));
+  await page.route("**/api/t3-code/sync", route => route.fulfill({ status: 502, json: { error: "Reconnect to T3 Code." } }));
+  await page.route("**/api/t3-code/connect", route => {
+    expect(route.request().postDataJSON()).toEqual({ local_sign_in: true });
+    return route.fulfill({ json: { authorize_url: authorize } });
+  });
+  await open("/connect#t3-code");
+  const panel = page.locator("#t3-code");
+  await panel.getByRole("button", { name: "Sync", exact: true }).click();
+  await expect(panel.getByRole("alert")).toBeVisible();
+  await panel.getByRole("button", { name: "Connect local T3 Code" }).click();
+  await expect(panel.getByRole("link", { name: /Authorize in T3 Code/ })).toHaveAttribute("href", authorize);
+  await expect(panel.getByLabel("T3 Code MCP bearer token")).toHaveValue("");
+});

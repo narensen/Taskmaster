@@ -402,6 +402,13 @@ impl Bot {
         self.capabilities.iter().any(|c| c == &needle)
     }
 
+    pub fn is_t3_assistant(&self) -> bool {
+        self.has_capability("code") && [&self.name, &self.description, &self.tagline].iter().any(|text| {
+            text.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word.eq_ignore_ascii_case("t3") || word.eq_ignore_ascii_case("t3code"))
+        })
+    }
+
     pub fn prompt_persona_block(&self) -> String {
         let caps = if self.capabilities.is_empty() {
             "none".to_string()

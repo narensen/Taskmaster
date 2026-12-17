@@ -2520,7 +2520,7 @@ pub(crate) async fn list_bots(
         json!({ "id": "memory", "label": "Personal Memory", "desc": "Remember preferences, contacts & workflow facts across chats" }),
         json!({ "id": "routines", "label": "Autopilot Routines", "desc": "Schedule one-shot follow-ups & recurring cron tasks" }),
         json!({ "id": "web", "label": "Web Research", "desc": "Live search & page extraction with source citations" }),
-        json!({ "id": "code", "label": "Code & Repo", "desc": "Explore active repository, checks & Taskmaster coding runs" }),
+        json!({ "id": "code", "label": "Code & Repo", "desc": "Explore the repository and coding runs. Includes the built-in T3 Code MCP connector." }),
         json!({ "id": "team", "label": "Subagent Team", "desc": "Spawn parallel specialist workers for big multi-part requests" }),
     ];
     ok(json!({
@@ -2676,7 +2676,9 @@ pub(crate) async fn create_bot_converse(
             created_at: 0,
             status: "open".into(),
             prompt: bot.greeting.clone(),
-            options: if bot.starters.is_empty() {
+            options: if bot.is_t3_assistant() {
+                vec!["Track recent threads".into(), "Review blockers".into(), "Prepare coding requests".into()]
+            } else if bot.starters.is_empty() {
                 vec!["Research & monitor".into(), "Draft replies".into(), "Something else".into()]
             } else {
                 bot.starters.clone()
@@ -2763,6 +2765,7 @@ pub(crate) async fn answer_bot_card(
         }
         if step == 1 && !body.skipped {
             let _ = crate::bots::BotStore::global().update_onboarding(&bot_id, "active", 2, Some(&combined));
+            let t3 = crate::bots::BotStore::global().get(&bot_id).is_some_and(|bot| bot.is_t3_assistant());
             next_card = Some(crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
                 id: String::new(),
                 bot_id: bot_id.clone(),
@@ -2770,8 +2773,12 @@ pub(crate) async fn answer_bot_card(
                 kind: "question".into(),
                 created_at: 0,
                 status: "open".into(),
-                prompt: "Which niche or topics should I focus on?".into(),
-                options: vec!["Tech & AI".into(), "Finance & markets".into(), "Startups".into()],
+                prompt: if t3 { "Which T3 Code threads should I focus on?" } else { "Which niche or topics should I focus on?" }.into(),
+                options: if t3 {
+                    vec!["Active project".into(), "All projects".into(), "Waiting for my input".into()]
+                } else {
+                    vec!["Tech & AI".into(), "Finance & markets".into(), "Startups".into()]
+                },
                 multi: true,
                 allow_custom: true,
                 allow_skip: true,
@@ -3850,6 +3857,8 @@ pub(super) async fn t3_code_status(State(app): State<Arc<App>>) -> Reply {
 #[derive(Deserialize)]
 pub(super) struct T3CodeConnectBody {
     #[serde(default)]
+    local_sign_in: bool,
+    #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
     authorization: Option<String>,
@@ -3857,6 +3866,11 @@ pub(super) struct T3CodeConnectBody {
 
 /// `POST /api/t3-code/connect` — save T3 Code MCP endpoint / bearer token locally (0600 perms).
 pub(super) async fn t3_code_connect(Json(body): Json<T3CodeConnectBody>) -> Reply {
+    if body.local_sign_in {
+        let url = crate::t3_code::oauth::start().await
+            .map_err(|e| fail(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        return ok(json!({ "authorize_url": url }));
+    }
     let res = tokio::task::spawn_blocking(move || {
         crate::t3_code::save_config(body.endpoint.as_deref(), body.authorization.as_deref())
     })

@@ -17,8 +17,9 @@ test("MCP discovery requires initialization and a lost response never replays a 
     if (method === "initialize") {
       initialized = false;
       res.setHeader("Mcp-Session-Id", "fixture");
-      return respond({ protocolVersion: params.protocolVersion });
+      return respond({ protocolVersion: "2025-06-18" });
     }
+    if (req.headers["mcp-protocol-version"] !== "2025-06-18") return res.writeHead(400).end();
     if (req.headers["mcp-session-id"] !== "fixture") return res.writeHead(400).end();
     if (method === "notifications/initialized") {
       initialized = true;
@@ -27,6 +28,9 @@ test("MCP discovery requires initialization and a lost response never replays a 
     if (!initialized) return res.writeHead(400).end();
     if (method === "tools/list") return respond({ tools: [{ name: "t3_thread_send" }] });
     if (method === "tools/call") {
+      if (params.name === "t3_thread_search") {
+        return respond({ structuredContent: { matches: [{ threadId: "local", title: "Fixture" }] } });
+      }
       calls++;
       if (calls === 1) return res.destroy();
       return respond({ structuredContent: { ok: true, link: "local-test-link" } });
@@ -46,6 +50,12 @@ test("MCP discovery requires initialization and a lost response never replays a 
     expect(connected.ok).toBe(true);
     expect((await connected.text()).includes(token)).toBe(false);
     expect((await post("connect", { endpoint: endpoint + "/other" })).ok).toBe(false);
+    const replacement = await post("connect", { endpoint, authorization: randomUUID() });
+    expect(replacement.ok).toBe(false);
+    const search = await fetch(daemon.url + "/api/t3-code/threads?query=Fixture", {
+      headers: { authorization: "Bearer " + daemon.token },
+    });
+    expect(await search.json()).toMatchObject({ threads: [{ id: "local", title: "Fixture" }] });
     const command = { goal: "Review fixture", thread_id: "local" };
     const uncertain = await post("prompt", command);
     expect(uncertain.ok).toBe(false);

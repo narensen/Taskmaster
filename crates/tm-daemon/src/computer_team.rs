@@ -266,9 +266,11 @@ pub(crate) fn is_pure_small_talk(task: &str) -> bool {
         "schedule ", "remind ", "watch ", "routine", "draft ", "send ", "reply ",
         "read ", "file", "folder", "terminal", "command", "screenshot", "capture",
         "remember ", "forget ", "memory", "patent", "startup", "research ", "analyze ",
-        "map out", "summarize this", "summarize the page", "bot ", "connector",
+        "t3code", "mcp", "map out", "summarize this", "summarize the page", "bot ", "connector",
     ];
-    if TOOL_SIGNALS.iter().any(|kw| low.contains(kw)) {
+    if low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "t3")
+        || TOOL_SIGNALS.iter().any(|kw| low.contains(kw))
+    {
         return false;
     }
     true
@@ -2066,6 +2068,7 @@ impl ComputerTeamManager {
         if comp_cfg.fast_chat_enabled
             && attachments.is_empty()
             && chain_depth == 0
+            && !bot.is_t3_assistant()
             && is_pure_small_talk(&task)
             && !requests_action(&task.to_ascii_lowercase())
             && !has_loopback_provider_override(harness.id())
@@ -2656,7 +2659,7 @@ impl ComputerTeamManager {
         let dexter_available = crate::dexter::is_installed() || crate::dexter::is_server_running();
         let t3_code_doc = if t3_enabled {
             "             - **T3 Code Coding Workspace (`t3_code_threads`, `t3_code_read`, `t3_code_prompt`, `t3_code_status`, `t3_code_environments`):**\n\
-               • T3 Code is a LOCAL desktop app installed on this machine (`/opt/T3 Code (Beta)/t3code`, MCP at `127.0.0.1:3773/mcp`). NEVER open `t3.codes` or any T3 Code URL in Chrome!\n\
+               • For T3 Code use the built-in MCP tools directly, even when Computer is off. Check connectivity with `t3_code_status`. Never use shell scripts, read credentials or open a website to access T3. If authorization fails, direct the user to Devices → T3 Code MCP.\n\
                • Use `t3_code_threads` to list/search previous T3 Code threads and `t3_code_read` to inspect any thread. To continue working on an existing/selected thread, call `t3_code_prompt(thread_id='<id>', goal='...')`; to start fresh, omit `thread_id`. If delivery is uncertain, do not resend. Ask the user to check the thread or refresh the token in Devices. A launched thread is not proof of completed work.\n"
         } else {
             ""
@@ -7000,6 +7003,8 @@ for line in sys.stdin:
         assert!(is_pure_small_talk("Hey, how are you?"));
         assert!(is_pure_small_talk("What is the capital of Japan?"));
         assert!(is_pure_small_talk("Thanks, that helps"));
+        assert!(!is_pure_small_talk("T3 Code MCP"));
+        assert!(!is_pure_small_talk("How is T3 doing?"));
         assert!(!is_pure_small_talk("https://saral.democratiseresearch.in/discoveranrfresearch"));
         assert!(!is_pure_small_talk("Open GitHub and check my notifications"));
         assert!(!is_pure_small_talk("Search for patents in TRL 4 and 5"));

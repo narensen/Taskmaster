@@ -1031,3 +1031,27 @@ test("TaskmasterClient exposes Computer and Chrome Extension status, pause, and 
   assert.equal(relayCommands[0].kind, "computer.screen");
   assert.deepEqual(relayCommands[0].payload_json, { source: "chrome" });
 });
+
+test("T3 sign-in backs off on a stalled relay without delaying the first check", async (t) => {
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", (resolve, delay) => {
+    if (delay > 2000) return; // Ignore the separate fetch watchdog.
+    now += delay;
+    resolve();
+  });
+  for (const timeout of [30000, 45000]) {
+    now = 0;
+    const checks = [];
+    const client = new TaskmasterClient({ ...connection, tier: "relay" }, async (_, init) => {
+      if (init.method === "POST") return Response.json([{ id: "command" }]);
+      checks.push(now);
+      return Response.json([{ status: "pending" }]);
+    });
+    await assert.rejects(timeout === 30000 ? client.startT3Login("https://phone.test")
+      : client.finishT3Login({ state: "example", code: "once", iss: null }), /did not acknowledge/);
+    assert.equal(checks[0], 450);
+    assert.equal(now, timeout);
+    assert.ok(checks.length <= (timeout === 30000 ? 17 : 24));
+  }
+});

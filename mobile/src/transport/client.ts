@@ -323,8 +323,13 @@ export class TaskmasterClient {
     }
 
     const deadline = Date.now() + timeoutMs;
+    // One outstanding sign-in × one GET per tick. Keep the first check
+    // fast, then cap slow T3 requests at one check every two seconds.
+    const signIn = kind === "t3_code.auth.start" || kind === "t3_code.auth.finish";
+    let interval = 450;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 450));
+      await new Promise((r) => setTimeout(r, signIn ? Math.min(interval, deadline - Date.now()) : 450));
+      if (signIn) interval = Math.min(2000, interval * 2);
       const pollRes = await this.fetchImpl(
         `${base}/rest/v1/tm_commands?id=eq.${encodeURIComponent(
           commandId

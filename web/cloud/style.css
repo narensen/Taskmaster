@@ -773,5 +773,12 @@ body {
 .cloud-update { scroll-margin-bottom: calc(var(--nav-h) + 94px); border-left: 2px solid var(--line-strong); padding-left: 12px; }
 .cloud-update p { line-height: 1.6; margin-top: 4px; white-space: pre-wrap; }
 .cloud.theme-dark .cloud-send:not(:disabled),
-.cloud.theme-dark .cloud-primary:not(:disabled) { background: var(--ink) !important; color: var(--bg) !important; }
-.cloud.theme-dark .cloud-composer:focus-within { border-color: var(--muted); }
+.cloud.theme-dark .cloud-primary:not(:disabled) { background: #cd2436 !important; color: white !important; }
+.cloud.theme-dark .cloud-composer:focus-within { border-color: #ff6978; }
+
+.cloud-t3 strong { display: flex; align-items: center; gap: 10px; }
+.cloud-t3 strong span {
+  display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px;
+  color: var(--bg); background: var(--ink); font-weight: 750; font-style: italic;
+}
+.cloud-t3 .cloud-primary { min-height: 44px; padding-inline: 14px; gap: 8px; }

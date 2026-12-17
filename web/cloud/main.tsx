@@ -207,6 +207,7 @@ function History({
 function Workspace({ profile }: { profile: MachineProfile }) {
   const [client] = useState(() => clientFor(profile));
   const [tab, setTab] = useState<Tab>(callback ? "Inbox" : "Bots");
+  const [verified, setVerified] = useState(false);
   const [loginMessage, setLoginMessage] = useState(callback?.error || "");
   const [signingIn, setSigningIn] = useState(Boolean(callback?.reply));
   useEffect(() => {
@@ -214,6 +215,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     callback = undefined;
     if (!reply) return;
     void client.finishT3Login(reply).then((result) => {
+      setVerified(result.connected);
       setLoginMessage(result.connected ? "T3 Code connected and tools verified." : "Could not verify T3 Code.");
     }).catch((e) => setLoginMessage(message(e))).finally(() => setSigningIn(false));
   }, [client]);
@@ -503,13 +505,14 @@ function Workspace({ profile }: { profile: MachineProfile }) {
 
       {snap && tab === "Inbox" && (
         <>
-          <section className="cloud-card">
-            <strong>T3 Code</strong>
-            <p role="status">{signingIn ? "Connecting to your computer…" : loginMessage ||
-              "Review Taskmaster’s access in T3 Connect, then return here."}</p>
-            <button className="cloud-ghost" disabled={!online || signingIn || busy} onClick={() => void connectT3()}>
-              Connect T3 Code <ChevronRight size={16} />
-            </button>
+          <section className="cloud-card cloud-t3">
+            <strong><span aria-hidden>T3</span> T3 Code MCP</strong>
+            <p role="status">{signingIn ? "Verifying access on your computer…" : loginMessage ||
+              (online ? "Approve access in T3 Connect to work with coding threads from your phone." : "Bring your computer online to connect.")}</p>
+            {verified ? <button className="cloud-primary" onClick={() => setTab("Bots")}>Open Bots <ChevronRight size={16} /></button>
+              : <button className="cloud-primary" disabled={!online || signingIn || busy} onClick={() => void connectT3()}>
+                  Connect T3 Code <ChevronRight size={16} />
+                </button>}
           </section>
           {!needsYou.length && !approvals.length && <p className="cloud-empty">Nothing needs you right now.</p>}
           {needsYou.length > 0 && (

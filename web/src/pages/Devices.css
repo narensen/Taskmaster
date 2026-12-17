@@ -306,3 +306,37 @@
 
 #cloud-supabase .connect-sub p { overflow-wrap: anywhere; }
 #cloud-supabase .connect-offer .qr-code { width: min(264px, 100%); height: auto; }
+
+.shell .device-sections .t3-panel {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px 28px;
+  align-items: center; padding: clamp(16px, 2vw, 26px); margin: 16px 0;
+  border: 1px solid var(--line); border-radius: 18px; background: var(--bg-elev);
+  scroll-margin-top: 16px; overflow-wrap: anywhere;
+}
+.t3-heading, .t3-state, .t3-actions, .t3-actions > * { display: flex; align-items: center; gap: 8px; }
+.t3-heading { gap: 14px; }
+.t3-heading h2 { font-size: 19px; letter-spacing: -.035em; margin: 0 0 3px; }
+.t3-state { color: var(--muted); font-size: 13px; gap: 4px; }
+.t3-mark {
+  display: grid; place-items: center; width: 48px; height: 48px; border-radius: 14px; flex: none;
+  font-size: 22px; font-weight: 750; font-style: italic; letter-spacing: -.06em;
+  background: var(--ink); color: var(--bg);
+}
+.t3-panel > p { grid-column: 1; font-size: 14px; line-height: 1.55; margin: 0; color: var(--muted); max-width: 56ch; }
+.t3-panel > [role=alert] { color: var(--ink); border-left: 2px solid var(--brand-mark); padding-left: 10px; }
+.t3-actions { grid-area: 1/2/3; flex-wrap: wrap; }
+.shell #t3-code .t3-action {
+  display: inline-flex; align-items: center; justify-content: center; gap: 9px; padding: 10px 16px;
+  background: var(--brand-action); color: white; border: none; text-decoration: none;
+  font: inherit; font-size: 14px; font-weight: 600; border-radius: 11px; min-height: 44px;
+}
+.shell #t3-code .t3-action:hover { background: var(--brand-hover); }
+.t3-options { grid-column: 1/-1; border-top: 1px solid var(--line); margin-top: 6px; }
+.t3-options summary { cursor: pointer; padding-top: 13px; font-size: 13px; color: var(--muted); }
+.t3-options summary:hover { color: var(--ink); }
+.t3-options .connect-field { font-size: 13px; }
+@media(max-width: 1000px) {
+  .shell .device-sections .t3-panel { grid-template-columns: minmax(0,1fr); }
+  .t3-actions { grid-area: auto; margin-top: 4px; }
+  .t3-options summary { min-height: 44px; }
+}

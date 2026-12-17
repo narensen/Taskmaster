@@ -207,6 +207,7 @@ test("T3 Code distinguishes a listening endpoint from successful discovery", asy
 test("T3 Code sign-in opens the local authorization page without a pasted credential", async ({ page, open }) => {
   const endpoint = "http://127.0.0.1:3773/mcp";
   const authorize = "http://127.0.0.1:3773/oauth/mcp/authorize?client_id=test";
+  await page.addInitScript(() => { window.open = () => null; });
   await page.route("**/api/t3-code/status", route => route.fulfill({ json: { t3_code: {
     endpoint, mcp_reachable: true, configured: true, discovered_tools: ["t3_thread_read"],
   } } }));
@@ -222,4 +223,37 @@ test("T3 Code sign-in opens the local authorization page without a pasted creden
   await panel.getByRole("button", { name: "Connect local T3 Code" }).click();
   await expect(panel.getByRole("link", { name: /Authorize in T3 Code/ })).toHaveAttribute("href", authorize);
   await expect(panel.getByLabel("T3 Code MCP bearer token")).toHaveValue("");
+});
+
+test("T3 approval updates Devices automatically and handles cancelled sign-in", async ({ page, open }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.addInitScript(() => { window.open = () => null; });
+  let attempts = 0;
+  let connected = false;
+  await page.route("**/api/t3-code/status", route => route.fulfill({ json: { t3_code: {
+    endpoint: "http://127.0.0.1:3773/mcp", mcp_reachable: true, configured: connected,
+    discovered_tools: connected ? ["t3_thread_read"] : [],
+  } } }));
+  await page.route("**/api/t3-code/connect", route => {
+    const body = route.request().postDataJSON();
+    if (body.local_sign_in) {
+      attempts++;
+      return route.fulfill({ json: {
+        authorize_url: "http://127.0.0.1:3773/oauth/mcp/authorize?client_id=test", login_id: String(attempts),
+      } });
+    }
+    expect(body.login_id).toBe(String(attempts));
+    connected = attempts === 2;
+    return route.fulfill({ json: { state: connected ? "connected" : "cancelled" } });
+  });
+  await open("/connect#t3-code");
+  const panel = page.locator("#t3-code");
+  const connect = panel.getByRole("button", { name: "Connect local T3 Code" });
+  await expect(panel.getByLabel("T3 Code MCP bearer token")).toBeHidden();
+  await connect.click();
+  await expect(panel.getByRole("alert")).toContainText("cancelled");
+  await connect.click();
+  await expect(panel.getByRole("status")).toHaveText("Connected · 1 tool");
+  await expect(panel.getByRole("link", { name: "Open Bots" })).toBeVisible();
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBeTruthy();
 });

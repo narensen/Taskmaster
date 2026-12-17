@@ -9,6 +9,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Bot, Check, ChevronDown, Cloud, Copy, ExternalLink, Globe, KeyRound, Laptop, Link2, LogOut, Monitor, Pencil, Plug, RefreshCw, Server, Smartphone, Trash2, Wifi } from "lucide-react";
+import { isDesktop } from "../desktop";
 import { SelectMenu } from "../components/SelectMenu";
 import {
   api,
@@ -105,7 +106,7 @@ function CopyButton({ text, what, testId }: { text: string; what: string; testId
 }
 
 function Card({ id, icon, title, note, children, status }: { status?: string; id: string; icon: ReactNode; title: string; note?: ReactNode; children: ReactNode }) {
-  const advanced = ["devices", "cloud-supabase", "machines", "agents", "t3-code"].includes(id);
+  const advanced = ["devices", "cloud-supabase", "machines", "agents"].includes(id);
   const heading = <h2 className="section-title connect-title" id={`h-${id}`}>{icon}{title}</h2>;
   const description = note && <p className="muted small">{note}</p>;
   const body = <div className="settings-body">{children}</div>;
@@ -1565,12 +1566,53 @@ function T3CodeCard() {
   }
   const [login, setLogin] = useState("");
   const [failure, setFailure] = useState("");
+  const [attempt, setAttempt] = useState("");
+  const reload = status.reload;
+  useEffect(() => {
+    if (!attempt) return;
+    let stopped = false;
+    // One outstanding wait per active login, independent of the number of MCP tools.
+    async function watch() {
+      while (!stopped) {
+        const { state } = await api.waitForT3Login(attempt);
+        if (stopped) return;
+        if (state === "pending") continue;
+        setAttempt("");
+        setLogin("");
+        if (state === "connected") {
+          setToken("");
+          await reload();
+          toast("T3 Code connected");
+        } else {
+          setFailure(state === "cancelled" ? "Sign-in cancelled. Connect again when you’re ready."
+            : state === "expired" ? "Sign-in expired. Connect again to get a new link."
+            : "T3 Code could not verify access. Check that MCP is enabled and try again.");
+        }
+        return;
+      }
+    }
+    void watch().catch(() => {
+      if (stopped) return;
+      setAttempt("");
+      setFailure("Lost contact with Taskmaster. Select Sync after approval to check access.");
+    });
+    return () => { stopped = true; };
+  }, [attempt, reload]);
+
   async function signIn() {
     setBusy(true);
     setFailure("");
     try {
-      const result = await api.signInLocalT3();
-      setLogin(result.authorize_url);
+      setAttempt("");
+      setLogin("");
+      const result = await api.signInLocalT3(isDesktop());
+      const url = new URL(result.authorize_url);
+      if (url.origin !== "http://127.0.0.1:3773" || url.pathname !== "/oauth/mcp/authorize") {
+        throw new Error("Unexpected authorization URL");
+      }
+      setLogin(url.href);
+      setAttempt(result.login_id ?? "");
+      if (!result.opened) window.open(url.href, "_blank", "noopener,noreferrer");
     } catch {
       setFailure("Open T3 Code on this computer and try again.");
     } finally {
@@ -1619,33 +1661,41 @@ function T3CodeCard() {
     }
   };
 
-  const summaryLine = status.error ? "Unable to check T3 Code" : !info
-    ? "Checking T3 Code…"
-    : info.connection_error ? info.connection_error
-    : info.mcp_reachable && !info.discovered_tools.length ? "Endpoint reachable. Sync to verify the token and discover tools."
-    : info.mcp_reachable
-      ? `Endpoint reachable${info.t3_app_version ? ` · v${info.t3_app_version}` : ""} · ${info.discovered_tools.length} tools · ${info.configured ? "token saved" : "no token"}`
-      : info.installed
-        ? `Installed${info.t3_app_version ? ` · v${info.t3_app_version}` : ""} · MCP not running`
-        : "Not detected on this computer";
+  const issue = failure || (!login && info?.connection_error);
+  const local = isDesktop() || ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+  const rejected = issue && issue.includes("rejected the MCP credential");
+  const count = info?.discovered_tools.length ?? 0;
+  const connected = !issue && !login && !!info?.mcp_reachable && count > 0;
+  const label = login ? "Waiting for approval" : issue ? "Reconnect" : status.error ? "Unavailable"
+    : !info ? "Checking…" : !info.mcp_reachable ? "Offline" : connected
+      ? `Connected · ${count} ${count === 1 ? "tool" : "tools"}` : "Needs sync";
 
   return (
-    <Card
-      id="t3-code"
-      icon={<Plug size={15} strokeWidth={1.7} aria-hidden />}
-      title="T3 Code MCP"
-      status={failure || info?.connection_error ? "Check connection" : status.error ? "Unavailable" : !info ? "Checking…" : !info.mcp_reachable ? "Offline" : info.discovered_tools.length ? "Connected" : "Needs sync"}
-      note="Only bots with coding access can use these tools. Review each prompt before it runs. Use a local endpoint or HTTPS."
-    >
-      <div className="stack" style={{ gap: 10 }}>
-        <div className="row between gap wrap" style={{ alignItems: "center" }}>
-          <span className="small muted">{summaryLine}</span>
-          <button type="button" className="ghost small" disabled={busy} onClick={() => void sync()}>
-            <RefreshCw size={13} aria-hidden />
-            Sync
-          </button>
+    <section id="t3-code" className="t3-panel" aria-labelledby="t3-heading" tabIndex={-1}>
+      <div className="t3-heading">
+        <span className="t3-mark" aria-hidden>T3</span>
+        <div>
+          <h2 id="t3-heading">T3 Code MCP</h2>
+          <span role="status" className="t3-state">{connected && <Check size={14} aria-hidden />}{label}</span>
         </div>
-        {failure && <p role="alert">{failure}</p>}
+      </div>
+      <p>{login ? "Approve access in T3 Code on this computer. " + (attempt ? "This page updates automatically." : "Then select Sync.")
+        : connected ? "Ask a coding bot to “Open T3” or send a task to a thread. No screen control needed."
+        : !local ? "Start sign-in on the computer running Taskmaster, or use Connect T3 Code in your paired phone’s Inbox."
+        : "Open T3 Code on this computer, then connect to let coding bots work directly with your threads."}</p>
+      {issue && <p role="alert">{rejected ? "T3 Code rejected the saved token. Sign in again to restore access." : issue}</p>}
+      <div className="t3-actions">
+        {connected ? <a className="t3-action" href="/bots">Open Bots</a>
+          : login ? <a className="t3-action" href={login} target="_blank" rel="noreferrer">Authorize in T3 Code <ExternalLink size={14} aria-hidden /></a>
+          : !local ? null : <button className="t3-action" type="button" disabled={busy} onClick={() => void signIn()}>
+              Connect local T3 Code <ExternalLink size={14} aria-hidden />
+            </button>}
+        {attempt ? <button type="button" className="ghost" disabled={busy} onClick={() => void signIn()}>Restart sign-in</button>
+          : <button type="button" className="ghost" disabled={busy} onClick={() => void sync()}>
+              <RefreshCw size={14} aria-hidden /> Sync
+            </button>}
+      </div>
+      <div className="t3-options">
         {(phoneOrigin || info?.phone_login) && (
           <details>
             <summary>Phone sign-in · {info?.phone_login ? "Enabled" : "Off"}</summary>
@@ -1662,39 +1712,37 @@ function T3CodeCard() {
             </div>
           </details>
         )}
-        {endpoint.trim() === "http://127.0.0.1:3773/mcp" && (
-          <div className="row gap wrap">
-            <button className="small" type="button" disabled={busy} onClick={() => void signIn()}>
-              {login ? "Restart sign-in" : "Connect local T3 Code"}
+        <details>
+          <summary>Advanced connection</summary>
+          <p className="small muted">For a custom MCP server, enter a local or HTTPS address and its token.</p>
+          <div className="connect-form">
+            <label className="connect-field">
+              Endpoint
+              <input
+                type="text"
+                aria-label="T3 Code MCP endpoint"
+                value={endpoint}
+                onChange={(e) => setEndpoint(e.target.value)}
+                placeholder="http://127.0.0.1:3773/mcp"
+              />
+            </label>
+            <label className="connect-field">
+              Bearer token
+              <input
+                type="password"
+                aria-label="T3 Code MCP bearer token"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder={info?.configured ? "Paste new token to refresh after T3 restart…" : "T3 Code MCP token"}
+              />
+            </label>
+            <button type="button" className="small" disabled={busy || !!attempt} onClick={() => void save()}>
+              Save
             </button>
-            {login && <a href={login} target="_blank" rel="noreferrer">Authorize in T3 Code, then select Sync</a>}
           </div>
-        )}
-        <div className="connect-form">
-          <div className="connect-field">
-            <input
-              type="text"
-              aria-label="T3 Code MCP endpoint"
-              value={endpoint}
-              onChange={(e) => setEndpoint(e.target.value)}
-              placeholder="http://127.0.0.1:3773/mcp"
-            />
-          </div>
-          <div className="connect-field">
-            <input
-              type="password"
-              aria-label="T3 Code MCP bearer token"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              placeholder={info?.configured ? "Paste new token to refresh after T3 restart…" : "T3 Code MCP token"}
-            />
-          </div>
-          <button type="button" className="small" disabled={busy} onClick={() => void save()}>
-            Save
-          </button>
-        </div>
+        </details>
       </div>
-    </Card>
+    </section>
   );
 }
 
@@ -1743,6 +1791,7 @@ export function Connect() {
           <h1>Devices</h1>
         </div>
         <nav className="connect-jump" aria-label="Device sections">
+          <a href="#t3-code" onClick={jumpTo}>T3 Code</a>
           <a href="#pair" onClick={jumpTo}>Pair</a>
           <a href="#devices" onClick={jumpTo}>Signed in</a>
           <a href="#chrome-extension" onClick={jumpTo}>Chrome</a>
@@ -1754,11 +1803,11 @@ export function Connect() {
       <Reach view={view.data} onChange={() => view.reload()} />
       <div className="device-sections">
         <PairCard view={view.data} devices={devices.data} onChange={reload} />
+        <T3CodeCard />
         <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />
         <ChromeExtensionCard view={view.data} />
         <DirectLoginCard onChange={reload} />
         <SupabaseCard routes={view.data?.routes} />
-        <T3CodeCard />
         <MachinesCard />
         <AgentsCard view={view.data} devices={devices.data} onChange={reload} />
       </div>

@@ -200,7 +200,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
     expect(page.url()).toBe(origin + "/");
   }
   expect(finishes).toBe(1);
-  await page.getByRole("button", { name: /Bots$/ }).click();
+  await page.getByRole("button", { name: "Open Bots", exact: true }).click();
   offline = true;
   await page.getByLabel("Refresh").click();
   await expect(page.getByText(/Laptop is offline/)).toBeVisible();

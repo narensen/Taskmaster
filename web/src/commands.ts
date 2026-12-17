@@ -77,6 +77,7 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
     go("orb", "Voice Orb", "/orb"),
     { id: "clone", label: "Clone a repository", group: "Go", hint: "GitHub, GitLab, or any git address", run: requestClone },
     { id: "pair-device", label: "Pair a phone or another computer", group: "Devices", hint: "One-time link and QR code", run: () => navigate("/connect#pair") },
+    { id: "connect-t3", label: "Connect T3 Code MCP", group: "Devices", hint: "Sign in and verify access", run: () => navigate("/connect#t3-code") },
     { id: "connect-agent", label: "Use Taskmaster from Claude Code or Codex (MCP)", group: "Devices", hint: "Token and setup", run: () => navigate("/connect#agents") },
     { id: "add-machine", label: "Add another machine", group: "Devices", hint: "Paste a pairing link", run: () => navigate("/connect#machines") },
     {

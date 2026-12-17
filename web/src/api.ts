@@ -2650,8 +2650,12 @@ export const api = {
     }>("GET", "/api/t3-code/status"),
   configureT3Phone: (mcp_url: string, phone_origin: string) =>
     call<{ ok: boolean }>("POST", "/api/t3-code/connect", { phone_login: { mcp_url, phone_origin } }),
-  signInLocalT3: () =>
-    call<{ authorize_url: string }>("POST", "/api/t3-code/connect", { local_sign_in: true }),
+  signInLocalT3: (desktop = false) =>
+    call<{ authorize_url: string; login_id?: string; opened?: boolean }>("POST", "/api/t3-code/connect",
+      { local_sign_in: true, ...(desktop ? { open_browser: true } : {}) }),
+  waitForT3Login: (login_id: string) =>
+    call<{ state: "connected" | "pending" | "expired" | "cancelled" | "failed" }>(
+      "POST", "/api/t3-code/connect", { login_id }, 25000),
   connectT3Code: (body: { endpoint?: string; authorization?: string }) =>
     call<{ t3_code: Record<string, unknown> }>("POST", "/api/t3-code/connect", body),
   syncT3Code: () =>

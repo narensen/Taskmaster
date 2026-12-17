@@ -102,7 +102,8 @@ test("MCP discovery requires initialization and a lost response never replays a 
     await open("/bots?bot=taskmaster-pa&session=" + denied.id);
     await page.getByRole("button", { name: "T3 Code settings" }).last().click();
     await expect(page).toHaveURL(/connect#t3-code$/);
-    await expect(page.locator("#t3-code")).toContainText("Reconnect in Devices");
+    await expect(page.locator("#t3-code").getByRole("alert")).toContainText("Sign in again");
+    await expect(page.getByRole("button", { name: "Connect local T3 Code" })).toBeVisible();
     const sync = await post("sync", {});
     expect(sync.status).toBe(502);
     expect(await sync.text()).not.toContain(token);

@@ -13,6 +13,7 @@ async function serveBuild(page: Page, origin: string) {
 test("claim a phone, browse bots, send a task, reconnect, and handle revocation", async ({ page }) => {
   const origin = process.env.CLOUD_TEST_ORIGIN || "https://phone.test";
   await serveBuild(page, origin);
+  await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 360, height: 780 });
   const issuer = "https://connect.test";
   const consent = new URL("/oauth/mcp/authorize", issuer);
@@ -94,14 +95,27 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
         finishes++;
         return json([{ id: "finish" }]);
       }
+      if (kind === "computer.providers") return json([{ id: "providers" }]);
+      if (kind === "computer.ask") {
+        expect(payload_json).toMatchObject({ session_id: "job", allow_model: false });
+        return json([{ id: "progress" }]);
+      }
       posts++;
       expect(req.postDataJSON()).toMatchObject({
         machine_id: "tm-fixture",
         kind: "computer.start",
-        payload_json: { task: "Check fixture", bot_id: "tester" },
+        payload_json: { task: "Check fixture", bot_id: "tester", harness: "codex", model: "example" },
       });
       return json([{ id: "one" }]);
     }
+    if (path === "tm_commands" && req.url().includes("id=eq.providers"))
+      return json([{ status: "done", result_json: { providers: [
+        { id: "codex", installed: true, name: "Codex", models: [{ id: "example", name: "Example" }] },
+      ] } }]);
+    if (path === "tm_commands" && req.url().includes("id=eq.progress"))
+      return json([{ status: "done", result_json: { aside: {
+        ts: Date.now() / 1000, question: "How is it going?", answer: "Reading the fixture."
+      } } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.start"))
       return json([{ status: "done", result_json: { authorize_url: consent.href } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.finish"))
@@ -144,11 +158,26 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   // Chat with Scout, send a task, and keep the draft once it starts.
   await page.getByRole("button", { name: /Bots$/ }).click();
   await page.getByRole("button", { name: "Chat with Scout" }).click();
+  await page.getByText("Provider settings").click();
+  await page.getByRole("combobox", { name: "Provider" }).selectOption("codex");
+  await page.getByRole("combobox", { name: "Model" }).selectOption("example");
+  await page.getByText("Provider settings").click();
   await page.getByLabel("Task", { exact: true }).fill("Check fixture");
   await page.getByLabel("Send task").click();
   await expect(page.getByText("Task started")).toBeVisible();
   expect(posts).toBe(1);
   await expect(page.getByText("Check fixture").first()).toBeVisible();
+  await page.getByLabel("Guidance", { exact: true }).fill("Keep this draft");
+  await page.getByRole("button", { name: "Check progress" }).click();
+  await expect(page.getByText("Reading the fixture.")).toBeVisible();
+  await expect(page.locator(".cloud-chat-head")).toHaveCSS("background-color", "rgb(18, 18, 18)");
+  await expect.poll(async () => {
+    const update = await page.getByText("Reading the fixture.").boundingBox();
+    const composer = await page.locator(".cloud-composer").boundingBox();
+    return update && composer && update.y + update.height <= composer.y;
+  }).toBe(true);
+  await expect(page.getByLabel("Guidance", { exact: true })).toHaveValue("Keep this draft");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain("private-pass");
   await page.reload();
   await expect(page.getByRole("button", { name: "Chat with Scout" })).toBeVisible();

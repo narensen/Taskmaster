@@ -13,16 +13,16 @@
   color-scheme: dark;
 }
 .cloud.theme-dark {
-  --bg: #131316;
-  --bg-elev: #1d1d22;
-  --bg-elev-2: #26262d;
-  --bg-sunken: #0d0d10;
-  --bg-hover: #24242a;
-  --ink: #f6f5f7;
-  --ink-2: #d5d4da;
-  --muted: #abaab5;
-  --line: #323239;
-  --line-strong: #53535f;
+  --bg: #121212;
+  --bg-elev: #1c1c1c;
+  --bg-elev-2: #252525;
+  --bg-sunken: #060606;
+  --bg-hover: #292929;
+  --ink: #f2f2f2;
+  --ink-2: #d2d2d2;
+  --muted: #adadad;
+  --line: #333333;
+  --line-strong: #565656;
   --brand-mark: #ff6372;
 }
 .cloud.theme-light {
@@ -42,7 +42,7 @@
 html,
 body {
   margin: 0;
-  background: #131316;
+  background: #121212;
 }
 @media (prefers-color-scheme: light) {
   html,
@@ -290,12 +290,13 @@ body {
 .cloud-banner[data-tone="error"] {
   color: var(--brand-mark);
 }
-.cloud-toast {
+.cloud .cloud-toast {
   position: fixed;
   z-index: 20;
   left: 50%;
   transform: translateX(-50%);
-  bottom: calc(var(--nav-h) + 86px);
+  top: calc(max(10px, env(safe-area-inset-top)) + 48px);
+  width: max-content;
   max-width: calc(100% - 32px);
   padding: 10px 16px;
   border-radius: 999px;
@@ -740,7 +741,37 @@ body {
 }
 @media (prefers-reduced-motion: reduce) {
   .cloud-job-glyph,
-  .cloud-toast {
+  .cloud .cloud-toast {
     animation: none;
   }
 }
+
+/* Keep task configuration separate from the transcript and live actions. */
+.cloud-provider { border-bottom: 1px solid var(--line); }
+.cloud-provider summary, .cloud-author {
+  display: flex; align-items: center; gap: 9px; font-size: 13px;
+}
+.cloud-provider summary { cursor: pointer; min-height: 46px; font-weight: 550; }
+.cloud-provider summary::-webkit-details-marker { display: none; }
+.cloud-provider summary span, .cloud-author span {
+  flex: 1; min-width: 0; color: var(--muted); overflow: hidden;
+  text-align: right; text-overflow: ellipsis; white-space: nowrap; font-weight: 400;
+}
+.cloud-provider[open] summary svg { transform: rotate(180deg); }
+.cloud-provider-fields { display: grid; gap: 10px; padding: 4px 0 16px; }
+.cloud-provider label { display: grid; align-items: center; grid-template-columns: 80px minmax(0,1fr); font-size: 14px; }
+.cloud-provider select {
+  font: inherit; font-size: 16px; min-height: 44px; padding: 0 10px; color: var(--ink);
+  border: 1px solid var(--line); background: var(--bg-elev); border-radius: 10px; width: 100%;
+}
+.cloud-author time { color: var(--muted); font-size: 12px; }
+.cloud-author strong { font-size: 14px; }
+.cloud-turn { gap: 18px; overflow-wrap: anywhere; }
+.cloud-job { border: 1px solid var(--line); background: var(--bg-elev); border-radius: 16px; padding: 14px; }
+.cloud-job .cloud-actions { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); justify-content: space-between; }
+.cloud-job .cloud-ghost { min-height: 44px; padding-inline: 10px; }
+.cloud-update { scroll-margin-bottom: calc(var(--nav-h) + 94px); border-left: 2px solid var(--line-strong); padding-left: 12px; }
+.cloud-update p { line-height: 1.6; margin-top: 4px; white-space: pre-wrap; }
+.cloud.theme-dark .cloud-send:not(:disabled),
+.cloud.theme-dark .cloud-primary:not(:disabled) { background: var(--ink) !important; color: var(--bg) !important; }
+.cloud.theme-dark .cloud-composer:focus-within { border-color: var(--muted); }

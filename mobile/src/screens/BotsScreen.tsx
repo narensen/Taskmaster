@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ActivityIndicator,
   FlatList,
+  Modal,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -16,6 +17,7 @@ import type {
   BotCard,
   BotMessageRow,
   BotPage,
+  BotProvider,
   BotSummary,
   BotTask,
   ComputerSessionSummary,
@@ -69,6 +71,12 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [messages, setMessages] = useState<BotMessageRow[]>([]);
   const [draft, setDraft] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [providers, setProviders] = useState<BotProvider[]>();
+  const [picker, setPicker] = useState(false);
+  const [providerError, setProviderError] = useState("");
+  const [choice, setChoice] = useState({ bot: "", harness: "", model: "" });
+  const [checkpoint, setCheckpoint] = useState<{ id: string; answer: string }>();
+  const [checking, setChecking] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [pendingAside, setPendingAside] = useState<{ text: string; kind: "ask" | "steer" } | null>(null);
   const [autoSpeak, setAutoSpeak] = useState(true);
@@ -371,6 +379,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       setDraft("");
       await client.startComputerSession({
         task: route.payload || clean,
+        harness: selected?.id,
+        model: selected ? choice.model || undefined : undefined,
         bot_id: activeBot.id,
         parent_session_id: activeSession?.id,
       });
@@ -432,6 +442,28 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       : null;
 
   const accent = botShade(activeBot.id);
+  const selected = choice.bot === activeBot.id ? providers?.find(p => p.id === choice.harness) : undefined;
+  async function showProviders() {
+    setPicker(true);
+    if (providers?.length) return;
+    setProviderError("");
+    try {
+      setProviders(await client.botProviders());
+    } catch (e) {
+      setProviderError(e instanceof Error ? e.message : "Could not load providers.");
+    }
+  }
+  async function checkProgress(id: string) {
+    setChecking(true);
+    try {
+      const { aside } = await client.askComputerSession(id, "How is it going?", false);
+      setCheckpoint({ id, answer: aside.answer });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not check progress.");
+    } finally {
+      setChecking(false);
+    }
+  }
 
   return (
     <View style={[styles.root, { backgroundColor: theme.bg }]}>
@@ -519,6 +551,47 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
               <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>T3 Code</Text>
             </Pressable>
           </ScrollView>
+          <Pressable accessibilityRole="button" onPress={() => void showProviders()}
+            style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 16, gap: 10, minHeight: 44 }}>
+            <Text style={{ color: theme.ink, fontWeight: "600" }}>Provider settings</Text>
+            <Text numberOfLines={1} style={{ flex: 1, textAlign: "right", color: theme.muted }}>
+              {[selected?.name || activeBot.harness || "Bot default", selected ? choice.model : activeBot.model].filter(Boolean).join(" · ")}
+            </Text>
+          </Pressable>
+          <Modal visible={picker} animationType="slide" transparent onRequestClose={() => setPicker(false)}>
+            <View style={{ flex: 1, backgroundColor: "#0008", justifyContent: "flex-end" }}>
+              <View style={{ maxHeight: "80%", backgroundColor: theme.surface, padding: 20, paddingBottom: 36, borderRadius: 20 }}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ color: theme.ink, fontSize: 18, fontWeight: "600" }}>Provider settings</Text>
+                  <Pressable accessibilityRole="button" onPress={() => setPicker(false)} style={{ padding: 12 }}>
+                    <Text style={{ color: theme.ink }}>Done</Text>
+                  </Pressable>
+                </View>
+                <Text style={{ color: theme.muted, marginBottom: 12 }}>Applies to the next task with {activeBot.name}.</Text>
+                <ScrollView>
+                  {providerError ? <Text style={{ color: theme.ink }}>{providerError}</Text> :
+                    !providers ? <ActivityIndicator color={theme.ink} /> :
+                    !providers.length ? <Text style={{ color: theme.muted }}>No installed providers found.</Text> : <>
+                      {[{ id: "", name: "Bot default" }, ...providers].map(p => (
+                        <Pressable key={p.id} accessibilityRole="radio" accessibilityState={{ checked: p.id === (selected?.id || "") }}
+                          style={{ paddingVertical: 14 }} onPress={() => setChoice({ bot: activeBot.id, harness: p.id, model: "" })}>
+                          <Text style={{ color: theme.ink }}>{p.id === (selected?.id || "") ? "✓  " : ""}{p.name}</Text>
+                        </Pressable>
+                      ))}
+                      {selected && <>
+                        <Text style={{ color: theme.muted, marginTop: 12 }}>Model</Text>
+                        {[{ id: "", name: "Default model" }, ...selected.models].map(m => (
+                          <Pressable key={m.id} accessibilityRole="radio" accessibilityState={{ checked: choice.model === m.id }}
+                            style={{ paddingVertical: 14 }} onPress={() => setChoice({ ...choice, model: m.id })}>
+                            <Text style={{ color: theme.ink }}>{choice.model === m.id ? "✓  " : ""}{m.name || m.id}</Text>
+                          </Pressable>
+                        ))}
+                      </>}
+                    </>}
+                </ScrollView>
+              </View>
+            </View>
+          </Modal>
           {t3Open ? (
             <View style={{ paddingHorizontal: 16, paddingBottom: 10, gap: 8, borderBottomWidth: 1, borderBottomColor: theme.line }}>
               <Text style={{ color: theme.ink, fontSize: 13, fontWeight: "600" }}>
@@ -897,7 +970,13 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
           {voiceLine ? (
             <Text style={[styles.voiceState, { color: theme.muted }]}>{voiceLine}</Text>
           ) : null}
+          {checkpoint?.id === liveJob.id && <Text accessibilityLiveRegion="polite" style={{ color: theme.ink, lineHeight: 20 }}>{checkpoint.answer}</Text>}
           <View style={styles.jobActions}>
+            {liveJob.status === "running" && <Pressable disabled={checking}
+              onPress={() => void checkProgress(liveJob.id)}
+              style={[styles.ghostBtn, { borderColor: theme.line, backgroundColor: theme.surfaceElevated }]}>
+              <Text style={{ color: theme.ink, fontSize: 13 }}>{checking ? "Checking…" : "Check progress"}</Text>
+            </Pressable>}
             <Pressable
               onPress={() => setSteeringOpen((v) => !v)}
               style={[styles.ghostBtn, { borderColor: theme.line }]}
@@ -1010,14 +1089,16 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
               style={[
                 styles.msgCard,
                 {
-                  backgroundColor: isUser ? theme.surfaceElevated : theme.surface,
-                  borderColor: theme.line,
-                  borderLeftColor: isUser ? theme.line : accent,
-                  borderLeftWidth: 3,
+                  backgroundColor: isUser ? theme.surfaceElevated : "transparent",
+                  alignSelf: isUser ? "flex-end" : "stretch",
+                  maxWidth: isUser ? "88%" : "100%",
+                  borderBottomRightRadius: isUser ? 5 : 0,
+                  borderLeftColor: theme.line,
+                  borderLeftWidth: !isUser && item.role !== "assistant" ? 2 : 0,
                 },
               ]}
             >
-              <Text style={[styles.msgRole, { color: theme.muted }]}>{item.role}</Text>
+              <Text style={[styles.msgRole, { color: theme.muted }]}>{item.role === "user" ? "You" : item.role === "assistant" ? activeBot.name : item.role === "aside" ? "Update" : item.role === "steer" ? "Guidance" : item.role}</Text>
               <Text style={[styles.msgText, { color: theme.ink }]}>{item.text}</Text>
             </View>
           );
@@ -1141,18 +1222,18 @@ const styles = StyleSheet.create({
   rule: { height: 2, marginHorizontal: 14, marginBottom: 6, borderRadius: 1, overflow: "hidden" },
   botTabs: { paddingHorizontal: 12, paddingVertical: 8, gap: 8, flexGrow: 0 },
   botTab: { borderWidth: 1, borderTopWidth: 3, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
-  jobCard: { marginHorizontal: 12, marginBottom: 8, padding: 10, borderWidth: 1, borderRadius: 8, gap: 4 },
+  jobCard: { marginHorizontal: 12, marginBottom: 8, padding: 12, borderWidth: 1, borderRadius: 16, gap: 6 },
   jobStatus: { fontSize: 13, fontWeight: "600" },
   jobMilestone: { fontSize: 12 },
   voiceState: { fontSize: 11, fontFamily: "monospace" },
   voiceOnlyWrap: { paddingHorizontal: 14, paddingBottom: 4 },
-  jobActions: { flexDirection: "row", gap: 8, marginTop: 4 },
+  jobActions: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 },
   steerRow: { flexDirection: "row", gap: 8, marginTop: 6, alignItems: "center" },
   errorLine: { paddingHorizontal: 14, paddingBottom: 6, fontSize: 12 },
   listContent: { padding: 12, gap: 8, flexGrow: 1 },
-  msgCard: { borderWidth: 1, borderRadius: 8, padding: 10, gap: 4 },
+  msgCard: { borderRadius: 16, padding: 12, gap: 6 },
   msgRole: { fontSize: 11, textTransform: "uppercase", fontFamily: "monospace" },
-  msgText: { fontSize: 14, lineHeight: 19 },
+  msgText: { fontSize: 15, lineHeight: 23 },
   empty: { padding: 20, textAlign: "center", fontSize: 13 },
   composer: { flexDirection: "row", borderTopWidth: 1, padding: 10, gap: 6, alignItems: "center" },
   voiceBtn: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8 },

@@ -1,6 +1,6 @@
-import { ArrowLeft, ArrowUp, Monitor, Square, SquarePen } from "lucide-react";
+import { Activity, ChevronDown, ArrowLeft, ArrowUp, Monitor, Square, SquarePen } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { ComputerSessionSummary } from "../../mobile/src/types";
+import type { BotAside, BotProvider, ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { Avatar, type Portrait } from "./Directory";
 import { statusWord, waiting } from "./model";
@@ -63,12 +63,38 @@ function Turn({
   client: TaskmasterClient;
   disabled: boolean;
 }) {
+  const [checking, setChecking] = useState(false);
+  const [answer, setAnswer] = useState<BotAside>();
+  const [error, setError] = useState("");
+  const updateRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (answer) updateRef.current?.scrollIntoView({ block: "nearest" });
+  }, [answer]);
+  const saved = s.job?.asides?.at(-1);
+  const update = answer && (!saved || answer.ts >= saved.ts) ? answer : saved;
+  async function checkProgress() {
+    setChecking(true);
+    setError("");
+    try {
+      const result = await client.askComputerSession(s.id, "How is it going?", false);
+      setAnswer(result.aside);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not check progress.");
+    } finally {
+      setChecking(false);
+    }
+  }
   const steps = s.job?.milestones ?? [];
   const live = s.status === "running";
   return (
     <article className="cloud-turn" data-status={s.status}>
       <p className="cloud-msg-user">{s.task}</p>
       <div className="cloud-msg-bot">
+        <div className="cloud-author">
+          <strong>{s.bot_name || "Assistant"}</strong>
+          <time>{time(s.created_at)}</time>
+          {s.harness && <span>{[s.harness, s.model].filter(Boolean).join(" · ")}</span>}
+        </div>
         {live && (
           <div className="cloud-job">
             <div className="cloud-job-head">
@@ -86,6 +112,9 @@ function Turn({
               </ol>
             )}
             <div className="cloud-actions">
+              <button className="cloud-ghost" disabled={disabled || checking} onClick={() => void checkProgress()}>
+                <Activity size={15} /> {checking ? "Checking…" : "Check progress"}
+              </button>
               <button
                 className="cloud-ghost"
                 disabled={disabled}
@@ -98,6 +127,11 @@ function Turn({
             </div>
           </div>
         )}
+        {error && <p className="cloud-error" role="alert">{error}</p>}
+        {update && <div className="cloud-update" ref={updateRef} role="status">
+          <small>{update.question === "How is it going?" ? "Progress update" : update.question} · {time(update.ts)}</small>
+          <p>{update.answer}</p>
+        </div>}
         {waiting(s) && <Handoff s={s} act={act} client={client} disabled={disabled} />}
         {s.final_reply && <div className="cloud-reply">{s.final_reply}</div>}
         {s.error && (
@@ -134,6 +168,24 @@ export function Chat({
 }) {
   const [draft, setDraft] = useState("");
   const [screen, setScreen] = useState("");
+  const [catalog, setCatalog] = useState<BotProvider[]>();
+  const [providerError, setProviderError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [harness, setHarness] = useState("");
+  const [model, setModel] = useState("");
+  const provider = catalog?.find(p => p.id === harness);
+  async function loadProviders() {
+    if (loading || !online) return;
+    setLoading(true);
+    setProviderError("");
+    try {
+      setCatalog(await client.botProviders());
+    } catch (e) {
+      setProviderError(e instanceof Error ? e.message : "Could not load providers.");
+    } finally {
+      setLoading(false);
+    }
+  }
   const end = useRef<HTMLDivElement>(null);
   const last = thread[thread.length - 1];
   const running = last?.status === "running";
@@ -152,6 +204,8 @@ export function Chat({
       const s = await client.startComputerSession({
         task: text,
         bot_id: bot.id,
+        harness: harness || undefined,
+        model: model || undefined,
         parent_session_id: last?.id,
       });
       started({
@@ -193,6 +247,30 @@ export function Chat({
           <Monitor size={18} />
         </button>
       </header>
+      <details className="cloud-provider" onToggle={e => {
+        if (e.currentTarget.open && !catalog) void loadProviders();
+      }}>
+        <summary>Provider settings
+          <span>{[provider?.name || bot.harness || "Bot default", harness ? model : bot.model].filter(Boolean).join(" · ")}</span>
+          <ChevronDown size={15} aria-hidden />
+        </summary>
+        <div className="cloud-provider-fields">
+          <small>Applies to the next task in this chat. Running tasks keep their provider.</small>
+          {loading ? <p role="status">Loading providers…</p> : !catalog?.length ? <>
+            <p>{!online ? "Computer offline" : providerError || "No installed providers found."}</p>
+            <button className="cloud-ghost" disabled={!online} onClick={() => void loadProviders()}>Retry</button>
+          </> : <>
+            <label>Provider<select value={harness} onChange={e => { setHarness(e.target.value); setModel(""); }}>
+              <option value="">Bot default</option>
+              {catalog.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select></label>
+            <label>Model<select disabled={!provider?.models.length} value={model} onChange={e => setModel(e.target.value)}>
+              <option value="">{provider ? "Default model" : bot.model || "Bot default"}</option>
+              {provider?.models.map(m => <option key={m.id} value={m.id}>{m.name || m.id}</option>)}
+            </select></label>
+          </>}
+        </div>
+      </details>
       {screen && (
         <button className="cloud-screen" onClick={() => setScreen("")}>
           <img alt="Computer screen. Tap to close." src={screen} />

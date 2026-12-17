@@ -1,12 +1,12 @@
 // Keep status legible through text and hierarchy in both color schemes.
 export const DARK_THEME = {
   mode: "dark" as const,
-  bg: "#000000",
-  surface: "#0C0C0C",
-  surfaceElevated: "#181818",
-  ink: "#F5F5F5",
-  muted: "#ABABAB",
-  line: "#303030",
+  bg: "#121212",
+  surface: "#1C1C1C",
+  surfaceElevated: "#252525",
+  ink: "#F2F2F2",
+  muted: "#ADADAD",
+  line: "#333333",
   accentBg: "#F5F5F5",
   accentInk: "#101010",
   diffAddBg: "#222222",

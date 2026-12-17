@@ -29,7 +29,7 @@ function useScheme() {
     return () => m.removeEventListener("change", on);
   }, []);
   useEffect(() => {
-    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#131316" : "#ffffff");
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#121212" : "#ffffff");
   }, [dark]);
   return dark ? "theme-dark" : "theme-light";
 }
@@ -239,6 +239,12 @@ function Workspace({ profile }: { profile: MachineProfile }) {
   const [error, setError] = useState("");
   const [revoked, setRevoked] = useState(false);
   const [notice, setNotice] = useState("");
+  const [noticeError, setNoticeError] = useState(false);
+  useEffect(() => {
+    if (!notice || noticeError) return;
+    const timer = window.setTimeout(() => setNotice(""), 3000);
+    return () => window.clearTimeout(timer);
+  }, [notice, noticeError]);
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const [, tick] = useState(0);
@@ -341,10 +347,12 @@ function Workspace({ profile }: { profile: MachineProfile }) {
       setNotice("");
       try {
         await fn();
+        setNoticeError(false);
         setNotice(success);
         refresh((n) => n + 1);
         return true;
       } catch (e) {
+        setNoticeError(true);
         setNotice(message(e) + " Check the task before retrying.");
         return false;
       } finally {

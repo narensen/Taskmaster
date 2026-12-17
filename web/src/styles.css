@@ -27992,3 +27992,50 @@ a,
 }
 .shell .side-brand-mark .taskmaster-mark { width: 100%; height: 100%; }
 .shell .nav.destinations a .taskmaster-mark { scale: 1.22; }
+
+/* ==========================================================================
+   Apple-design polish: fluid mobile drawer
+   ========================================================================== */
+
+/* Mobile drawer: symmetric in/out paths, 1:1 drag tracking, no layout work. */
+@media (max-width: 900px) {
+  .shell .side {
+    touch-action: pan-y;
+    visibility: visible;
+    transition:
+      transform 280ms cubic-bezier(0.32, 0.72, 0, 1),
+      visibility 0s linear 0s;
+  }
+  .shell .side:not(.open) {
+    transform: translate3d(-105%, 0, 0);
+    visibility: hidden;
+    transition:
+      transform 220ms cubic-bezier(0.4, 0, 1, 1),
+      visibility 0s linear 220ms;
+  }
+  .shell .side.open { transform: none; }
+  .shell .side.is-swiping {
+    transition: none;
+    cursor: grabbing;
+  }
+  .shell .side.is-swiping a,
+  .shell .side.is-swiping button { cursor: grabbing; }
+  .shell .drawer-back {
+    display: block;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    animation: none;
+    transition:
+      opacity 240ms cubic-bezier(0.32, 0.72, 0, 1),
+      visibility 0s linear 240ms;
+  }
+  .shell .drawer-back.open {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition:
+      opacity 240ms cubic-bezier(0.32, 0.72, 0, 1),
+      visibility 0s linear 0s;
+  }
+}

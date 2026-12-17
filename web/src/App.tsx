@@ -40,6 +40,7 @@ import { BootScreenLoader, RouteLoader } from "./components/LaunchLoader";
 import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
 import { openRunInEditor } from "./paths";
 import { useNarrow } from "./shell/useNarrow";
+import { useDrawerSwipe } from "./shell/useDrawerSwipe";
 import { RunInteractionPopup, useWaitingRunInteractions } from "./components/RunInteractionPopup";
 import { BotAvatar, DEFAULT_MODEL_COLORS, TaskmasterMark } from "./components/BotAvatar";
 import { applySavedCustomTheme } from "./components/ThemeEditorPanel";
@@ -1335,6 +1336,15 @@ export function App() {
   const closeDrawer = useCallback(() => setDrawer(false), []);
   const narrow = useNarrow();
   const sidebar = useRef<HTMLElement>(null);
+  const backdrop = useRef<HTMLDivElement>(null);
+  useDrawerSwipe({
+    open: drawer,
+    enabled: narrow,
+    motion: motionOn,
+    panelRef: sidebar,
+    backdropRef: backdrop,
+    onClose: closeDrawer,
+  });
   useEffect(() => {
     if (!narrow) closeDrawer();
   }, [narrow, closeDrawer]);
@@ -1648,7 +1658,7 @@ export function App() {
               {inAdeStudio && <RunList runs={runs.data} path={path} onPick={closeDrawer} />}
               <SideFooter path={path} onPick={closeDrawer} showBots={showBots} />
             </aside>
-            {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
+            {narrow && <div ref={backdrop} className={`drawer-back ${drawer ? "open" : ""}`} onClick={() => setDrawer(false)} aria-hidden="true" />}
             <main className="main" inert={drawer}>
               <ConnectionBanner />
               {splitPath && !narrow ? (

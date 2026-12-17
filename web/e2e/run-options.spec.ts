@@ -118,6 +118,18 @@ test("New Run and Gallery are centered, and Computer is one chat for the open bo
       heroMidY: hero.top + hero.height / 2,
     };
   });
+  console.log("DIAGC", JSON.stringify(await page.evaluate(() => {
+    const q = (s: string) => document.querySelector(s);
+    const rr = (el: Element | null) => { if (!el) return null; const b = el.getBoundingClientRect(); return [+b.top.toFixed(1), +b.bottom.toFixed(1), +b.height.toFixed(1)]; };
+    const main = q(".main")!; const sp = q(".start-page") as HTMLElement; const hero = q(".ask-hero")!;
+    const cs = getComputedStyle(sp); const hc = getComputedStyle(hero);
+    return { url: location.pathname, cls: sp.className, main: rr(main), mainKids: [...main.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
+      routeKids: [...q(".route")!.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
+      sp: rr(sp), spKids: [...sp.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
+      heroKids: [...hero.children].map(c => (c.className || c.tagName) + " " + JSON.stringify(rr(c))),
+      pad: [cs.paddingTop, cs.paddingBottom], heroMargin: [hc.marginTop, hc.marginBottom], scroll: [sp.scrollTop, sp.scrollHeight, sp.clientHeight],
+      banner: q(".connection-banner")?.textContent ?? null, vp: [innerWidth, innerHeight], ua: navigator.userAgent };
+  })));
   expect(Math.abs(newRunCenters.h1MidX - newRunCenters.mainMidX)).toBeLessThan(8);
   expect(Math.abs(newRunCenters.heroMidY - newRunCenters.mainMidY)).toBeLessThan(60);
 

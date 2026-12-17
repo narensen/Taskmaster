@@ -192,12 +192,13 @@ test("a bot stays available in chat and the switcher until deleted", async ({ op
   await expect(page.getByTestId("bot-roster-rail")).toBeVisible();
   await expect(page.getByTestId("computer-bot-switcher")).toHaveCount(0);
   await expect(page.getByTestId("active-bot-name")).toContainText("E2E Ops Bot");
-  await expect(page.locator(".comp-hero-title")).toHaveText("Ask E2E Ops Bot");
+  // A new bot greets with its default welcome, and the header names the open bot.
+  await expect(page.locator(".comp-hero-title")).toHaveText("How can I help?");
 
   // Switch back to Chad Taskmaster PA via the Left Bot Roster rail
   await page.getByTestId("bot-roster-taskmaster-pa").click();
   await expect(page.getByTestId("active-bot-name")).toContainText("Taskmaster");
-  await expect(page.locator(".comp-hero-title")).toContainText("Taskmaster");
+  await expect(page.locator(".comp-hero-title")).toHaveText("What should I handle for you today?");
 
   // Delete the temporary custom bot so ~/.taskmaster/bots.json stays clean
   await open("/bots");

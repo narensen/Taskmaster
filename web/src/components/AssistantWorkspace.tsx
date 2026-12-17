@@ -2544,6 +2544,7 @@ export function AssistantWorkspace({
                   const asides = turn.job?.asides ?? [];
                   const isFailed = turn.status === "failed";
                   const isLimit = Boolean(turn.limit);
+                  const t3Failure = isFailed && !isLimit && turn.error?.includes("T3 Code");
                   const goalFailed = isFailed && !isLimit && turn.verification?.verified === false &&
                     turn.error?.startsWith("Goal unverified.");
                   const turnModel3d = (activeBot?.model_3d || (currentBotId === "taskmaster-pa" ? "chad" : "lumi")) as BotModel3D;
@@ -2984,9 +2985,9 @@ export function AssistantWorkspace({
                                 <button
                                   type="button"
                                   className="ghost small"
-                                  onClick={() => navigate("/providers")}
+                                  onClick={() => navigate(t3Failure ? "/connect#t3-code" : "/providers")}
                                 >
-                                  {isLimit && turn.limit?.kind === "auth"
+                                  {t3Failure ? "T3 Code settings" : isLimit && turn.limit?.kind === "auth"
                                     ? "Sign in / Switch"
                                     : "Switch"}
                                 </button>

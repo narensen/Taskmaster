@@ -2330,7 +2330,7 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
         }
         "t3_code.status" => {
             let project = app.project();
-            let t3 = tokio::task::spawn_blocking(move || crate::t3_code::status(Some(&project)))
+            let t3 = tokio::task::spawn_blocking(move || crate::t3_code::checked_status(Some(&project)))
                 .await
                 .map_err(|e| format!("{e}"))?;
             Ok(json!({ "t3_code": t3 }))

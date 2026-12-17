@@ -2636,6 +2636,7 @@ export const api = {
       t3_code: {
         installed: boolean;
         mcp_reachable: boolean;
+        connection_error?: string;
         phone_login?: { mcp_url: string; phone_origin: string } | null;
         configured: boolean;
         endpoint: string;

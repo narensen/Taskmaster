@@ -928,8 +928,13 @@ pub(crate) async fn start_computer_session(
         });
     let harness = crate::computer_team::resolve_default_harness(&app.project(), req_harness.as_deref());
     let model = crate::computer_team::resolve_default_model(req_model.as_deref());
-    let model = crate::computer_team::model_if_still_offered(Some(&app.providers), &harness, model).await;
-    crate::computer_team::drop_saved_if_unlisted(&app.providers, &harness).await;
+    let model = if body.attachments.is_empty() && crate::t3_code::wants_workspace(&task) {
+        None
+    } else {
+        let offered = crate::computer_team::model_if_still_offered(Some(&app.providers), &harness, model).await;
+        crate::computer_team::drop_saved_if_unlisted(&app.providers, &harness).await;
+        offered
+    };
     let parent_session_id = body
         .parent_session_id
         .as_deref()
@@ -3848,7 +3853,7 @@ pub(super) async fn dexter_stop() -> Reply {
 /// `GET /api/t3-code/status` — report whether T3 Code is installed, MCP reachable, and local repos.
 pub(super) async fn t3_code_status(State(app): State<Arc<App>>) -> Reply {
     let project = app.project();
-    let t3 = tokio::task::spawn_blocking(move || crate::t3_code::status(Some(&project)))
+    let t3 = tokio::task::spawn_blocking(move || crate::t3_code::checked_status(Some(&project)))
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     ok(json!({ "t3_code": t3 }))

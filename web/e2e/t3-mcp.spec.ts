@@ -2,10 +2,11 @@ import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { expect, test } from "./fixtures";
 
-test("MCP discovery requires initialization and a lost response never replays a coding prompt", async ({ daemon }) => {
+test("MCP discovery requires initialization and a lost response never replays a coding prompt", async ({ daemon, open, page }) => {
   test.skip(!!process.env.SHOTS, "This test needs the fixture's isolated HOME");
   const token = randomUUID();
   let calls = 0;
+  let lists = 0;
   let initialized = false;
   let tokenExpired = false;
   const server = createServer(async (req, res) => {
@@ -28,6 +29,11 @@ test("MCP discovery requires initialization and a lost response never replays a 
     if (!initialized) return res.writeHead(400).end();
     if (method === "tools/list") return respond({ tools: [{ name: "t3_thread_send" }] });
     if (method === "tools/call") {
+      if (params.name === "t3_thread_list") {
+        lists++;
+        expect(params.arguments).toEqual({ allProjects: true, limit: 5 });
+        return respond({ structuredContent: { threads: [{ threadId: "local", title: "Fixture", status: "running" }] } });
+      }
       if (params.name === "t3_thread_search") {
         return respond({ structuredContent: { matches: [{ threadId: "local", title: "Fixture" }] } });
       }
@@ -44,6 +50,22 @@ test("MCP discovery requires initialization and a lost response never replays a 
     method: "POST", headers: { authorization: "Bearer " + daemon.token, "content-type": "application/json" },
     body: JSON.stringify(body),
   });
+  async function openWorkspace(expected: string) {
+    const headers = { authorization: "Bearer " + daemon.token, "content-type": "application/json" };
+    const url = daemon.url + "/api/computer/sessions";
+    const started = await fetch(url, {
+      method: "POST", headers, body: JSON.stringify({ task: "Open T3", bot_id: "taskmaster-pa" }),
+    });
+    expect(started.ok).toBeTruthy();
+    const { id } = await started.json();
+    const session = async () => (await fetch(url + "/" + id, { headers })).json();
+    await expect.poll(async () => (await session()).status).toBe(expected);
+    const result = await session();
+    expect(result.steps.map((step: { tool: string }) => step.tool)).toEqual(["t3_code_threads"]);
+    expect(result.latest_screen ?? null).toBeNull();
+    expect(result.input_tokens).toBe(0);
+    return result;
+  }
   try {
     const endpoint = "http://127.0.0.1:" + address.port + "/mcp";
     const connected = await post("connect", { endpoint, authorization: token });
@@ -56,6 +78,9 @@ test("MCP discovery requires initialization and a lost response never replays a 
       headers: { authorization: "Bearer " + daemon.token },
     });
     expect(await search.json()).toMatchObject({ threads: [{ id: "local", title: "Fixture" }] });
+    const workspace = await openWorkspace("done");
+    expect(workspace.final_reply).toContain("Fixture · running");
+    expect(lists).toBe(1);
     const command = { goal: "Review fixture", thread_id: "local" };
     const uncertain = await post("prompt", command);
     expect(uncertain.ok).toBe(false);
@@ -66,6 +91,18 @@ test("MCP discovery requires initialization and a lost response never replays a 
     expect(calls).toBe(2);
 
     tokenExpired = true;
+    const denied = await openWorkspace("failed");
+    expect(denied.error).toContain("Reconnect in Devices");
+    const rejected = await fetch(daemon.url + "/api/t3-code/status", {
+      headers: { authorization: "Bearer " + daemon.token },
+    });
+    expect(await rejected.json()).toMatchObject({ t3_code: {
+      mcp_reachable: true, discovered_tools: [], connection_error: expect.stringContaining("Reconnect"),
+    } });
+    await open("/bots?bot=taskmaster-pa&session=" + denied.id);
+    await page.getByRole("button", { name: "T3 Code settings" }).last().click();
+    await expect(page).toHaveURL(/connect#t3-code$/);
+    await expect(page.locator("#t3-code")).toContainText("Reconnect in Devices");
     const sync = await post("sync", {});
     expect(sync.status).toBe(502);
     expect(await sync.text()).not.toContain(token);

@@ -43,6 +43,8 @@ pub struct T3CodeConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct T3CodeStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_error: Option<String>,
     pub phone_login: Option<oauth::PhoneLogin>,
     pub installed: bool,
     pub mcp_reachable: bool,
@@ -157,7 +159,7 @@ pub fn save_config(endpoint: Option<&str>, authorization: Option<&str>) -> Resul
             cfg.authorization = Some(format!("Bearer {auth}"));
         }
     }
-    discover_tools(cfg)?;
+    persist_config(&discover_tools(cfg)?)?;
     Ok(status(None))
 }
 
@@ -300,7 +302,10 @@ pub fn sync_mcp_capabilities() -> Result<T3CodeConfig> {
     let _guard = CONFIG_LOCK.lock().unwrap();
     let mut current = load_config();
     match discover_tools(current.clone()) {
-        Ok(verified) => Ok(verified),
+        Ok(verified) => {
+            persist_config(&verified)?;
+            Ok(verified)
+        }
         Err(error) => {
             // A failed recheck invalidates the tool list, but keep the configured
             // credential so a transient outage does not require another login.
@@ -338,22 +343,37 @@ fn discover_tools(mut cfg: T3CodeConfig) -> Result<T3CodeConfig> {
             .unwrap_or_default()
             .as_secs(),
     );
-    persist_config(&cfg)?;
     Ok(cfg)
 }
 
 /// Automatically re-syncs T3 Code capabilities whenever T3 Code or Taskmaster updates.
-pub fn sync_if_version_changed() -> T3CodeConfig {
+fn sync_if_version_changed() -> Result<T3CodeConfig> {
     let cfg = load_config();
-    let live = detect_t3_app_version();
-    if !cfg!(test)
-        && needs_version_sync(&cfg, live.as_deref())
-        && let Ok(updated) = sync_mcp_capabilities()
-    {
-        return updated;
+    if cfg.cached_tools.is_empty() || needs_version_sync(&cfg, detect_t3_app_version().as_deref()) {
+        return sync_mcp_capabilities();
     }
-    if needs_version_sync(&cfg, live.as_deref()) { return load_config(); }
-    cfg
+    Ok(cfg)
+}
+
+/// An explicit status request must distinguish a listening port from an
+/// authenticated server. Never advertise an old catalog after a failed probe.
+pub fn checked_status(project: Option<&Path>) -> T3CodeStatus {
+    let mut result = status(project);
+    if result.mcp_reachable {
+        match discover_tools(load_config()) {
+            Ok(config) => {
+                result.discovered_tools = config.cached_tools;
+                result.version_synced = true;
+                result.protocol_version = config.protocol_version;
+                result.mcp_server_version = config.mcp_server_version;
+                return result;
+            }
+            Err(err) => result.connection_error = Some(err.to_string()),
+        }
+    }
+    result.discovered_tools.clear();
+    result.version_synced = false;
+    result
 }
 
 pub fn status(current_project: Option<&Path>) -> T3CodeStatus {
@@ -361,6 +381,7 @@ pub fn status(current_project: Option<&Path>) -> T3CodeStatus {
     let live_app_version = detect_t3_app_version();
     let version_synced = !needs_version_sync(&cfg, live_app_version.as_deref());
     T3CodeStatus {
+        connection_error: None,
         phone_login: cfg.phone_login,
         installed: is_installed(),
         mcp_reachable: is_mcp_reachable(),
@@ -510,16 +531,16 @@ fn call_with_config(cfg: &T3CodeConfig, name: &str, arguments: Value) -> Result<
 }
 
 /// Look up T3 Code's `projectId` for a local repo path via `t3_project_list`.
-fn resolve_t3_project_id(project_path: &str, environment_id: Option<&str>) -> Option<String> {
+fn resolve_t3_project_id(project_path: &str, environment_id: Option<&str>) -> Result<String> {
     let target = project_path.trim().trim_end_matches('/');
     if target.is_empty() {
-        return None;
+        bail!("Select a T3 Code project.");
     }
     let mut args = json!({ "limit": 50 });
     if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
         args["environmentId"] = json!(env_id);
     }
-    let raw = read_tool("t3_project_list", args).ok()?;
+    let raw = read_tool("t3_project_list", args)?;
     let text_blob = raw
         .get("content")
         .and_then(Value::as_array)
@@ -531,11 +552,12 @@ fn resolve_t3_project_id(project_path: &str, environment_id: Option<&str>) -> Op
     let list = inner
         .get("projects")
         .or_else(|| inner.get("items"))
-        .and_then(Value::as_array)?;
+        .and_then(Value::as_array).context("Missing T3 Code project list.")?;
     let target_name = Path::new(target)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    let mut matches = Vec::new();
     for item in list {
         let id = item
             .get("id")
@@ -549,13 +571,17 @@ fn resolve_t3_project_id(project_path: &str, environment_id: Option<&str>) -> Op
             .unwrap_or("")
             .trim_end_matches('/');
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-        if let Some(id) = id
-            && (p == target || (!target_name.is_empty() && name.eq_ignore_ascii_case(target_name)))
-        {
-            return Some(id.to_string());
+        if let Some(id) = id {
+            if p == target { return Ok(id.to_string()); }
+            if p.is_empty() && !target_name.is_empty() && name.eq_ignore_ascii_case(target_name) {
+                matches.push(id);
+            }
         }
     }
-    None
+    match matches.as_slice() {
+        [id] => Ok(id.to_string()),
+        _ => bail!("Could not match the selected project in T3 Code. Check the project and environment."),
+    }
 }
 
 fn derive_thread_title(req: &T3PromptRequest) -> String {
@@ -578,7 +604,7 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
         bail!("`goal` is required for t3_code_prompt");
     }
     let crafted_prompt = craft_t3_prompt(req, default_project);
-    let cfg = sync_if_version_changed();
+    let cfg = sync_if_version_changed()?;
 
     if is_mcp_reachable() {
         // Continue an existing/selected T3 Code thread via `t3_thread_send`.
@@ -634,9 +660,8 @@ pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| default_project.and_then(|p| p.to_str()));
-        if let Some(proj) = target_proj
-            && let Some(pid) = resolve_t3_project_id(proj, req.environment_id.as_deref())
-        {
+        if let Some(proj) = target_proj {
+            let pid = resolve_t3_project_id(proj, req.environment_id.as_deref())?;
             launch_args["projectId"] = json!(pid);
         }
         if let Some(ws) = req.workspace_strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -712,7 +737,7 @@ pub fn list_threads(
     let pid = project_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|p| resolve_t3_project_id(p, environment_id));
+        .map(|p| resolve_t3_project_id(p, environment_id)).transpose()?;
 
     let raw = if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
         let mut args = json!({ "query": q, "limit": lim });
@@ -751,10 +776,9 @@ pub fn list_threads(
         .or_else(|| inner.get("items"))
         .or_else(|| inner.get("results"))
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .context("T3 Code returned an unrecognized thread list.")?;
     let threads: Vec<Value> = items
-        .into_iter()
+        .iter()
         .filter_map(|it| {
             let id = it
                 .get("threadId")
@@ -809,6 +833,38 @@ pub fn read_thread(thread_id: &str, environment_id: Option<&str>) -> Result<Valu
         args["environmentId"] = json!(env_id);
     }
     read_tool("t3_thread_read", args)
+}
+
+/// A short, explicit request can be answered with a single read-only MCP call.
+/// Leave compound instructions to the bot so their additional intent is preserved.
+pub fn wants_workspace(task: &str) -> bool {
+    let words = task.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = words.strip_prefix("can you ").or_else(|| words.strip_prefix("could you ")).unwrap_or(&words);
+    let words = words.strip_prefix("please ").unwrap_or(words);
+    let words = words.strip_suffix(" please").unwrap_or(words);
+    matches!(words, "open t3" | "open t3 code" | "open t3code" | "open t3 mcp" |
+        "open t3 code mcp" | "open t3 via mcp" | "open t3 through mcp" |
+        "show my five most recent t3 code threads and their status" |
+        "show t3 threads" | "list t3 threads" | "show my t3 threads" | "open t3 threads")
+}
+
+pub fn workspace_reply() -> Result<String> {
+    let result = list_threads(None, None, 5, None)?;
+    let threads = result["threads"].as_array().context("Missing T3 Code threads.")?;
+    if threads.is_empty() {
+        return Ok("Connected to T3 Code over MCP. No recent threads were returned.".into());
+    }
+    let mut reply = String::from("Recent T3 Code threads · MCP\n");
+    for thread in threads.iter().take(5) {
+        let title = thread["title"].as_str().unwrap_or_default().replace(['\n','\r'], " ");
+        let status = thread["status"].as_str().unwrap_or_default();
+        reply.push_str(&format!("\n- {title} · {status}"));
+        if let Some(link) = thread["link"].as_str().filter(|link| link.starts_with("https://") || link.starts_with("t3://")) {
+            reply.push_str(&format!(" · {link}"));
+        }
+    }
+    Ok(reply)
 }
 
 /// Built-in MCP toolset giving Taskmaster Bots native T3 Code discovery, prompt crafting,
@@ -975,6 +1031,16 @@ mod tests {
         }).await.unwrap().unwrap();
         handle.abort();
         assert_eq!(result["name"], "t3_thread_list");
+    }
+
+    #[test]
+    fn t3_workspace_is_only_for_explicit_reads() {
+        for task in ["open T3", "Please open T3 Code!", "can you open t3code?", "Show my five most recent T3 Code threads and their status."] {
+            assert!(wants_workspace(task));
+        }
+        for task in ["open T30", "open T3 and fix the build", "don't open t3", "open terminal"] {
+            assert!(!wants_workspace(task));
+        }
     }
 
     #[test]

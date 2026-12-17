@@ -1919,7 +1919,8 @@ impl ComputerTeamManager {
             .iter()
             .filter_map(|aid| crate::doc_tools::get_artifact(aid))
             .collect();
-        let needs_job = crate::bot_cards::triage_needs_background_job(&task, !attachments.is_empty());
+        let open_t3 = attachment_ids.is_empty() && crate::t3_code::wants_workspace(&task);
+        let needs_job = !open_t3 && crate::bot_cards::triage_needs_background_job(&task, !attachments.is_empty());
         let ack_line = needs_job.then(|| crate::bot_cards::instant_acknowledgement_line(&bot.name, &task));
         let id = format!("comp-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into()));
         let task_id = if needs_job {
@@ -1997,7 +1998,9 @@ impl ComputerTeamManager {
             }
         }
         self.persist_history();
-        let history_ctx = self.build_history_context(&bot.id, parent_session_id.as_deref(), &id);
+        let history_ctx = if open_t3 { String::new() } else {
+            self.build_history_context(&bot.id, parent_session_id.as_deref(), &id)
+        };
         let mgr = Arc::clone(self);
         let run_id = id.clone();
         let is_virtual = crate::virtual_desktop::active_virtual_display().is_some();
@@ -2017,10 +2020,12 @@ impl ComputerTeamManager {
         // GUI actions. Instead `spawn_agent_event_collector` starts it lazily only when a Host
         // desktop GUI tool (`computer_screen`/`computer_act`/`computer_inspect_point`/`computer_macro`) runs.
         let join = tokio::spawn(async move {
-            if let Err(err) = mgr
-                .drive_session(&run_id, bot, task, history_ctx, attachments, harness, model, project, live, records, chain_depth)
-                .await
-            {
+            let outcome = if open_t3 {
+                mgr.open_t3_workspace(&run_id, bot.has_capability("code")).await
+            } else {
+                mgr.drive_session(&run_id, bot, task, history_ctx, attachments, harness, model, project, live, records, chain_depth).await
+            };
+            if let Err(err) = outcome {
                 let msg = format!("{err:#}");
                 mgr.update_session(&run_id, |s| {
                     if s.status == "running" || s.status == "needs_human" {
@@ -2048,6 +2053,29 @@ impl ComputerTeamManager {
         Ok(session)
     }
 
+    async fn open_t3_workspace(&self, id: &str, allowed: bool) -> Result<()> {
+        if !allowed {
+            anyhow::bail!("Enable coding access for this bot to use T3 Code MCP.");
+        }
+        let result = tokio::task::spawn_blocking(crate::t3_code::workspace_reply).await?;
+        self.record_step(id, "main", "t3_code_threads", "Read recent T3 Code threads via MCP".into(), result.is_ok());
+        let reply = result?;
+        self.update_session(id, |s| {
+            s.status = "done".into();
+            s.final_reply = reply.clone();
+            if let Some(step) = s.steps.last_mut() { step.result_received = true; }
+            if let Some(main) = s.agents.first_mut() {
+                main.status = "done".into();
+                main.report = reply.clone();
+            }
+        });
+        let mut done = ComputerStreamEvent::of(id, "done");
+        done.status = Some("done".into());
+        done.text = Some(reply);
+        self.emit_stream(done);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn drive_session(
         self: &Arc<Self>,
@@ -2063,6 +2091,14 @@ impl ComputerTeamManager {
         records: Records,
         chain_depth: u32,
     ) -> Result<()> {
+        let mut bot = bot;
+        // Scope only this turn. A T3 request must not fall back to screen,
+        // shell or browser control when the connector rejects access.
+        let t3_turn = bot.is_t3_assistant() || task.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("t3") || word.eq_ignore_ascii_case("t3code"));
+        if t3_turn {
+            bot.capabilities.retain(|cap| !matches!(cap.as_str(), "computer" | "browser" | "meet" | "team"));
+        }
         let settings = Settings::load(&project).unwrap_or_default();
         let comp_cfg = load_computer_settings();
         if comp_cfg.fast_chat_enabled
@@ -2172,7 +2208,7 @@ impl ComputerTeamManager {
         let computer_desktop_enabled =
             bot.has_capability("computer") && crate::computer_use::computer_bot_desktop_enabled(&project);
         let terminal_enabled =
-            comp_settings.allow_terminal && (computer_desktop_enabled || bot.has_capability("code"));
+            !t3_turn && comp_settings.allow_terminal && (computer_desktop_enabled || bot.has_capability("code"));
         let computer_tools = ComputerTools::new(computer_desktop_enabled, live.clone());
         let browser_confirmer: crate::chrome_extension::BrowserActionConfirmer = {
             let mgr_b = Arc::clone(self);
@@ -2421,8 +2457,7 @@ impl ComputerTeamManager {
         // Always include team_tools (`render_ui_preview`, `request_secret`, `request_human_intervention` work on every bot;
         // `spawn_agent`/`spawn_agents`/`handoff_to_bot`/`compare_models` expose only when `allow_team` is true).
         extensions.push(team_tools);
-        let t3_enabled = bot.has_capability("code") &&
-            (crate::t3_code::is_installed() || crate::t3_code::is_mcp_reachable());
+        let t3_enabled = bot.has_capability("code");
         if t3_enabled {
             extensions.push(Arc::new(crate::t3_code::T3CodeTools::new(project.clone())));
         }
@@ -2507,7 +2542,7 @@ impl ComputerTeamManager {
         let mode_block = if computer_desktop_enabled {
             if let Some(vdisp) = crate::virtual_desktop::active_virtual_display() {
                 format!(
-                    "\n\nENVIRONMENT: Virtual Computer ({vdisp}), an isolated 1920×1080 Linux X11 desktop separate from the user's real laptop screen. It supports BOTH Virtual Chrome AND any installed Linux desktop GUI app (`t3code` / `T3 Code`, `code` / `VS Code`, `cursor`, `ai.opencode`, `terminal`, `files`, etc. — call `computer_act(action='list_apps')` to list all installed apps, and `open_app` / `switch_app` to launch and focus them inside {vdisp}).\n{cdp_tools_note}"
+                    "\n\nENVIRONMENT: Virtual Computer ({vdisp}), an isolated 1920×1080 Linux X11 desktop separate from the user's real laptop screen. It supports BOTH Virtual Chrome AND any installed Linux desktop GUI app (`code` / `VS Code`, `cursor`, `ai.opencode`, `terminal`, `files`, etc. — call `computer_act(action='list_apps')` to list all installed apps, and `open_app` / `switch_app` to launch and focus them inside {vdisp}).\n{cdp_tools_note}"
                 )
             } else if ext_ready {
                 format!(
@@ -2584,7 +2619,9 @@ impl ComputerTeamManager {
             String::new()
         };
         let bot_persona_block = bot.prompt_persona_block();
-        let workspace_rule = if bot.has_capability("code") {
+        let workspace_rule = if t3_turn && t3_enabled {
+            "This is a T3 Code MCP turn. Use t3_code_* directly for T3 work. Do not access T3 through any other route. If a tool fails, give the specific connection or permissions error.".to_string()
+        } else if bot.has_capability("code") {
             format!(
                 "Active project directory: `{}`. Repository/flow tools (`flow_*`) are enabled when asked about code. Never call built-in `read_file` on screenshots, binary images, or nonexistent `/home/workdir` paths.",
                 project.display()
@@ -2659,7 +2696,7 @@ impl ComputerTeamManager {
         let dexter_available = crate::dexter::is_installed() || crate::dexter::is_server_running();
         let t3_code_doc = if t3_enabled {
             "             - **T3 Code Coding Workspace (`t3_code_threads`, `t3_code_read`, `t3_code_prompt`, `t3_code_status`, `t3_code_environments`):**\n\
-               • For T3 Code use the built-in MCP tools directly, even when Computer is off. Check connectivity with `t3_code_status`. Never use shell scripts, read credentials or open a website to access T3. If authorization fails, direct the user to Devices → T3 Code MCP.\n\
+               • For T3 Code use only the built-in MCP tools, even when Computer is off. Opening T3 means listing threads. Call the requested tool directly. Use `t3_code_status` only for connection checks. Never use shell scripts, read credentials or open a website to access T3. If authorization fails, direct the user to Devices → T3 Code MCP.\n\
                • Use `t3_code_threads` to list/search previous T3 Code threads and `t3_code_read` to inspect any thread. To continue working on an existing/selected thread, call `t3_code_prompt(thread_id='<id>', goal='...')`; to start fresh, omit `thread_id`. If delivery is uncertain, do not resend. Ask the user to check the thread or refresh the token in Devices. A launched thread is not proof of completed work.\n"
         } else {
             ""
@@ -2780,9 +2817,10 @@ impl ComputerTeamManager {
                 }
 
                 let prefixes = computer_gate_prefixes();
-                let mut wgate = WorktreeGate::new(&scratch_c, prefixes)
-                    .read_only()
-                    .with_computer_browser();
+                let mut wgate = WorktreeGate::new(&scratch_c, prefixes).read_only();
+                if !t3_turn {
+                    wgate = wgate.with_computer_browser();
+                }
                 if has_web_cap {
                     wgate = wgate.with_public_https_fetch();
                     if harness_c.has_native_search() {

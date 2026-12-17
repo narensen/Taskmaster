@@ -1621,6 +1621,7 @@ function T3CodeCard() {
 
   const summaryLine = status.error ? "Unable to check T3 Code" : !info
     ? "Checking T3 Code…"
+    : info.connection_error ? info.connection_error
     : info.mcp_reachable && !info.discovered_tools.length ? "Endpoint reachable. Sync to verify the token and discover tools."
     : info.mcp_reachable
       ? `Endpoint reachable${info.t3_app_version ? ` · v${info.t3_app_version}` : ""} · ${info.discovered_tools.length} tools · ${info.configured ? "token saved" : "no token"}`
@@ -1633,7 +1634,7 @@ function T3CodeCard() {
       id="t3-code"
       icon={<Plug size={15} strokeWidth={1.7} aria-hidden />}
       title="T3 Code MCP"
-      status={failure ? "Check connection" : status.error ? "Unavailable" : !info ? "Checking…" : !info.mcp_reachable ? "Offline" : info.discovered_tools.length ? "Reachable" : "Needs sync"}
+      status={failure || info?.connection_error ? "Check connection" : status.error ? "Unavailable" : !info ? "Checking…" : !info.mcp_reachable ? "Offline" : info.discovered_tools.length ? "Connected" : "Needs sync"}
       note="Only bots with coding access can use these tools. Review each prompt before it runs. Use a local endpoint or HTTPS."
     >
       <div className="stack" style={{ gap: 10 }}>

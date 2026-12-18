@@ -69,7 +69,7 @@ Live uses Android's on-device recognizer while offline speech plays. A recognize
 
 ## PersonaPlex on a Pixel
 
-Android 2.4.0 adds **Bots → Assistant → Call PersonaPlex**. This separate voice-only mode sends live microphone audio to a directly paired Linux computer. It uses the NATF0 stock voice, cannot call tools and does not receive your calendar or Taskmaster history. Use **Go live** for context, reminders and commands. Closing the screen or backgrounding the app ends the call. Use headphones to limit echo.
+In Android 2.5.1, open **Bots → PersonaPlex → Start voice call**. The directory uses the same cloud workspace snapshot as the web companion and shows a warning when the last sync is stale. Open a bot to see its latest conversation. This separate voice-only mode sends live microphone audio to a directly paired Linux computer. It uses the NATF0 stock voice, cannot call tools and does not receive your calendar or Taskmaster history. Use **Go live** for context, reminders and commands. Closing the screen or backgrounding the app ends the call. Use headphones to limit echo.
 
 Android 2.5.0 requires a new APK and an updated daemon and worker. Calls use 32 kbps constant-rate Opus in each direction. Four 20 ms packets share one 80 ms WebSocket message (320 bytes). Audio payload totals 28.8 MB per hour before network overhead. Older clients can still request raw PCM by omitting the codec header. The new app waits for explicit Opus acknowledgement before opening the microphone.
 

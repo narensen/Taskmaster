@@ -1282,10 +1282,12 @@ export class TaskmasterClient {
     const q =
       `${base}/rest/v1/tm_bot_messages?machine_id=eq.${encodeURIComponent(
         this.machine.supabaseMachineId!
-      )}&bot_id=eq.${encodeURIComponent(botId)}&seq=gt.${afterSeq}&order=seq.asc&limit=200`;
+      )}&bot_id=eq.${encodeURIComponent(botId)}&seq=gt.${afterSeq}&order=seq.${afterSeq ? "asc" : "desc"}&limit=200`;
     const res = await this.fetchImpl(q, { headers: await this.supabaseRestHeaders() });
     if (!res.ok) throw new Error(`Could not load messages (${res.status}).`);
-    return ((await res.json()) as BotMessageRow[]) ?? [];
+    // Initial snapshots take the newest page. Cursor-based catch-up must not skip rows.
+    const rows = (await res.json()) as BotMessageRow[];
+    return afterSeq ? rows : rows.reverse();
   }
 
   async startComputerSession(input: {

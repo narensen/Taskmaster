@@ -24,7 +24,7 @@ import { RunsScreen } from "./src/screens/RunsScreen";
 import { RunDetailScreen } from "./src/screens/RunDetailScreen";
 import { FilesScreen } from "./src/screens/FilesScreen";
 import { IssuesScreen } from "./src/screens/IssuesScreen";
-import { BotsScreen } from "./src/screens/BotsScreen";
+import { BotsScreen } from "./src/screens/BotDirectory";
 import { ComputerScreen } from "./src/screens/ComputerScreen";
 import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
@@ -126,10 +126,15 @@ function Devices({ theme }: { theme: ThemePalette }) {
     void saveMachines(next, active.id);
   }, [active, machines]);
 
+  const probedHost = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!active) return;
+    if (probedHost.current !== active.id) {
+      probedHost.current = active.id;
+      void probe().catch(() => {});
+    }
     const sub = AppState.addEventListener("change", (state) => {
-      if (state === "active") void probe();
+      if (state === "active") void probe().catch(() => {});
     });
     return () => sub.remove();
   }, [active, probe]);

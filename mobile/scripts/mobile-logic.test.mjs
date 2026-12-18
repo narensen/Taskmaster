@@ -1134,3 +1134,34 @@ test("scanner accepts one-time desktop offers and rejects unrelated or reusable 
   assert.equal(scanOffer(qr).supabaseMachineId, "desk");
   assert.equal(scanOffer(qr).directUrl, undefined);
 });
+
+test("cloud conversations open on the newest 200 messages in reading order", async () => {
+  const client = new TaskmasterClient({
+    id: "paired", role: "laptop", tier: "relay", online: true,
+    supabaseUrl: "https://demo.supabase.co", supabaseMachineId: "desk",
+    supabaseAnonKey: "anon", supabasePhoneToken: "phone",
+  }, async url => {
+    const query = new URL(url).searchParams;
+    const rows = Array.from({ length: 250 }, (_, i) => ({ seq: i + 1 }));
+    if (query.get("order") === "seq.desc") rows.reverse();
+    return Response.json(rows.slice(0, Number(query.get("limit"))));
+  });
+  const rows = await client.listBotMessages("bot");
+  assert.equal(rows.length, 200);
+  assert.equal(rows[0].seq, 51);
+  assert.equal(rows.at(-1).seq, 250);
+});
+
+test("directory matches web activity priority and orders finished runs by time", async () => {
+  const { botActivity } = await import("../src/store/botActivity.ts");
+  const activity = botActivity([
+    { bot_id: "a", status: "done", created_at: 40 },
+    { bot_id: "a", status: "needs_human", created_at: 10 },
+    { bot_id: "a", status: "running", created_at: 30 },
+    { status: "done", created_at: 1 },
+    { status: "done", created_at: 3 },
+    { status: "done", created_at: 2 },
+  ]);
+  assert.equal(activity.get("a").status, "needs_human");
+  assert.equal(activity.get("taskmaster-pa").created_at, 3);
+});

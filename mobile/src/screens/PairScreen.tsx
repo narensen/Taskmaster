@@ -30,7 +30,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
   const [scanning, setScanning] = useState(false);
   const [manual, setManual] = useState(Boolean(initialLink));
   const claimed = useRef(false);
-  const [assistant, setAssistant] = useState(false);
+  const [assistant, setAssistant] = useState<"assistant" | "persona">();
   const [pasteInput, setPasteInput] = useState(initialLink ?? "");
   const [name, setName] = useState("Oracle ARM64 VM");
   const [role, setRole] = useState<MachineRole>("oracle-vm");
@@ -196,7 +196,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       contentContainerStyle={styles.container}
       keyboardShouldPersistTaps="handled"
     >
-      {assistant && <Assistant theme={theme} context={() => ""} close={() => setAssistant(false)} />}
+      {assistant && <Assistant persona={assistant === "persona"} theme={theme} context={() => ""} close={() => setAssistant(undefined)} />}
       <View style={styles.headerRow}>
         <View style={{ flex: 1 }}>
           <Text style={[styles.title, { color: theme.ink }]}>Pair your computer</Text>
@@ -232,10 +232,16 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         <Text style={{ color: theme.ink }}>{manual ? "Hide manual setup" : "Use a link or enter details"}</Text>
       </Pressable>}
       {!scanning && !busy && !onCancel && Platform.OS === "android" && (
-        <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant(true)}>
+        <View style={{ gap: 12 }}>
+        <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant("persona")}>
+          <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>PersonaPlex</Text>
+          <Text style={{ color: theme.muted }}>Pair directly for live voice conversations</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant("assistant")}>
           <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>Use Assistant on this phone</Text>
           <Text style={{ color: theme.muted }}>Alarms, reminders and calendar without pairing</Text>
         </Pressable>
+        </View>
       )}
       {manual && <>
       <View style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]}>

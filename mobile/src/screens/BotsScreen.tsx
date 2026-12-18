@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
   Platform,
   FlatList,
   Modal,
@@ -52,16 +53,16 @@ function botShade(id: string): string {
   return BOT_SHADES[hash % BOT_SHADES.length] ?? "#A6A6A6";
 }
 
-interface BotsScreenProps {
+export interface BotsScreenProps {
   theme: ThemePalette;
   client: TaskmasterClient;
   repoFiles: string[];
   runContext: () => string;
 }
 
-export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenProps) {
+export function BotChat({ theme, client, repoFiles, runContext, initialBot, back }: BotsScreenProps & { initialBot: BotSummary; back: () => void }) {
   const [assistant, setAssistant] = useState(false);
-  const [bots, setBots] = useState<BotSummary[]>([{ id: "taskmaster-pa", name: "Taskmaster" }]);
+  const [bots, setBots] = useState<BotSummary[]>([initialBot]);
   const [showConnectors, setShowConnectors] = useState(false);
   const [showRoutines, setShowRoutines] = useState(false);
   const [routines, setRoutines] = useState<MobileRoutineSummary[]>([]);
@@ -70,7 +71,7 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
   const [watchUrl, setWatchUrl] = useState("");
   const [watchPrompt, setWatchPrompt] = useState("");
   const [routineBusyId, setRoutineBusyId] = useState<string | null>(null);
-  const [activeBotId, setActiveBotId] = useState<string>("taskmaster-pa");
+  const activeBotId = initialBot.id;
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
   const [liveReply, setLiveReply] = useState<BotMessageRow | null>(null);
   const [messages, setMessages] = useState<BotMessageRow[]>([]);
@@ -97,8 +98,6 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
   const [pages, setPages] = useState<BotPage[]>([]);
   const [tasks, setTasks] = useState<BotTask[]>([]);
   const [openPage, setOpenPage] = useState<BotPage | null>(null);
-  const [newBotOpen, setNewBotOpen] = useState(false);
-  const [newBotPrompt, setNewBotPrompt] = useState("");
   const [t3Open, setT3Open] = useState(false);
   const [t3Error, setT3Error] = useState("");
   const [t3Status, setT3Status] = useState<T3CodeStatusSummary | null>(null);
@@ -114,15 +113,16 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
   const activeRec = useRef<ActiveVoiceRecording | null>(null);
   const pendingCancelRef = useRef(false);
   const spokenEventsRef = useRef<Set<string>>(new Set());
-  const lastSeqRef = useRef(0);
+  const list = useRef<FlatList<BotMessageRow>>(null);
+  const follow = useRef(true);
   const lastReadbackAtRef = useRef<number | null>(null);
   const lastDraftEditedRef = useRef(false);
 
   const symbolIndex = useMemo(() => buildRepoSymbolIndex(repoFiles), [repoFiles]);
 
   const activeBot = useMemo(
-    () => bots.find((b) => b.id === activeBotId) ?? bots[0] ?? { id: "taskmaster-pa", name: "Taskmaster" },
-    [bots, activeBotId]
+    () => bots.find((b) => b.id === activeBotId) ?? initialBot,
+    [bots, activeBotId, initialBot]
   );
 
   const botSessions = useMemo(
@@ -194,9 +194,7 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
       setRoutines(routineRows);
       setWakeWord(compSettings.voice_wake_word?.trim() ?? "");
       setVoiceSendEnabled(Boolean(compSettings.voice_send_enabled));
-      if (msgRows.length > 0) {
-        lastSeqRef.current = Math.max(...msgRows.map((m) => m.seq || 0));
-      }
+      setError(old => old?.startsWith("Couldn’t refresh") ? null : old);
       setCloudFallback(caps.cloudFallback);
     } catch (err) {
       if (version === loadVersion.current) setError("Couldn’t refresh this conversation. Pull down to try again.");
@@ -219,6 +217,9 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
       if (!stopped) timer = setTimeout(poll, 6000);
     }
     void poll();
+    const foreground = AppState.addEventListener("change", state => {
+      if (state === "active") void loadData();
+    });
     setLiveReply(null);
     const sub = client.subscribeBotMessages(activeBot.id, {
       onMessage: (row) => {
@@ -238,6 +239,7 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
       stopped = true;
       ++loadVersion.current;
       clearTimeout(timer);
+      foreground.remove();
       sub.close();
     };
   }, [client, activeBot.id, loadData]);
@@ -520,77 +522,20 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
       {!openPage ? (
         <>
           <View style={styles.hero}>
-            <View style={[styles.mark, { borderColor: theme.line, backgroundColor: theme.surfaceElevated }]}>
-              <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "700" }}>
-                {(activeBot.name || "B").slice(0, 1).toUpperCase()}
-              </Text>
-            </View>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={[styles.kicker, { color: theme.muted }]}>ROSTER</Text>
-              <Text style={[styles.heroTitle, { color: theme.ink }]}>Bots</Text>
-              <Text style={{ color: theme.muted, fontSize: 13 }}>
-                {bots.length} {bots.length === 1 ? "assistant" : "assistants"}
-                {liveJob ? " · one is working" : " · ready when you are"}
-              </Text>
-            </View>
-            {Platform.OS === "android" && <Pressable accessibilityRole="button" onPress={() => {
+            <Pressable accessibilityRole="button" onPress={back} style={{ minHeight: 44, justifyContent: "center" }}>
+              <Text style={{ color: theme.muted }}>‹ Directory</Text>
+            </Pressable>
+            <Text numberOfLines={1} style={{ flex: 1, color: theme.ink, fontSize: 18, fontWeight: "600" }}>{activeBot.name}</Text>
+            <Pressable onPress={() => setT3Open(!t3Open)} style={{ paddingVertical: 14 }}>
+              <Text style={{ color: theme.ink }}>T3 Code</Text>
+            </Pressable>
+            {Platform.OS === "android" && <Pressable onPress={() => {
               void stopMobileSpeech();
               setAssistant(true);
-            }} style={[styles.ghostBtn, { borderColor: theme.line, minHeight: 44, justifyContent: "center" }]}>
-              <Text style={{ color: theme.ink, fontWeight: "600" }}>Assistant</Text>
+            }} style={{ paddingVertical: 14 }}>
+              <Text style={{ color: theme.ink }}>Voice</Text>
             </Pressable>}
           </View>
-          <View style={[styles.rule, { backgroundColor: theme.line }]} accessibilityElementsHidden>
-            <View style={{ width: "28%", height: 2, backgroundColor: accent }} />
-          </View>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.botTabs}
-          >
-            {bots.map((b) => {
-              const active = b.id === activeBot.id;
-              const color = botShade(b.id);
-              return (
-                <Pressable
-                  key={b.id}
-                  onPress={() => setActiveBotId(b.id)}
-                  style={[
-                    styles.botTab,
-                    {
-                      borderColor: theme.line,
-                      borderTopColor: color,
-                      backgroundColor: active ? theme.surfaceElevated : theme.surface,
-                    },
-                  ]}
-                >
-                  <Text style={{ color: active ? theme.ink : theme.muted, fontSize: 12, fontWeight: "600" }}>
-                    {b.name}
-                  </Text>
-                </Pressable>
-              );
-            })}
-            <Pressable
-              onPress={() => setNewBotOpen((v) => !v)}
-              style={[styles.botTab, { borderColor: theme.line, backgroundColor: theme.surface }]}
-            >
-              <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>+ New</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                setT3Open(!t3Open);
-              }}
-              style={[
-                styles.botTab,
-                {
-                  borderColor: t3Open ? theme.ink : theme.line,
-                  backgroundColor: t3Open ? theme.surfaceElevated : theme.surface,
-                },
-              ]}
-            >
-              <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>T3 Code</Text>
-            </Pressable>
-          </ScrollView>
           <Pressable accessibilityRole="button" onPress={() => void showProviders()}
             style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 16, gap: 10, minHeight: 44 }}>
             <Text style={{ color: theme.ink, fontWeight: "600" }}>Provider settings</Text>
@@ -931,37 +876,6 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
               </ScrollView>}
             </View>
           )}
-          {newBotOpen ? (
-            <View style={[styles.steerRow, { paddingHorizontal: 12, marginBottom: 6 }]}>
-              <TextInput
-                value={newBotPrompt}
-                onChangeText={setNewBotPrompt}
-                placeholder="What should this bot do?"
-                placeholderTextColor={theme.muted}
-                style={[styles.input, { color: theme.ink, borderColor: theme.line, flex: 1 }]}
-              />
-              <Pressable
-                onPress={async () => {
-                  const clean = newBotPrompt.trim();
-                  if (!clean) return;
-                  try {
-                    const res = await client.converseBot(clean);
-                    setNewBotPrompt("");
-                    setNewBotOpen(false);
-                    setActiveBotId(res.bot.id);
-                    await loadData();
-                  } catch (err) {
-                    setError(err instanceof Error ? err.message : String(err));
-                  }
-                }}
-                style={[styles.sendBtn, { backgroundColor: theme.accentBg }]}
-              >
-                <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "600" }}>
-                  Create
-                </Text>
-              </Pressable>
-            </View>
-          ) : null}
           {(pages.length > 0 || tasks.length > 0) ? (
             <ScrollView
               horizontal
@@ -1103,6 +1017,11 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
       ) : null}
 
       <FlatList
+        ref={list}
+        onScroll={({ nativeEvent: e }) => {
+          follow.current = e.contentSize.height - e.layoutMeasurement.height - e.contentOffset.y < 80;
+        }}
+        onContentSizeChange={() => { if (follow.current) list.current?.scrollToEnd({ animated: false }); }}
         data={messages}
         keyExtractor={(m) => m.message_key}
         contentContainerStyle={styles.listContent}
@@ -1256,10 +1175,6 @@ export function BotsScreen({ theme, client, repoFiles, runContext }: BotsScreenP
 const styles = StyleSheet.create({
   root: { flex: 1 },
   hero: { flexDirection: "row", alignItems: "center", paddingHorizontal: 14, paddingTop: 14, paddingBottom: 10, gap: 12 },
-  mark: { width: 44, height: 44, borderRadius: 12, borderWidth: 1, alignItems: "center", justifyContent: "center" },
-  kicker: { fontSize: 11, fontWeight: "700", letterSpacing: 1.4 },
-  heroTitle: { fontSize: 28, fontWeight: "700", letterSpacing: -0.6 },
-  rule: { height: 2, marginHorizontal: 14, marginBottom: 6, borderRadius: 1, overflow: "hidden" },
   botTabs: { paddingHorizontal: 12, paddingVertical: 8, gap: 8, flexGrow: 0 },
   botTab: { borderWidth: 1, borderTopWidth: 3, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
   jobCard: { marginHorizontal: 12, marginBottom: 8, padding: 12, borderWidth: 1, borderRadius: 16, gap: 6 },

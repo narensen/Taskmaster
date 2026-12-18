@@ -16,7 +16,8 @@ async function reminders(): Promise<Reminder[]> {
   }).sort((a, b) => a.at - b.at);
 }
 
-export function Assistant({ theme, client, context, close }: {
+export function Assistant({ theme, client, context, close, persona = false }: {
+  persona?: boolean;
   theme: ThemePalette; client?: TaskmasterClient; context: () => string; close: () => void;
 }) {
   const native = getLocalVoiceNative();
@@ -190,10 +191,17 @@ export function Assistant({ theme, client, context, close }: {
     <SafeAreaView style={{ flex: 1, backgroundColor: theme.bg }}>
       <KeyboardAvoidingView style={{ flex: 1, padding: 16, gap: 12 }} behavior="height">
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ color: theme.ink, fontSize: 24, fontWeight: "600" }}>Assistant</Text>
+          <Text style={{ color: theme.ink, fontSize: 24, fontWeight: "600" }}>{persona ? "PersonaPlex" : "Assistant"}</Text>
           {button("Close", close)}
         </View>
-        {duplex ? <View style={{ flex: 1, justifyContent: "center", gap: 20 }}>
+        {persona && !duplex ? <View style={{ flex: 1, justifyContent: "center", gap: 20 }}>
+          <Text style={{ color: theme.ink, fontSize: 30, fontWeight: "600" }}>Talk to PersonaPlex</Text>
+          <Text style={{ color: theme.muted, fontSize: 16, lineHeight: 24 }}>A voice-only conversation with your computer. You can interrupt at any time. For text, tasks and reminders, use Assistant.</Text>
+          {client?.transportMeta.tier === "direct"
+            ? button("Start voice call", () => void start(true), true)
+            : <Text style={{ color: theme.ink, lineHeight: 22 }}>{client ? "Cloud relay supports Assistant chat. For PersonaPlex, open Devices and pair using your computer’s direct HTTPS link." : "Close this screen and scan your computer’s direct HTTPS pairing QR to enable calls."}</Text>}
+          {error && <Text accessibilityRole="alert" style={{ color: theme.ink }}>{error}</Text>}
+        </View> : duplex ? <View style={{ flex: 1, justifyContent: "center", gap: 20 }}>
           <Text style={{ color: theme.ink, fontSize: 26, fontWeight: "600" }}>PersonaPlex</Text>
           <Text style={{ color: theme.muted, lineHeight: 22 }}>Audio goes directly to your computer. Speak anytime, even during a reply. Use headphones to reduce echo. Switch back to Assistant for reminders and actions.</Text>
           <Text accessibilityLiveRegion="polite" style={{ color: theme.ink }}>{phase}</Text>

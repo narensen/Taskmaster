@@ -18,6 +18,8 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await page.setViewportSize({ width: 360, height: 780 });
   let clicks = 0;
   let frames = 0;
+  const screenHashes: Array<string | undefined> = [];
+  const screenResults = new Map<string, unknown>();
   let voiceStarts = 0;
   let emit: ((text: string, via: string) => void) | undefined;
   await page.routeWebSocket("wss://fixture.supabase.co/**", socket => {
@@ -133,7 +135,13 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       if (kind === "dexter.status") return json([{ id: "dexter" }]);
       if (kind === "computer.screen") {
         expect(payload_json.source).toBe("desktop");
-        return json([{ id: "frame-" + ++frames }]);
+        screenHashes.push(payload_json.since_hash);
+        const id = "frame-" + ++frames;
+        screenResults.set(id, payload_json.since_hash === "desktop-hash-1"
+          ? { mime: "image/png", hash: "desktop-hash-1", unchanged: true }
+          : { mime: "image/png", hash: "desktop-hash-1", unchanged: false,
+              data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" });
+        return json([{ id }]);
       }
       if (kind === "computer.providers") return json([{ id: "providers" }]);
       if (kind === "computer.ask") {
@@ -152,8 +160,10 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       return json([{ status: "done", result_json: { ok: true } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.dexter"))
       return json([{ status: "done", result_json: { dexter: { installed: true, running: false } } }]);
-    if (path === "tm_commands" && req.url().includes("id=eq.frame-"))
-      return json([{ status: "done", result_json: { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" } }]);
+    if (path === "tm_commands" && req.url().includes("id=eq.frame-")) {
+      const id = new URL(req.url()).searchParams.get("id")?.replace(/^eq\./, "") ?? "";
+      return json([{ status: "done", result_json: screenResults.get(id) }]);
+    }
     if (path === "tm_commands" && req.url().includes("id=eq.voice-job"))
       return json([{status:"done",result_json:{id:"voice-run",status:"running",bot_id:"tester",task:"review the README"}}]);
     if (path === "tm_computer_state") return json([{sessions_json:[{id:"voice-run",status:"done",final_reply:"The setup command is outdated.",task:"review the README"}]}]);
@@ -255,6 +265,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   expect(clicks).toBe(1);
   await page.getByText("Close screen").click();
   frames = 0;
+  screenHashes.length = 0;
   await page.getByRole("combobox", { name: "Provider" }).selectOption("codex");
   await page.getByRole("combobox", { name: "Model" }).selectOption("example");
   await page.getByText("Provider settings").click();
@@ -269,6 +280,9 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await expect(page.getByText("Dexter installed · idle")).toBeVisible();
   await expect(page.getByText("Send one click")).toHaveCount(0);
   await expect.poll(() => frames).toBe(2);
+  expect(screenHashes[0]).toBeUndefined();
+  expect(screenHashes[1]).toBe("desktop-hash-1");
+  await expect(page.getByAltText("Computer desktop")).toBeVisible();
   await page.getByText("Close screen").click();
   await expect(page.getByAltText("Computer desktop")).toHaveCount(0);
   await page.getByRole("button", { name: "Check progress" }).click();

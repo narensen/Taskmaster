@@ -2219,6 +2219,14 @@ async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<
     execute_command_inner(app, kind, payload).await
 }
 
+fn relay_screen_body(payload: &Value) -> Value {
+    let mut body = json!({ "compact": true });
+    if let Some(since_hash) = payload.get("since_hash").and_then(Value::as_str) {
+        body["since_hash"] = json!(since_hash);
+    }
+    body
+}
+
 async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> Result<Value, String> {
     match kind {
         "refresh" => Ok(json!({ "ok": true })),
@@ -2605,7 +2613,7 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 }
             }
             let body: crate::api::ops::ScreenPreviewBody =
-                serde_json::from_value(json!({ "compact": true })).map_err(|e| format!("{e}"))?;
+                serde_json::from_value(relay_screen_body(payload)).map_err(|e| format!("{e}"))?;
             body_of(
                 crate::api::ops::computer_screen(State(app.clone()), Some(Json(body))).await,
             )
@@ -3239,6 +3247,18 @@ mod tests {
         assert_eq!(
             cfg.sql_editor_url().as_deref(),
             Some("https://supabase.com/dashboard/project/demo-project/sql/new")
+        );
+    }
+
+    #[test]
+    fn relay_screen_forwards_since_hash_for_incremental_preview() {
+        assert_eq!(
+            relay_screen_body(&json!({ "source": "desktop" })),
+            json!({ "compact": true })
+        );
+        assert_eq!(
+            relay_screen_body(&json!({ "source": "desktop", "since_hash": "abc123" })),
+            json!({ "compact": true, "since_hash": "abc123" })
         );
     }
 

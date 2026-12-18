@@ -1043,6 +1043,89 @@ test("TaskmasterClient exposes Computer and Chrome Extension status, pause, and 
   assert.deepEqual(relayCommands[0].payload_json, { source: "chrome" });
 });
 
+test("desktop screen preview passes since_hash, returns hash, and omits frame data when unchanged over direct and relay", async () => {
+  const directBodies = [];
+  const direct = new TaskmasterClient(
+    {
+      id: "m-screen-direct",
+      name: "Laptop",
+      role: "laptop",
+      directUrl: "http://127.0.0.1:4310",
+      token: "tok-screen",
+      tier: "direct",
+      online: true,
+    },
+    async (url, init) => {
+      const s = String(url);
+      if (s.endsWith("/api/computer/screen")) {
+        const body = JSON.parse(String(init?.body));
+        directBodies.push(body);
+        if (body.since_hash === "hash-2") {
+          return Response.json({ mime: "image/jpeg", hash: "hash-2", unchanged: true });
+        }
+        return Response.json({ mime: "image/jpeg", data: "fresh-frame", hash: "hash-2", unchanged: false });
+      }
+      return Response.json({ error: "unexpected request" }, { status: 404 });
+    }
+  );
+
+  const first = await direct.captureComputerScreen("desktop");
+  assert.equal(first.hash, "hash-2");
+  assert.equal(first.data, "fresh-frame");
+  assert.equal(first.unchanged, false);
+  assert.deepEqual(directBodies[0], { compact: true });
+
+  const unchanged = await direct.captureComputerScreen("desktop", "hash-2");
+  assert.equal(unchanged.hash, "hash-2");
+  assert.equal(unchanged.data, null);
+  assert.equal(unchanged.unchanged, true);
+  assert.deepEqual(directBodies[1], { compact: true, since_hash: "hash-2" });
+
+  const relayCommands = [];
+  const relayResults = new Map();
+  const relay = new TaskmasterClient(
+    {
+      id: "m-screen-relay",
+      name: "Laptop",
+      role: "laptop",
+      supabaseUrl: "https://demo.supabase.co",
+      supabaseAnonKey: "anon",
+      supabaseMachineId: "mach-screen",
+      supabasePhoneToken: "jwt",
+      tier: "relay",
+      online: true,
+    },
+    async (url, init) => {
+      const s = String(url);
+      if (s.includes("/rest/v1/tm_commands") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        assert.equal(body.kind, "computer.screen");
+        relayCommands.push(body);
+        const id = "screen-cmd-" + relayCommands.length;
+        relayResults.set(
+          id,
+          body.payload_json.since_hash === "hash-2"
+            ? { source: "desktop", mime: "image/jpeg", hash: "hash-2", unchanged: true }
+            : { source: "desktop", mime: "image/jpeg", data: "relay-frame", hash: "hash-2", unchanged: false }
+        );
+        return Response.json([{ id }]);
+      }
+      if (s.includes("/rest/v1/tm_commands?id=eq.screen-cmd-")) {
+        const id = new URL(s).searchParams.get("id").replace(/^eq\./, "");
+        return Response.json([{ status: "done", result_json: relayResults.get(id) }]);
+      }
+      return Response.json([]);
+    }
+  );
+
+  const relayUnchanged = await relay.captureComputerScreen("desktop", "hash-2");
+  assert.equal(relayUnchanged.source, "desktop");
+  assert.equal(relayUnchanged.hash, "hash-2");
+  assert.equal(relayUnchanged.data, null);
+  assert.equal(relayUnchanged.unchanged, true);
+  assert.deepEqual(relayCommands[0].payload_json, { source: "desktop", since_hash: "hash-2" });
+});
+
 test("T3 sign-in backs off on a stalled relay without delaying the first check", async (t) => {
   let now = 0;
   t.mock.method(Date, "now", () => now);

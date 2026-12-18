@@ -418,6 +418,7 @@ export interface ComputerScreenSnapshot {
   source: "desktop" | "chrome";
   mime: string;
   data?: string | null;
+  hash?: string | null;
   url?: string | null;
   title?: string | null;
   unchanged?: boolean;

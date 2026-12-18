@@ -1806,47 +1806,65 @@ export class TaskmasterClient {
     );
   }
 
-  async captureComputerScreen(source: "desktop" | "chrome" = "desktop"): Promise<ComputerScreenSnapshot> {
+  async captureComputerScreen(
+    source: "desktop" | "chrome" = "desktop",
+    sinceHash?: string | null | { sinceHash?: string | null; since_hash?: string | null }
+  ): Promise<ComputerScreenSnapshot> {
+    const since =
+      typeof sinceHash === "string"
+        ? sinceHash
+        : sinceHash?.sinceHash ?? sinceHash?.since_hash ?? undefined;
     return this.withAutoFallback<ComputerScreenSnapshot>(
       async () => {
         if (source === "chrome") {
           const res = await this.directJson<{
-            frame?: { mime?: string; data_base64?: string; url?: string; title?: string };
+            frame?: { mime?: string; data_base64?: string; hash?: string; url?: string; title?: string };
             stale?: boolean;
           }>("/api/extension/screen?fresh=1");
           return {
             source: "chrome",
             mime: res.frame?.mime ?? "image/jpeg",
             data: res.frame?.data_base64 ?? null,
+            hash: res.frame?.hash ?? null,
             url: res.frame?.url ?? null,
             title: res.frame?.title ?? null,
             stale: res.stale,
           };
         }
-        const res = await this.directJson<{ mime?: string; data?: string; unchanged?: boolean }>(
-          "/api/computer/screen",
-          { method: "POST", body: { compact: true } }
-        );
+        const res = await this.directJson<{
+          mime?: string;
+          data?: string;
+          hash?: string;
+          unchanged?: boolean;
+        }>("/api/computer/screen", {
+          method: "POST",
+          body: { compact: true, ...(since ? { since_hash: since } : {}) },
+        });
         return {
           source: "desktop",
           mime: res.mime ?? "image/jpeg",
           data: res.data ?? null,
+          hash: res.hash ?? null,
           unchanged: res.unchanged,
         };
       },
       async () => {
+        const payload: Record<string, unknown> = { source };
+        if (since) payload.since_hash = since;
         const res = await this.sendRelayCommand<{
           source?: string;
           mime?: string;
           data?: string;
+          hash?: string;
           url?: string;
           title?: string;
           unchanged?: boolean;
-        }>("computer.screen", { source }, 20000);
+        }>("computer.screen", payload, 20000);
         return {
           source: res.source === "chrome" ? "chrome" : "desktop",
           mime: res.mime ?? "image/jpeg",
           data: res.data ?? null,
+          hash: res.hash ?? null,
           url: res.url ?? null,
           title: res.title ?? null,
           unchanged: res.unchanged,

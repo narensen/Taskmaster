@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-export const STATE = join(tmpdir(), "taskmaster-e2e.json");
+// Parallel worktrees must never tear down each other’s test daemon.
+export const STATE = join(tmpdir(), `taskmaster-e2e-${process.env.TM_E2E_RUN_ID}.json`);
 
 export default async function setup() {
   const root = resolve(here, "../..");
@@ -100,7 +101,7 @@ export default async function setup() {
     fixture = { url: fUrl, token: ((await fPaired.json()) as { token: string }).token, pid: f.pid! };
     f.unref();
   }
-  writeFileSync(STATE, JSON.stringify({ url, token, pid: child.pid, base, project, fixture }));
+  writeFileSync(STATE, JSON.stringify({ url, token, pid: child.pid, base, project, fixture }), { mode: 0o600, flag: "wx" });
 }
 
 // A test daemon never talks to the person's compositor, portals or local models.

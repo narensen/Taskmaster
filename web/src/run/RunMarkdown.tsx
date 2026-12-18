@@ -43,14 +43,10 @@ function inlineNodes(text: string, prefix: string): ReactNode[] {
             {label}
           </ExternalLink>,
         );
-      } else if (looksLikePath(href)) {
+      } else if (!/^[a-z][a-z0-9+.-]*:(?!\d+(?::\d+)?$)/i.test(href) && looksLikePath(href)) {
         nodes.push(<KnownPath key={`${prefix}-p-${key++}`} path={href} />);
       } else {
-        nodes.push(
-          <ExternalLink key={`${prefix}-a-${key++}`} href={href}>
-            {label}
-          </ExternalLink>,
-        );
+        nodes.push(<Fragment key={`${prefix}-label-${key++}`}>{label}</Fragment>);
       }
     } else if (match[7] !== undefined) {
       nodes.push(

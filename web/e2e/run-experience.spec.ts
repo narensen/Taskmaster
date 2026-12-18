@@ -73,6 +73,7 @@ test("run prose renders safe Markdown, wraps long lines and exposes tool disclos
   const secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx";
   const prose = [
     "## Findings",
+    "[Untrusted link](javascript:alert) and [Docs](https://example.org/help)",
     "",
     "- **Ready** for `app/main.ts`",
     "- Long line: " + "x".repeat(420),
@@ -101,6 +102,8 @@ test("run prose renders safe Markdown, wraps long lines and exposes tool disclos
   await master.getByTestId("agent-headline").click();
   const proseEl = master.locator(".stream-prose").first();
   await expect(proseEl.getByRole("heading", { name: "Findings" })).toBeVisible();
+  await expect(proseEl.getByRole("link", { name: "Untrusted link" })).toHaveCount(0);
+  await expect(proseEl.getByRole("link", { name: "Docs" })).toHaveAttribute("href", "https://example.org/help");
   await expect(proseEl.locator("strong")).toHaveText("Ready");
   await expect(proseEl.locator("pre")).toContainText("const veryLong");
   await expect(proseEl.locator("table")).toContainText("payload");

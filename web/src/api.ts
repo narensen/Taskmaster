@@ -2847,9 +2847,10 @@ export const api = {
   },
   getComputerSession: (id: string) =>
     call<ComputerSession>("GET", `/api/computer/sessions/${enc(id)}`, undefined, 15_000),
-  resumeComputerSession: (id: string, note?: string, opts?: { harness?: string; model?: string }) =>
+  resumeComputerSession: (id: string, note?: string, opts?: { handoff_id?: string; harness?: string; model?: string }) =>
     call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, {
       note,
+      handoff_id: opts?.handoff_id,
       ...(opts?.harness ? { harness: opts.harness } : {}),
       ...(opts?.model ? { model: opts.model } : {}),
     }),
@@ -4060,6 +4061,7 @@ export interface ComputerLimit {
 }
 
 export interface ComputerSessionSummary {
+  handoff?: ComputerSession["handoff"];
   verification?: ComputerVerification | null;
   id: string;
   bot_id?: string;

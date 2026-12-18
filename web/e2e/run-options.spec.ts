@@ -182,6 +182,7 @@ test("global popup notifies for Computer clarification questions and Computer pr
     }
     if (url.pathname === `/api/computer/sessions/${session.id}/resume` && req.method() === "POST") {
       const body = req.postDataJSON() as { note?: string } | null;
+      expect(req.postDataJSON().handoff_id).toBe(session.handoff.id);
       sentNote = body?.note ?? null;
       resolved = true;
       return route.fulfill({ json: { ...session, status: "running", handoff: null } });

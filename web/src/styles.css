@@ -28647,3 +28647,22 @@ a,
 .connection-banner > span { overflow-wrap: anywhere; }
 .connection-banner > button { flex: none; }
 .connection-banner [aria-hidden="true"]:is(span) { font-variant-numeric: tabular-nums; }
+
+/* Long prompts and actions must stay reachable above phone navigation. */
+.shell .comp-global-popup {
+  max-height: calc(100dvh - 36px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.shell .comp-global-popup > * { flex-shrink: 0; }
+.shell .comp-global-popup-head > .row { min-width: 0; flex-wrap: wrap; }
+.shell .comp-global-popup-shot img { object-fit: contain; }
+@media (max-width: 900px) {
+  .shell .comp-global-popup {
+    right: 12px;
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    max-height: calc(100dvh - 84px - env(safe-area-inset-bottom) - env(safe-area-inset-top));
+  }
+  .shell .comp-global-popup button { min-height: 44px; }
+}

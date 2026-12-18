@@ -39,3 +39,20 @@ test("reopening a budget menu focuses the saved choice", async ({ page, openFixt
   await page.keyboard.press("Escape");
   await expect(budget).toBeFocused();
 });
+
+test("a secret handoff hides desktop images and reply controls outside the bot", async ({ page, openFixture }) => {
+  const session = {
+    id: "paused-session", bot_id: "taskmaster-pa", status: "needs_human",
+    handoff: { id: "secret-1", category: "secret", reason: "Sign in", options: ["Continue"] },
+    latest_screen: { mime: "image/jpeg", data: "AA==" },
+  };
+  await page.route("**/api/computer/sessions", route => route.fulfill({ json: { sessions: [session] } }));
+  await page.route("**/api/computer/sessions/paused-session", route => route.fulfill({ json: session }));
+  await openFixture("/runs/new");
+  const popup = page.getByTestId("computer-handoff-popup");
+  await expect(popup).toContainText("Enter secrets on your computer");
+  await expect(popup.locator("input, img, button[type=submit]")).toHaveCount(0);
+  await expect(popup.getByText("Continue")).toHaveCount(0);
+  await popup.getByRole("button", { name: "Open Bot" }).click();
+  await expect(page).toHaveURL(/bot=taskmaster-pa&session=paused-session/);
+});

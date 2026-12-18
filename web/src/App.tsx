@@ -35,7 +35,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api, setToken, token, tokenFromRedirect, type Bot as BotRecord, type ComputerSession, type RunSummary } from "./api";
+import { api, ApiError, setToken, token, tokenFromRedirect, type Bot as BotRecord, type ComputerSession, type RunSummary } from "./api";
 import { Link, match, navigate, usePath, useSearch } from "./router";
 import { Gallery } from "./pages/Gallery";
 import { BootScreenLoader, RouteLoader } from "./components/LaunchLoader";
@@ -1233,12 +1233,14 @@ function useWaitingComputerSession(signedIn: boolean): {
             watchComputerHandoff(null);
             return;
           }
-          if (loadedId.current === hit.id) return;
-          loadedId.current = hit.id;
+          const key = JSON.stringify([hit.id, hit.handoff?.id]);
+          if (loadedId.current === key) return;
+          loadedId.current = key;
+          setWaiting(null);
           void api
             .getComputerSession(hit.id)
             .then((full) => {
-              if (!alive) return;
+              if (!alive || loadedId.current !== key) return;
               if (full.status !== "needs_human" || !full.handoff) {
                 loadedId.current = null;
                 setWaiting(null);
@@ -1249,7 +1251,7 @@ function useWaitingComputerSession(signedIn: boolean): {
               watchComputerHandoff(full);
             })
             .catch(() => {
-              loadedId.current = null;
+              if (loadedId.current === key) loadedId.current = null;
             });
         })
         .catch(() => {});
@@ -1293,16 +1295,22 @@ function ComputerInterventionPopup({
   const [busy, setBusy] = useState(false);
 
   if (!ho) return null;
+  const secret = ho.category === "secret";
+  const returning = ho.category === "blocked" && !ho.options?.length;
+  const canReply = !secret && !returning && !ho.options?.length;
+  const openBot = () => navigate(`/bots?bot=${encodeURIComponent(session.bot_id || "taskmaster-pa")}&session=${encodeURIComponent(session.id)}`);
 
   const submitReply = async (text?: string) => {
-    const note = text !== undefined ? text : reply.trim();
+    if (busy || secret || !ho.id) return;
+    const note = text ?? reply.trim();
     setBusy(true);
     try {
-      await api.resumeComputerSession(session.id, note || undefined);
+      await api.resumeComputerSession(session.id, note || undefined, { handoff_id: ho.id });
       setReply("");
       onResolved();
-      toast("Reply sent to Computer");
+      toast(returning ? "Control returned to bot" : "Reply sent");
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) onResolved();
       toast("Could not resume Computer", err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -1348,11 +1356,12 @@ function ComputerInterventionPopup({
       <div className="comp-global-popup-body">
         <div className="strong small">{ho.reason}</div>
         <div className="muted small">{ho.instructions}</div>
-        {session.latest_screen && (
+        {secret && <p>Enter secrets on your computer in the bot conversation.</p>}
+        {!secret && session.latest_screen && (
           <button
             type="button"
             className="comp-global-popup-shot"
-            onClick={() => navigate(`/bots?bot=${encodeURIComponent(session.bot_id || "taskmaster-pa")}`)}
+            onClick={openBot}
             title="Open Bot"
           >
             <img
@@ -1363,7 +1372,7 @@ function ComputerInterventionPopup({
         )}
       </div>
 
-      {ho.options && ho.options.length > 0 && (
+      {!secret && ho.options && ho.options.length > 0 && (
         <div className="comp-handoff-options">
           {ho.options.map((opt) => (
             <button
@@ -1383,21 +1392,22 @@ function ComputerInterventionPopup({
         className="comp-global-popup-form"
         onSubmit={(e) => {
           e.preventDefault();
-          void submitReply();
+          if (canReply || returning) void submitReply();
         }}
       >
-        <input
+        {canReply && <input
+          aria-label="Reply to bot"
           value={reply}
           onChange={(e) => setReply(e.target.value)}
           placeholder="Reply or tell your bot what to do…"
           disabled={busy}
-        />
+        />}
         <div className="row between gap wrap">
           <div className="row gap">
             <button
               type="button"
               className="ghost small"
-              onClick={() => navigate(`/bots?bot=${encodeURIComponent(session.bot_id || "taskmaster-pa")}`)}
+              onClick={openBot}
             >
               Open Bot
             </button>
@@ -1405,9 +1415,9 @@ function ComputerInterventionPopup({
               <Square size={10} /> Stop
             </button>
           </div>
-          <button type="submit" className="primary small" disabled={busy}>
-            <Play size={11} /> {busy ? "Sending…" : "Done"}
-          </button>
+          {(canReply || returning) && <button type="submit" className="primary small" disabled={busy}>
+            <Play size={11} /> {busy ? "Sending…" : returning ? "Return control to bot" : "Done"}
+          </button>}
         </div>
       </form>
     </aside>
@@ -1826,6 +1836,7 @@ export function App() {
               !(path === "/bots" && new URLSearchParams(search).get("bot") === (waitingComputer.bot_id || "taskmaster-pa")) &&
               dismissedHandoffId !== waitingComputer.handoff.id && (
               <ComputerInterventionPopup
+                key={waitingComputer.handoff.id}
                 session={waitingComputer}
                 onResolved={clearWaitingComputer}
                 onDismiss={setDismissedHandoffId}
@@ -1840,6 +1851,7 @@ export function App() {
               if (!candidate) return null;
               return (
                 <RunInteractionPopup
+                  key={candidate.id}
                   item={candidate}
                   currentRunId={currentRunId}
                   onResolved={() => refreshInteractions()}

@@ -2,7 +2,7 @@
   "expo": {
     "name": "Taskmaster",
     "slug": "taskmaster-mobile",
-    "version": "2.6.0",
+    "version": "2.7.0",
     "icon": "./assets/t-bot.png",
     "splash": {
       "image": "./assets/t-bot.png",
@@ -25,7 +25,7 @@
     },
     "android": {
       "package": "dev.taskmaster.mobile",
-      "versionCode": 4,
+      "versionCode": 5,
       "adaptiveIcon": {
         "foregroundImage": "./assets/t-bot.png",
         "backgroundColor": "#14131a"

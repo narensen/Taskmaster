@@ -27,6 +27,7 @@ import kotlin.math.sqrt
  * low-latency 16 kHz AudioRecord capture & AudioTrack playback with <150 ms barge-in.
  */
 class TaskmasterLocalVoiceModule : Module() {
+  private var offer: CloudVoice? = null
   private var duplex: DuplexCall? = null
   private var live: LiveVoice? = null
   private val listening = AtomicBoolean(false)
@@ -52,11 +53,30 @@ class TaskmasterLocalVoiceModule : Module() {
 
     Events("onVoiceLevel", "onInterimText", "onBargeIn", "onLiveVoice")
 
+    AsyncFunction("cloudOffer") {
+      val cloud = CloudVoice()
+      offer = cloud
+      live?.close()
+      live = null
+      duplex?.close()
+      duplex = DuplexCall(requireNotNull(appContext.reactContext), cloud) { kind, text ->
+        sendEvent("onLiveVoice", mapOf("kind" to kind, "text" to text))
+      }
+      duplex?.foreground()
+      cloud.offer()
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("startCloud") { url: String, topic: String, peer: String ->
+      val cloud = requireNotNull(offer)
+      offer = null
+      cloud.configure(topic, peer)
+      duplex?.startCloud(url)
+    }.runOnQueue(Queues.MAIN)
+
     AsyncFunction("startDuplex") { url: String, authorization: String ->
       live?.close()
       live = null
       duplex?.close()
-      duplex = DuplexCall { kind, text ->
+      duplex = DuplexCall(requireNotNull(appContext.reactContext), null) { kind, text ->
         sendEvent("onLiveVoice", mapOf("kind" to kind, "text" to text))
       }
       duplex?.start(url, authorization)
@@ -73,6 +93,7 @@ class TaskmasterLocalVoiceModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("endLive") {
+      offer = null
       duplex?.close()
       duplex = null
       live?.close()
@@ -81,8 +102,6 @@ class TaskmasterLocalVoiceModule : Module() {
     AsyncFunction("interruptLive") { live?.interrupt() }.runOnQueue(Queues.MAIN)
     AsyncFunction("sayLive") { text: String -> live?.speak(text) }.runOnQueue(Queues.MAIN)
     OnActivityEntersBackground {
-      duplex?.close()
-      duplex = null
       live?.close()
       live = null
     }

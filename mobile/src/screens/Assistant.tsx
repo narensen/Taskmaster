@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AppState, KeyboardAvoidingView, Modal, PermissionsAndroid, Pressable, ScrollView, View } from "react-native";
+import { Animated, AccessibilityInfo, AppState, KeyboardAvoidingView, Modal, PermissionsAndroid, Pressable, ScrollView, View } from "react-native";
 import { Text, TextInput } from "../components/UI";
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as Notifications from "expo-notifications";
@@ -17,8 +17,8 @@ async function reminders(): Promise<Reminder[]> {
   }).sort((a, b) => a.at - b.at);
 }
 
-export function Assistant({ theme, client, context, close, persona = false }: {
-  persona?: boolean;
+export function Assistant({ theme, client, context, close, tasks, persona = false }: {
+  persona?: boolean; tasks?: () => void;
   theme: ThemePalette; client?: TaskmasterClient; context: () => string; close: () => void;
 }) {
   const native = getLocalVoiceNative();
@@ -33,6 +33,21 @@ export function Assistant({ theme, client, context, close, persona = false }: {
   const [error, setError] = useState("");
   const scroll = useRef<ScrollView>(null);
   const active = useRef(false);
+  const inCall = useRef(false);
+  const pulse = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (!duplex) return;
+    const animation = Animated.loop(Animated.sequence([1, 0].map(toValue =>
+      Animated.timing(pulse, { toValue, duration: 850, useNativeDriver: true }))));
+    let mounted = true;
+    const motion = (reduce: boolean) => {
+      animation.stop();
+      if (!reduce && mounted) animation.start();
+    };
+    void AccessibilityInfo.isReduceMotionEnabled().then(motion);
+    const sub = AccessibilityInfo.addEventListener("reduceMotionChanged", motion);
+    return () => { mounted = false; sub.remove(); animation.stop(); pulse.setValue(0); };
+  }, [duplex, pulse]);
   const generation = useRef(0);
   const dialogue = useRef<string[]>([]);
   const handler = useRef<(text: string) => void>(() => {});
@@ -41,6 +56,7 @@ export function Assistant({ theme, client, context, close, persona = false }: {
   function end() {
     generation.current++;
     active.current = false;
+    inCall.current = false;
     setDuplex(false);
     setLive(false);
     setPartial("");
@@ -51,7 +67,7 @@ export function Assistant({ theme, client, context, close, persona = false }: {
   useEffect(() => {
     void reminders().then(setScheduled, report);
     const app = AppState.addEventListener("change", state => {
-      if (state !== "active" && active.current) end();
+      if (state !== "active" && active.current && !inCall.current) end();
       if (state === "active") void reminders().then(setScheduled, report);
     });
     const sub = native?.addListener?.("onLiveVoice", ({ kind, text }) => {
@@ -77,14 +93,28 @@ export function Assistant({ theme, client, context, close, persona = false }: {
     const ticket = ++generation.current;
     try {
       if (!native?.startLive) throw new Error("Install the updated Android app to use Live.");
-      const peer = fullDuplex ? client?.duplexEndpoint() : undefined;
-      if (fullDuplex && (!peer || !native.startDuplex)) throw new Error("Install the new Android build and pair directly.");
+      const cloud = fullDuplex && !!client?.profile.supabaseMachineId && !client.profile.token;
+      const peer = fullDuplex && !cloud ? client?.duplexEndpoint() : undefined;
+      if (fullDuplex && !client) throw new Error("Pair your computer first.");
       const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
       if (ticket !== generation.current) return;
       if (granted !== "granted") throw new Error("Allow microphone access to start Live.");
       active.current = true;
       setLive(true);
+      if (cloud && client) {
+        inCall.current = true;
+        setDuplex(true);
+        setPhase("Connecting via Supabase…");
+        const key = await native.cloudOffer();
+        if (ticket !== generation.current) return;
+        const offer = await client.cloudVoiceOffer(key);
+        if (ticket !== generation.current) return;
+        setPhase("Starting PersonaPlex…");
+        await native.startCloud(offer.endpoint, offer.topic, offer.publicKey);
+        return;
+      }
       if (peer) {
+        inCall.current = true;
         setDuplex(true);
         setPhase("Loading PersonaPlex on your computer…");
         await native.startDuplex(peer.url, peer.authorization);
@@ -94,6 +124,11 @@ export function Assistant({ theme, client, context, close, persona = false }: {
       await native.startLive();
     } catch (e) { if (ticket === generation.current) { end(); report(e); } }
   }
+
+  // Opening PersonaPlex from Bots is the explicit call gesture.
+  useEffect(() => {
+    if (persona && client) void start(true);
+  }, [persona]);
 
   async function submit(input: string) {
     const text = input.trim();
@@ -199,19 +234,18 @@ export function Assistant({ theme, client, context, close, persona = false }: {
           <View accessible={false} style={{ alignSelf: "center", alignItems: "center", justifyContent: "center",
             width: 132, height: 132, borderRadius: 66, backgroundColor: theme.ink, flexDirection: "row", gap: 5 }}>
             {[14, 32, 54, 24, 44, 30, 12].map((height, index) =>
-              <View key={index} style={{ height, width: 5, backgroundColor: theme.bg, borderRadius: 3 }} />)}
+              <Animated.View key={index} style={{ height, transform: [{ scaleY: pulse.interpolate({ inputRange: [0,1], outputRange: index % 2 ? [1,1.6] : [1,0.48] }) }], width: 5, backgroundColor: theme.bg, borderRadius: 3 }} />)}
           </View>
           <Text accessibilityLiveRegion="polite" style={{ color: theme.ink, textAlign: "center", fontSize: 26, letterSpacing: -0.6, fontWeight: "600" }}>
-            {duplex ? phase : client?.transportMeta.tier === "direct" ? "Ready to talk" : "Connect your computer"}
+            {duplex ? phase : client ? "Ready to talk" : "Connect your computer"}
           </Text>
           <Text style={{ color: theme.muted, fontSize: 16, lineHeight: 24, textAlign: "center" }}>
-            {duplex || client?.transportMeta.tier === "direct"
-              ? "Audio streams to your computer. Speak anytime, even during a reply. Headphones help reduce echo."
-              : client ? "Open Bots and tap PersonaPlex to call through Cloud relay."
-              : "Close this screen and scan your computer’s Cloud relay or direct pairing QR code."}
+            {client ? "Conversation only. The microphone stays on when your screen locks. End the call here or from the notification."
+              : "Pair your computer to start a voice call."}
           </Text>
           {error && <Text accessibilityRole="alert" style={{ color: theme.ink }}>{error}</Text>}
-          {duplex ? button("End call", end, true) : client?.transportMeta.tier === "direct" && button("Start voice call", () => void start(true), true)}
+          {duplex ? button("End call", end, true) : client && button("Start voice call", () => void start(true), true)}
+          {tasks && button(duplex ? "End call and open Assistant" : "Open Assistant for tasks", () => { end(); tasks(); })}
         </ScrollView> : <>
         <ScrollView ref={scroll} style={{ flex: 1 }} contentContainerStyle={{ gap: 12, paddingBottom: 14 }}
           keyboardShouldPersistTaps="handled" onContentSizeChange={() => { if (history.length) scroll.current?.scrollToEnd(); }}>

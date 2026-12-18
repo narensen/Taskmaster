@@ -22,7 +22,7 @@ private class VoiceOpus {
 }
 
 /** PCM never crosses the JS bridge. Capture and playback run on separate threads. */
-class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener() {
+class DuplexCall(private val context: android.content.Context, private val cloud: CloudVoice?, private val emit: (String, String) -> Unit) : WebSocketListener() {
   companion object {
     private const val RATE = 24000
     private const val FRAME = 3840
@@ -46,10 +46,40 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
     require(request.isHttps || request.url.host in setOf("localhost", "127.0.0.1", "::1")) {
       "Connect to your computer over HTTPS to stream audio."
     }
+    foreground()
     socket = client.newWebSocket(request, this)
   }
 
-  @Synchronized override fun onMessage(webSocket: WebSocket, text: String) {
+  @Synchronized fun startCloud(url: String) {
+    check(!closed.get())
+    require(url.startsWith("wss://"))
+    socket = client.newWebSocket(Request.Builder().url(url).build(), this)
+  }
+
+  private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+  private val deadline = Runnable { close("Voice call timed out.") }
+  @Synchronized fun foreground() {
+    VoiceService.current = this
+    val intent = android.content.Intent(context, VoiceService::class.java)
+    try {
+      if (android.os.Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+      handler.postDelayed(deadline, 100000L)
+    } catch (e: Exception) { close(); throw e }
+  }
+
+  @Synchronized override fun onOpen(webSocket: WebSocket, response: Response) {
+    if (!closed.get()) cloud?.join(webSocket)
+  }
+
+  override fun onMessage(webSocket: WebSocket, text: String) {
+    if (cloud == null) return ready(webSocket, text)
+    try {
+      val data = cloud.receive(webSocket, text) ?: return
+      if (data.size == 320) play(data) else ready(webSocket, String(data))
+    } catch (_: Exception) { close("Could not join the voice relay.") }
+  }
+
+  @Synchronized private fun ready(webSocket: WebSocket, text: String) {
     if (closed.get()) return
     if (text == "ready") {
       close("Update the computer daemon and PersonaPlex worker for Opus calls.")
@@ -79,6 +109,8 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
       track.play()
       recorder.startRecording()
       check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+      handler.removeCallbacks(deadline)
+      handler.postDelayed(deadline, 3600000L)
       emit("duplex", "")
       thread(name = "Taskmaster microphone") { capture(recorder, webSocket) }
     } catch (_: Exception) {
@@ -96,7 +128,7 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
         if (closed.get()) return
         if (n != FRAME) { close("Microphone disconnected."); return }
         check(codec.process(true, frame, wire))
-        if (pending.incrementAndGet() > 6 || !webSocket.send(wire.toByteString())) {
+        if (pending.incrementAndGet() > (if (cloud == null) 6 else 12) || !(cloud?.send(webSocket, wire) ?: webSocket.send(wire.toByteString()))) {
           close("Audio fell behind. Check your connection or use Go live.")
           return
         }
@@ -105,10 +137,14 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
   }
 
   override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+    if (cloud == null) play(bytes.toByteArray())
+  }
+
+  private fun play(bytes: ByteArray) {
     if (closed.get()) return
     try {
       check(bytes.size == 320 && pending.decrementAndGet() >= 0)
-      check(codec.process(false, bytes.toByteArray(), playback))
+      check(codec.process(false, bytes, playback))
       check(speaker?.write(playback, 0, FRAME, AudioTrack.WRITE_BLOCKING) == FRAME)
     } catch (_: Exception) { close("Audio playback interrupted.") }
   }
@@ -118,14 +154,22 @@ class DuplexCall(private val emit: (String, String) -> Unit) : WebSocketListener
       401, 403 -> "Pair this phone with the computer again."
       409 -> "A call is already running on this computer."
       503 -> "Install the PersonaPlex worker on this computer."
-      else -> "Could not reach PersonaPlex. Check the direct connection and daemon version."
+      else -> "Could not reach PersonaPlex. Check the connection and daemon version."
     })
   }
   override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = close("Voice call ended.")
 
   @Synchronized fun close(error: String? = null) {
     if (!closed.compareAndSet(false, true)) return
-    socket?.cancel()
+    handler.removeCallbacks(deadline)
+    if (VoiceService.current === this) {
+      VoiceService.current = null
+      context.stopService(android.content.Intent(context, VoiceService::class.java))
+    }
+    cloud?.close()
+    if (cloud == null) socket?.cancel() else socket?.let { ws ->
+      runCatching { cloud?.send(ws, ByteArray(0)); ws.close(1000, "ended") }.onFailure { ws.cancel() }
+    }
     if (::codec.isInitialized) codec.close()
     runCatching { mic?.stop() }
     echo?.release()

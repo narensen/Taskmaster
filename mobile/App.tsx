@@ -302,7 +302,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
 
   return (
     <View style={styles.frame}>
-      {assistant && <Assistant theme={theme} client={client} persona={assistant === "persona"} context={runContext} close={() => setAssistant(undefined)} />}
+      {assistant && <Assistant theme={theme} client={client} persona={assistant === "persona"} tasks={() => setAssistant("assistant")} context={runContext} close={() => setAssistant(undefined)} />}
       {!runId && screen !== "Bots" && <View style={[styles.bar, { borderColor: theme.line }]}>
         <Action theme={theme} label="Open navigation" glyph="☰" onPress={() => setMenu(true)} />
         <Pressable style={ui.flex} accessibilityLabel={`${screen}. ${context}. Choose device or project`}

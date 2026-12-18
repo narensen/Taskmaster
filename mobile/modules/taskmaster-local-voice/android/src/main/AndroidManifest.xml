@@ -1,7 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
   <uses-permission android:name="android.permission.READ_CALENDAR" />
-  <application android:networkSecurityConfig="@xml/taskmaster_network" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <application android:networkSecurityConfig="@xml/taskmaster_network">
+    <service android:name="com.taskmaster.localvoice.VoiceService" android:exported="false" android:foregroundServiceType="microphone|mediaPlayback" />
+  </application>
   <queries>
     <intent><action android:name="android.speech.RecognitionService" /></intent>
     <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>

@@ -11,6 +11,8 @@ export interface LocalVoiceNativeStatus {
 
 export interface TaskmasterLocalVoiceInterface {
   startLive(): Promise<void>;
+  cloudOffer(): Promise<string>;
+  startCloud(url: string, topic: string, peer: string): Promise<void>;
   startDuplex(url: string, authorization: string): Promise<void>;
   endLive(): Promise<void>;
   sayLive(text: string): Promise<void>;

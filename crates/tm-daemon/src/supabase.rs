@@ -805,7 +805,18 @@ impl SupabaseBridge {
                 continue;
             }
             let clear_payload = matches!(cmd.kind.as_str(), "t3_code.auth.finish" | "push.phone" | "voice.conversation");
-            let outcome = if cmd.kind == "t3_code.auth.finish" || cmd.kind == "t3_code.auth.start" {
+            let outcome = if cmd.kind == "voice.duplex" {
+                let relay = client.clone();
+                let machine = cfg.machine_id.clone();
+                let user = cmd.user_id.clone();
+                let paired = tokio::task::spawn_blocking(move || !user.is_empty() && relay.list_phones(&machine)
+                    .is_ok_and(|phones| phones.iter().any(|p| p.user_id == user))).await.unwrap_or(false);
+                if paired {
+                    crate::api::duplex::start_cloud_call(&cfg.url, &cfg.publishable_key, &cmd.payload_json).await
+                } else {
+                    Err("Phone pairing could not be verified.".into())
+                }
+            } else if cmd.kind == "t3_code.auth.finish" || cmd.kind == "t3_code.auth.start" {
                 let relay = client.clone();
                 let machine = cfg.machine_id.clone();
                 tokio::task::spawn_blocking(move || {

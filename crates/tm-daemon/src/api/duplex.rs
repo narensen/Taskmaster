@@ -1,4 +1,4 @@
-//! Direct paired audio only. One process per conversation isolates voice history.
+//! Paired direct and encrypted cloud audio. One process per conversation isolates voice history.
 use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use axum::{body::Body, extract::Request, http::StatusCode, response::Response};
@@ -17,7 +17,35 @@ const FRAME: usize = 1920 * 2;
 // Four 20 ms constant-rate Opus packets per 80 ms model tick.
 const OPUS_FRAME: usize = 4 * 80;
 static CALL: Semaphore = Semaphore::const_new(1);
-type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+mod relay;
+pub(crate) use relay::start_cloud_call;
+enum Socket {
+    Direct(Box<WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>>),
+    Cloud(Box<relay::Channel>),
+}
+impl Socket {
+    async fn next(&mut self) -> Option<anyhow::Result<Message>> {
+        match self {
+            Self::Direct(ws) => ws.next().await.map(|m| m.map_err(Into::into)),
+            Self::Cloud(channel) => Some(channel.receive().await),
+        }
+    }
+    async fn send(&mut self, message: Message) -> anyhow::Result<()> {
+        match self {
+            Self::Direct(ws) => Ok(ws.send(message).await?),
+            Self::Cloud(channel) => channel.send(message).await,
+        }
+    }
+}
+
+
+fn worker_dir() -> Result<PathBuf, ApiError> {
+    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
+        .filter(|p| p.is_absolute()).map(|p| p.join("taskmaster/personaplex"))
+        .filter(|p| p.join("tm-voice").is_file())
+        .ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "Install the PersonaPlex worker on this computer."))
+}
 
 pub(super) async fn connect(mut req: Request) -> Result<Response, ApiError> {
     // The outer API guard authenticates and checks scope. Reject browser cookie upgrades.
@@ -31,11 +59,7 @@ pub(super) async fn connect(mut req: Request) -> Result<Response, ApiError> {
     };
     let response = create_response_with_body(&req, Body::empty)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "Expected a WebSocket upgrade."))?;
-    let dir = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-        .filter(|p| p.is_absolute()).map(|p| p.join("taskmaster/personaplex"))
-        .filter(|p| p.join("tm-voice").is_file())
-        .ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "Install the PersonaPlex worker on this computer."))?;
+    let dir = worker_dir()?;
     let permit = CALL.try_acquire().map_err(|_| fail(StatusCode::CONFLICT, "A voice call is already active."))?;
     let upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
@@ -43,12 +67,12 @@ pub(super) async fn connect(mut req: Request) -> Result<Response, ApiError> {
         let Ok(Ok(io)) = timeout(Duration::from_secs(5), upgrade).await else { return };
         let limit = if opus { OPUS_FRAME } else { FRAME };
         let config = WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit));
-        let mut socket = WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
+        let mut socket = Socket::Direct(Box::new(WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await));
         let result = conversation(&mut socket, dir, opus).await;
         if result.is_err() {
             let _ = timeout(Duration::from_secs(2), socket.send(Message::text("unavailable"))).await;
         }
-        let _ = timeout(Duration::from_secs(2), socket.close(None)).await;
+        let _ = timeout(Duration::from_secs(2), socket.send(Message::Close(None))).await;
     });
     Ok(response)
 }

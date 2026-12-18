@@ -220,6 +220,7 @@ pub(crate) mod desk;
 mod extension;
 mod hosts;
 pub(crate) mod ops;
+mod workspace;
 mod race;
 mod settle;
 mod setup;
@@ -826,6 +827,9 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/mode", post(ops::computer_mode))
         .route("/api/computer/virtual/stop", post(ops::computer_virtual_stop))
         .route("/api/computer/virtual/login", post(ops::computer_virtual_login))
+        .route("/api/research/library", post(workspace::research))
+        .route("/api/swarm/report", post(workspace::report))
+        .route("/api/workspace/handoff", post(workspace::handoff))
         .route("/api/computer/screen", post(ops::computer_screen))
         .route("/api/computer/screen/stream", get(ops::desktop_stream))
         .route("/api/computer/act", post(ops::computer_act))

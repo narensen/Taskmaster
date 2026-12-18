@@ -36,7 +36,7 @@ class ReportError(Exception):
 
 @dataclass
 class Metric:
-    value: float = 0.0
+    value: int | float = 0
     known: int = 0
     unknown: int = 0
 
@@ -219,7 +219,7 @@ def resolve_runs_dir(project: str | None, runs_dir: str | None) -> Path:
 
 def select_runs(runs_root: Path, requested: Iterable[str] | None) -> list[tuple[str, Path, bool, bool]]:
     """Return (run id, directory, has_ledger, has_events) for matching runs."""
-    entries = sorted(p for p in runs_root.iterdir() if p.is_dir())
+    entries = sorted(p for p in runs_root.iterdir() if not p.is_symlink() and p.is_dir())
     by_id = {p.name: p for p in entries}
     if requested:
         ids: list[str] = []
@@ -236,7 +236,8 @@ def select_runs(runs_root: Path, requested: Iterable[str] | None) -> list[tuple[
 
     out: list[tuple[str, Path, bool, bool]] = []
     for run_id, run_path in selected:
-        has_ledger = (run_path / "ledger.jsonl").is_file()
+        ledger = run_path / "ledger.jsonl"
+        has_ledger = not ledger.is_symlink() and ledger.is_file()
         has_events = (run_path / "events.jsonl").is_file()
         if not has_ledger and not has_events:
             if requested:
@@ -327,7 +328,7 @@ def build_report(
 
 
 def fmt_int(value: float) -> str:
-    if float(value).is_integer():
+    if isinstance(value, int) or value.is_integer():
         return f"{int(value):,}"
     return f"{value:,.2f}"
 

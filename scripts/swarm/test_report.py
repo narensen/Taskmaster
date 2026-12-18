@@ -29,6 +29,22 @@ class ReportTests(unittest.TestCase):
             check=False,
         )
 
+    def test_large_token_totals_remain_exact(self) -> None:
+        group = report_module.Group()
+        group.add({"input": 2**53, "output": 1})
+        group.add({"input": 2, "output": 0})
+        self.assertEqual(group.total_tokens.value, 2**53 + 3)
+
+    def test_symlinked_ledger_is_not_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "example"
+            run.mkdir()
+            (run / "events.jsonl").touch()
+            (run / "agents.jsonl").write_text('{"model":"private"}')
+            (run / "ledger.jsonl").symlink_to("agents.jsonl")
+            result = report_module.build_report(runs_dir=tmp)
+            self.assertEqual(result["rows"], [])
+
     def test_fixture_report_aggregates_agents_models_and_marks_unknowns(self) -> None:
         result = self.run_cli("--project", str(FIXTURE_PROJECT))
         self.assertEqual(result.returncode, 0, result.stderr)

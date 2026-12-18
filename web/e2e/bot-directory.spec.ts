@@ -210,6 +210,10 @@ test("old Computer links open the owning bot and keep an older linked request re
 
 test("phone chat keeps Send beside attachments and preserves drafts when hiding suggestions", async ({ page, openFixture }) => {
   await page.setViewportSize({ width: 320, height: 640 });
+  // Exercise the two-row composer even on hosts where CLI discovery takes seconds.
+  await page.route("**/api/providers*", route => route.fulfill({ json: { providers: [
+    { id: "grok", name: "Grok", installed: true, models: [{ id: "grok-4", name: "Grok 4", default: true }] },
+  ] } }));
   await openFixture("/bots?bot=taskmaster-pa");
   const chat = page.getByTestId("bots-chat-page");
   const message = chat.getByLabel("Bot message");

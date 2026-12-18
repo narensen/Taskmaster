@@ -5,6 +5,8 @@ and an installed `git` executable. It exports the current committed `HEAD` as a
 `git bundle` inside a package directory, alongside a JSON manifest containing the
 bundle's SHA-256 checksum. Verification and import are offline and validate the
 manifest, checksum, bundle refs, and bundle integrity before creating anything.
+An optional explicit `transfer` command sends an exported package to a nominated
+SSH host alias and imports it there.
 
 The package is a directory containing:
 
@@ -13,8 +15,9 @@ manifest.json
 project.bundle
 ```
 
-Nothing is sent anywhere; the user moves or copies the package directory between
-machines or accounts. The tool never contacts a network or configures a remote.
+Export, verify, and import contact no network; the user moves or copies the package
+directory between machines or accounts. Only the explicit `transfer` command runs
+SSH, and it never configures a Git remote or uploads anything on its own.
 
 ## Export
 
@@ -79,6 +82,58 @@ existing work.
 The imported repository has no remotes configured. Its working tree matches the
 exported commit and contains no uncommitted or untracked files from the source.
 
+## SSH transfer
+
+The `transfer` command is one explicit, user-initiated SSH operation. It first
+verifies the local package, then connects to a nominated host alias from your SSH
+configuration, uploads only `manifest.json` and the verified bundle to a new
+private temporary package directory, verifies the bundle on the destination with
+the existing remote `handoff.py`, imports it into a fresh destination using the
+remote `handoff.py import`, and removes the temporary package directory.
+
+```bash
+python3 scripts/handoff/handoff.py transfer \
+  --package /path/to/project-handoff \
+  --host my-ssh-alias \
+  --remote-script /path/to/project/scripts/handoff/handoff.py \
+  --remote-dest /path/to/new-project
+```
+
+Preview the exact planned steps without connecting or uploading:
+
+```bash
+python3 scripts/handoff/handoff.py transfer \
+  --package /path/to/project-handoff \
+  --host my-ssh-alias \
+  --remote-script /path/to/project/scripts/handoff/handoff.py \
+  --remote-dest /path/to/new-project \
+  --dry-run
+```
+
+`--host` must be a plain SSH host alias (letters, digits, `.`, `_`, `-`; no
+`user@`, whitespace, shell syntax, URL, or leading `-`). OpenSSH is invoked with
+`-T`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ForwardAgent=no`,
+`ClearAllForwardings=yes`, and a connection timeout. Unknown or changed host keys
+are rejected; the host alias must already have a trusted entry in your
+`known_hosts`, and authentication must work non-interactively through your
+existing SSH configuration or agent. The tool never supplies passwords, reads or
+uploads keys, forwards an agent, or stores credentials.
+
+`--remote-script` and `--remote-dest` must be absolute paths; the remote host
+needs Python 3 (or `--remote-python`), `git`, and the existing `handoff.py` at
+`--remote-script`. Remote arguments are passed as separate quoted command
+arguments through `shlex.join`; no input is interpolated into a local shell or
+remote shell command without quoting. The upload uses exclusive file creation
+inside a newly created temporary directory, and `handoff.py import` refuses any
+existing non-empty destination, so nothing is overwritten. Only the manifest and
+the bundle named by the manifest are uploaded; extra files in the local package
+directory are not uploaded, and `handoff.py` itself is never uploaded implicitly.
+The temporary remote package directory is removed after success and best-effort
+cleanup is attempted after failure.
+
+`transfer` never commits, pushes, deploys, configures an SSH host, or adds a Git
+remote. It does not run as a daemon or in the background.
+
 ## Manifest
 
 Example `manifest.json`:
@@ -121,7 +176,12 @@ The manifest intentionally records no source path, remote URL, or credentials.
 - No remotes or credentials are added to the manifest, and import creates a fresh
   repository with no remotes.
 - The runner ignores inherited Git repository overrides, global and system Git
-  configuration, and Git hooks. Git transport is restricted to local files.
+  configuration, and Git hooks. Git transport is restricted to local files for
+  export, verify, and import.
+- SSH transfer is only performed by the explicit `transfer` command (or previewed
+  with `--dry-run`). It requires strict host key checking and non-interactive SSH
+  authentication already configured by the user; the tool has no credential store
+  and never uploads additional local files.
 - Dirty exports are refused by default. `--allow-dirty` is an explicit opt-in
   that still exports committed `HEAD` only.
 - The SHA-256 in the manifest is an integrity checksum, not a cryptographic
@@ -157,8 +217,11 @@ Other limitations:
   self-contained bundle with complete reachable history cannot be verified.
 - Local-only Git metadata such as config, hooks, reflogs, stashes, extra branches
   and tags, and uncommitted/untracked/ignored working-tree files is not included.
-- The tool assumes a local installed `git` and filesystem; it performs no network
-  operations and requires no network access.
+- Export, verify, and import assume a locally installed `git` and filesystem and
+  perform no network operations. `transfer` requires a locally installed OpenSSH
+  client, an existing trusted host alias, and a remote host with `git`, Python 3,
+  and an existing `handoff.py`. Network access happens only when `transfer` is run
+  without `--dry-run`.
 
 ## Exit codes
 
@@ -169,8 +232,8 @@ Other limitations:
 
 ## Tests
 
-The tests are offline and use temporary directories, local Git repositories, and
-no network:
+The tests are offline and use temporary directories, local Git repositories, a
+fake SSH executable that runs remote commands locally, and no network:
 
 ```bash
 python3 -m unittest discover -s scripts/handoff -p 'test_*.py'

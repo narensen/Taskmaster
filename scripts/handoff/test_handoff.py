@@ -6,7 +6,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -69,7 +71,12 @@ class HandoffTests(unittest.TestCase):
         self.run_git(repo, "add", "-A")
         self.run_git(repo, "commit", "-q", "-m", message)
 
-    def run_cli(self, *args: object) -> subprocess.CompletedProcess[str]:
+    def run_cli(
+        self,
+        *args: object,
+        env: dict[str, str] | None = None,
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(SCRIPT), *[str(arg) for arg in args]],
             capture_output=True,
@@ -78,6 +85,8 @@ class HandoffTests(unittest.TestCase):
             errors="replace",
             timeout=60,
             check=False,
+            env=env,
+            cwd=cwd,
         )
 
     def make_simple_repo(self, name: str = "source") -> tuple[Path, str]:
@@ -95,6 +104,119 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
         return package, head, manifest
+
+
+    def install_fake_ssh(self, *, corrupt_bundle: bool = False) -> tuple[dict[str, str], Path]:
+        """Create an offline fake ssh executable that runs commands through /bin/sh."""
+        bin_dir = self.tmp / "fake-ssh-bin"
+        bin_dir.mkdir(exist_ok=True)
+        log_path = self.tmp / "fake-ssh.log"
+        fake_ssh = bin_dir / "ssh"
+        fake_ssh.write_text(
+            """#!/usr/bin/env python3
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+args = sys.argv[1:]
+options = []
+tty_disabled = False
+host = None
+index = 0
+while index < len(args) and host is None:
+    arg = args[index]
+    if arg == "-T":
+        tty_disabled = True
+        index += 1
+    elif arg == "-o":
+        options.append(args[index + 1])
+        index += 2
+    elif arg.startswith("-"):
+        print(f"fake ssh: unexpected option {arg}", file=sys.stderr)
+        sys.exit(255)
+    else:
+        host = arg
+        index += 1
+if host is None:
+    print("fake ssh: missing host", file=sys.stderr)
+    sys.exit(255)
+command = " ".join(args[index:])
+allowed_host = os.environ.get("HANDOFF_FAKE_SSH_ALLOWED_HOST")
+if allowed_host and host != allowed_host:
+    print(f"fake ssh: unexpected host {host!r}", file=sys.stderr)
+    sys.exit(255)
+log_path = os.environ.get("HANDOFF_FAKE_SSH_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as log:
+        print(json.dumps({
+            "args": args,
+            "host": host,
+            "options": options,
+            "tty_disabled": tty_disabled,
+            "command": command,
+        }), file=log)
+corrupt = os.environ.get("HANDOFF_FAKE_SSH_CORRUPT_BUNDLE") == "1"
+corrupt_target = None
+if corrupt:
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = []
+    if (
+        len(tokens) >= 4
+        and "O_EXCL" in command
+        and tokens[-1].endswith("/project.bundle")
+    ):
+        corrupt_target = tokens[-1]
+result = subprocess.run(
+    ["/bin/sh", "-c", command],
+    stdin=sys.stdin.buffer,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+if corrupt_target and result.returncode == 0:
+    with open(corrupt_target, "rb") as handle:
+        data = bytearray(handle.read())
+    data[-1] ^= 0xFF
+    with open(corrupt_target, "wb") as handle:
+        handle.write(data)
+sys.exit(result.returncode)
+""",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        env["HANDOFF_FAKE_SSH_LOG"] = str(log_path)
+        env["HANDOFF_FAKE_SSH_ALLOWED_HOST"] = "handoff-test-host"
+        if corrupt_bundle:
+            env["HANDOFF_FAKE_SSH_CORRUPT_BUNDLE"] = "1"
+        return env, log_path
+
+    def read_fake_ssh_log(self, log_path: Path) -> list[dict]:
+        if not log_path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def verify_fake_ssh_security(self, invocations: list[dict]) -> None:
+        self.assertTrue(invocations)
+        for invocation in invocations:
+            self.assertEqual(invocation["host"], "handoff-test-host")
+            self.assertTrue(invocation["tty_disabled"])
+            self.assertIn("StrictHostKeyChecking=yes", invocation["options"])
+            self.assertIn("BatchMode=yes", invocation["options"])
+            self.assertIn("ForwardAgent=no", invocation["options"])
+            self.assertIn("ClearAllForwardings=yes", invocation["options"])
+            self.assertNotIn("-A", invocation["args"])
+            self.assertNotIn("-i", invocation["args"])
 
     def test_inherited_git_settings_cannot_redirect_import(self) -> None:
         package, head, _ = self.export_simple_package()
@@ -344,6 +466,275 @@ class HandoffTests(unittest.TestCase):
         imported = self.run_cli("import", "--package", package, "--dest", empty_dest)
         self.assertEqual(imported.returncode, 0, imported.stderr)
         self.assertEqual(self.run_git(empty_dest, "rev-parse", "HEAD").stdout.strip(), head)
+
+    def test_ssh_transfer_dry_run_does_not_connect_or_upload(self) -> None:
+        package, head, manifest = self.export_simple_package()
+        env, log_path = self.install_fake_ssh()
+        manifest_before = (package / "manifest.json").read_bytes()
+
+        result = self.run_cli(
+            "transfer",
+            "--package",
+            package,
+            "--host",
+            "handoff-test-host",
+            "--remote-script",
+            "/srv/tools/scripts/handoff/handoff.py",
+            "--remote-dest",
+            "/srv/projects/fresh project",
+            "--dry-run",
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("dry-run", result.stdout)
+        self.assertIn("no SSH connection was made", result.stdout)
+        self.assertIn("StrictHostKeyChecking=yes", result.stdout)
+        self.assertIn("handoff-test-host", result.stdout)
+        self.assertIn("/srv/projects/fresh project", result.stdout)
+        self.assertIn(head, result.stdout)
+        self.assertIn(manifest["bundle"]["sha256"], result.stdout)
+        self.assertEqual(self.read_fake_ssh_log(log_path), [])
+        self.assertEqual((package / "manifest.json").read_bytes(), manifest_before)
+
+        # Dry-run still validates arguments and the local package first.
+        bad_host = self.run_cli(
+            "transfer",
+            "--package",
+            package,
+            "--host",
+            "-oProxyCommand=sh",
+            "--remote-script",
+            "/srv/tools/handoff.py",
+            "--remote-dest",
+            "/srv/projects/fresh",
+            "--dry-run",
+            env=env,
+        )
+        self.assertNotEqual(bad_host.returncode, 0)
+        self.assertEqual(self.read_fake_ssh_log(log_path), [])
+
+    def test_ssh_transfer_verifies_remotely_and_imports_fresh_destination(self) -> None:
+        package, head, manifest = self.export_simple_package()
+        # Extra package files are not part of the verified package contents and
+        # must never be uploaded implicitly.
+        (package / "not-uploaded.txt").write_text("do not upload\n", encoding="utf-8")
+        manifest_before = (package / "manifest.json").read_bytes()
+        bundle_before = (package / "project.bundle").read_bytes()
+
+        remote_root = self.tmp / "remote-root"
+        remote_root.mkdir()
+        remote_dest = remote_root / "imported-project"
+        env, log_path = self.install_fake_ssh()
+
+        result = self.run_cli(
+            "transfer",
+            "--package",
+            package,
+            "--host",
+            "handoff-test-host",
+            "--remote-script",
+            SCRIPT,
+            "--remote-dest",
+            remote_dest,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(head, result.stdout)
+        self.assertIn("handoff-test-host", result.stdout)
+        self.assertIn(str(remote_dest), result.stdout)
+        self.assertIn(manifest["bundle"]["sha256"], result.stdout)
+
+        self.assertEqual(self.run_git(remote_dest, "rev-parse", "HEAD").stdout.strip(), head)
+        self.assertEqual(
+            self.run_git(remote_dest, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip(),
+            "main",
+        )
+        self.assertEqual(self.run_git(remote_dest, "remote").stdout.strip(), "")
+        self.assertEqual((remote_dest / "README.txt").read_text(encoding="utf-8"), "hello handoff\n")
+        self.assertFalse((remote_dest / "not-uploaded.txt").exists())
+        self.assertEqual(
+            self.run_git(remote_dest, "status", "--porcelain=v1", "--untracked-files=all").stdout,
+            "",
+        )
+
+        # The local package is untouched and its manifest contains no host/path data.
+        self.assertEqual((package / "manifest.json").read_bytes(), manifest_before)
+        self.assertEqual((package / "project.bundle").read_bytes(), bundle_before)
+        manifest_text = (package / "manifest.json").read_text(encoding="utf-8")
+        self.assertNotIn("handoff-test-host", manifest_text)
+        self.assertNotIn(str(remote_dest), manifest_text)
+
+        invocations = self.read_fake_ssh_log(log_path)
+        self.verify_fake_ssh_security(invocations)
+        commands = [entry["command"] for entry in invocations]
+        self.assertEqual(len(commands), 6)
+        upload_commands = [c for c in commands if "O_EXCL" in c]
+        self.assertEqual(len(upload_commands), 2)
+        joined_uploads = "\n".join(upload_commands)
+        self.assertIn("manifest.json", joined_uploads)
+        self.assertIn("project.bundle", joined_uploads)
+        self.assertNotIn("not-uploaded.txt", "\n".join(commands))
+
+        verify_index = next(i for i, c in enumerate(commands) if " verify --package " in c)
+        import_index = next(
+            i for i, c in enumerate(commands) if " import --package " in c
+        )
+        self.assertLess(verify_index, import_index)
+        self.assertIn(str(remote_dest), commands[import_index])
+        self.assertIn("handoff.py", commands[verify_index])
+        self.assertNotIn("not-uploaded.txt", commands[import_index])
+
+        # The remote staging package directory and bundle are removed after import.
+        stage = shlex.split(commands[verify_index])[-1]
+        self.assertTrue(stage.startswith("/"))
+        self.assertFalse(Path(stage).exists())
+        self.assertIn(stage, commands[-1])
+        self.assertIn("rmtree", commands[-1])
+
+    def test_ssh_transfer_remote_verification_failure_blocks_import_and_cleans_up(self) -> None:
+        package, _head, _manifest = self.export_simple_package()
+        remote_root = self.tmp / "corrupt-remote-root"
+        remote_root.mkdir()
+        remote_dest = remote_root / "must-not-exist"
+        env, log_path = self.install_fake_ssh(corrupt_bundle=True)
+
+        result = self.run_cli(
+            "transfer",
+            "--package",
+            package,
+            "--host",
+            "handoff-test-host",
+            "--remote-script",
+            SCRIPT,
+            "--remote-dest",
+            remote_dest,
+            env=env,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("remote package verification failed", result.stderr)
+        self.assertIn("sha-256", result.stderr.lower())
+        self.assertFalse(remote_dest.exists())
+
+        invocations = self.read_fake_ssh_log(log_path)
+        self.verify_fake_ssh_security(invocations)
+        commands = [entry["command"] for entry in invocations]
+        self.assertTrue(any(" verify --package " in c for c in commands))
+        self.assertFalse(any(" import --package " in c for c in commands))
+        self.assertIn("rmtree", commands[-1])
+        stage = shlex.split(
+            next(c for c in commands if " verify --package " in c)
+        )[-1]
+        self.assertFalse(Path(stage).exists())
+
+    def test_ssh_transfer_refuses_nonempty_destination_and_cleans_up(self) -> None:
+        package, _head, _manifest = self.export_simple_package()
+        remote_root = self.tmp / "existing-remote-root"
+        remote_dest = remote_root / "existing-project"
+        remote_dest.mkdir(parents=True)
+        existing_file = remote_dest / "existing-work.txt"
+        existing_file.write_text("precious remote work\n", encoding="utf-8")
+        env, log_path = self.install_fake_ssh()
+
+        result = self.run_cli(
+            "transfer",
+            "--package",
+            package,
+            "--host",
+            "handoff-test-host",
+            "--remote-script",
+            SCRIPT,
+            "--remote-dest",
+            remote_dest,
+            env=env,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("remote import failed", result.stderr)
+        self.assertIn("not empty", result.stderr.lower())
+        self.assertEqual(
+            existing_file.read_text(encoding="utf-8"), "precious remote work\n"
+        )
+        self.assertFalse((remote_dest / ".git").exists())
+
+        invocations = self.read_fake_ssh_log(log_path)
+        self.verify_fake_ssh_security(invocations)
+        commands = [entry["command"] for entry in invocations]
+        self.assertIn("rmtree", commands[-1])
+        stage = shlex.split(
+            next(c for c in commands if " verify --package " in c)
+        )[-1]
+        self.assertFalse(Path(stage).exists())
+
+    def test_ssh_transfer_quotes_remote_inputs_without_shell_interpolation(self) -> None:
+        package, head, _manifest = self.export_simple_package()
+        marker = self.tmp / "shell-injection-marker"
+        remote_root = self.tmp / "remote root;touch shell-injection-marker 'quoted'"
+        remote_root.mkdir()
+        remote_script = remote_root / "handoff $script 'copy'.py"
+        shutil.copy2(SCRIPT, remote_script)
+        remote_dest = remote_root / "fresh destination; touch shell-injection-marker"
+        env, log_path = self.install_fake_ssh()
+
+        result = self.run_cli(
+            "transfer",
+            "--package",
+            package,
+            "--host",
+            "handoff-test-host",
+            "--remote-script",
+            remote_script,
+            "--remote-dest",
+            remote_dest,
+            env=env,
+            cwd=self.tmp,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(marker.exists(), "remote shell interpolated an input argument")
+        self.assertEqual(self.run_git(remote_dest, "rev-parse", "HEAD").stdout.strip(), head)
+        self.assertEqual(
+            self.run_git(remote_dest, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip(),
+            "main",
+        )
+        invocations = self.read_fake_ssh_log(log_path)
+        self.verify_fake_ssh_security(invocations)
+        commands = [entry["command"] for entry in invocations]
+        self.assertIn(shlex.quote(str(remote_script)), "\n".join(commands))
+        self.assertIn(shlex.quote(str(remote_dest)), "\n".join(commands))
+
+    def test_ssh_transfer_rejects_invalid_host_and_remote_arguments_without_connecting(self) -> None:
+        package, _head, _manifest = self.export_simple_package()
+        env, log_path = self.install_fake_ssh()
+        base = {
+            "--package": package,
+            "--host": "handoff-test-host",
+            "--remote-script": "/srv/tools/handoff.py",
+            "--remote-dest": "/srv/projects/fresh",
+        }
+        bad_cases = [
+            {"--host": "-oProxyCommand=sh"},
+            {"--host": "user@host"},
+            {"--host": "host name"},
+            {"--host": "host;touch owned"},
+            {"--host": "host$(id)"},
+            {"--host": "host/path"},
+            {"--host": "*"},
+            {"--remote-script": "relative/handoff.py"},
+            {"--remote-script": "/srv/tools/handoff.py\nrm"},
+            {"--remote-dest": "relative/dest"},
+            {"--remote-dest": "/srv/projects/fresh\rbad"},
+            {"--remote-dest": "/"},
+            {"--remote-python": "-c"},
+            {"--remote-python": "python3\nrm"},
+        ]
+        for overrides in bad_cases:
+            args = dict(base)
+            args.update(overrides)
+            argv: list[object] = ["transfer"]
+            for key, value in args.items():
+                argv.extend([key, value])
+            result = self.run_cli(*argv, env=env)
+            self.assertNotEqual(result.returncode, 0, f"expected rejection for {overrides}")
+        self.assertEqual(self.read_fake_ssh_log(log_path), [])
+
 
 
 if __name__ == "__main__":

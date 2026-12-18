@@ -4,7 +4,9 @@
 Exports the current committed HEAD (and only its reachable history) into a
 directory containing a git bundle plus a JSON manifest with a SHA-256 checksum.
 Verification and import check the manifest, checksum, bundle refs, and bundle
-integrity before creating any destination files. No network access is used.
+integrity before creating any destination files. Export, verify, and import do
+not use the network. The explicit ``transfer`` subcommand runs a user-initiated
+SSH transfer to a nominated host alias using strict host key checking.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -30,6 +33,35 @@ HASH_CHUNK_SIZE = 1024 * 1024
 GIT_TIMEOUT_SECONDS = 600
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
+SSH_TIMEOUT_SECONDS = 3600
+SSH_OPTIONS = (
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "ConnectTimeout=15",
+)
+_REMOTE_MKTEMP_CODE = (
+    "import tempfile\n"
+    "print(tempfile.mkdtemp(prefix='git-handoff-'))\n"
+)
+_REMOTE_UPLOAD_CODE = (
+    "import os, shutil, sys\n"
+    "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+    "with os.fdopen(fd, 'wb') as dst:\n"
+    "    shutil.copyfileobj(sys.stdin.buffer, dst)\n"
+)
+_REMOTE_CLEANUP_CODE = (
+    "import shutil, sys\n"
+    "shutil.rmtree(sys.argv[1])\n"
+)
 
 
 class HandoffError(Exception):
@@ -620,12 +652,251 @@ def import_package(package_arg: str, dest_arg: str) -> dict[str, Any]:
     }
 
 
+
+def validate_host_alias(host: str) -> str:
+    if not isinstance(host, str) or not SSH_HOST_RE.match(host):
+        raise HandoffError(
+            "host must be a plain SSH host alias (letters, digits, '.', '_', '-'; "
+            "no user@, whitespace, shell syntax, or leading '-')"
+        )
+    return host
+
+
+def validate_remote_path(raw: str, option: str) -> str:
+    if not isinstance(raw, str) or not raw.startswith("/"):
+        raise HandoffError(f"{option} must be an absolute remote path starting with '/'")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise HandoffError(f"{option} must not contain control characters or newlines")
+    if raw == "/":
+        raise HandoffError(f"{option} must name a path below '/', not '/' itself")
+    return raw
+
+
+def validate_remote_python(raw: str) -> str:
+    if not isinstance(raw, str) or not raw or raw.startswith("-"):
+        raise HandoffError("--remote-python must be a non-empty program name or path")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise HandoffError("--remote-python must not contain control characters or newlines")
+    return raw
+
+
+def ssh_options() -> list[str]:
+    return list(SSH_OPTIONS)
+
+
+def ssh_command(host: str, remote_command: str) -> list[str]:
+    return ["ssh", *ssh_options(), host, remote_command]
+
+
+def _require_ssh_executable() -> str:
+    exe = shutil.which("ssh")
+    if not exe:
+        raise HandoffError("ssh executable not found on PATH")
+    return exe
+
+
+def run_ssh(
+    host: str,
+    remote_command: str,
+    *,
+    stdin: Any = None,
+    timeout: int = SSH_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    exe = _require_ssh_executable()
+    try:
+        return subprocess.run(
+            [exe, *ssh_options(), host, remote_command],
+            stdin=stdin if stdin is not None else subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise HandoffError(f"ssh command timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise HandoffError(f"could not run ssh: {exc}") from exc
+
+
+def require_ssh(
+    host: str,
+    remote_command: str,
+    context: str,
+    *,
+    stdin: Any = None,
+) -> subprocess.CompletedProcess[str]:
+    proc = run_ssh(host, remote_command, stdin=stdin)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}"
+        raise HandoffError(f"{context}: {detail}")
+    return proc
+
+
+def _cleanup_remote_stage(host: str, stage: str, remote_python: str) -> str | None:
+    command = shlex.join([remote_python, "-c", _REMOTE_CLEANUP_CODE, stage])
+    try:
+        proc = run_ssh(host, command)
+    except HandoffError as exc:
+        return str(exc)
+    if proc.returncode != 0:
+        return proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}"
+    return None
+
+
+def transfer_package(
+    package_arg: str,
+    host_arg: str,
+    remote_script_arg: str,
+    remote_dest_arg: str,
+    *,
+    remote_python_arg: str = "python3",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    host = validate_host_alias(host_arg)
+    remote_script = validate_remote_path(remote_script_arg, "--remote-script")
+    remote_dest = validate_remote_path(remote_dest_arg, "--remote-dest")
+    remote_python = validate_remote_python(remote_python_arg)
+    package = absolute_path(package_arg)
+
+    # Verify locally before connecting or uploading anything. Only the manifest
+    # and the verified bundle are uploaded; unrelated package files are ignored.
+    verified = verify_package(package)
+    manifest = verified["manifest"]
+    bundle_file = manifest["bundle"]["file"]
+    uploads = [
+        (MANIFEST_FILENAME, package / MANIFEST_FILENAME),
+        (bundle_file, verified["bundle_path"]),
+    ]
+
+    stage_placeholder = "<remote-temp-package>"
+    create_command = shlex.join([remote_python, "-c", _REMOTE_MKTEMP_CODE])
+    if dry_run:
+        print(f"dry-run: verified local package {package}")
+        print(f"dry-run: {shlex.join(ssh_command(host, create_command))}")
+        for remote_name, local_path in uploads:
+            target = f"{stage_placeholder}/{remote_name}"
+            upload_command = shlex.join(
+                [remote_python, "-c", _REMOTE_UPLOAD_CODE, target]
+            )
+            print(
+                f"dry-run: {shlex.join(ssh_command(host, upload_command))} "
+                f"< {local_path}"
+            )
+        verify_command = shlex.join(
+            [remote_python, remote_script, "verify", "--package", stage_placeholder]
+        )
+        print(f"dry-run: {shlex.join(ssh_command(host, verify_command))}")
+        import_command = shlex.join(
+            [
+                remote_python,
+                remote_script,
+                "import",
+                "--package",
+                stage_placeholder,
+                "--dest",
+                remote_dest,
+            ]
+        )
+        print(f"dry-run: {shlex.join(ssh_command(host, import_command))}")
+        cleanup_command = shlex.join(
+            [remote_python, "-c", _REMOTE_CLEANUP_CODE, stage_placeholder]
+        )
+        print(f"dry-run: {shlex.join(ssh_command(host, cleanup_command))}")
+        return {
+            "dry_run": True,
+            "host": host,
+            "package": package,
+            "remote_dest": remote_dest,
+            "commit": verified["commit"],
+            "branch": verified["branch"],
+            "sha256": verified["sha256"],
+        }
+
+    _require_ssh_executable()
+    proc = require_ssh(
+        host,
+        create_command,
+        "could not create remote staging directory",
+    )
+    lines = proc.stdout.splitlines()
+    if len(lines) != 1:
+        raise HandoffError(
+            f"unexpected remote staging directory output: {proc.stdout.strip()!r}"
+        )
+    stage = lines[0].strip()
+    if not stage.startswith("/") or any(ord(char) < 32 or ord(char) == 127 for char in stage):
+        raise HandoffError(f"unsafe remote staging directory returned by host: {stage!r}")
+
+    try:
+        for remote_name, local_path in uploads:
+            target = f"{stage}/{remote_name}"
+            upload_command = shlex.join(
+                [remote_python, "-c", _REMOTE_UPLOAD_CODE, target]
+            )
+            try:
+                with local_path.open("rb") as handle:
+                    require_ssh(
+                        host,
+                        upload_command,
+                        f"could not upload {remote_name} to {host}",
+                        stdin=handle,
+                    )
+            except OSError as exc:
+                raise HandoffError(f"could not read {local_path}: {exc}") from exc
+
+        verify_command = shlex.join(
+            [remote_python, remote_script, "verify", "--package", stage]
+        )
+        require_ssh(host, verify_command, f"remote package verification failed on {host}")
+
+        import_command = shlex.join(
+            [
+                remote_python,
+                remote_script,
+                "import",
+                "--package",
+                stage,
+                "--dest",
+                remote_dest,
+            ]
+        )
+        require_ssh(host, import_command, f"remote import failed on {host}")
+    except BaseException:
+        cleanup_error = _cleanup_remote_stage(host, stage, remote_python)
+        if cleanup_error is not None:
+            print(
+                f"warning: could not remove remote staging directory {stage} on {host}: "
+                f"{cleanup_error}",
+                file=sys.stderr,
+            )
+        raise
+    else:
+        cleanup_error = _cleanup_remote_stage(host, stage, remote_python)
+        if cleanup_error is not None:
+            raise HandoffError(
+                f"remote import succeeded but could not remove staging directory "
+                f"{stage} on {host}: {cleanup_error}"
+            )
+
+    return {
+        "dry_run": False,
+        "host": host,
+        "package": package,
+        "remote_dest": remote_dest,
+        "commit": verified["commit"],
+        "branch": verified["branch"],
+        "sha256": verified["sha256"],
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="handoff.py",
         description=(
-            "Offline, user-initiated Git project handoff using git bundle, "
-            "a JSON manifest, and SHA-256 verification."
+            "User-initiated Git project handoff using git bundle, a JSON manifest, "
+            "SHA-256 verification, and optional explicit SSH transfer."
         ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -667,6 +938,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="destination repository directory (must be absent or empty)",
     )
 
+    transfer_parser = subparsers.add_parser(
+        "transfer",
+        help=(
+            "verify a package locally, then over SSH upload it to a host alias, "
+            "verify it there, and import it into a fresh destination"
+        ),
+    )
+    transfer_parser.add_argument("--package", required=True, help="local handoff package directory")
+    transfer_parser.add_argument(
+        "--host",
+        required=True,
+        help="nominated SSH host alias from your SSH configuration (no user@ or shell syntax)",
+    )
+    transfer_parser.add_argument(
+        "--remote-script",
+        required=True,
+        help="absolute path to an existing handoff.py on the remote host",
+    )
+    transfer_parser.add_argument(
+        "--remote-dest",
+        required=True,
+        help="absolute destination repository path on the remote host (must be absent or empty)",
+    )
+    transfer_parser.add_argument(
+        "--remote-python",
+        default="python3",
+        help="remote Python executable used to run handoff.py (default: python3)",
+    )
+    transfer_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="verify locally, print the planned SSH steps, and do not connect or upload",
+    )
+
     return parser
 
 
@@ -700,6 +1005,29 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"imported commit {imported['commit']} ({where}) into {imported['dest']}"
             )
+        elif args.command == "transfer":
+            transferred = transfer_package(
+                args.package,
+                args.host,
+                args.remote_script,
+                args.remote_dest,
+                remote_python_arg=args.remote_python,
+                dry_run=args.dry_run,
+            )
+            if transferred["dry_run"]:
+                print(
+                    f"dry-run complete for {transferred['host']}:{transferred['remote_dest']} "
+                    f"(commit {transferred['commit']}, bundle SHA-256 {transferred['sha256']}); "
+                    "no SSH connection was made"
+                )
+            else:
+                branch = transferred["branch"]
+                where = f"branch {branch}" if branch is not None else "detached HEAD"
+                print(
+                    f"transferred commit {transferred['commit']} ({where}) to "
+                    f"{transferred['host']}:{transferred['remote_dest']} and imported it "
+                    f"(bundle SHA-256 {transferred['sha256']})"
+                )
         else:
             parser.error(f"unknown command: {args.command}")
     except HandoffError as exc:

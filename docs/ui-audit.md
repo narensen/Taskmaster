@@ -588,3 +588,11 @@ Checked the bot directory, Computer conversation, new-run composer, Inbox and Se
 The direct session list omitted the handoff that the phone used to decide whether to show a waiting request. Waiting rows now include the prompt and its ID. The global popup sends that ID with each reply, opens the specific conversation and omits screenshots, options and text entry for secret prompts. The run password prompt no longer takes focus from an editor when it appears.
 
 These viewport checks cover the web client. They do not establish native iOS or Android behaviour.
+
+### Computer and handoff checks
+
+The phone and cloud chat use the session ID and handoff ID together. A newer request clears the previous input and invalidates any desktop image captured for the old request. A blocked step without choices offers **Return control to bot**. A secret prompt directs the user to the computer and disables chat submission for that request. A failed Chrome tab capture no longer substitutes a full desktop image.
+
+Mobile logic tests cover status fields, handoff choices, image age and taps outside the image. Cloud browser tests cover opening an older session, recovering an unsent draft and responding to prompts through simulated direct and relay connections. Android and iOS exports check packaging. Physical-device input, OS permission dialogs and a deployed Supabase relay still need live verification.
+
+The initial web entry grew from 99.09 to 99.48 kB of compressed JavaScript and from 90.25 to 90.66 kB of compressed CSS. These figures exclude lazy chunks.

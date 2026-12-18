@@ -12,9 +12,9 @@ Android bundles the phone web UI from `web/cloud` during Metro startup. Install 
 
 ## Computer
 
-Open **Computer** to see requests under **Waiting for you**. Use the choices on the request or reply in its own field. **Message Taskmaster** sends a message to Taskmaster. If the computer needs a secret, enter it there. The phone hides the preview and remote input until the secret request clears.
+Open **Computer** to see requests under **Waiting for you**. Tap **Open session** to jump to the exact conversation, even if that bot has a newer chat. Use the choices on the request or reply in its own field. If a different request appears, check the new prompt before answering. **Message Taskmaster** sends a message to Taskmaster. If the computer needs a secret, enter it there. The phone hides the preview and remote input until the secret request clears.
 
-**Show diagnostics** lists screen capture and input support. On Wayland, grant cursor permission on the computer. Select the display, enable **Allow Remote Interaction**, then select **Share**. **Use virtual** requires an available virtual desktop.
+**Show diagnostics** lists screen capture and input support. On Wayland, grant cursor permission on the computer. Select the display, enable **Allow Remote Interaction**, then select **Share**. When a virtual desktop is available, select **Use virtual**. Otherwise, follow the setup hint on the computer.
 
 In **Live view**, tap **Refresh view** for one image. With automatic refresh on, the foreground screen checks the image every four seconds and status every twelve seconds. A desktop image expires for input after six seconds. Refresh and check the result before sending another action, especially if the connection dropped. Chrome tab previews cannot send desktop input.
 

@@ -1463,3 +1463,9 @@ The web app reports the current destination to screen readers and keeps room for
 The phone’s Devices screen reports measured latency only. Removing a pairing has its own confirmation, separate from switching computers. Touch feedback changes opacity without scaling controls.
 
 A Chrome fixture run measured 5–33 ms from a simulated keystroke to the updated editor and 101 ms from clicking Inbox to its waiting heading. These are local samples from the web app.
+
+## December 19 · Computer, conversations and review
+
+Direct connections and relay snapshots now report the same display and input capabilities. The native Computer screen puts waiting requests first, opens the owning conversation and shows local instructions for Wayland permissions. Desktop input requires a recent image from the current request. Typing into the computer requires a direct connection.
+
+Bot conversations offer recovery for missing sessions and keep handoff errors visible in fullscreen. Run transcripts keep the reader’s place when they scroll away from live output. Keyboard users can navigate Settings search results and radio groups. Inbox distinguishes a failed decision from a successful decision followed by a failed refresh, so users can refresh without submitting twice.

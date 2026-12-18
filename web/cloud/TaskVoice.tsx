@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AudioLines } from "lucide-react";
 import { VoiceTasks, taskReport } from "../../mobile/src/voice/tasks";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
+import { useSheetDismiss } from "./sheet";
 
 type Recognition = {
   start(): void;
@@ -30,6 +31,9 @@ export function TaskVoice({
   const mic = useRef<Recognition | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const version = useRef(0);
+  const sheetRef = useRef<HTMLElement>(null);
+  const veilRef = useRef<HTMLDivElement>(null);
+  useSheetDismiss(sheetRef, veilRef, close);
   const Recognizer =
     (window as SpeechWindow).SpeechRecognition ??
     (window as SpeechWindow).webkitSpeechRecognition;
@@ -148,13 +152,15 @@ export function TaskVoice({
     bottom.current?.scrollIntoView({ block: "nearest" });
   }, [lines]);
   return (
-    <div className="cloud-veil">
+    <div className="cloud-veil" ref={veilRef}>
       <section
         className="cloud-sheet task-voice"
         role="dialog"
         aria-label="Voice mode"
         aria-modal="true"
+        ref={sheetRef}
       >
+        <div className="sheet-grip" aria-hidden="true" />
         <header>
           <h2>Voice mode</h2>
           <button onClick={close}>Close</button>

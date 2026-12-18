@@ -3,6 +3,7 @@ import { AudioLines, MessageCircle, PhoneOff, Plus } from "lucide-react";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { TaskVoice } from "./TaskVoice";
 import { host, native } from "./embedded";
+import { useSheetDismiss } from "./sheet";
 
 export function Voice({
   client,
@@ -22,12 +23,15 @@ export function Voice({
   const [busy, setBusy] = useState(false);
   const stop = useRef<(() => void) | undefined>(undefined);
   const ticket = useRef(0);
+  const sheetRef = useRef<HTMLElement>(null);
+  const veilRef = useRef<HTMLDivElement>(null);
   function end() {
     ticket.current++;
     stop.current?.();
     stop.current = undefined;
     setPhase("");
   }
+  useSheetDismiss(sheetRef, veilRef, end, Boolean(phase));
   useEffect(
     () => () => {
       ticket.current++;
@@ -129,12 +133,15 @@ export function Voice({
         </p>
       )}
       {phase && (
-        <div className="cloud-veil">
+        <div className="cloud-veil" ref={veilRef}>
           <section
             className="phone-call"
             role="dialog"
             aria-label="PersonaPlex"
+            aria-modal="true"
+            ref={sheetRef}
           >
+            <div className="sheet-grip" aria-hidden="true" />
             <AudioLines size={60} />
             <h2>PersonaPlex</h2>
             <p aria-live="polite">{phase}</p>

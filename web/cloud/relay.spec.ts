@@ -393,3 +393,119 @@ test("embedded phone uses shared portraits, handles two routes and keeps project
   await expect.poll(() => actions.includes("switch:direct")).toBeTruthy();
   expect(errors).toEqual([]);
 });
+
+test("shared bottom sheets drag and dismiss with springs and reduced motion", async ({ page }) => {
+  const origin = process.env.CLOUD_TEST_ORIGIN || "https://sheets.test";
+  await serveBuild(page, origin);
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "no-preference" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem(
+        "taskmaster.cloud.v1",
+        JSON.stringify({
+          id: "tm-fixture",
+          name: "Laptop",
+          role: "laptop",
+          supabaseUrl: "https://fixture.supabase.co",
+          supabaseAnonKey: "sb_publishable_test",
+          supabaseMachineId: "tm-fixture",
+          supabasePhoneToken: "phone-session",
+          tier: "relay",
+          online: false,
+        }),
+      );
+    } catch {
+      /* the app frame has the origin storage */
+    }
+  });
+  const now = new Date().toISOString();
+  await page.route("https://fixture.supabase.co/**", (route) => {
+    if (new URL(route.request().url()).pathname.endsWith("/token"))
+      return route.fulfill({
+        json: { access_token: "phone-session", refresh_token: "refresh", expires_in: 3600 },
+        headers: { "access-control-allow-origin": "*" },
+      });
+    return route.fulfill({
+      json: [
+        {
+          name: "Laptop",
+          project: "/work",
+          online: true,
+          current: true,
+          last_seen_at: now,
+          tm_computer_state: [{ updated_at: now, sessions_json: [] }],
+          tm_cloud_state: [
+            {
+              namespace: "bots",
+              updated_at: now,
+              bots: [{ id: "taskmaster-pa", name: "Taskmaster", tagline: "Your main assistant" }],
+            },
+          ],
+        },
+      ],
+      headers: { "access-control-allow-origin": "*" },
+    });
+  });
+  await page.goto(origin + "/");
+  await page.getByRole("button", { name: "Voice mode" }).click();
+  const sheet = page.locator(".task-voice");
+  await expect(sheet).toBeVisible();
+  await expect(sheet.locator(".sheet-grip")).toBeVisible();
+  await page.waitForTimeout(420);
+  const rest = (await sheet.boundingBox())!;
+  const grip = (await sheet.locator(".sheet-grip").boundingBox())!;
+  const grabX = grip.x + grip.width / 2;
+  const grabY = grip.y + grip.height / 2;
+
+  // Partial drag follows 1:1, dims the scrim with it, then springs back.
+  await page.mouse.move(grabX, grabY);
+  await page.mouse.down();
+  await page.mouse.move(grabX, grabY + 72, { steps: 8 });
+  const mid = (await sheet.boundingBox())!;
+  expect(mid.y - rest.y).toBeGreaterThan(55);
+  expect(mid.y - rest.y).toBeLessThan(90);
+  const veil = page.locator(".cloud-veil");
+  const alpha = await veil.evaluate((el) => {
+    const m = getComputedStyle(el).backgroundColor.match(/[\d.]+/g) ?? [];
+    return Number(m[3] ?? 1);
+  });
+  expect(alpha).toBeGreaterThan(0.05);
+  expect(alpha).toBeLessThan(0.5);
+  await page.waitForTimeout(160);
+  await page.mouse.up();
+  await expect.poll(async () => (await sheet.boundingBox())!.y - rest.y, { timeout: 1500 }).toBeLessThan(1);
+  await expect(sheet).toBeVisible();
+
+  // Pulling up past rest rubber-bands instead of moving 1:1.
+  await page.mouse.move(grabX, grabY);
+  await page.mouse.down();
+  await page.mouse.move(grabX, grabY - 90, { steps: 10 });
+  const pulled = (await sheet.boundingBox())!;
+  expect(pulled.y - rest.y).toBeLessThan(-8);
+  expect(pulled.y - rest.y).toBeGreaterThan(-60);
+  await page.waitForTimeout(160);
+  await page.mouse.up();
+  await expect.poll(async () => Math.abs((await sheet.boundingBox())!.y - rest.y), { timeout: 1500 }).toBeLessThan(1);
+
+  // Drag past the dismiss threshold and release: the sheet leaves.
+  await page.mouse.move(grabX, grabY);
+  await page.mouse.down();
+  await page.mouse.move(grabX, grabY + rest.height * 0.5, { steps: 12 });
+  await page.waitForTimeout(160);
+  await page.mouse.up();
+  await expect(sheet).toHaveCount(0, { timeout: 2000 });
+
+  // Reduced motion: same drag closes at once without a spring.
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await page.getByRole("button", { name: "Voice mode" }).click();
+  await expect(sheet).toBeVisible();
+  const rest2 = (await sheet.boundingBox())!;
+  const grip2 = (await sheet.locator(".sheet-grip").boundingBox())!;
+  expect(await sheet.evaluate((el) => getComputedStyle(el).animationName)).toBe("none");
+  await page.mouse.move(grip2.x + grip2.width / 2, grip2.y + grip2.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(grip2.x + grip2.width / 2, grip2.y + grip2.height / 2 + rest2.height * 0.5, { steps: 4 });
+  await page.mouse.up();
+  await expect(sheet).toHaveCount(0, { timeout: 250 });
+});

@@ -548,7 +548,8 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
           </Pressable>
           <Modal visible={picker} animationType="slide" transparent onRequestClose={() => setPicker(false)}>
             <View style={{ flex: 1, backgroundColor: "#0008", justifyContent: "flex-end" }}>
-              <View style={{ maxHeight: "80%", backgroundColor: theme.surface, padding: 20, paddingBottom: 36, borderRadius: 20 }}>
+              <View style={{ maxHeight: "80%", backgroundColor: theme.surface, padding: 20, paddingTop: 12, paddingBottom: 36, borderRadius: 20 }}>
+                <View accessible={false} style={{ alignSelf: "center", width: 38, height: 5, borderRadius: 3, backgroundColor: theme.line, marginBottom: 12 }} />
                 <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
                   <Text style={{ color: theme.ink, fontSize: 18, fontWeight: "600" }}>Provider settings</Text>
                   <Pressable accessibilityRole="button" onPress={() => setPicker(false)} style={{ padding: 12 }}>

@@ -2,10 +2,11 @@
 // sheet, and a small
 // bus that lets any part of a run hand a chip to the composer or a file to the preview.
 
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Toaster, toast as sonner } from "sonner";
+import { useSheetSwipe } from "./shell/useSheetSwipe";
 
 // A tiny store helper.
 function store<T>(initial: T) {
@@ -231,14 +232,19 @@ export function Sheet({
   children: ReactNode;
 }) {
   const previous = useRef<Element | null>(null);
+  const [sheet, setSheet] = useState<HTMLDivElement | null>(null);
+  const [backdrop, setBackdrop] = useState<HTMLDivElement | null>(null);
+  const sheetRef = useCallback((el: HTMLDivElement | null) => setSheet(el), []);
+  const backdropRef = useCallback((el: HTMLDivElement | null) => setBackdrop(el), []);
+  useSheetSwipe({ open, panel: sheet, backdrop, onClose });
   useEffect(() => {
     if (open) previous.current = document.activeElement;
   }, [open]);
   return (
     <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
       <Dialog.Portal container={document.querySelector(".shell")}>
-        <Dialog.Overlay className="sheet-back">
-          <Dialog.Content className="sheet" aria-describedby={undefined} onCloseAutoFocus={(event) => {
+        <Dialog.Overlay ref={backdropRef} className="sheet-back">
+          <Dialog.Content ref={sheetRef} className="sheet" aria-describedby={undefined} onCloseAutoFocus={(event) => {
             event.preventDefault();
             if (onReturnFocus) onReturnFocus();
             else if (previous.current instanceof HTMLElement) previous.current.focus();

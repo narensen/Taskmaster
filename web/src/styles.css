@@ -28606,3 +28606,21 @@ a,
 .shell.no-motion .comp-bot-page .job-details-body {
   animation: none;
 }
+
+/* ==========================================================================
+   Apple-design polish: draggable tools sheet
+   The grip drags the sheet 1:1; the JS spring settles or dismisses.
+   ========================================================================== */
+.sheet-grip {
+  touch-action: none;
+  cursor: grab;
+}
+.sheet-grip:active { cursor: grabbing; }
+.sheet.is-swiping {
+  will-change: transform;
+  user-select: none;
+}
+.sheet.is-swiping .sheet-grip { cursor: grabbing; }
+@media (prefers-reduced-motion: reduce) {
+  .sheet.is-swiping { will-change: auto; }
+}

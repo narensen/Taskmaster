@@ -3,6 +3,7 @@ import { Animated, AccessibilityInfo, AppState, KeyboardAvoidingView, Modal, Per
 import { Text, TextInput } from "../components/UI";
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as Notifications from "expo-notifications";
+import * as Haptics from "expo-haptics";
 import { getLocalVoiceNative } from "../../modules/taskmaster-local-voice";
 import { VoiceTasks, taskReport } from "../voice/tasks";
 import { phoneCommand } from "../voice/assistant";
@@ -260,16 +261,20 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
   handler.current = text => void submit(text);
 
   const button = (label: string, press: () => void, primary = false) => (
-    <Pressable accessibilityRole="button" onPress={press} style={{ minHeight: 46, justifyContent: "center", alignItems: "center",
-      paddingHorizontal: 14, borderRadius: 14, backgroundColor: primary ? theme.ink : theme.surfaceElevated }}>
-      <Text style={{ fontWeight: "600", color: primary ? theme.bg : theme.ink }}>{label}</Text>
+    <Pressable accessibilityRole="button" onPress={() => {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      press();
+    }} style={({ pressed }) => [{ minHeight: 46, justifyContent: "center", alignItems: "center",
+      paddingHorizontal: 14, borderRadius: 14, backgroundColor: primary ? theme.ink : theme.surfaceElevated },
+      pressed && { opacity: 0.68, transform: [{ scale: 0.97 }] }]}>
+      <Text style={{ fontWeight: "600", letterSpacing: -0.15, color: primary ? theme.bg : theme.ink }}>{label}</Text>
     </Pressable>
   );
   return <Modal onRequestClose={close} animationType="slide">
     <SafeAreaView style={{ flex: 1, backgroundColor: theme.bg }}>
       <KeyboardAvoidingView style={{ flex: 1, padding: 16, gap: 12 }} behavior="height">
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ color: theme.ink, fontSize: 24, fontWeight: "600" }}>{persona ? "PersonaPlex" : live ? "Voice mode" : "Assistant"}</Text>
+          <Text style={{ color: theme.ink, fontSize: 24, letterSpacing: -0.5, fontWeight: "600" }}>{persona ? "PersonaPlex" : live ? "Voice mode" : "Assistant"}</Text>
           {button("Close", close)}
         </View>
         {persona || duplex ? <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", gap: 22, paddingHorizontal: 8 }}>

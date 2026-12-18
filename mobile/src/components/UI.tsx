@@ -41,7 +41,8 @@ export function Pressable({ style, disabled, ...props }: PressableProps) {
       accessibilityState={{ ...props.accessibilityState, disabled: disabled ?? props.accessibilityState?.disabled }}
       style={(state) => [
         ui.touch, typeof style === "function" ? style(state) : style,
-        (disabled || state.pressed) && { opacity: 0.5 },
+        disabled && { opacity: 0.45 },
+        !disabled && state.pressed && { opacity: 0.62, transform: [{ scale: 0.97 }] },
       ]}
     />
   );
@@ -108,10 +109,10 @@ export const ui = StyleSheet.create({
   row: { flexDirection: "row", alignItems: "center", gap: 10 },
   actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 18 },
   section: { borderTopWidth: StyleSheet.hairlineWidth, paddingVertical: 14, gap: 6 },
-  title: { fontSize: 17, fontWeight: "600", flexShrink: 1 },
+  title: { fontSize: 17, fontWeight: "600", letterSpacing: -0.2, flexShrink: 1 },
   heading: { fontSize: 26, letterSpacing: -0.6, fontWeight: "600" },
   body: { fontSize: 16, lineHeight: 23 },
-  meta: { fontSize: 14, lineHeight: 20, flexShrink: 1 },
+  meta: { fontSize: 14, lineHeight: 20, flexShrink: 1, fontVariant: ["tabular-nums"] },
   mono: { fontFamily: "monospace", fontSize: 15, flexShrink: 1 },
   input: { minHeight: 46, fontSize: 16, paddingHorizontal: 10, paddingVertical: 10 },
   field: { borderWidth: 1, borderRadius: 8, minWidth: 0 },

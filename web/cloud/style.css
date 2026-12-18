@@ -856,3 +856,229 @@ body {
 .task-log { overflow:auto; max-height:38dvh; min-height:20dvh; overflow-wrap:anywhere; line-height:1.5; }
 .task-voice .phone-actions { padding:0; }
 .cloud-app:has(.task-voice) .cloud-nav { visibility:hidden; }
+
+/* ==========================================================================
+   Apple-design polish: direct manipulation, press feedback, type, materials
+   ========================================================================== */
+
+.cloud {
+  font-optical-sizing: auto;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+.cloud-app {
+  overscroll-behavior-y: contain;
+}
+.cloud h1,
+.cloud h2,
+.cloud h3 {
+  text-wrap: balance;
+}
+.cloud-reply,
+.cloud-update p,
+.cloud-card p,
+.cloud-hero p,
+.cloud-pair p,
+.cloud-handoff p,
+.task-log p {
+  text-wrap: pretty;
+}
+.cloud time,
+.cloud small,
+.cloud-status,
+.cloud-job time {
+  font-variant-numeric: tabular-nums;
+}
+.cloud-section {
+  letter-spacing: -0.01em;
+}
+.cloud-card strong,
+.cloud-row-copy strong {
+  letter-spacing: -0.012em;
+}
+.cloud-sheet h2 {
+  letter-spacing: -0.025em;
+}
+
+/* Bottom sheets: a draggable grip, a scrim that tracks the sheet, and an
+   enter path that matches the exit path (up from / back down to the bottom). */
+.cloud-veil {
+  background-color: rgba(0, 0, 0, 0.53);
+}
+.cloud-sheet,
+.phone-call {
+  position: relative;
+  overscroll-behavior: contain;
+  box-shadow: 0 -18px 48px rgba(0, 0, 0, 0.28);
+}
+.cloud-sheet > .sheet-grip,
+.phone-call > .sheet-grip {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 88px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  touch-action: none;
+  cursor: grab;
+}
+.cloud-sheet > .sheet-grip::before,
+.phone-call > .sheet-grip::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 9px;
+  width: 38px;
+  height: 5px;
+  border-radius: 999px;
+  transform: translateX(-50%);
+  background: var(--line-strong);
+}
+.cloud-sheet.is-dragging,
+.phone-call.is-dragging {
+  will-change: transform;
+  cursor: grabbing;
+}
+.cloud-sheet.is-dragging > .sheet-grip,
+.phone-call.is-dragging > .sheet-grip {
+  cursor: grabbing;
+}
+@keyframes sheet-in {
+  from {
+    transform: translate3d(0, 100%, 0);
+  }
+}
+@keyframes veil-in {
+  from {
+    background-color: rgba(0, 0, 0, 0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cloud .cloud-veil {
+    animation: veil-in 240ms ease-out;
+  }
+  .cloud .cloud-sheet,
+  .cloud .phone-call {
+    animation: sheet-in 340ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  /* Feedback lands on pointer-down, not on release. */
+  .cloud button,
+  .cloud .bot-directory-chat {
+    transition:
+      transform 120ms cubic-bezier(0.2, 0, 0, 1),
+      background-color 120ms linear,
+      border-color 120ms linear,
+      color 120ms linear,
+      opacity 120ms linear;
+  }
+  .cloud button:active:not(:disabled),
+  .cloud .bot-directory-chat:active {
+    transform: scale(0.97);
+  }
+  .cloud .cloud-primary:active:not(:disabled) {
+    background: var(--brand-hover);
+  }
+  .cloud .cloud-ghost:active:not(:disabled),
+  .cloud .cloud-chip:active:not(:disabled),
+  .cloud .cloud-icon:active:not(:disabled) {
+    background: var(--bg-hover);
+  }
+  .cloud .cloud-row:active {
+    background: var(--bg-hover);
+  }
+}
+
+/* iPhone-sized chips and rows get comfortable touch targets. */
+@media (pointer: coarse) {
+  .cloud .cloud-chip {
+    min-height: 44px;
+    padding-inline: 16px;
+  }
+  .cloud .cloud-icon {
+    width: 44px;
+    height: 44px;
+  }
+  .cloud-row {
+    min-height: 56px;
+  }
+}
+
+/* Touch devices do not keep a hover fill after a tap. */
+@media (hover: none) {
+  .cloud .cloud-row:hover,
+  .cloud .cloud-ghost:hover:not(:disabled),
+  .cloud .cloud-chip:hover {
+    background: transparent;
+  }
+  .cloud .cloud-primary:hover:not(:disabled) {
+    background: var(--brand-action);
+  }
+  .cloud .cloud-icon:hover:not(:disabled) {
+    background: transparent;
+    color: var(--muted);
+  }
+  .cloud .bot-directory-row:hover:not([data-bot-id="taskmaster-pa"]) {
+    background: transparent;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .cloud-top {
+    background: var(--bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .cloud-veil {
+    background-color: rgba(0, 0, 0, 0.78);
+  }
+  .cloud-composer,
+  .cloud-toast {
+    box-shadow: none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .cloud {
+    --line: color-mix(in srgb, var(--ink) 32%, var(--bg));
+    --line-strong: color-mix(in srgb, var(--ink) 55%, var(--bg));
+    --muted: color-mix(in srgb, var(--ink) 78%, var(--bg));
+  }
+  .cloud :focus-visible {
+    outline-width: 3px;
+  }
+  .cloud .cloud-row,
+  .cloud .cloud-card,
+  .cloud .cloud-composer,
+  .cloud .cloud-search,
+  .cloud .cloud-ghost {
+    border-color: var(--line-strong);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cloud .cloud-sheet,
+  .cloud .phone-call,
+  .cloud .cloud-veil,
+  .cloud .cloud-toast,
+  .cloud .cloud-job-glyph {
+    animation: none !important;
+  }
+  .cloud button,
+  .cloud .cloud-row,
+  .cloud .cloud-card,
+  .cloud .bot-directory-chat,
+  .phone-rail {
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  .cloud button:active:not(:disabled),
+  .cloud .cloud-row:active,
+  .cloud .bot-directory-chat:active {
+    transform: none !important;
+  }
+}

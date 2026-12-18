@@ -13,6 +13,7 @@ import argparse
 import datetime as _dt
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -61,7 +62,7 @@ def positive_float(value: str) -> float:
         parsed = float(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"expected a number, got {value!r}") from exc
-    if parsed <= 0:
+    if not math.isfinite(parsed) or parsed <= 0:
         raise argparse.ArgumentTypeError("must be greater than 0")
     return parsed
 
@@ -189,7 +190,7 @@ def _run_once(
     exit_code: int | None = None
     error: str | None = None
 
-    with stdout_path.open("wb") as stdout_handle, stderr_path.open("wb") as stderr_handle:
+    with stdout_path.open("xb") as stdout_handle, stderr_path.open("xb") as stderr_handle:
         try:
             proc = subprocess.Popen(
                 list(command),
@@ -205,6 +206,10 @@ def _run_once(
         else:
             try:
                 exit_code = proc.wait(timeout=timeout)
+            except KeyboardInterrupt:
+                _terminate_process_group(proc)
+                proc.wait()
+                raise
             except subprocess.TimeoutExpired:
                 timed_out = True
                 _terminate_process_group(proc)
@@ -434,6 +439,9 @@ def _cmd_run(argv: Sequence[str]) -> int:
     )
 
     raw_argv = list(argv)
+    if raw_argv in (["-h"], ["--help"]):
+        parser.print_help()
+        return 0
     if "--" not in raw_argv:
         parser.error("missing '--' before the command argv")
     separator = raw_argv.index("--")
@@ -467,7 +475,7 @@ def _cmd_run(argv: Sequence[str]) -> int:
         git_info = collect_git(cwd_path)
 
         try:
-            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError as exc:
             raise RunnerError(f"could not create output directory {out_dir}: {exc}") from exc
 
@@ -537,7 +545,10 @@ def _cmd_run(argv: Sequence[str]) -> int:
             report_path.write_text(render_run_report(manifest), encoding="utf-8")
         except OSError as exc:
             raise RunnerError(f"could not write outputs in {out_dir}: {exc}") from exc
-    except RunnerError as exc:
+    except KeyboardInterrupt:
+        print("Experiment interrupted.", file=sys.stderr)
+        return 130
+    except (OSError, RunnerError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

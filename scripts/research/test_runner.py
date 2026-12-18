@@ -120,6 +120,17 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("repeat-01.stderr.txt", report)
         self.assertIn("| Succeeded | 2 |", report)
 
+    def test_run_help_without_command(self) -> None:
+        result = self.run_cli(["run", "--help"])
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("--timeout", result.stdout)
+
+    def test_invalid_timeouts_do_not_launch(self) -> None:
+        for value in ("nan", "inf", "0"):
+            result = self.run_cli(["run", "--timeout", value, "--", sys.executable, "-V"])
+            self.assertEqual(result.returncode, 2)
+        self.assertFalse((self.tmp / "experiments").exists())
+
     def test_timeout_kills_command_and_marks_timeout(self) -> None:
         out = self.tmp / "timeout-run"
         started = time.monotonic()

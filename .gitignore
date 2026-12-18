@@ -3,3 +3,6 @@ target/
 ANRF_Venture_Scale_Researchers.docx
 **/__pycache__/
 *.pyc
+
+# Local experiment manifests and captured command output
+/experiments/

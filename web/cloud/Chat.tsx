@@ -179,12 +179,15 @@ function Turn({
   );
 }
 
-function DesktopWatch({ client, close, handoff, act, busy }: {
-  client: TaskmasterClient; close: () => void; handoff?: string; act: Act; busy: boolean;
+function DesktopWatch({ client, close, handoff, session, act, busy }: {
+  client: TaskmasterClient; close: () => void; handoff?: string; session?: string; act: Act; busy: boolean;
 }) {
   const [dexter, setDexter] = useState("Checking Dexter…");
   const [armed, setArmed] = useState(false);
   const received = useRef(0);
+  const [direct, setDirect] = useState(false);
+  const [fast, setFast] = useState(false);
+  const fastMode = useRef(false);
   useEffect(() => {
     let active = true;
     void client.getDexterStatus().then(status => {
@@ -208,22 +211,25 @@ function DesktopWatch({ client, close, handoff, act, busy }: {
     function visibility() {
       if (document.hidden) stop();
     }
-    // One request per visible viewer per two seconds plus transport latency.
+    // Visible viewers × at most 2 captures/sec direct or 0.5/sec relay.
+    // Schedule after completion to keep one request in flight per viewer.
     async function refresh() {
       try {
+        const requested = Date.now();
         const shot = await client.captureComputerScreen("desktop", screenHash);
         if (stopped) return;
+        setDirect(shot.direct === true);
         if (shot.unchanged && screenHash && (!shot.hash || shot.hash === screenHash)) {
           // The host confirmed the displayed frame is still current; keep it.
-          received.current = Date.now();
+          received.current = requested;
         } else if (shot.data && /^image\/(jpeg|png|webp)$/.test(shot.mime)) {
-          received.current = Date.now();
+          received.current = requested;
           screenHash = shot.hash || undefined;
           setFrame("data:" + shot.mime + ";base64," + shot.data);
         } else {
           throw Error("No desktop image. Check screen capture permissions on the computer.");
         }
-        timer = window.setTimeout(refresh, 2000);
+        timer = window.setTimeout(refresh, shot.direct && fastMode.current ? 500 : 2000);
       } catch (e) {
         if (!stopped) {
           setFrame("");
@@ -245,10 +251,13 @@ function DesktopWatch({ client, close, handoff, act, busy }: {
     <div><span>{error ? "Viewing stopped" : frame ? "Desktop · Auto-refresh" : "Connecting to desktop…"}</span>
       <button className="cloud-ghost" onClick={close}>Close screen</button>
     </div>
+    {direct && !error && <label><input type="checkbox" checked={fast}
+      onChange={e => { fastMode.current = e.target.checked; setFast(e.target.checked); }} />
+      Fast refresh · direct only</label>}
     {error && <p role="alert">{error}</p>}
     {frame && <img alt="Computer desktop" src={frame} style={{cursor: armed ? "crosshair" : "default"}}
       onClick={event => {
-        if (!armed || !handoff || busy) return;
+        if (!armed || !handoff || !session || busy) return;
         const img = event.currentTarget;
         const rect = img.getBoundingClientRect();
         const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
@@ -258,7 +267,8 @@ function DesktopWatch({ client, close, handoff, act, busy }: {
         setArmed(false);
         void act(async () => {
           if (Date.now() - received.current > 6000) throw Error("Wait for a fresh desktop image.");
-          await client.clickDuringHandoff(handoff, Math.round(x * 999), Math.round(y * 999));
+          const clickId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+          await client.clickDuringHandoff(session, handoff, clickId, Math.round(x * 999), Math.round(y * 999));
         }, "Desktop clicked");
       }} />}
     <div><small>{dexter}</small>
@@ -319,7 +329,7 @@ export function Chat({
   const end = useRef<HTMLDivElement>(null);
   const last = thread[thread.length - 1];
   const running = last?.status === "running";
-  const handoff = last?.status === "needs_human" && last.handoff && last.handoff.category !== "secret" ? last.id : undefined;
+  const handoff = last?.status === "needs_human" && last.handoff && last.handoff.category !== "secret" ? last.handoff.id : undefined;
   const [autoWatch, setAutoWatch] = useState(false);
   useEffect(() => {
     if (autoWatch && handoff && online && !document.hidden) setWatching(true);
@@ -379,7 +389,7 @@ export function Chat({
           <Monitor size={18} />
         </button>
       </header>
-      {watching && online && <DesktopWatch client={client} close={closeWatch} handoff={handoff} act={act} busy={busy} />}
+      {watching && online && <DesktopWatch key={last?.id} session={last?.id} client={client} close={closeWatch} handoff={handoff} act={act} busy={busy} />}
       </div>
       <details className="cloud-provider" onToggle={e => {
         if (e.currentTarget.open && !catalog) void loadProviders();

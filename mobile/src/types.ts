@@ -415,6 +415,7 @@ export interface ComputerStatusSummary {
 }
 
 export interface ComputerScreenSnapshot {
+  direct?: boolean;
   source: "desktop" | "chrome";
   mime: string;
   data?: string | null;

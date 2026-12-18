@@ -22,6 +22,8 @@ const methods = new Set([
   "steerComputerSession",
   "startComputerSession",
   "captureComputerScreen",
+  "getDexterStatus",
+  "clickDuringHandoff",
   "getT3CodeStatus",
   "prepareVoice",
   "converseBot",

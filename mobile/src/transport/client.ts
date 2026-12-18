@@ -920,8 +920,8 @@ export class TaskmasterClient {
     );
   }
 
-  async clickDuringHandoff(session_id: string, x: number, y: number): Promise<void> {
-    const body = { action: "phone_click", session_id, x, y, sent_ms: Date.now() };
+  async clickDuringHandoff(session_id: string, handoff_id: string, click_id: string, x: number, y: number): Promise<void> {
+    const body = { action: "phone_click", session_id, handoff_id, click_id, x, y, sent_ms: Date.now() };
     // Never retry a click over another transport after an ambiguous response.
     if (this.canDirect()) {
       await this.directJson("/api/computer/act", { method: "POST", body });
@@ -1838,6 +1838,7 @@ export class TaskmasterClient {
         });
         return {
           source: "desktop",
+          direct: true,
           mime: res.mime ?? "image/jpeg",
           data: res.data ?? null,
           hash: res.hash ?? null,

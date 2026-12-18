@@ -1070,6 +1070,7 @@ test("desktop screen preview passes since_hash, returns hash, and omits frame da
   );
 
   const first = await direct.captureComputerScreen("desktop");
+  assert.equal(first.direct, true);
   assert.equal(first.hash, "hash-2");
   assert.equal(first.data, "fresh-frame");
   assert.equal(first.unchanged, false);

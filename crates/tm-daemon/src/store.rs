@@ -23,10 +23,11 @@
 //! devices.json              hashes of the tokens issued to paired devices
 //! ```
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use serde::de::DeserializeOwned;
@@ -335,15 +336,84 @@ pub struct Attempt {
 /// Runs the model scorecard is worked out from: the most recent ones.
 pub const SCORECARD_RUNS: usize = 50;
 
+fn append_event_lines(
+    key: &str,
+    fresh: &[u8],
+    entry: &mut (u64, Vec<Event>),
+    final_chunk: bool,
+) -> anyhow::Result<()> {
+    let whole = fresh.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+    let mut parsed = Vec::new();
+    let mut at = 0usize;
+    for (line_no, line) in fresh[..whole].split_inclusive(|b| *b == b'\n').enumerate() {
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        if body.is_empty() {
+            at += line.len();
+            continue;
+        }
+        let raw = std::str::from_utf8(body).with_context(|| format!("{key} is not UTF-8"))?;
+        let Some(unwrapped) = tm_core::unwrap_event_line(raw) else {
+            at += line.len();
+            continue;
+        };
+        let ev: Event = serde_json::from_str(&unwrapped)
+            .with_context(|| format!("cannot read {key} line {}", entry.1.len() + line_no + 1))?;
+        parsed.push(ev);
+        at += line.len();
+    }
+    let tail = &fresh[whole..];
+    if !tail.is_empty() && final_chunk {
+        let raw = std::str::from_utf8(tail).with_context(|| format!("{key} is not UTF-8"))?;
+        if let Some(unwrapped) = tm_core::unwrap_event_line(raw) {
+            let ev: Event = serde_json::from_str(&unwrapped)
+                .with_context(|| format!("cannot read {key} line {}", entry.1.len() + 1))?;
+            parsed.push(ev);
+        }
+        at = fresh.len();
+    }
+    entry.1.extend(parsed);
+    entry.0 += at as u64;
+    Ok(())
+}
+
+fn append_ledger_lines(fresh: &[u8], entry: &mut (u64, Vec<LedgerEntry>), final_chunk: bool) {
+    let whole = fresh.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+    let mut consumed = whole;
+    for line in fresh[..whole].split(|b| *b == b'\n') {
+        if !line.is_empty()
+            && let Ok(item) = serde_json::from_slice::<LedgerEntry>(line)
+        {
+            entry.1.push(item);
+        }
+    }
+    let tail = &fresh[whole..];
+    if !tail.is_empty() && final_chunk {
+        if let Ok(item) = serde_json::from_slice::<LedgerEntry>(tail) {
+            entry.1.push(item);
+        }
+        consumed = fresh.len();
+    }
+    entry.0 += consumed as u64;
+}
+
+type TailCache<T> = HashMap<String, (u64, Vec<T>)>;
+
 /// The daemon's records, by name and type.
 #[derive(Clone)]
 pub struct Records {
     store: Arc<dyn Store>,
+    /// Incremental per-run JSONL caches keyed by run name: (bytes parsed, items).
+    events_cache: Arc<Mutex<TailCache<Event>>>,
+    ledger_cache: Arc<Mutex<TailCache<LedgerEntry>>>,
 }
 
 impl Records {
     pub fn new(store: Arc<dyn Store>) -> Self {
-        Records { store }
+        Records {
+            store,
+            events_cache: Arc::new(Mutex::new(HashMap::new())),
+            ledger_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn files(project: &Path) -> Self {
@@ -362,6 +432,8 @@ impl Records {
     }
 
     pub fn delete_run(&self, run: &str) -> anyhow::Result<()> {
+        self.events_cache.lock().unwrap().remove(run);
+        self.ledger_cache.lock().unwrap().remove(run);
         self.store.remove_prefix(&format!("runs/{run}"))
     }
 
@@ -387,16 +459,25 @@ impl Records {
 
     pub fn events(&self, run: &str) -> anyhow::Result<Vec<Event>> {
         let key = format!("runs/{run}/events.jsonl");
-        let Some(bytes) = self.store.read(&key)? else { return Ok(Vec::new()) };
-        let text = String::from_utf8(bytes).with_context(|| format!("{key} is not UTF-8"))?;
-        let mut out = Vec::new();
-        for (line_no, raw) in text.lines().enumerate() {
-            let Some(unwrapped) = tm_core::unwrap_event_line(raw) else { continue };
-            let ev: Event = serde_json::from_str(&unwrapped)
-                .with_context(|| format!("cannot read {key} line {}", line_no + 1))?;
-            out.push(ev);
+        let mut cache = self.events_cache.lock().unwrap();
+        let entry = cache.entry(run.to_string()).or_insert_with(|| (0, Vec::new()));
+        let Some((len, fresh)) = self.store.read_from(&key, entry.0)? else {
+            entry.0 = 0;
+            entry.1.clear();
+            return Ok(Vec::new());
+        };
+        if len < entry.0 {
+            entry.0 = 0;
+            entry.1.clear();
+            if let Some((_, full)) = self.store.read_from(&key, 0)? {
+                append_event_lines(&key, &full, entry, true)?;
+            }
+            return Ok(entry.1.clone());
         }
-        Ok(out)
+        if !fresh.is_empty() {
+            append_event_lines(&key, &fresh, entry, len == entry.0 + fresh.len() as u64)?;
+        }
+        Ok(entry.1.clone())
     }
 
     pub fn save_events(&self, run: &str, events: &[Event]) -> anyhow::Result<()> {
@@ -405,7 +486,12 @@ impl Records {
             out.push_str(&serde_json::to_string(item)?);
             out.push('\n');
         }
-        self.store.write(&format!("runs/{run}/events.jsonl"), out.as_bytes())
+        self.store.write(&format!("runs/{run}/events.jsonl"), out.as_bytes())?;
+        self.events_cache
+            .lock()
+            .unwrap()
+            .insert(run.to_string(), (out.len() as u64, events.to_vec()));
+        Ok(())
     }
 
     pub fn changes(&self, run: &str) -> anyhow::Result<Vec<ChangeEntry>> {
@@ -565,9 +651,26 @@ impl Records {
 
     /// A damaged line is skipped: losing one price must not stop a run from resuming.
     pub fn ledger(&self, run: &str) -> anyhow::Result<Vec<LedgerEntry>> {
-        let Some(bytes) = self.store.read(&format!("runs/{run}/ledger.jsonl"))? else { return Ok(Vec::new()) };
-        let text = String::from_utf8_lossy(&bytes);
-        Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+        let key = format!("runs/{run}/ledger.jsonl");
+        let mut cache = self.ledger_cache.lock().unwrap();
+        let entry = cache.entry(run.to_string()).or_insert_with(|| (0, Vec::new()));
+        let Some((len, fresh)) = self.store.read_from(&key, entry.0)? else {
+            entry.0 = 0;
+            entry.1.clear();
+            return Ok(Vec::new());
+        };
+        if len < entry.0 {
+            entry.0 = 0;
+            entry.1.clear();
+            if let Some((_, full)) = self.store.read_from(&key, 0)? {
+                append_ledger_lines(&full, entry, true);
+            }
+            return Ok(entry.1.clone());
+        }
+        if !fresh.is_empty() {
+            append_ledger_lines(&fresh, entry, len == entry.0 + fresh.len() as u64);
+        }
+        Ok(entry.1.clone())
     }
 
     /// Ledgers of the last `recent` runs that spent anything.
@@ -633,7 +736,17 @@ impl Records {
     }
 
     pub fn save_ledger(&self, run: &str, entries: &[LedgerEntry]) -> anyhow::Result<()> {
-        self.save_lines(&format!("runs/{run}/ledger.jsonl"), entries)
+        let mut out = String::new();
+        for entry in entries {
+            out.push_str(&serde_json::to_string(entry)?);
+            out.push('\n');
+        }
+        self.store.write(&format!("runs/{run}/ledger.jsonl"), out.as_bytes())?;
+        self.ledger_cache
+            .lock()
+            .unwrap()
+            .insert(run.to_string(), (out.len() as u64, entries.to_vec()));
+        Ok(())
     }
 
     pub fn merged(&self, run: &str, page: &str) -> bool {

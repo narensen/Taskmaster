@@ -104,6 +104,8 @@ impl SignalHub {
 
     fn watch(&self, run: &str) -> watch::Receiver<RunSeq> {
         let mut map = self.signals.lock().unwrap();
+        // Finished runs leave their sender behind; drop entries nobody is listening to.
+        map.retain(|_, tx| tx.receiver_count() > 0);
         let tx = map
             .entry(run.to_string())
             .or_insert_with(|| watch::channel(RunSeq::default()).0);
@@ -113,20 +115,20 @@ impl SignalHub {
     fn notify_agents(&self, run: &str) {
         {
             let mut map = self.signals.lock().unwrap();
-            let tx = map
-                .entry(run.to_string())
-                .or_insert_with(|| watch::channel(RunSeq::default()).0);
-            tx.send_modify(|seq| seq.agents = seq.agents.saturating_add(1));
+            map.retain(|_, tx| tx.receiver_count() > 0);
+            if let Some(tx) = map.get(run) {
+                tx.send_modify(|seq| seq.agents = seq.agents.saturating_add(1));
+            }
         }
         let _ = self.wake.send(run.to_string());
     }
 
     fn notify_events(&self, run: &str) {
         let mut map = self.signals.lock().unwrap();
-        let tx = map
-            .entry(run.to_string())
-            .or_insert_with(|| watch::channel(RunSeq::default()).0);
-        tx.send_modify(|seq| seq.events = seq.events.saturating_add(1));
+        map.retain(|_, tx| tx.receiver_count() > 0);
+        if let Some(tx) = map.get(run) {
+            tx.send_modify(|seq| seq.events = seq.events.saturating_add(1));
+        }
     }
 }
 
@@ -535,54 +537,69 @@ impl Live {
         self.flush(run);
         let now = Instant::now();
         let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut cache = self.cache.lock().unwrap();
-        let cached = cache.entry(run.to_string()).or_default();
-        cached.last_used = now;
-        cached.use_seq = seq;
-        if let Ok(Some((len, fresh))) = self.store.read_from(&Self::key(run, "agents.jsonl"), cached.offset) {
-            if len < cached.offset {
-                *cached = Cached {
-                    offset: 0,
-                    entries: Vec::new(),
-                    last_used: now,
-                    use_seq: seq,
-                };
+        let key = Self::key(run, "agents.jsonl");
+        let mut attempts = 0;
+        loop {
+            let offset = {
+                let cache = self.cache.lock().unwrap();
+                cache.get(run).map(|c| c.offset).unwrap_or(0)
+            };
+            // Read the file tail outside the global cache lock; another reader may advance
+            // the entry first, in which case retry from its newer offset.
+            let tail = self.store.read_from(&key, offset);
+            let mut cache = self.cache.lock().unwrap();
+            let cached = cache.entry(run.to_string()).or_default();
+            cached.last_used = now;
+            cached.use_seq = seq;
+            if cached.offset != offset && attempts < 4 {
+                attempts += 1;
+                continue;
             }
-            if !fresh.is_empty() {
-                // Only whole lines: a writer may be part way through the last one.
-                let whole = fresh.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
-                for line in fresh[..whole].split(|b| *b == b'\n') {
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Ok(value) = serde_json::from_slice::<Value>(line) {
-                        cached.entries.push(value);
-                    }
+            if let Ok(Some((len, fresh))) = tail {
+                if len < cached.offset {
+                    *cached = Cached {
+                        offset: 0,
+                        entries: Vec::new(),
+                        last_used: now,
+                        use_seq: seq,
+                    };
                 }
-                cached.offset += whole as u64;
-            }
-        }
-        let total = cached.entries.len();
-        let from = after.min(total);
-        let result = cached.entries[from..].to_vec();
-
-        // Evict stale and least-recently-used runs (P4).
-        cache.retain(|k, entry| k == run || now.saturating_duration_since(entry.last_used) <= CACHE_IDLE_TTL);
-        while cache.len() > MAX_CACHED_RUNS {
-            let victim = cache
-                .iter()
-                .filter(|(k, _)| k.as_str() != run)
-                .min_by_key(|(_, entry)| entry.use_seq)
-                .map(|(k, _)| k.clone());
-            match victim {
-                Some(key) => {
-                    cache.remove(&key);
+                if !fresh.is_empty() {
+                    // Only whole lines: a writer may be part way through the last one.
+                    let whole = fresh.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+                    for line in fresh[..whole].split(|b| *b == b'\n') {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Ok(value) = serde_json::from_slice::<Value>(line) {
+                            cached.entries.push(value);
+                        }
+                    }
+                    cached.offset += whole as u64;
                 }
-                None => break,
             }
-        }
+            let total = cached.entries.len();
+            let from = after.min(total);
+            let result = cached.entries[from..].to_vec();
 
-        (total, result)
+            // Evict stale and least-recently-used runs (P4).
+            cache.retain(|k, entry| k == run || now.saturating_duration_since(entry.last_used) <= CACHE_IDLE_TTL);
+            while cache.len() > MAX_CACHED_RUNS {
+                let victim = cache
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != run)
+                    .min_by_key(|(_, entry)| entry.use_seq)
+                    .map(|(k, _)| k.clone());
+                match victim {
+                    Some(key) => {
+                        cache.remove(&key);
+                    }
+                    None => break,
+                }
+            }
+
+            return (total, result);
+        }
     }
 
     /// Read one transcript entry by index without cloning the rest of the transcript (P5).

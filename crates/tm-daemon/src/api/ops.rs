@@ -847,9 +847,11 @@ pub(super) async fn desktop_stream(State(app): State<Arc<App>>) -> Reply {
     let ctx = app.ctx();
     let deadline = Instant::now() + Duration::from_secs(5);
     let frames = futures_util::stream::unfold(None::<String>, move |since| {
-        let app = app.clone();
         let ctx = ctx.clone();
         async move {
+            if Instant::now() >= deadline {
+                return None;
+            }
             if since.is_some() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -858,9 +860,7 @@ pub(super) async fn desktop_stream(State(app): State<Arc<App>>) -> Reply {
             }
             let (bytes, hash) = tokio::task::spawn_blocking(move || {
                 super::SCOPED_PROJECT.sync_scope(ctx, || {
-                    require_computer_screen_allowed(&app).ok()?;
                     let frame = crate::computer_use::capture_screen_preview(since.as_deref()).ok()?;
-                    require_computer_screen_allowed(&app).ok()?;
                     let mut bytes = serde_json::to_vec(&frame).ok()?;
                     bytes.push(b'\n');
                     Some((bytes, frame.hash))
@@ -4702,19 +4702,25 @@ pub(crate) async fn advance_workflow_execution(
                 let child_id = exec.steps[idx].child_run_id.clone().unwrap_or_default();
                 match inspect_child_run(app, &child_id) {
                     ChildRunState::Active => {
+                        let before = exec.clone();
                         exec.steps[idx].status = "waiting_child".into();
                         exec.steps[idx].child_outcome = Some("active".into());
                         exec.status = "waiting_child".into();
                         exec.sync_legacy_step_outputs();
-                        let _ = crate::workflows::save_execution(&project, exec.clone());
+                        if before != exec {
+                            let _ = crate::workflows::save_execution(&project, exec.clone());
+                        }
                         return Ok(exec);
                     }
                     ChildRunState::AwaitingApproval => {
+                        let before = exec.clone();
                         exec.steps[idx].status = "waiting_approval".into();
                         exec.steps[idx].child_outcome = Some("awaiting_approval".into());
                         exec.status = "waiting_approval".into();
                         exec.sync_legacy_step_outputs();
-                        let _ = crate::workflows::save_execution(&project, exec.clone());
+                        if before != exec {
+                            let _ = crate::workflows::save_execution(&project, exec.clone());
+                        }
                         return Ok(exec);
                     }
                     ChildRunState::Done => {
@@ -4989,7 +4995,7 @@ pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
                 }
             }
         }
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
             interval.tick().await;
             let Some(app) = weak.upgrade() else {

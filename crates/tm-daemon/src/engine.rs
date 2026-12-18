@@ -990,9 +990,9 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     }
 
     if !crate::checkpoints::exists(&project, &id, 1) {
-        let _ = crate::checkpoints::capture(&project, &id, 1);
+        let _ = crate::checkpoints::capture_async(&project, &id, 1).await;
         if let Some(ref b) = meta.branch {
-            let _ = crate::checkpoints::capture_branch(&project, &id, 1, b);
+            let _ = crate::checkpoints::capture_branch_async(&project, &id, 1, b).await;
         }
     }
 
@@ -1145,12 +1145,12 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         .count()
         + 1;
     if !crate::checkpoints::exists(&driver.project, &driver.id, initial_turn) {
-        let _ = crate::checkpoints::capture(&driver.tree, &driver.id, initial_turn);
+        let _ = crate::checkpoints::capture_async(&driver.tree, &driver.id, initial_turn).await;
     }
     if let Some(ref b) = driver.branch
         && !crate::checkpoints::branch_exists(&driver.project, &driver.id, initial_turn)
     {
-        let _ = crate::checkpoints::capture_branch(&driver.project, &driver.id, initial_turn, b);
+        let _ = crate::checkpoints::capture_branch_async(&driver.project, &driver.id, initial_turn, b).await;
     }
     driver.flow_tools.set_flow_root(driver.tree.clone());
     driver.dev_tools.set_root(driver.tree.clone());
@@ -3114,9 +3114,9 @@ impl Driver {
             .filter(|e| matches!(e, Event::FollowUp | Event::AgentTurn { .. }))
             .count()
             + 1;
-        let _ = crate::checkpoints::capture_after(&self.tree, &self.id, completed_turn);
+        let _ = crate::checkpoints::capture_after_async(&self.tree, &self.id, completed_turn).await;
         if let Some(ref b) = self.branch {
-            let _ = crate::checkpoints::capture_branch_after(&self.project, &self.id, completed_turn, b);
+            let _ = crate::checkpoints::capture_branch_after_async(&self.project, &self.id, completed_turn, b).await;
         }
         let had_branch = self.branch.is_some();
         self.deliver(ok);

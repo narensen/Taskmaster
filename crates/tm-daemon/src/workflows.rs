@@ -140,7 +140,7 @@ fn default_exec_status() -> String {
     "ok".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowExecutionLog {
     pub id: String,
     pub workflow_id: String,
@@ -249,6 +249,9 @@ fn save_workflows_unlocked(project: &Path, items: &[WorkflowDef]) -> anyhow::Res
 }
 
 pub fn list_workflow_logs(project: &Path) -> Vec<WorkflowExecutionLog> {
+    if !workflow_runs_path(project).is_file() {
+        return Vec::new();
+    }
     let _g = WORKFLOW_IO_LOCK.lock().unwrap();
     read_logs_unlocked(project)
 }
@@ -398,11 +401,19 @@ pub fn save_execution(project: &Path, mut entry: WorkflowExecutionLog) -> anyhow
     entry.sync_legacy_step_outputs();
     let _g = WORKFLOW_IO_LOCK.lock().unwrap();
     let mut logs = read_logs_unlocked(project);
+    let mut changed = false;
     if let Some(slot) = logs.iter_mut().find(|e| e.id == entry.id) {
-        *slot = entry;
+        if *slot != entry {
+            *slot = entry;
+            changed = true;
+        }
     } else {
         logs.insert(0, entry);
         logs.truncate(150);
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
     }
     write_logs_unlocked(project, &logs)
 }
@@ -613,6 +624,9 @@ pub fn resolve_approval(
 /// Atomically claim scheduled workflows due at or before `now_secs`, advancing `next_run_at`
 /// and returning `(workflow, dedupe_key)` pairs so each scheduled slot runs at most once.
 pub fn claim_due_scheduled_workflows(project: &Path, now_secs: u64) -> Vec<(WorkflowDef, String)> {
+    if !workflows_path(project).is_file() {
+        return Vec::new();
+    }
     let _g = WORKFLOW_IO_LOCK.lock().unwrap();
     let mut list = read_workflows_unlocked(project);
     let mut due = Vec::new();

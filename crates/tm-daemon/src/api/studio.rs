@@ -362,7 +362,7 @@ pub(super) async fn checkpoints(
 ) -> Reply {
     app.known(&id)?;
     let list = collect_checkpoints(&app, &id);
-    let turns = crate::checkpoints::list(&app.project(), &id);
+    let turns = crate::checkpoints::list_async(&app.project(), &id).await;
     ok(json!({ "checkpoints": list, "turn_checkpoints": turns }))
 }
 

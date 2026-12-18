@@ -1357,6 +1357,51 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "auth": auth, "terminal": tm_harness::pty::AVAILABLE }))
 }
 
+fn accepts_encoding(headers: &HeaderMap, coding: &str) -> bool {
+    let Some(value) = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    value.split(',').any(|part| {
+        let mut bits = part.trim().split(';');
+        let name = bits.next().unwrap_or("").trim();
+        let quality = bits
+            .find_map(|b| b.trim().strip_prefix("q="))
+            .and_then(|q| q.parse::<f32>().ok())
+            .unwrap_or(1.0);
+        quality > 0.0 && (name.eq_ignore_ascii_case(coding) || name == "*")
+    })
+}
+
+fn compressed_candidate(file: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+/// Pick a precompressed neighbour when the browser accepts it; text assets are built with `.br`/`.gz`.
+fn precompressed(file: &std::path::Path, headers: &HeaderMap) -> (std::path::PathBuf, Option<&'static str>) {
+    let is_text = matches!(
+        file.extension().and_then(|e| e.to_str()),
+        Some("js" | "mjs" | "css" | "html" | "svg" | "json" | "webmanifest" | "txt")
+    );
+    if is_text {
+        if accepts_encoding(headers, "br") {
+            let br = compressed_candidate(file, "br");
+            if br.is_file() {
+                return (br, Some("br"));
+            }
+        }
+        if accepts_encoding(headers, "gzip") {
+            let gz = compressed_candidate(file, "gz");
+            if gz.is_file() {
+                return (gz, Some("gzip"));
+            }
+        }
+    }
+    (file.to_path_buf(), None)
+}
+
 /// Everything that is not the API: the built frontend, or the small built-in page.
 async fn frontend(State(app): State<Arc<App>>, method: Method, headers: HeaderMap, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
@@ -1379,7 +1424,22 @@ async fn frontend(State(app): State<Arc<App>>, method: Method, headers: HeaderMa
     } else {
         (web.join("index.html"), "no-cache")
     };
-    let Ok(meta) = tokio::fs::metadata(&file).await else { return StatusCode::NOT_FOUND.into_response() };
+    let kind = match file.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" | "webmanifest" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "txt" => "text/plain; charset=utf-8",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    let (serve_file, encoding) = precompressed(&file, &headers);
+    let Ok(meta) = tokio::fs::metadata(&serve_file).await else { return StatusCode::NOT_FOUND.into_response() };
     let len = meta.len();
     let mtime_ns = meta
         .modified()
@@ -1391,27 +1451,13 @@ async fn frontend(State(app): State<Arc<App>>, method: Method, headers: HeaderMa
         .asset_cache
         .lock()
         .unwrap()
-        .get(&file)
+        .get(&serve_file)
         .filter(|entry| entry.len == len && entry.mtime_ns == mtime_ns)
         .cloned();
     let asset = if let Some(hit) = cached {
         hit
     } else {
-        let Ok(raw) = tokio::fs::read(&file).await else { return StatusCode::NOT_FOUND.into_response() };
-        let kind = match file.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
-            "html" => "text/html; charset=utf-8",
-            "js" | "mjs" => "text/javascript; charset=utf-8",
-            "css" => "text/css; charset=utf-8",
-            "json" | "map" | "webmanifest" => "application/json",
-            "svg" => "image/svg+xml",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            "txt" => "text/plain; charset=utf-8",
-            "ico" => "image/x-icon",
-            "woff2" => "font/woff2",
-            _ => "application/octet-stream",
-        };
+        let Ok(raw) = tokio::fs::read(&serve_file).await else { return StatusCode::NOT_FOUND.into_response() };
         let entry = CachedAsset {
             len,
             mtime_ns,
@@ -1421,19 +1467,34 @@ async fn frontend(State(app): State<Arc<App>>, method: Method, headers: HeaderMa
         };
         if len <= 4 * 1024 * 1024 {
             let mut map = app.asset_cache.lock().unwrap();
-            if map.len() >= 256 && !map.contains_key(&file) {
+            if map.len() >= 256 && !map.contains_key(&serve_file) {
                 map.clear();
             }
-            map.insert(file, entry.clone());
+            map.insert(serve_file, entry.clone());
         }
         entry
     };
     if let Some(tag) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
         && (tag == asset.etag || tag.split(',').any(|part| part.trim() == asset.etag))
     {
-        return (StatusCode::NOT_MODIFIED, [(header::ETAG, asset.etag.as_str()), (header::CACHE_CONTROL, cache)]).into_response();
+        let mut res = (StatusCode::NOT_MODIFIED, [(header::ETAG, asset.etag.as_str()), (header::CACHE_CONTROL, cache)]).into_response();
+        if encoding.is_some() {
+            res.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        return res;
     }
-    ([(header::CONTENT_TYPE, asset.kind), (header::CACHE_CONTROL, cache), (header::ETAG, asset.etag.as_str())], asset.bytes).into_response()
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, asset.kind)
+        .header(header::CACHE_CONTROL, cache)
+        .header(header::ETAG, asset.etag.as_str())
+        .body(axum::body::Body::from(asset.bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    if let Some(coding) = encoding {
+        res.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+        res.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    res
 }
 
 #[derive(Deserialize)]
@@ -2283,8 +2344,15 @@ pub(crate) struct RunsQuery {
 pub(crate) async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<RunsQuery>) -> Reply {
     let project = app.project();
     let records = app.records();
+    let run_ids = records.run_ids()?;
+    {
+        // Drop cached summaries for runs that were deleted or belong to a closed project.
+        let current: std::collections::HashSet<&str> = run_ids.iter().map(String::as_str).collect();
+        let mut cache = app.summary_cache.lock().unwrap();
+        cache.retain(|(p, id), _| p != &project || current.contains(id.as_str()));
+    }
     let mut pairs: Vec<(String, Arc<str>, Value)> = Vec::new();
-    for id in records.run_ids()? {
+    for id in run_ids {
         let is_active = app.is_active(&id);
         let pending_approvals = app.live().approvals.list(Some(&id)).len();
         let fp = (!is_active && pending_approvals == 0).then(|| records.run_fingerprint(&id)).flatten();
@@ -3137,10 +3205,11 @@ pub(crate) async fn rewind_run(
 
     // Revert files BEFORE mutating events/transcript if requested, so missing checkpoint fails cleanly.
     if body.revert_files {
-        crate::checkpoints::restore(&app.project(), &id, body.turn)
+        crate::checkpoints::restore_async(&app.project(), &id, body.turn)
+            .await
             .map_err(|err| fail(StatusCode::CONFLICT, format!("cannot restore checkpoint for turn {}: {err:#}", body.turn)))?;
         if let Some(branch) = app.records().meta(&id)?.and_then(|m| m.branch) {
-            let _ = crate::checkpoints::restore_branch(&app.project(), &id, body.turn, &branch);
+            let _ = crate::checkpoints::restore_branch_async(&app.project(), &id, body.turn, &branch).await;
         }
     }
 
@@ -4110,6 +4179,8 @@ mod tests {
         std::fs::create_dir_all(web.join("assets")).unwrap();
         std::fs::write(web.join("index.html"), "<!doctype html><html></html>").unwrap();
         std::fs::write(web.join("assets/app-123.js"), "console.log('cached');").unwrap();
+        std::fs::write(web.join("assets/app-123.js.br"), "brotli-bytes").unwrap();
+        std::fs::write(web.join("assets/app-123.js.gz"), "gzip-bytes").unwrap();
 
         let auth = Arc::new(crate::PairingAuth::new(Records::files(&proj)).unwrap());
         let initial_ctx = Arc::new(ProjectCtx {
@@ -4181,6 +4252,22 @@ mod tests {
         )
         .await;
         assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+
+        let mut encoded = HeaderMap::new();
+        encoded.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, br"));
+        let third = frontend(State(app.clone()), Method::GET, encoded, "/assets/app-123.js".parse().unwrap()).await;
+        assert_eq!(third.status(), StatusCode::OK);
+        assert_eq!(third.headers().get(header::CONTENT_ENCODING).unwrap(), "br");
+        assert_eq!(third.headers().get(header::VARY).unwrap(), "Accept-Encoding");
+        let body = axum::body::to_bytes(third.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"brotli-bytes");
+
+        let mut gzip_only = HeaderMap::new();
+        gzip_only.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let fourth = frontend(State(app.clone()), Method::GET, gzip_only, "/assets/app-123.js".parse().unwrap()).await;
+        assert_eq!(fourth.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let body = axum::body::to_bytes(fourth.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"gzip-bytes");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

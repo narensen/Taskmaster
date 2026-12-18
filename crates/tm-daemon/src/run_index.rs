@@ -161,6 +161,14 @@ impl Postings {
 
     /// Read what was appended since the last call. Returns false when the record is gone.
     fn catch_up(&mut self, store: &dyn Store, key: &str) -> bool {
+        if let Some((len, _)) = store.stat(key) {
+            if len < self.offset {
+                *self = Postings::default();
+                // fall through to read the rewritten record from the start
+            } else if len == self.offset {
+                return true;
+            }
+        }
         let Ok(Some((len, fresh))) = store.read_from(key, self.offset) else { return false };
         if len < self.offset {
             // The record was rewritten (a rewind, a restore): start again.
@@ -218,8 +226,9 @@ impl RunIndex {
             return Vec::new();
         }
         let mut index = self.runs.lock().unwrap();
-        // Forget runs that are gone.
-        index.retain(|(p, run), _| p != project || runs.contains(run));
+        // Forget runs that are gone without a per-entry linear scan.
+        let current: std::collections::HashSet<&str> = runs.iter().map(String::as_str).collect();
+        index.retain(|(p, run), _| p != project || current.contains(run.as_str()));
         let mut found: Vec<(String, Vec<Found>)> = Vec::new();
         for run in runs {
             let key = format!("runs/{run}/agents.jsonl");

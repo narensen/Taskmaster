@@ -56,6 +56,8 @@ impl Default for ScreenCoordSpace {
 
 static LAST_CAPTURE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 static LAST_CAPTURE_RAW: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+/// One recently encoded preview shared by viewers polling in the same frame window.
+static LAST_PREVIEW: OnceLock<Mutex<Option<(std::time::Instant, ScreenPreview)>>> = OnceLock::new();
 static LAST_CAPTURE_OCR: OnceLock<Mutex<Option<Vec<CachedOcrWord>>>> = OnceLock::new();
 static LAST_CAPTURE_SPACE: OnceLock<Mutex<Option<ScreenCoordSpace>>> = OnceLock::new();
 static LAST_AGENT_FRAME_HASH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -971,6 +973,8 @@ fn process_captured_preview_bytes(
         let (iw, ih) = preview_dims.unwrap_or((sw, sh));
         record_capture_coord_space(sw, sh, iw, ih);
     }
+    *LAST_PREVIEW.get_or_init(|| Mutex::new(None)).lock().unwrap() =
+        Some((std::time::Instant::now(), preview.clone()));
     preview
 }
 
@@ -978,16 +982,40 @@ fn process_captured_preview_bytes(
 /// frame in memory (0 OS screenshots). Used by background phone sync in Host mode so we
 /// never poll or snapshot the user's screen between AI tool calls.
 pub fn cached_screen_preview(since_hash: Option<&str>) -> Option<ScreenPreview> {
+    if let Some(prev) = since_hash
+        && let Some((_, cached)) = LAST_PREVIEW.get_or_init(|| Mutex::new(None)).lock().unwrap().as_ref()
+        && cached.hash == prev
+    {
+        return Some(ScreenPreview {
+            data: None,
+            unchanged: true,
+            ..cached.clone()
+        });
+    }
     let bytes = last_capture_raw()?;
     let info = last_capture()
         .map(|(_, info)| info)
         .unwrap_or_else(|| format!("Cached screen ({} bytes).", bytes.len()));
-    Some(encode_preview_from_bytes(&bytes, info, since_hash))
+    let preview = encode_preview_from_bytes(&bytes, info, since_hash);
+    *LAST_PREVIEW.get_or_init(|| Mutex::new(None)).lock().unwrap() =
+        Some((std::time::Instant::now(), preview.clone()));
+    Some(preview)
 }
 
 /// Capture a lightweight live monitor preview (downscaled <=1280px JPEG + frame hash).
 /// When `since_hash` matches the live frame, returns `unchanged: true` with `data: None` (0 bytes).
+/// Concurrent viewers within one 200 ms frame window share the encoded preview and screenshot.
 pub fn capture_screen_preview(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
+    if let Some((at, cached)) = LAST_PREVIEW.get_or_init(|| Mutex::new(None)).lock().unwrap().as_ref()
+        && at.elapsed() < std::time::Duration::from_millis(180)
+    {
+        let unchanged = since_hash == Some(cached.hash.as_str());
+        return Ok(ScreenPreview {
+            data: if unchanged { None } else { cached.data.clone() },
+            unchanged,
+            ..cached.clone()
+        });
+    }
     let (_, backend, bytes) = capture_screen_with_backend_bytes()?;
     Ok(process_captured_preview_bytes(&backend, &bytes, since_hash, true))
 }

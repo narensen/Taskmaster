@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -255,6 +256,9 @@ pub struct SupabaseBridge {
     schema_verified_at: Mutex<Option<(Instant, bool)>>,
     push_cache: Mutex<SyncPushCache>,
     last_phones_at: Mutex<Option<Instant>>,
+    /// Heavy full-snapshot collection is throttled separately from the 1 s command poll.
+    last_snapshot_at: Mutex<Option<Instant>>,
+    last_active: AtomicBool,
     sync_lock: AsyncMutex<()>,
     wake: Notify,
 }
@@ -367,6 +371,8 @@ impl SupabaseBridge {
             schema_verified_at: Mutex::new(None),
             push_cache: Mutex::new(SyncPushCache::default()),
             last_phones_at: Mutex::new(None),
+            last_snapshot_at: Mutex::new(None),
+            last_active: AtomicBool::new(false),
             sync_lock: AsyncMutex::new(()),
             wake: Notify::new(),
         };
@@ -392,6 +398,8 @@ impl SupabaseBridge {
             schema_verified_at: Mutex::new(None),
             push_cache: Mutex::new(SyncPushCache::default()),
             last_phones_at: Mutex::new(None),
+            last_snapshot_at: Mutex::new(None),
+            last_active: AtomicBool::new(false),
             sync_lock: AsyncMutex::new(()),
             wake: Notify::new(),
         }
@@ -859,7 +867,21 @@ impl SupabaseBridge {
             crate::user_memory::UserMemoryStore::global().merge_remote(remote_mems);
         }
 
-        // 3. Collect local daemon state & push to Supabase
+        // 3. Collect local daemon state & push to Supabase.
+        // Commands still poll every second; the expensive full-project snapshot runs less
+        // often (immediately after phone activity, else 2 s active / 10 s idle).
+        let previous_active = self.last_active.load(Ordering::Relaxed);
+        let snapshot_gap = Duration::from_secs(if previous_active { 2 } else { 10 });
+        let snapshot_due = phone_active
+            || self
+                .last_snapshot_at
+                .lock()
+                .unwrap()
+                .is_none_or(|at| at.elapsed() >= snapshot_gap);
+        if !snapshot_due {
+            return previous_active;
+        }
+        *self.last_snapshot_at.lock().unwrap() = Some(Instant::now());
         let prev_hash = self.last_screen_hash.lock().unwrap().clone();
         let mut snap = collect_snapshot(app, &cfg, prev_hash.as_deref()).await;
         if !bucket_ready {
@@ -909,6 +931,7 @@ impl SupabaseBridge {
         match push_res {
             Ok(next_cache) => {
                 *self.push_cache.lock().unwrap() = next_cache;
+                self.last_active.store(has_active, Ordering::Relaxed);
                 rt.online = true;
                 if let Some(hash) = uploaded_hash {
                     *self.last_screen_hash.lock().unwrap() = Some(hash);

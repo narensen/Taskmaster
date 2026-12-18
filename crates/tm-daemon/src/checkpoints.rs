@@ -106,6 +106,60 @@ pub fn branch_exists(repo: &Path, run: &str, turn: usize) -> bool {
     git::git(repo, &["rev-parse", "--verify", "--quiet", &branch_ref(run, turn)]).is_ok()
 }
 
+/// Async wrapper: git subprocesses run on the blocking pool, never on a Tokio worker.
+pub async fn capture_async(repo: &Path, run: &str, turn: usize) -> Option<String> {
+    let (repo, run) = (repo.to_path_buf(), run.to_string());
+    tokio::task::spawn_blocking(move || capture(&repo, &run, turn).ok().flatten())
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn capture_after_async(repo: &Path, run: &str, turn: usize) -> Option<String> {
+    let (repo, run) = (repo.to_path_buf(), run.to_string());
+    tokio::task::spawn_blocking(move || capture_after(&repo, &run, turn).ok().flatten())
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn capture_branch_async(repo: &Path, run: &str, turn: usize, branch: &str) -> Option<String> {
+    let (repo, run, branch) = (repo.to_path_buf(), run.to_string(), branch.to_string());
+    tokio::task::spawn_blocking(move || capture_branch(&repo, &run, turn, &branch).ok().flatten())
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn capture_branch_after_async(repo: &Path, run: &str, turn: usize, branch: &str) -> Option<String> {
+    let (repo, run, branch) = (repo.to_path_buf(), run.to_string(), branch.to_string());
+    tokio::task::spawn_blocking(move || capture_branch_after(&repo, &run, turn, &branch).ok().flatten())
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn restore_async(repo: &Path, run: &str, turn: usize) -> anyhow::Result<String> {
+    let (repo, run) = (repo.to_path_buf(), run.to_string());
+    tokio::task::spawn_blocking(move || restore(&repo, &run, turn))
+        .await
+        .map_err(|e| anyhow::anyhow!("checkpoint restore interrupted: {e}"))?
+}
+
+pub async fn restore_branch_async(repo: &Path, run: &str, turn: usize, branch: &str) -> anyhow::Result<bool> {
+    let (repo, run, branch) = (repo.to_path_buf(), run.to_string(), branch.to_string());
+    tokio::task::spawn_blocking(move || restore_branch(&repo, &run, turn, &branch))
+        .await
+        .map_err(|e| anyhow::anyhow!("checkpoint restore interrupted: {e}"))?
+}
+
+pub async fn list_async(repo: &Path, run: &str) -> Vec<CheckpointInfo> {
+    let (repo, run) = (repo.to_path_buf(), run.to_string());
+    tokio::task::spawn_blocking(move || list(&repo, &run))
+        .await
+        .unwrap_or_default()
+}
+
 /// Capture the checkout (tracked + untracked non-ignored files) into a hidden checkpoint ref
 /// using a temporary `GIT_INDEX_FILE`. Never writes a commit onto the user's branch.
 pub fn capture(repo: &Path, run: &str, turn: usize) -> anyhow::Result<Option<String>> {

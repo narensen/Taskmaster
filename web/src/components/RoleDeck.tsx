@@ -40,6 +40,13 @@ export function RoleDeck({
 }) {
   const [harness, setHarness] = useState<ProviderStatus[] | null>(null);
   const suggested = useMemo(() => suggestLineup(providers), [providers]);
+  // Only offer the exact Go models listed by the installed CLI.
+  const go = useMemo(() => {
+    const models = providers.find(p => p.id === "opencode" && p.installed)?.models;
+    const flash = models?.find(m => m.id === "opencode-go/deepseek-v4.1-flash");
+    const pro = models?.find(m => m.id === "opencode-go/deepseek-v4-pro");
+    return flash && pro ? { worker: flash.id, mid: pro.id } : null;
+  }, [providers]);
   const quickSeed = useMemo<{ pick: RoleDefault; label: string } | null>(() => {
     for (const s of SEATS) {
       const cur = seatChoice(choice, s.id);
@@ -158,6 +165,21 @@ export function RoleDeck({
                 onClick={applyQuickEverywhere}
               >
                 {allMatchQuickSeed ? `Using ${quickSeed.label} everywhere` : `Use ${quickSeed.label} everywhere`}
+              </button>
+            )}
+            {go && (
+              <button
+                type="button"
+                className="ghost small"
+                title="Use OpenCode Go for Worker and Mid. Keep Master and Reviewer unchanged."
+                disabled={choice.worker?.harness === "opencode" && choice.worker.model === go.worker &&
+                  choice.mid?.harness === "opencode" && choice.mid.model === go.mid}
+                onClick={() => {
+                  onSeat("worker", { harness: "opencode", model: go.worker });
+                  onSeat("mid", { harness: "opencode", model: go.mid });
+                }}
+              >
+                DeepSeek Go · Flash workers, Pro mid
               </button>
             )}
             {suggested && (

@@ -1392,18 +1392,19 @@ export class TaskmasterClient {
     );
   }
 
-  async resumeComputerSession(sessionId: string, note?: string): Promise<ComputerSessionSummary> {
+  async resumeComputerSession(sessionId: string, note?: string, handoff_id?: string): Promise<ComputerSessionSummary> {
     return this.withAutoFallback(
       () =>
         this.directJson<ComputerSessionSummary>(
           `/api/computer/sessions/${encodeURIComponent(sessionId)}/resume`,
-          { method: "POST", body: note ? { note } : {} }
+          { method: "POST", body: { note, handoff_id } }
         ),
       () =>
         this.sendRelayCommand<ComputerSessionSummary>("computer.resume", {
           session_id: sessionId,
-          note,
-        })
+          note, handoff_id,
+        }),
+      Boolean(handoff_id)
     );
   }
 
@@ -1804,6 +1805,48 @@ export class TaskmasterClient {
       () => this.directJson("/api/extension/config", { method: "POST", body: { paused } }),
       () => this.sendRelayCommand("extension.pause", { paused })
     );
+  }
+
+  subscribeDesktop(onFrame: (frame: ComputerScreenSnapshot) => void, onStop: () => void): StreamSubscription {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const base = this.directBase();
+    const run = async () => {
+      while (!signal.aborted && base && this.canDirect()) {
+        const response = await this.fetchStream(base + "/api/computer/screen/stream", {
+          headers: this.directHeaders({Accept: "application/x-ndjson"}), signal,
+        });
+        if (!response.ok || !response.body) return;
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let seen = false;
+        while (!signal.aborted) {
+          const {done, value} = await reader.read();
+          if (done || signal.aborted) break;
+          buffer += decoder.decode(value, {stream:true});
+          if (buffer.length > 8 * 1024 * 1024) return;
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            const frame = JSON.parse(line);
+            if (frame.unchanged && seen) continue;
+            if (!frame.data || !/^image\/(jpeg|png|webp)$/.test(frame.mime)) return;
+            seen = true;
+            onFrame({...frame, source:"desktop", direct:true});
+          }
+        }
+        if (!seen || buffer) return;
+      }
+    };
+    const finish = () => {
+      if (!signal.aborted) {
+        controller.abort();
+        onStop();
+      }
+    };
+    void run().then(finish, finish);
+    return { close: () => controller.abort() };
   }
 
   async captureComputerScreen(

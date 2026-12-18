@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef } from "react";
+import { AppState } from "react-native";
 import { WebView } from "react-native-webview";
 import type { MachineProfile } from "../types";
 import type { TaskmasterClient, StreamSubscription } from "../transport/client";
@@ -42,6 +43,20 @@ export function PhoneShell({
 }) {
   const ref = useRef<WebView>(null);
   const sub = useRef<{ id: number; stream: StreamSubscription } | null>(null);
+  const desktop = useRef<{ id: number; stream: StreamSubscription } | null>(null);
+  useEffect(() => () => {
+    desktop.current?.stream.close();
+    desktop.current = null;
+  }, [client.profile.id]);
+  useEffect(() => {
+    const listener = AppState.addEventListener("change", state => {
+      if (state === "active") return;
+      desktop.current?.stream.close();
+      desktop.current = null;
+      ref.current?.injectJavaScript("window.dispatchEvent(new Event('pagehide'));true;");
+    });
+    return () => listener.remove();
+  }, []);
   const current = useRef(client);
   current.current = client;
   useEffect(() => () => sub.current?.stream.close(), []);
@@ -72,7 +87,16 @@ export function PhoneShell({
     const { action: name, args, id } = JSON.parse(raw);
     if (!Array.isArray(args) || typeof name !== "string") return;
     const api = current.current;
-    if (name === "subscribe") {
+    if (name === "watchDesktop" && Number.isSafeInteger(args[0])) {
+      if (AppState.currentState !== "active") return;
+      desktop.current?.stream.close();
+      const watch = args[0];
+      desktop.current = {id: watch, stream: api.subscribeDesktop(
+        frame => reply(watch, frame), () => reply(watch, null),
+      )};
+    } else if (name === "stopDesktop") {
+      if (desktop.current?.id === args[0]) desktop.current?.stream.close();
+    } else if (name === "subscribe") {
       sub.current?.stream.close();
       sub.current = {
         id: args[1],

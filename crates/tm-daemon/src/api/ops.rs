@@ -839,6 +839,45 @@ pub(crate) async fn computer_screen(
     ok(json!(preview))
 }
 
+/// Direct viewers × at most five compact frames/sec. Pull on demand, no
+/// producer queue. Reconnect every five seconds to recheck the bearer token.
+pub(super) async fn desktop_stream(State(app): State<Arc<App>>) -> Reply {
+    use std::time::{Duration, Instant};
+    require_computer_screen_allowed(&app)?;
+    let ctx = app.ctx();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let frames = futures_util::stream::unfold(None::<String>, move |since| {
+        let app = app.clone();
+        let ctx = ctx.clone();
+        async move {
+            if since.is_some() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let (bytes, hash) = tokio::task::spawn_blocking(move || {
+                super::SCOPED_PROJECT.sync_scope(ctx, || {
+                    require_computer_screen_allowed(&app).ok()?;
+                    let frame = crate::computer_use::capture_screen_preview(since.as_deref()).ok()?;
+                    require_computer_screen_allowed(&app).ok()?;
+                    let mut bytes = serde_json::to_vec(&frame).ok()?;
+                    bytes.push(b'\n');
+                    Some((bytes, frame.hash))
+                })
+            }).await.ok()??;
+            if Instant::now() >= deadline {
+                return None;
+            }
+            Some((Ok::<_, std::convert::Infallible>(bytes), Some(hash)))
+        }
+    });
+    Ok(([
+        (header::CONTENT_TYPE, "application/x-ndjson"),
+        (header::CACHE_CONTROL, "no-store"),
+    ], axum::body::Body::from_stream(frames)).into_response())
+}
+
 const PHONE_CLICK_WINDOW_MS: u64 = 8_000;
 const PHONE_CLICK_DEDUP_LIMIT: usize = 1024;
 /// A sent timestamp can remain inside the freshness window for up to two windows
@@ -1267,6 +1306,7 @@ pub(super) async fn computer_virtual_login(Json(body): Json<VirtualLoginBody>) -
 
 #[derive(Deserialize)]
 pub(crate) struct ResumeComputerSessionBody {
+    handoff_id: Option<String>,
     note: Option<String>,
     harness: Option<String>,
     model: Option<String>,
@@ -1277,6 +1317,14 @@ pub(crate) async fn resume_computer_session(
     UrlPath(id): UrlPath<String>,
     Json(body): Json<ResumeComputerSessionBody>,
 ) -> Reply {
+    if let Some(expected) = body.handoff_id.as_deref() {
+        let current = app.computer_team.get(&id);
+        if !current.is_some_and(|s| s.status == "needs_human" &&
+            s.handoff.is_some_and(|h| !expected.is_empty() && h.id == expected))
+        {
+            return Err(fail(StatusCode::CONFLICT, "This intervention has ended. Refresh the chat."));
+        }
+    }
     let raw_note = body.note.and_then(|s| {
         let t = s.trim().to_string();
         (!t.is_empty()).then_some(t)

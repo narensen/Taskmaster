@@ -18,6 +18,12 @@ function Handoff({ s, act, client, disabled }: { s: ComputerSessionSummary; act:
     <div className="cloud-handoff" role="group" aria-label="Needs your help">
       <strong>{h.reason}</strong>
       {h.instructions && <p>{h.instructions}</p>}
+      {h.category === "blocked" && !h.options?.length && (
+        <button className="cloud-chip" disabled={disabled}
+          onClick={() => void act(() => client.resumeComputerSession(s.id, undefined, h.id), "Control returned")}>
+          Return control to bot
+        </button>
+      )}
       {h.category === "secret" ? (
         <p className="cloud-muted">Enter secrets on your computer. They never pass through the relay.</p>
       ) : h.options?.length ? (
@@ -27,7 +33,7 @@ function Handoff({ s, act, client, disabled }: { s: ComputerSessionSummary; act:
               key={option}
               className="cloud-chip"
               disabled={disabled}
-              onClick={() => void act(() => client.resumeComputerSession(s.id, option), "Reply sent")}
+              onClick={() => void act(() => client.resumeComputerSession(s.id, option, h.id), "Reply sent")}
             >
               {option}
             </button>
@@ -40,7 +46,7 @@ function Handoff({ s, act, client, disabled }: { s: ComputerSessionSummary; act:
             e.preventDefault();
             const text = reply.trim();
             if (text)
-              void act(() => client.resumeComputerSession(s.id, text), "Reply sent").then((ok) => ok && setReply(""));
+              void act(() => client.resumeComputerSession(s.id, text, h.id), "Reply sent").then((ok) => ok && setReply(""));
           }}
         >
           <input aria-label="Reply" placeholder="Reply" value={reply} onChange={(e) => setReply(e.target.value)} />
@@ -179,15 +185,15 @@ function Turn({
   );
 }
 
-function DesktopWatch({ client, close, handoff, session, act, busy }: {
-  client: TaskmasterClient; close: () => void; handoff?: string; session?: string; act: Act; busy: boolean;
+function DesktopWatch({ client, close, handoff, session, canReturn, act, busy }: {
+  client: TaskmasterClient; close: () => void; handoff?: string; session?: string; canReturn: boolean; act: Act; busy: boolean;
 }) {
   const [dexter, setDexter] = useState("Checking Dexter…");
   const [armed, setArmed] = useState(false);
   const received = useRef(0);
   const [direct, setDirect] = useState(false);
   const [fast, setFast] = useState(false);
-  const fastMode = useRef(false);
+  const streaming = fast && !handoff;
   useEffect(() => {
     let active = true;
     void client.getDexterStatus().then(status => {
@@ -202,16 +208,20 @@ function DesktopWatch({ client, close, handoff, session, act, busy }: {
   useEffect(() => {
     let stopped = false;
     let timer: number;
+    let stream: { close(): void } | undefined;
     let screenHash: string | undefined;
+    received.current = 0;
+    setError("");
     function stop() {
       stopped = true;
+      stream?.close();
       clearTimeout(timer);
       close();
     }
     function visibility() {
       if (document.hidden) stop();
     }
-    // Visible viewers × at most 2 captures/sec direct or 0.5/sec relay.
+    // Visible viewers × 0.5 requests/sec outside direct streaming.
     // Schedule after completion to keep one request in flight per viewer.
     async function refresh() {
       try {
@@ -229,7 +239,7 @@ function DesktopWatch({ client, close, handoff, session, act, busy }: {
         } else {
           throw Error("No desktop image. Check screen capture permissions on the computer.");
         }
-        timer = window.setTimeout(refresh, shot.direct && fastMode.current ? 500 : 2000);
+        timer = window.setTimeout(refresh, 2000);
       } catch (e) {
         if (!stopped) {
           setFrame("");
@@ -239,21 +249,28 @@ function DesktopWatch({ client, close, handoff, session, act, busy }: {
     }
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("pagehide", stop);
-    void refresh();
+    if (streaming) {
+      stream = client.subscribeDesktop(shot => {
+        if (!stopped) setFrame("data:" + shot.mime + ";base64," + shot.data);
+      }, () => { if (!stopped) setFast(false); });
+    } else {
+      void refresh();
+    }
     return () => {
       stopped = true;
+      stream?.close();
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("pagehide", stop);
     };
-  }, [client, close]);
+  }, [client, close, streaming, handoff]);
   return <aside className="cloud-screen">
-    <div><span>{error ? "Viewing stopped" : frame ? "Desktop · Auto-refresh" : "Connecting to desktop…"}</span>
+    <div><span>{error ? "Viewing stopped" : streaming ? "Desktop · Streaming" : frame ? "Desktop · Auto-refresh" : "Connecting to desktop…"}</span>
       <button className="cloud-ghost" onClick={close}>Close screen</button>
     </div>
-    {direct && !error && <label><input type="checkbox" checked={fast}
-      onChange={e => { fastMode.current = e.target.checked; setFast(e.target.checked); }} />
-      Fast refresh · direct only</label>}
+    {direct && !error && !handoff && <label><input type="checkbox" checked={fast}
+      onChange={e => setFast(e.target.checked)} />
+      Live stream · direct only</label>}
     {error && <p role="alert">{error}</p>}
     {frame && <img alt="Computer desktop" src={frame} style={{cursor: armed ? "crosshair" : "default"}}
       onClick={event => {
@@ -275,6 +292,10 @@ function DesktopWatch({ client, close, handoff, session, act, busy }: {
       {handoff && frame && <button className="cloud-ghost" disabled={busy} aria-pressed={armed}
         onClick={() => setArmed(!armed)}>{armed ? "Tap desktop once · Cancel" : "Send one click"}</button>}
     </div>
+    {canReturn && handoff && session && <button className="cloud-chip" disabled={busy}
+      onClick={() => void act(() => client.resumeComputerSession(session, undefined, handoff), "Control returned")}>
+      Return control to bot
+    </button>}
   </aside>;
 }
 
@@ -329,6 +350,8 @@ export function Chat({
   const end = useRef<HTMLDivElement>(null);
   const last = thread[thread.length - 1];
   const running = last?.status === "running";
+  const secret = last?.status === "needs_human" && last.handoff?.category === "secret";
+  useEffect(() => { if (secret) closeWatch(); }, [secret, closeWatch]);
   const handoff = last?.status === "needs_human" && last.handoff && last.handoff.category !== "secret" ? last.handoff.id : undefined;
   const [autoWatch, setAutoWatch] = useState(false);
   useEffect(() => {
@@ -383,13 +406,13 @@ export function Chat({
           className="cloud-icon"
           aria-label="Watch desktop"
           aria-pressed={watching}
-          disabled={!online}
+          disabled={!online || secret}
           onClick={() => setWatching(value => !value)}
         >
           <Monitor size={18} />
         </button>
       </header>
-      {watching && online && <DesktopWatch key={last?.id} session={last?.id} client={client} close={closeWatch} handoff={handoff} act={act} busy={busy} />}
+      {watching && online && !secret && <DesktopWatch key={last?.id} session={last?.id} canReturn={last?.handoff?.category === "blocked" && !last.handoff.options?.length} client={client} close={closeWatch} handoff={handoff} act={act} busy={busy} />}
       </div>
       <details className="cloud-provider" onToggle={e => {
         if (e.currentTarget.open && !catalog) void loadProviders();

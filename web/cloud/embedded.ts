@@ -1,5 +1,5 @@
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
-import type { BotMessageRow } from "../../mobile/src/types";
+import type { BotMessageRow, ComputerScreenSnapshot } from "../../mobile/src/types";
 
 export interface Host {
   id: string;
@@ -46,6 +46,14 @@ function rpc(action: string, ...args: unknown[]) {
 export function embeddedClient() {
   return new Proxy({} as TaskmasterClient, {
     get(_, name) {
+      if (name === "subscribeDesktop") {
+        return (frame: (value: ComputerScreenSnapshot) => void, stop: () => void) => {
+          const id = ++serial;
+          pending.set(id, value => value ? frame(value as ComputerScreenSnapshot) : stop());
+          native("watchDesktop", id);
+          return { close() { pending.delete(id); native("stopDesktop", id); } };
+        };
+      }
       if (name === "subscribeBotMessages")
         return (
           bot: string,

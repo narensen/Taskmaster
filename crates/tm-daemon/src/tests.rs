@@ -20489,3 +20489,19 @@ async fn slice5_preview_url_readiness_waits_for_real_listener_and_never_marks_un
 
 
 
+
+#[tokio::test]
+async fn desktop_stream_rejects_unpaired_viewers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tmp = repo("desktop-stream-auth");
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let opts = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(opts).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/');
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!("GET /api/computer/screen/stream HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n");
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 401"), "{:?}", response.lines().next());
+}

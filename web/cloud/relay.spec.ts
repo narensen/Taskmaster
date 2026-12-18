@@ -259,7 +259,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await page.getByText("Provider settings").click();
   await page.getByLabel(/Show desktop when/).check();
   await page.getByText("Send one click").click();
-  await expect(page.getByLabel(/Fast refresh/)).toHaveCount(0);
+  await expect(page.getByLabel(/Live stream/)).toHaveCount(0);
   await page.getByAltText("Computer desktop").click();
   await expect(page.getByText("Desktop clicked")).toBeVisible();
   await page.getByAltText("Computer desktop").click();
@@ -559,18 +559,22 @@ test("shared bottom sheets drag and dismiss with springs and reduced motion", as
   await expect(sheet).toHaveCount(0, { timeout: 250 });
 });
 
-test("embedded direct watch supports fast refresh and sends a scoped intervention click", async ({page}) => {
+test("embedded direct watch pauses streaming during help and sends a scoped intervention click", async ({page}) => {
   const { readFileSync } = await import("node:fs");
   const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
   const hosts = [{id:"direct", name:"Laptop", direct:true}];
   await page.addInitScript(() => {
     window.ReactNativeWebView = { postMessage(raw) {
       const {action, args, id} = JSON.parse(raw);
+      if (action === "watchDesktop" || action === "stopDesktop") {
+        document.body.dataset.stream = action;
+      }
+      if (action === "resumeComputerSession") document.body.dataset.resume = JSON.stringify(args);
       if (!id) return;
       const values: Record<string, unknown> = {
         cloudWorkspace: { name:"Laptop", online:true, current:true,
           bots:[{id:"taskmaster-pa", name:"Taskmaster"}],
-          sessions:[{id:"s1", bot_id:"taskmaster-pa", task:"Open settings", status:"needs_human",
+          sessions:document.body.dataset.resume ? [] : [{id:"s1", bot_id:"taskmaster-pa", task:"Open settings", status:"needs_human",
             created_at:1, handoff:{id:"step1",category:"blocked",reason:"Select a window"}}] },
         getDexterStatus: { installed:true, running:true },
         captureComputerScreen: {direct:true, mime:"image/png", hash:"one",
@@ -586,10 +590,18 @@ test("embedded direct watch supports fast refresh and sends a scoped interventio
   await page.getByRole("button",{name:"Chat with Taskmaster"}).click();
   await page.getByLabel("Watch desktop").click();
   await expect(page.getByText("Dexter running")).toBeVisible();
-  await page.getByLabel(/Fast refresh/).check();
+  await expect(page.getByLabel(/Live stream/)).toHaveCount(0);
   await page.getByText("Send one click").click();
   await page.getByAltText("Computer desktop").click();
   const args = JSON.parse(await page.locator("body").getAttribute("data-click") || "[]");
   expect(args.slice(0,3)).toEqual(["s1","step1",expect.stringMatching(/^[a-f0-9]{32}$/)]);
+  await page.getByRole("complementary").getByText("Return control to bot").click();
+  await expect(page.locator("body")).toHaveAttribute("data-resume", JSON.stringify(["s1",null,"step1"]));
+  await page.getByLabel("All bots").click();
+  await page.getByRole("button",{name:"Chat with Taskmaster"}).click();
+  await page.getByLabel("Watch desktop").click();
+  await page.getByLabel(/Live stream/).check();
+  await expect(page.locator("body")).toHaveAttribute("data-stream","watchDesktop");
   await page.getByText("Close screen").click();
+  await expect(page.locator("body")).toHaveAttribute("data-stream","stopDesktop");
 });

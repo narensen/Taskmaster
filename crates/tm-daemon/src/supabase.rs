@@ -2368,7 +2368,7 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 .to_string();
             let note = payload.get("note").and_then(Value::as_str).map(str::to_string);
             let body: crate::api::ops::ResumeComputerSessionBody =
-                serde_json::from_value(json!({ "note": note })).map_err(|e| format!("{e}"))?;
+                serde_json::from_value(json!({ "note": note, "handoff_id": payload.get("handoff_id") })).map_err(|e| format!("{e}"))?;
             body_of(
                 crate::api::ops::resume_computer_session(
                     State(app.clone()),

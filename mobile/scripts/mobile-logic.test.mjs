@@ -1357,3 +1357,37 @@ test("spoken numbers work for common phone commands", () => {
   assert.deepEqual(phoneCommand("Can you start a five minute timer?"),{kind:"timer",seconds:300});
   assert.deepEqual(phoneCommand("Please set an alarm for seven AM"),{kind:"alarm",hour:7,minute:0});
 });
+
+test("desktop stream joins split frames, skips unchanged data and stops on close", async () => {
+  let signal;
+  const input = '{"mime":"image/jpeg","data":"A"}\n{"unchanged":true}\n{"mime":"image/jpeg","data":"B"}\n';
+  const client = new TaskmasterClient(connection, assert.fail, async (url, init) => {
+    assert.equal(new URL(url).pathname, "/api/computer/screen/stream");
+    assert.equal(init.headers.Authorization, "Bearer " + connection.token);
+    assert.equal(init.headers["X-Taskmaster-Project"], "/work");
+    signal = init.signal;
+    return new Response(new ReadableStream({ start(controller) {
+      for (const chunk of [input.slice(0,18),input.slice(18)]) controller.enqueue(new TextEncoder().encode(chunk));
+      controller.close();
+    }}));
+  });
+  const frames = [];
+  await new Promise((resolve,reject) => {
+    const sub = client.subscribeDesktop(frame => {
+      frames.push(frame.data);
+      if (frames.length === 2) { sub.close(); resolve(); }
+    }, () => reject(Error("Unexpected disconnect")));
+  });
+  assert.deepEqual(frames, ["A","B"]);
+  assert.equal(signal.aborted, true);
+});
+
+test("an unsupported desktop stream stops without trying the relay", async () => {
+  let requests = 0;
+  const client = new TaskmasterClient(connection, assert.fail, async () => {
+    requests++;
+    return new Response(null,{status:404});
+  });
+  await new Promise(resolve => client.subscribeDesktop(assert.fail, resolve));
+  assert.equal(requests, 1);
+});

@@ -27,6 +27,7 @@ import type {
   T3PromptResult,
   T3ThreadSummary,
   TransportTier,
+  VirtualDesktopStatusSummary,
 } from "../types";
 import {
   applySupabaseSession,
@@ -58,6 +59,55 @@ export interface ClientTransportMeta {
   tier: TransportTier;
   endpoint?: string;
   latencyMs?: number;
+}
+
+function normalizeVirtualDesktop(
+  value: Partial<VirtualDesktopStatusSummary> | null | undefined
+): VirtualDesktopStatusSummary {
+  return {
+    available: value?.available === true,
+    xvfb_installed: value?.xvfb_installed === true,
+    wm: value?.wm ?? null,
+    running: value?.running === true,
+    display: value?.display ?? null,
+    width: typeof value?.width === "number" && Number.isFinite(value.width) ? value.width : 0,
+    height: typeof value?.height === "number" && Number.isFinite(value.height) ? value.height : 0,
+    install_hint: value?.install_hint ?? null,
+  };
+}
+
+function normalizeComputerStatus(
+  raw: Partial<ComputerStatusSummary> | null | undefined,
+  extension?: ChromeExtensionStatusSummary | null
+): ComputerStatusSummary {
+  const caps = raw ?? {};
+  const ext = extension ?? caps.chrome_extension ?? null;
+  return {
+    ...caps,
+    enabled: caps.enabled === true,
+    bot_desktop: caps.bot_desktop ?? (caps.enabled === true),
+    mode: caps.mode ?? "host",
+    display_scale:
+      typeof caps.display_scale === "number" && Number.isFinite(caps.display_scale)
+        ? caps.display_scale
+        : 1,
+    virtual_desktop: normalizeVirtualDesktop(caps.virtual_desktop),
+    display: caps.display ?? null,
+    wayland: caps.wayland ?? null,
+    wayland_remote_connected: caps.wayland_remote_connected === true,
+    screenshot_backend: caps.screenshot_backend ?? null,
+    pointer_backend: caps.pointer_backend ?? null,
+    keyboard_backend: caps.keyboard_backend ?? null,
+    window_backend: caps.window_backend ?? null,
+    clipboard_backend: caps.clipboard_backend ?? null,
+    install_hint: caps.install_hint ?? null,
+    chrome_extension: ext,
+    chrome_extension_connected:
+      ext?.connected ?? caps.chrome_extension_connected ?? false,
+    chrome_extension_paused: ext?.paused ?? caps.chrome_extension_paused ?? false,
+    chrome_extension_tabs: ext?.tab_count ?? caps.chrome_extension_tabs ?? 0,
+    dexter: caps.dexter ?? null,
+  };
 }
 
 /**
@@ -1754,13 +1804,7 @@ export class TaskmasterClient {
           this.directJson<ComputerStatusSummary>("/api/computer/status"),
           this.directJson<{ status: ChromeExtensionStatusSummary }>("/api/extension/status").catch(() => null),
         ]);
-        return {
-          ...caps,
-          chrome_extension: ext?.status ?? null,
-          chrome_extension_connected: ext?.status?.connected ?? caps.chrome_extension_connected ?? false,
-          chrome_extension_paused: ext?.status?.paused ?? caps.chrome_extension_paused ?? false,
-          chrome_extension_tabs: ext?.status?.tab_count ?? caps.chrome_extension_tabs ?? 0,
-        };
+        return normalizeComputerStatus(caps, ext?.status);
       },
       async () => {
         const base = normalizeBaseUrl(this.machine.supabaseUrl!);
@@ -1779,23 +1823,14 @@ export class TaskmasterClient {
           }>;
           const row = rows[0]?.state_json;
           if (row?.capabilities) {
-            return {
-              ...row.capabilities,
-              chrome_extension: row.chrome_extension ?? null,
-              chrome_extension_connected: row.chrome_extension?.connected ?? row.capabilities.chrome_extension_connected ?? false,
-              chrome_extension_paused: row.chrome_extension?.paused ?? row.capabilities.chrome_extension_paused ?? false,
-              chrome_extension_tabs: row.chrome_extension?.tab_count ?? row.capabilities.chrome_extension_tabs ?? 0,
-            };
+            return normalizeComputerStatus(row.capabilities, row.chrome_extension);
           }
         }
         const live = await this.sendRelayCommand<{
           capabilities: ComputerStatusSummary;
           chrome_extension?: ChromeExtensionStatusSummary;
         }>("computer.status");
-        return {
-          ...live.capabilities,
-          chrome_extension: live.chrome_extension ?? null,
-        };
+        return normalizeComputerStatus(live.capabilities, live.chrome_extension);
       }
     );
   }

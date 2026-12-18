@@ -400,16 +400,35 @@ export interface ChromeExtensionStatusSummary {
   tabs?: Array<{ id: number; title: string; url: string; active: boolean }>;
 }
 
+export interface VirtualDesktopStatusSummary {
+  available: boolean;
+  xvfb_installed: boolean;
+  wm: string | null;
+  running: boolean;
+  display: string | null;
+  width: number;
+  height: number;
+  install_hint: string | null;
+}
+
 export interface ComputerStatusSummary {
   enabled: boolean;
   bot_desktop: boolean;
   mode: "host" | "virtual" | string;
-  screenshot_backend?: string | null;
-  pointer_backend?: string | null;
-  window_backend?: string | null;
-  chrome_extension_connected?: boolean;
-  chrome_extension_paused?: boolean;
-  chrome_extension_tabs?: number;
+  display_scale: number;
+  virtual_desktop: VirtualDesktopStatusSummary | null;
+  display: string | null;
+  wayland: string | null;
+  wayland_remote_connected: boolean;
+  screenshot_backend: string | null;
+  pointer_backend: string | null;
+  keyboard_backend: string | null;
+  window_backend: string | null;
+  clipboard_backend: string | null;
+  install_hint: string | null;
+  chrome_extension_connected: boolean;
+  chrome_extension_paused: boolean;
+  chrome_extension_tabs: number;
   chrome_extension?: ChromeExtensionStatusSummary | null;
   dexter?: DexterStatusSummary | null;
 }

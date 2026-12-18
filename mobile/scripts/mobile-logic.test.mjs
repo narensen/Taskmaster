@@ -1043,6 +1043,159 @@ test("TaskmasterClient exposes Computer and Chrome Extension status, pause, and 
   assert.deepEqual(relayCommands[0].payload_json, { source: "chrome" });
 });
 
+test("computer status normalizes complete capabilities across direct, snapshot and live with Chrome flag precedence", async () => {
+  const capabilities = {
+    enabled: true,
+    bot_desktop: false,
+    mode: "host",
+    display_scale: 1.5,
+    virtual_desktop: {
+      available: true,
+      xvfb_installed: true,
+      wm: "openbox",
+      running: false,
+      display: null,
+      width: 1920,
+      height: 1080,
+      install_hint: "sudo apt install -y xvfb openbox",
+    },
+    display: ":0",
+    wayland: "wayland-0",
+    wayland_remote_connected: true,
+    screenshot_backend: "grim",
+    pointer_backend: "wayland-portal",
+    keyboard_backend: "wayland-portal",
+    window_backend: "wayland-atspi",
+    clipboard_backend: "wl-clipboard",
+    install_hint: "Allow remote desktop permission",
+    chrome_extension_connected: false,
+    chrome_extension_paused: false,
+    chrome_extension_tabs: 0,
+    dexter: {
+      installed: true,
+      running: false,
+      server_url: "http://127.0.0.1:8080",
+      model: "dexter-1",
+      install_dir: "/tmp/dexter",
+    },
+  };
+  const extension = {
+    connected: true,
+    enabled: true,
+    paused: true,
+    browser_name: "Chrome",
+    tab_count: 4,
+    active_tab_id: 9,
+    tabs: [{ id: 1, title: "Mail", url: "https://mail.example", active: true }],
+  };
+  const relayMachine = {
+    id: "m-status",
+    name: "Laptop",
+    role: "laptop",
+    supabaseUrl: "https://demo.supabase.co",
+    supabaseAnonKey: "anon",
+    supabaseMachineId: "mach-status",
+    supabasePhoneToken: "jwt",
+    tier: "relay",
+    online: true,
+  };
+  const direct = new TaskmasterClient(
+    {
+      id: "m-status-direct",
+      name: "Laptop",
+      role: "laptop",
+      directUrl: "http://127.0.0.1:4310",
+      token: "tok-status",
+      tier: "direct",
+      online: true,
+    },
+    async (url) => {
+      const s = String(url);
+      if (s.endsWith("/api/computer/status")) return Response.json(capabilities);
+      if (s.endsWith("/api/extension/status")) return Response.json({ status: extension });
+      return Response.json({ error: "unexpected" }, { status: 404 });
+    }
+  );
+  const snapshot = new TaskmasterClient(relayMachine, async (url) => {
+    assert.match(String(url), /namespace=eq\.computer_status/);
+    return Response.json([
+      { state_json: { capabilities, chrome_extension: extension } },
+    ]);
+  });
+  const commands = [];
+  const live = new TaskmasterClient(relayMachine, async (url, init) => {
+    const s = String(url);
+    if (s.includes("/rest/v1/tm_commands") && init?.method === "POST") {
+      const body = JSON.parse(String(init.body));
+      commands.push(body);
+      return Response.json([{ id: "status-cmd-1" }]);
+    }
+    if (s.includes("/rest/v1/tm_commands?id=eq.status-cmd-1")) {
+      return Response.json([
+        {
+          status: "done",
+          result_json: { ok: true, capabilities, chrome_extension: extension },
+        },
+      ]);
+    }
+    return Response.json([]);
+  });
+
+  const [directStatus, snapshotStatus, liveStatus] = await Promise.all([
+    direct.getComputerStatus(),
+    snapshot.getComputerStatus(),
+    live.getComputerStatus(),
+  ]);
+  assert.equal(commands[0].kind, "computer.status");
+  assert.deepEqual(snapshotStatus, directStatus);
+  assert.deepEqual(liveStatus, directStatus);
+  assert.equal(directStatus.bot_desktop, false);
+  assert.equal(directStatus.display_scale, 1.5);
+  assert.equal(directStatus.display, ":0");
+  assert.equal(directStatus.wayland, "wayland-0");
+  assert.equal(directStatus.wayland_remote_connected, true);
+  assert.equal(directStatus.keyboard_backend, "wayland-portal");
+  assert.equal(directStatus.clipboard_backend, "wl-clipboard");
+  assert.equal(directStatus.virtual_desktop?.available, true);
+  assert.equal(directStatus.virtual_desktop?.install_hint, "sudo apt install -y xvfb openbox");
+  assert.equal(directStatus.install_hint, "Allow remote desktop permission");
+  assert.equal(directStatus.chrome_extension_connected, true);
+  assert.equal(directStatus.chrome_extension_paused, true);
+  assert.equal(directStatus.chrome_extension_tabs, 4);
+  assert.deepEqual(directStatus.chrome_extension, extension);
+
+  const fallback = new TaskmasterClient(
+    {
+      id: "m-status-fallback",
+      name: "Laptop",
+      role: "laptop",
+      directUrl: "http://127.0.0.1:4310",
+      token: "tok-status",
+      tier: "direct",
+      online: true,
+    },
+    async (url) => {
+      if (String(url).endsWith("/api/computer/status")) {
+        return Response.json({
+          ...capabilities,
+          virtual_desktop: null,
+          chrome_extension_connected: true,
+          chrome_extension_paused: false,
+          chrome_extension_tabs: 2,
+        });
+      }
+      return Response.json({ error: "unavailable" }, { status: 503 });
+    }
+  );
+  const fallbackStatus = await fallback.getComputerStatus();
+  assert.equal(fallbackStatus.chrome_extension, null);
+  assert.equal(fallbackStatus.chrome_extension_connected, true);
+  assert.equal(fallbackStatus.chrome_extension_paused, false);
+  assert.equal(fallbackStatus.chrome_extension_tabs, 2);
+  assert.equal(fallbackStatus.virtual_desktop?.available, false);
+  assert.equal(fallbackStatus.virtual_desktop?.install_hint, null);
+});
+
 test("desktop screen preview passes since_hash, returns hash, and omits frame data when unchanged over direct and relay", async () => {
   const directBodies = [];
   const direct = new TaskmasterClient(

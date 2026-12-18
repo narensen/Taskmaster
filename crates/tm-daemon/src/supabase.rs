@@ -1706,6 +1706,21 @@ fn build_push_plan(
     plan
 }
 
+/// Relay snapshots and live status both carry desktop capabilities plus the Chrome Extension
+/// status object. Keep the extension flags aligned with that object so phone clients see the
+/// same values whichever transport they use.
+fn normalize_relay_computer_capabilities(
+    mut capabilities: Value,
+    chrome_extension: &crate::chrome_extension::ExtensionStatus,
+) -> Value {
+    if let Some(obj) = capabilities.as_object_mut() {
+        obj.insert("chrome_extension_connected".into(), json!(chrome_extension.connected));
+        obj.insert("chrome_extension_paused".into(), json!(chrome_extension.paused));
+        obj.insert("chrome_extension_tabs".into(), json!(chrome_extension.tab_count));
+    }
+    capabilities
+}
+
 async fn collect_snapshot(
     app: &Arc<App>,
     cfg: &SupabaseConfig,
@@ -1902,8 +1917,14 @@ async fn collect_snapshot(
     let screen_path = next_hash
         .as_ref()
         .map(|_| format!("{}/computer/latest", cfg.machine_id));
-    let comp_caps_snap = crate::computer_use::detect_capabilities(comp_enabled);
+    // Reuse the desktop status returned above instead of probing the desktop twice, so the
+    // relay row and cloud snapshot carry the exact desktop fields (bot_desktop, backends,
+    // display_scale, virtual desktop availability/hints and Chrome flags).
     let ext_state_snap = crate::chrome_extension::ChromeExtensionHub::global().status();
+    let comp_caps_snap = normalize_relay_computer_capabilities(comp_caps.clone(), &ext_state_snap);
+    let ext_connected = ext_state_snap.connected;
+    let ext_paused = ext_state_snap.paused;
+    let ext_tabs = ext_state_snap.tab_count;
     let computer_row = json!({
         "machine_id": cfg.machine_id,
         "enabled": comp_enabled,
@@ -1913,8 +1934,8 @@ async fn collect_snapshot(
         "screen_hash": next_hash,
         "screen_updated_at": screen_upload.as_ref().map(|_| rfc3339_now()),
         "sessions_json": Value::Array(sessions_detail),
-        "chrome_extension_json": ext_state_snap,
-        "capabilities_json": comp_caps_snap,
+        "chrome_extension_json": ext_state_snap.clone(),
+        "capabilities_json": comp_caps_snap.clone(),
         "updated_at": rfc3339_now(),
     });
 
@@ -2056,8 +2077,8 @@ async fn collect_snapshot(
             "machine_id": cfg.machine_id,
             "namespace": "computer_status",
             "state_json": {
-                "capabilities": comp_caps_snap,
-                "chrome_extension": ext_state_snap,
+                "capabilities": comp_caps_snap.clone(),
+                "chrome_extension": ext_state_snap.clone(),
             },
             "updated_at": now_ts,
         }),
@@ -2077,7 +2098,6 @@ async fn collect_snapshot(
         }),
     ];
 
-    let ext_snap = crate::chrome_extension::ChromeExtensionHub::global().status();
     let machine_row = json!({
         "id": cfg.machine_id,
         "name": cfg.machine_name,
@@ -2093,9 +2113,9 @@ async fn collect_snapshot(
             "memory_count": memory_ids.len(),
             "computer_enabled": comp_enabled,
             "computer_mode": comp_mode,
-            "chrome_extension_connected": ext_snap.connected,
-            "chrome_extension_paused": ext_snap.paused,
-            "chrome_extension_tabs": ext_snap.tab_count,
+            "chrome_extension_connected": ext_connected,
+            "chrome_extension_paused": ext_paused,
+            "chrome_extension_tabs": ext_tabs,
         },
     });
 
@@ -2582,11 +2602,15 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
             }))
         }
         "computer.status" => {
-            let enabled = crate::computer_use::computer_bot_desktop_enabled(&app.project());
+            let capabilities = body_of(
+                crate::api::ops::computer_status(State(app.clone())).await,
+            )
+            .await?;
+            let chrome_extension = crate::chrome_extension::ChromeExtensionHub::global().status();
             Ok(json!({
                 "ok": true,
-                "capabilities": crate::computer_use::detect_capabilities(enabled),
-                "chrome_extension": crate::chrome_extension::ChromeExtensionHub::global().status(),
+                "capabilities": normalize_relay_computer_capabilities(capabilities, &chrome_extension),
+                "chrome_extension": chrome_extension,
             }))
         }
         "extension.status" => {
@@ -3419,6 +3443,107 @@ mod tests {
                 "cs-voice-1:reply",
             ]
         );
+    }
+
+    #[test]
+    fn relay_computer_capabilities_preserve_desktop_fields_and_extension_precedence() {
+        let desktop = json!({
+            "enabled": true,
+            "bot_desktop": false,
+            "mode": "host",
+            "display_scale": 1.5,
+            "virtual_desktop": {
+                "available": true,
+                "xvfb_installed": true,
+                "wm": "openbox",
+                "running": false,
+                "display": null,
+                "width": 1920,
+                "height": 1080,
+                "install_hint": "sudo apt install -y xvfb openbox",
+            },
+            "display": ":0",
+            "wayland": "wayland-0",
+            "wayland_remote_connected": true,
+            "screenshot_backend": "grim",
+            "pointer_backend": "wayland-portal",
+            "keyboard_backend": "wayland-portal",
+            "window_backend": "wayland-atspi",
+            "clipboard_backend": "wl-clipboard",
+            "install_hint": "Allow remote desktop permission",
+            "chrome_extension_connected": false,
+            "chrome_extension_paused": false,
+            "chrome_extension_tabs": 0,
+            "dexter": {
+                "installed": true,
+                "running": false,
+                "server_url": "http://127.0.0.1:8080",
+                "model": "dexter-1",
+                "install_dir": "/tmp/dexter",
+            },
+        });
+        let extension = crate::chrome_extension::ExtensionStatus {
+            connected: true,
+            enabled: true,
+            paused: true,
+            session_id: None,
+            extension_version: None,
+            browser_name: None,
+            connected_at: None,
+            last_seen_at: None,
+            active_tab_id: None,
+            tab_count: 4,
+            tabs: Vec::new(),
+            config: Default::default(),
+            has_screenshot: false,
+            last_screenshot_at: None,
+        };
+
+        let normalized = normalize_relay_computer_capabilities(desktop.clone(), &extension);
+        for field in [
+            "enabled",
+            "bot_desktop",
+            "mode",
+            "display_scale",
+            "virtual_desktop",
+            "display",
+            "wayland",
+            "wayland_remote_connected",
+            "screenshot_backend",
+            "pointer_backend",
+            "keyboard_backend",
+            "window_backend",
+            "clipboard_backend",
+            "install_hint",
+            "dexter",
+        ] {
+            assert_eq!(normalized[field], desktop[field], "relay dropped {field}");
+        }
+        assert_eq!(normalized["bot_desktop"], false);
+        assert_eq!(normalized["display_scale"], 1.5);
+        assert_eq!(normalized["wayland"], "wayland-0");
+        assert_eq!(normalized["keyboard_backend"], "wayland-portal");
+        assert_eq!(normalized["virtual_desktop"]["available"], true);
+        assert_eq!(
+            normalized["virtual_desktop"]["install_hint"],
+            "sudo apt install -y xvfb openbox"
+        );
+        assert_eq!(normalized["install_hint"], "Allow remote desktop permission");
+        assert_eq!(normalized["chrome_extension_connected"], true);
+        assert_eq!(normalized["chrome_extension_paused"], true);
+        assert_eq!(normalized["chrome_extension_tabs"], 4);
+
+        let snapshot = json!({
+            "capabilities": normalize_relay_computer_capabilities(desktop, &extension),
+            "chrome_extension": extension,
+        });
+        let live = json!({
+            "ok": true,
+            "capabilities": normalized,
+            "chrome_extension": extension,
+        });
+        assert_eq!(snapshot["capabilities"], live["capabilities"]);
+        assert_eq!(snapshot["chrome_extension"], live["chrome_extension"]);
     }
 
     #[test]

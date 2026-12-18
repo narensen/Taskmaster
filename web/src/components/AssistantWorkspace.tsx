@@ -1258,9 +1258,6 @@ export function AssistantWorkspace({
           }, () => {});
       } else {
         toast("Switched to My Screen", "Controlling your host desktop");
-        if (updated.wayland && !updated.wayland_remote_connected) {
-          autoWaylandAttemptedRef.current = false;
-        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -1311,43 +1308,23 @@ export function AssistantWorkspace({
     toast("Copied install command", cmd);
   };
 
-  const autoWaylandAttemptedRef = useRef(false);
-
-  useEffect(() => {
-    if (
-      !caps?.enabled ||
-      !caps.wayland ||
-      caps.wayland_remote_connected ||
-      connectingWayland ||
-      autoWaylandAttemptedRef.current
-    ) {
-      return;
-    }
-    autoWaylandAttemptedRef.current = true;
-    void api
-      .computerWaylandConnect()
-      .then((res) => {
-        if (res.connected) {
-          loadStatus();
-        }
-      })
-      .catch(() => {
-        // User may have dismissed the portal dialog; manual Grant cursor button remains available.
-      });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [caps?.enabled, caps?.wayland, caps?.wayland_remote_connected]);
-
   const connectWayland = async () => {
     setConnectingWayland(true);
     setError(null);
+    // The portal dialog is a system window; explain the non-obvious switch before it opens.
+    toast(
+      "Approve the Remote Desktop dialog",
+      'Turn on "Allow Remote Interaction", choose your screen, then click Share.',
+    );
     try {
       const res = await api.computerWaylandConnect();
-      if (res.connected) {
-        toast("Wayland cursor access granted", `${res.width}×${res.height}`);
-        loadStatus();
-      }
+      if (!res.connected) throw new Error("Wayland cursor was not enabled.");
+      toast("Wayland cursor access granted", `${res.width}×${res.height}`);
+      loadStatus();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message);
+      toast("Wayland cursor not enabled", message);
     } finally {
       setConnectingWayland(false);
     }
@@ -2247,7 +2224,11 @@ export function AssistantWorkspace({
       className={`comp-head-pill ${caps.wayland_remote_connected ? "is-ready" : ""}`}
       disabled={!caps.enabled || connectingWayland}
       onClick={() => void connectWayland()}
-      title="Native GNOME Wayland RemoteDesktop cursor & keyboard control"
+      title={
+        caps.wayland_remote_connected
+          ? "Native GNOME Wayland RemoteDesktop cursor & keyboard control"
+          : 'Grant Wayland cursor control. In the Remote Desktop dialog, turn on "Allow Remote Interaction" and click Share.'
+      }
     >
       <MousePointer2 size={12} aria-hidden />
       <span>

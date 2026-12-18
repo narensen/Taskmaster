@@ -3,7 +3,7 @@
 //! On GNOME/Wayland (`WAYLAND_DISPLAY` set), X11 tools like `xdotool` only reach XWayland
 //! windows and misalign on scaled monitors. This module maintains a single persistent
 //! Python D-Bus helper bound to `org.freedesktop.portal.RemoteDesktop` + `ScreenCast`
-//! (with `persist_mode: 2` restore-token persistence in `~/.taskmaster/wayland-remote.token`)
+//! (with `persist_mode: 2` restore-data persistence in `~/.taskmaster/wayland-remote.token`)
 //! so cursor motion, clicks, drags, scrolls, and keystrokes drive the real Wayland cursor
 //! at exact screen coordinates across every window.
 
@@ -233,7 +233,7 @@ def take_portal_screenshot(fmt='png', wait_ms=0):
     # Frames come from the screencast the user already approved for cursor control.
     global session_handle, stream_id
     if session_handle is None or stream_id is None:
-        if load_token():
+        if load_saved():
             res = connect()
             if not res.get('ok'):
                 return {'ok': False, 'error': res.get('error') or 'Wayland session is not connected'}
@@ -274,7 +274,7 @@ def take_portal_screenshot(fmt='png', wait_ms=0):
                     os.remove(p)
             except Exception:
                 pass
-        if attempt == 0 and load_token():
+        if attempt == 0 and load_saved():
             session_handle = None
             stream_id = None
             res = connect()
@@ -731,23 +731,89 @@ stream_h = 0
 cur_x = 0.0
 cur_y = 0.0
 
-def load_token():
-    if TOKEN_PATH and os.path.isfile(TOKEN_PATH):
-        try:
-            t = open(TOKEN_PATH, 'r').read().strip()
-            return t or None
-        except Exception:
-            return None
-    return None
+def load_saved():
+    if not (TOKEN_PATH and os.path.isfile(TOKEN_PATH)):
+        return None
+    try:
+        t = open(TOKEN_PATH, 'r').read().strip()
+    except Exception:
+        return None
+    if not t:
+        return None
+    try:
+        obj = json.loads(t)
+        if isinstance(obj, dict) and obj.get('kind') == 'restore_data' and isinstance(obj.get('data'), dict):
+            return obj
+    except Exception:
+        pass
+    return {'kind': 'restore_token', 'token': t}
 
-def save_token(tok):
-    if not TOKEN_PATH or not tok:
+def save_saved(saved):
+    if not TOKEN_PATH or not saved:
         return
     try:
         os.makedirs(os.path.dirname(TOKEN_PATH), exist_ok=True)
         with open(TOKEN_PATH, 'w') as f:
-            f.write(str(tok).strip() + '\n')
+            json.dump(saved, f, separators=(',', ':'))
+            f.write('\n')
         os.chmod(TOKEN_PATH, 0o600)
+    except Exception:
+        pass
+
+def restore_data_to_json(value):
+    try:
+        provider, version, inner = value[0], value[1], value[2]
+        creation, last_used, devices, clipboard, streams = inner[0], inner[1], inner[2], inner[3], inner[4]
+        items = []
+        for item in streams:
+            sid, stype, data = item[0], item[1], item[2]
+            if isinstance(data, dbus.Boolean):
+                kind, payload = 'b', bool(data)
+            elif isinstance(data, dbus.Struct):
+                kind, payload = 'w', [str(data[0]), str(data[1])]
+            else:
+                kind, payload = 's', str(data)
+            items.append([int(sid), int(stype), kind, payload])
+        return {
+            'provider': str(provider),
+            'version': int(version),
+            'creation': int(creation),
+            'last_used': int(last_used),
+            'devices': int(devices),
+            'clipboard': bool(clipboard),
+            'streams': items,
+        }
+    except Exception:
+        return None
+
+def restore_data_from_json(saved):
+    try:
+        j = saved['data']
+        items = []
+        for sid, stype, kind, payload in j.get('streams', []):
+            if kind == 'b':
+                data = dbus.Boolean(bool(payload), variant_level=1)
+            elif kind == 'w':
+                data = dbus.Struct((dbus.String(str(payload[0])), dbus.String(str(payload[1]))), signature='ss', variant_level=1)
+            else:
+                data = dbus.String(str(payload), variant_level=1)
+            items.append(dbus.Struct((dbus.UInt32(int(sid)), dbus.UInt32(int(stype)), data), signature='uuv'))
+        streams = dbus.Array(items, signature='(uuv)')
+        inner = dbus.Struct((
+            dbus.Int64(int(j.get('creation', 0))),
+            dbus.Int64(int(j.get('last_used', 0))),
+            dbus.UInt32(int(j.get('devices', 0))),
+            dbus.Boolean(bool(j.get('clipboard', False))),
+            streams,
+        ), signature='xxuba(uuv)', variant_level=1)
+        return dbus.Struct((dbus.String(str(j.get('provider', 'GNOME'))), dbus.UInt32(int(j.get('version', 1))), inner), signature='suv', variant_level=1)
+    except Exception:
+        return None
+
+def close_portal_session(path):
+    try:
+        obj = bus.get_object('org.freedesktop.portal.Desktop', path)
+        dbus.Interface(obj, 'org.freedesktop.portal.Session').Close()
     except Exception:
         pass
 
@@ -773,11 +839,17 @@ def connect():
         'types': dbus.UInt32(3), # Keyboard (1) | Pointer (2)
         'persist_mode': dbus.UInt32(2),
     }
-    saved = load_token()
+    saved = load_saved()
     if saved:
-        sel_opts['restore_token'] = dbus.String(saved)
+        if saved.get('kind') == 'restore_data':
+            restored = restore_data_from_json(saved)
+            if restored is not None:
+                sel_opts['restore_data'] = restored
+        elif saved.get('kind') == 'restore_token':
+            sel_opts['restore_token'] = dbus.String(saved.get('token', ''))
     code, _ = call_portal(rd.SelectDevices, h_dev, dbus.ObjectPath(sh), sel_opts)
     if code != 0:
+        close_portal_session(sh)
         return {'ok': False, 'error': f'SelectDevices failed (code={code})'}
 
     # NOTE: Do NOT pass `persist_mode` to ScreenCast.SelectSources on a combined
@@ -787,9 +859,11 @@ def connect():
         'handle_token': dbus.String(h_sc),
         'types': dbus.UInt32(1), # Monitor
         'multiple': dbus.Boolean(False),
+        'cursor_mode': dbus.UInt32(2), # Embedded pointer in captured frames
     }
     code, _ = call_portal(sc.SelectSources, h_sc, dbus.ObjectPath(sh), sc_opts)
     if code != 0:
+        close_portal_session(sh)
         return {'ok': False, 'error': f'SelectSources failed (code={code})'}
 
     h_start = f'h_start_{tok_suffix}'
@@ -797,21 +871,38 @@ def connect():
         'handle_token': dbus.String(h_start),
     }, timeout_sec=90)
     if code != 0:
+        close_portal_session(sh)
         if saved and TOKEN_PATH:
             try:
                 os.remove(TOKEN_PATH)
             except Exception:
                 pass
+        if code < 0:
+            return {'ok': False, 'error': 'Timed out waiting for the Remote Desktop dialog. Click Grant cursor and approve the dialog.'}
         return {'ok': False, 'error': 'Remote Desktop permission was cancelled or denied in the system dialog.'}
 
-    new_tok = res.get('restore_token')
-    if new_tok:
-        save_token(str(new_tok))
+    restore = res.get('restore_data')
+    encoded = restore_data_to_json(restore) if restore else None
+    if encoded:
+        save_saved({'kind': 'restore_data', 'data': encoded})
+    else:
+        new_tok = res.get('restore_token')
+        if new_tok:
+            save_saved({'kind': 'restore_token', 'token': str(new_tok)})
+
+    # Selecting a monitor is not enough on GNOME: the dialog's "Allow Remote
+    # Interaction" switch defaults off, so Share can return devices=0 and the
+    # session silently ignores pointer and keyboard events.
+    devices = int(res.get('devices', 0) or 0)
+    if (devices & 3) != 3:
+        close_portal_session(sh)
+        return {'ok': False, 'error': 'Screen sharing started without remote control. Click Grant cursor again, turn on "Allow Remote Interaction" in the Remote Desktop dialog, then click Share.'}
 
     _pw_grabber.stop()
     streams = res.get('streams', [])
     if not streams:
-        return {'ok': False, 'error': 'Remote Desktop started with no monitor stream.'}
+        close_portal_session(sh)
+        return {'ok': False, 'error': 'Remote Desktop started with no monitor stream. Select your screen in the dialog and click Share.'}
     node_id, props = streams[0]
     size = props.get('size', (0, 0))
     session_handle = dbus.ObjectPath(sh)
@@ -1013,12 +1104,12 @@ def handle(req):
             'width': stream_w,
             'height': stream_h,
             'scale': get_logical_scale(),
-            'has_saved_token': load_token() is not None,
+            'has_saved_token': load_saved() is not None,
         }
     if cmd == 'connect':
         return connect()
     if session_handle is None or stream_id is None:
-        if load_token() is not None:
+        if load_saved() is not None:
             res = connect()
             if not res.get('ok'):
                 return res
@@ -1276,7 +1367,7 @@ fn send_req(req: Value) -> Result<Value> {
         cmd.args(["-u", "-c", HELPER_SCRIPT])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::inherit());
         if let Some(p) = token_path() {
             cmd.env("TM_WAYLAND_TOKEN_PATH", p);
         }
@@ -1498,5 +1589,9 @@ mod tests {
         assert!(HELPER_SCRIPT.contains("compression-level"));
         assert!(HELPER_SCRIPT.contains("PipeWireGrabber"));
         assert!(HELPER_SCRIPT.contains("appsink"));
+        assert!(HELPER_SCRIPT.contains("'restore_data'"));
+        assert!(HELPER_SCRIPT.contains("'cursor_mode': dbus.UInt32(2)"));
+        assert!(HELPER_SCRIPT.contains("Allow Remote Interaction"));
+        assert!(HELPER_SCRIPT.contains("devices = int(res.get('devices', 0) or 0)"));
     }
 }

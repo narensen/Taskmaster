@@ -29,7 +29,7 @@ function isLocalLinkTarget(raw: string): boolean {
   const rest = match[2]!;
   if (scheme === "file") return true;
   // A workspace filename with a line suffix (README.md:1) is a path, not a URI scheme.
-  return !s.includes("/") && /^\d+(?::\d+)?$/.test(rest);
+  return /\.[a-z0-9]{1,12}$/.test(scheme) && /^\d+(?::\d+)?$/.test(rest);
 }
 
 /** True when a backticked or markdown-linked target looks like a reachable local or indexed file path. */

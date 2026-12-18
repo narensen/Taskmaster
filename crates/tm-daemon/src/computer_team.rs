@@ -1090,7 +1090,7 @@ impl ComputerTeamManager {
 
     pub(crate) fn request_takeover(&self, id: &str, pending: bool) -> bool {
         let sessions = self.sessions.lock().unwrap();
-        if !sessions.get(id).is_some_and(|s| s.status == "running") {
+        if sessions.get(id).is_none_or(|s| s.status != "running") {
             return false;
         }
         let mut requests = self.takeover.lock().unwrap();
@@ -3735,14 +3735,21 @@ impl Extension for SteerAware {
         let tool = normalize_tool_name(name);
         if is_host_desktop_tool(tool, args) || tool == "dexter_act" || tool.starts_with("browser_") {
             let pause = {
-                let sessions = self.manager.sessions.lock().unwrap();
-                let session = sessions.get(&self.session_id);
-                if session.is_some_and(|s| s.status == "needs_human") {
+                let mut sessions = self.manager.sessions.lock().unwrap();
+                let session = sessions.get_mut(&self.session_id);
+                if session.as_ref().is_some_and(|s| s.status == "needs_human") {
                     return Some(mcp_err("Desktop paused for human input. Wait for the user."));
                 }
                 self.manager.takeover.lock().unwrap().remove(&self.session_id)
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-                    && session.is_some_and(|s| s.status == "running")
+                    && session.is_some_and(|s| {
+                        if s.status != "running" {
+                            return false;
+                        }
+                        // Reserve the pause before another worker can dispatch a desktop action.
+                        s.status = "needs_human".into();
+                        true
+                    })
             };
             if pause {
                 let decision = self.manager.wait_for_human(&self.session_id, &grant.page, HumanHandoffPrompt {

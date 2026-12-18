@@ -1093,7 +1093,7 @@ pub(crate) async fn computer_act(
     if action == "phone_takeover" {
         let id = body["session_id"].as_str().unwrap_or_default();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        if !body["sent_ms"].as_u64().is_some_and(|sent| now.abs_diff(sent) <= PHONE_CLICK_WINDOW_MS) {
+        if body["sent_ms"].as_u64().is_none_or(|sent| now.abs_diff(sent) > PHONE_CLICK_WINDOW_MS) {
             return Err(fail(StatusCode::CONFLICT, "Takeover request expired."));
         }
         if !app.computer_team.request_takeover(id, body["pending"] == true) {

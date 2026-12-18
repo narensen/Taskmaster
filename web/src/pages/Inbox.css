@@ -56,3 +56,94 @@
 .inbox-empty svg { flex: none; }
 .inbox-empty strong { font-weight: 550; color: var(--ink); }
 .inbox .inbox-empty p { margin: 4px 0 0; line-height: 1.5; }
+
+/* Targeted usability: narrow widths, review feedback and keyboard focus. */
+.inbox header {
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.inbox header h1 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.inbox .inbox-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 12px 0 24px;
+}
+.inbox .inbox-review-note {
+  margin: 0 0 12px;
+  line-height: 1.5;
+}
+.inbox .inbox-result {
+  margin: 0;
+  padding: 16px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  line-height: 1.55;
+  color: var(--ink);
+}
+.inbox .inbox-working {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  color: var(--muted);
+}
+.inbox section > a > span {
+  min-width: 0;
+}
+.inbox footer {
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 16px;
+}
+.inbox footer button {
+  min-height: 40px;
+}
+.inbox .bot-inline-card form.row {
+  flex-wrap: wrap;
+}
+.inbox .bot-inline-card form.row input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.inbox .bot-card-edit-box {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.inbox summary {
+  position: relative;
+  padding: 16px 32px 16px 2px;
+  min-height: 44px;
+  box-sizing: border-box;
+}
+.inbox summary svg {
+  position: absolute;
+  right: 2px;
+  top: 17px;
+  float: none;
+  margin: 0;
+}
+.inbox summary:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+@media (max-width: 480px) {
+  .inbox header {
+    align-items: flex-start;
+  }
+  .inbox header > a,
+  .inbox header > button {
+    min-height: 40px;
+  }
+  .inbox .bot-card-actions button {
+    min-height: 44px;
+  }
+  .inbox section[aria-labelledby] > a {
+    padding-inline: 0;
+  }
+}

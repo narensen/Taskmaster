@@ -43,12 +43,18 @@ export function ConnectorRow({ server, names, bots, refresh }: Props) {
     setExpanded(true);
     void run("check", "Couldn’t check tools. Check the connection or sign in and try again.", async () => {
       setCheck(undefined);
+      let checked = false;
       try {
         const result = await api.probeMcp(name);
         setCheck(result);
         setSignIn("");
+        checked = true;
       } finally {
-        await refresh();
+        try {
+          await refresh();
+        } catch {
+          if (checked) setError("Tools checked, but the connector status didn’t refresh. Check tools again.");
+        }
       }
     });
   }
@@ -92,13 +98,16 @@ export function ConnectorRow({ server, names, bots, refresh }: Props) {
           <span>{server.transport === "sse" ? "SSE" : server.transport === "http" ? "HTTP" : "stdio"}</span>
         </button>
         <span role="status">{status}</span>
-        <button disabled={!!busy || !server.enabled} onClick={probe}>Check tools</button>
+        <button type="button" disabled={!!busy || !server.enabled} onClick={probe}>
+          {busy === "check" ? "Checking…" : "Check tools"}
+        </button>
       </div>
       <div className="connector-meta">
         {server.url || server.command}
         {!!server.secret_env_keys.length && " · vaulted env: " + server.secret_env_keys.join(", ")}
         {server.pinned_schema_hash && " · schema pinned"}
       </div>
+      {error && <Problem error={error} />}
       {expanded && <div className="connector-details">
         <div className="row gap wrap">
           {server.transport !== "stdio" && <>
@@ -108,9 +117,10 @@ export function ConnectorRow({ server, names, bots, refresh }: Props) {
                 setSignIn(authorize_url);
                 window.open(authorize_url, "_blank", "noopener,noreferrer");
               })}>{status === "needs sign-in" ? "Reconnect" : "Sign in"}</button>}
-            {server.oauth_connected && <button disabled={!!busy} onClick={() => void run("logout", "Couldn’t disconnect. Try again.", async () => {
+            {server.oauth_connected && <button type="button" disabled={!!busy} onClick={() => void run("logout", "Couldn’t disconnect. Try again.", async () => {
               await api.disconnectMcpOAuth(name);
               setCheck(undefined);
+              setSignIn("");
               await refresh();
             })}>Disconnect</button>}
           </>}
@@ -158,7 +168,6 @@ export function ConnectorRow({ server, names, bots, refresh }: Props) {
             })}>Pin schema</button>}
         </>}
       </div>}
-      <Problem error={error} />
       {widget && <McpAppFrame server={name} resourceUri={widget.uri} title={widget.title} onClose={() => setWidget(undefined)} />}
     </li>
   );

@@ -96,6 +96,7 @@ const TABS: TabDef[] = [
       ["density", "Density"],
       ["theme", "Theme"],
       ["dark-surface-tone", "Dark surface tone"],
+      ["ade-studio", "ADE Studio"],
       ["run-view", "Run view"],
       ["theme-studio", "Theme & colors"],
       ["language", "Language"],
@@ -166,6 +167,8 @@ const TABS: TabDef[] = [
       ["scorecard", "Model scorecard"],
       ["schedules", "Scheduled runs"],
       ["remote-mesh", "Remote mesh"],
+      ["diagnostics", "SnapShot, Processes & Storage"],
+      ["proxy-pricing", "Credential Proxy & Model Pricing"],
       ["operations", "Spend, GC & egress"],
     ],
   },
@@ -203,31 +206,38 @@ function Updates() {
   const [state, setState] = useState<"idle" | "checking" | "latest" | "available" | "installing" | "failed">("idle");
   const [update, setUpdate] = useState<AvailableUpdate | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [failedAction, setFailedAction] = useState<"check" | "install" | null>(null);
   const check = async () => {
     setState("checking");
     setError(null);
+    setFailedAction(null);
     try {
       const found = await checkForUpdate();
       setUpdate(found);
       setState(found ? "available" : "latest");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setFailedAction("check");
       setState("failed");
     }
   };
   useEffect(() => {
-    void appVersion().then(setVersion);
+    void appVersion().then(setVersion).catch(() => setVersion("unknown"));
     void check();
   }, []);
   const install = async () => {
     setState("installing");
+    setError(null);
+    setFailedAction(null);
     try {
       await installUpdate();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setFailedAction("install");
       setState("failed");
     }
   };
+  const showUpdate = state === "available" || (state === "failed" && failedAction === "install");
   return (
     <Section id="updates" title="Updates" note="New versions come from the project's GitHub releases. Each installer is checked against the signing key built into this app before it is installed.">
       <div className="update-box" data-testid="updates" aria-live="polite">
@@ -241,17 +251,17 @@ function Updates() {
             </span>
           )}
           {state === "latest" && <span className="muted">It is the newest release.</span>}
-          {state === "available" && update && <span className="strong">Update available: {update.version}</span>}
+          {showUpdate && update && <span className="strong">Update available: {update.version}</span>}
           <span className="grow" />
-          <button className="small" onClick={() => void check()} disabled={state === "checking" || state === "installing"}>
+          <button type="button" className="small" onClick={() => void check()} disabled={state === "checking" || state === "installing"}>
             Check for updates
           </button>
         </div>
-        {state === "available" && update && (
+        {showUpdate && update && (
           <div className="update-notes">
             {update.date && <div className="muted small">Released {update.date.slice(0, 10)}</div>}
             {update.notes && <pre className="update-notes-text">{update.notes}</pre>}
-            <button className="primary small" onClick={() => void install()}>
+            <button type="button" className="primary small" onClick={() => void install()}>
               Install and restart
             </button>
           </div>
@@ -261,7 +271,7 @@ function Updates() {
             <span className="spin" aria-hidden /> Downloading and checking the signature; Taskmaster restarts when it is installed.
           </div>
         )}
-        {error && <div className="error-line small">{error}</div>}
+        <Problem error={error} onRetry={() => void (failedAction === "install" ? install() : check())} />
       </div>
     </Section>
   );
@@ -274,17 +284,27 @@ function DaemonUpdates() {
   const [info, setInfo] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
   const [applied, setApplied] = useState<Awaited<ReturnType<typeof api.applyUpdate>> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [failedAction, setFailedAction] = useState<"check" | "apply" | null>(null);
+  const busy = state === "checking" || state === "installing";
+
+  const editOptions = () => {
+    setError(null);
+    setFailedAction(null);
+    if (state === "latest" || state === "available" || state === "done" || state === "failed") setState("idle");
+  };
 
   const check = async () => {
     setState("checking");
     setError(null);
     setApplied(null);
+    setFailedAction(null);
     try {
       const found = await api.checkUpdate({ repo: repo.trim() || undefined, prerelease });
       setInfo(found);
       setState(found.update_available ? "available" : "latest");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setFailedAction("check");
       setState("failed");
     }
   };
@@ -292,15 +312,19 @@ function DaemonUpdates() {
   const apply = async () => {
     setState("installing");
     setError(null);
+    setFailedAction(null);
     try {
       const res = await api.applyUpdate({ repo: repo.trim() || undefined, prerelease });
       setApplied(res);
       setState("done");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setFailedAction("apply");
       setState("failed");
     }
   };
+
+  const showUpdate = Boolean(info?.update_available) && (state === "available" || (state === "failed" && failedAction === "apply"));
 
   return (
     <Section
@@ -314,6 +338,7 @@ function DaemonUpdates() {
             <strong>Taskmaster</strong>
             <span className="settings-ver-chip mono">{info?.current_version ?? "daemon"}</span>
           </span>
+          {state === "idle" && <span className="muted">Not checked yet.</span>}
           {state === "checking" && (
             <span className="muted">
               <span className="spin" aria-hidden /> Checking GitHub…
@@ -322,7 +347,7 @@ function DaemonUpdates() {
           {state === "latest" && info && (
             <span className="muted">Up to date ({info.latest_version}).</span>
           )}
-          {state === "available" && info && (
+          {showUpdate && info && (
             <span className="strong">Update available: {info.latest_version}</span>
           )}
           {state === "done" && applied && (
@@ -335,7 +360,7 @@ function DaemonUpdates() {
             type="button"
             className="small"
             onClick={() => void check()}
-            disabled={state === "checking" || state === "installing"}
+            disabled={busy}
           >
             Check for updates
           </button>
@@ -345,7 +370,8 @@ function DaemonUpdates() {
             className="mono small"
             style={{ minWidth: 220 }}
             value={repo}
-            onChange={(e) => setRepo(e.target.value)}
+            disabled={busy}
+            onChange={(e) => { setRepo(e.target.value); editOptions(); }}
             placeholder="owner/repo"
             aria-label="GitHub repository for updates"
           />
@@ -353,19 +379,20 @@ function DaemonUpdates() {
             <input
               type="checkbox"
               checked={prerelease}
-              onChange={(e) => setPrerelease(e.target.checked)}
+              disabled={busy}
+              onChange={(e) => { setPrerelease(e.target.checked); editOptions(); }}
             />
             <span>Include pre-releases</span>
           </label>
         </div>
-        {state === "available" && info && (
+        {showUpdate && info && (
           <div className="update-notes">
             {info.published_at && <div className="muted small">Released {info.published_at.slice(0, 10)}</div>}
             {info.notes && <pre className="update-notes-text">{info.notes}</pre>}
             <button
               type="button"
               className="primary small"
-              disabled={!info.asset_url}
+              disabled={!info.asset_url || busy}
               onClick={() => void apply()}
             >
               {info.asset_url ? "Update now" : "No release tarball for this platform"}
@@ -377,7 +404,7 @@ function DaemonUpdates() {
             <span className="spin" aria-hidden /> Downloading release tarball, verifying SHA-256, and updating binaries in place…
           </div>
         )}
-        {error && <div className="error-line small">{error}</div>}
+        <Problem error={error} onRetry={() => void (failedAction === "apply" ? apply() : check())} />
       </div>
     </Section>
   );
@@ -421,6 +448,7 @@ function ComputerUseSection() {
             />
             <span className="strong">Allow desktop control</span>
           </div>
+          {loaded.loading && !caps && <span className="muted small" role="status">Checking desktop access…</span>}
         </div>
         {caps && (
           <details className="small muted">
@@ -441,18 +469,28 @@ function ComputerUseSection() {
 
 function Logs() {
   const logs = useCachedLoad(qk.logs, api.logs, 15_000);
+  const [refreshing, setRefreshing] = useState(false);
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      await logs.reload();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+  const loading = logs.loading && !logs.data;
   return (
     <Section id="logs" title="Logs" note="The daemon writes here. A terminal you started it from shows the same lines.">
       <div className="row gap wrap">
-        <span className="muted small break">{logs.data?.path ?? "No log file yet."}</span>
-        <button type="button" className="ghost small" onClick={() => void logs.reload()}>
-          Refresh
+        <span className="muted small break">{logs.data?.path ?? (logs.error ? "Log file unavailable." : loading ? "Checking log file…" : "No log file yet.")}</span>
+        <button type="button" className="ghost small" disabled={refreshing} aria-busy={refreshing} onClick={() => void refresh()}>
+          {refreshing ? <><span className="spin" aria-hidden /> Refreshing…</> : "Refresh"}
         </button>
       </div>
       <pre className="log-view" data-testid="daemon-log">
-        {logs.data?.lines.length ? logs.data.lines.join("\n") : "Nothing written yet."}
+        {logs.data?.lines.length ? logs.data.lines.join("\n") : loading ? "Loading…" : logs.error ? "Couldn’t load the log." : "Nothing written yet."}
       </pre>
-      <Problem error={logs.error} onRetry={() => void logs.reload()} />
+      <Problem error={logs.error} onRetry={() => void refresh()} />
     </Section>
   );
 }
@@ -460,9 +498,18 @@ function Logs() {
 function SettingsFile({ onImported }: { onImported: (next: DaemonSettings) => void }) {
   const file = useRef<HTMLInputElement>(null);
   const [armed, setArmed] = useState(false);
+  const [busy, setBusy] = useState<"export" | "import" | "reset" | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!armed) return;
+    const timer = window.setTimeout(() => setArmed(false), 5000);
+    return () => window.clearTimeout(timer);
+  }, [armed]);
+
   const download = async () => {
     setError(null);
+    setBusy("export");
     try {
       const exported = await api.exportSettings();
       const blob = new Blob([JSON.stringify(exported.settings, null, 2) + "\n"], { type: "application/json" });
@@ -475,20 +522,26 @@ function SettingsFile({ onImported }: { onImported: (next: DaemonSettings) => vo
       toast("Settings exported", exported.note);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
     }
   };
   const read = async (list: FileList | null) => {
     const picked = list?.[0];
     if (!picked) return;
     setError(null);
+    setBusy("import");
     try {
       const text = await picked.text();
       const parsed = JSON.parse(text) as unknown;
       const body = parsed && typeof parsed === "object" && "settings" in parsed ? (parsed as { settings: unknown }).settings : parsed;
       onImported(await api.importSettings(body));
+      void queryClient.invalidateQueries();
       toast("Settings imported", "Tokens in the file were not required. Host connections stay in their own file.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
     }
   };
   const reset = async () => {
@@ -497,12 +550,17 @@ function SettingsFile({ onImported }: { onImported: (next: DaemonSettings) => vo
       return;
     }
     setError(null);
+    setBusy("reset");
     try {
       onImported(await api.resetSettings());
+      void queryClient.invalidateQueries();
       setArmed(false);
       toast("Choices reset", "The git project is still here.");
     } catch (err) {
+      setArmed(false);
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
     }
   };
   return (
@@ -512,11 +570,11 @@ function SettingsFile({ onImported }: { onImported: (next: DaemonSettings) => vo
       note="Export leaves tokens out. Host connections are kept in their own file and are not in this one. Reset forgets role, editor, approval, checker, code mode, and telemetry choices. It does not delete the git project."
     >
       <div className="settings-transfer" data-testid="settings-transfer">
-        <button type="button" className="small" onClick={() => void download()}>
-          Export
+        <button type="button" className="small" disabled={busy !== null} onClick={() => void download()}>
+          {busy === "export" ? <><span className="spin" aria-hidden /> Exporting…</> : "Export"}
         </button>
-        <button type="button" className="small" onClick={() => file.current?.click()}>
-          Import
+        <button type="button" className="small" disabled={busy !== null} onClick={() => file.current?.click()}>
+          {busy === "import" ? <><span className="spin" aria-hidden /> Importing…</> : "Import"}
         </button>
         <input
           ref={file}
@@ -529,11 +587,12 @@ function SettingsFile({ onImported }: { onImported: (next: DaemonSettings) => vo
             e.target.value = "";
           }}
         />
-        <button type="button" className="ghost small" onClick={() => void reset()}>
-          {armed ? "Click again to reset" : "Reset choices"}
+        <button type="button" className="ghost small" disabled={busy !== null} onClick={() => void reset()}>
+          {busy === "reset" ? <><span className="spin" aria-hidden /> Resetting…</> : armed ? "Click again to reset" : "Reset choices"}
         </button>
+        {armed && <span className="muted small" role="status">Click again within 5 seconds to reset choices.</span>}
       </div>
-      {error && <div className="error-line small">{error}</div>}
+      <Problem error={error} />
     </Section>
   );
 }
@@ -566,10 +625,10 @@ function ModelScorecardSection() {
       note="From the cost ledgers of the last 50 runs here. First pass is the share of units a model built without a repair. The recommended worker passes at least 85% first time, over 3 units or more, for the least cost and time. A model under 50% needs a repair more often than not."
     >
       <div data-testid="model-scorecard">
-        {card.error ? (
-          <p className="muted small">The scorecard is not available from this daemon.</p>
+        {card.error && !card.data ? (
+          <Problem error="The scorecard is not available from this daemon." onRetry={() => void card.reload()} />
         ) : card.loading && !card.data ? (
-          <p className="muted small">Loading…</p>
+          <p className="muted small" role="status">Loading…</p>
         ) : models.length === 0 ? (
           <p className="muted small">No runs yet. The scorecard fills in as runs finish.</p>
         ) : (
@@ -579,40 +638,42 @@ function ModelScorecardSection() {
                 Recommended worker: <span className="badge good">{card.data.recommended_worker}</span>
               </p>
             )}
-            <table className="table small scorecard-table">
-              <thead>
-                <tr>
-                  <th scope="col">Model</th>
-                  <th scope="col" className="num">Calls</th>
-                  <th scope="col" className="num">First pass</th>
-                  <th scope="col" className="num">Cache hits</th>
-                  <th scope="col" className="num">Avg cost</th>
-                  <th scope="col" className="num">Avg time</th>
-                </tr>
-              </thead>
-              <tbody>
-                {models.map((m) => (
-                  <tr key={m.key}>
-                    <td>
-                      {m.key}
-                      {struggling.has(m.key) && (
-                        <>
-                          {" "}
-                          <span className="badge bad" data-testid="scorecard-struggling">
-                            Needs repairs
-                          </span>
-                        </>
-                      )}
-                    </td>
-                    <td className="num">{m.calls}</td>
-                    <td className="num">{m.units_built > 0 ? pct(m.first_pass_rate) : "–"}</td>
-                    <td className="num">{pct(m.cache_hit_rate)}</td>
-                    <td className="num">{m.priced_calls > 0 ? `$${m.avg_usd_per_call.toFixed(3)}` : "–"}</td>
-                    <td className="num">{`${m.avg_seconds.toFixed(1)}s`}</td>
+            <div className="settings-table-scroll" role="region" aria-label="Model scorecard table" tabIndex={0}>
+              <table className="table small scorecard-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Model</th>
+                    <th scope="col" className="num">Calls</th>
+                    <th scope="col" className="num">First pass</th>
+                    <th scope="col" className="num">Cache hits</th>
+                    <th scope="col" className="num">Avg cost</th>
+                    <th scope="col" className="num">Avg time</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {models.map((m) => (
+                    <tr key={m.key}>
+                      <td>
+                        {m.key}
+                        {struggling.has(m.key) && (
+                          <>
+                            {" "}
+                            <span className="badge bad" data-testid="scorecard-struggling">
+                              Needs repairs
+                            </span>
+                          </>
+                        )}
+                      </td>
+                      <td className="num">{m.calls}</td>
+                      <td className="num">{m.units_built > 0 ? pct(m.first_pass_rate) : "–"}</td>
+                      <td className="num">{pct(m.cache_hit_rate)}</td>
+                      <td className="num">{m.priced_calls > 0 ? `$${m.avg_usd_per_call.toFixed(3)}` : "–"}</td>
+                      <td className="num">{`${m.avg_seconds.toFixed(1)}s`}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
             <p className="muted small">{`${card.data?.runs_sampled ?? 0} runs sampled`}</p>
           </>
         )}
@@ -749,20 +810,37 @@ function projectExtras(value?: import("../api").ProjectExtras) {
 function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").ProjectConfigPayload; onReload: () => void }) {
   // Older daemons omit empty collections, including after saving or importing.
   const [extras, setExtras] = useState(() => projectExtras(payload.extras));
+  const [lastSaved, setLastSaved] = useState(() => projectExtras(payload.extras));
+  const [saving, setSaving] = useState(false);
   const [newActionName, setNewActionName] = useState("");
   const [newActionCmd, setNewActionCmd] = useState("");
   const [newFolderPath, setNewFolderPath] = useState("");
   const [runningId, setRunningId] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
   const [actionOut, setActionOut] = useState<string | null>(null);
 
+  useEffect(() => {
+    const next = projectExtras(payload.extras);
+    setExtras(next);
+    setLastSaved(next);
+  }, [payload.extras]);
+
   const saveExtras = async (next: import("../api").ProjectExtras) => {
+    setSaving(true);
     try {
       const saved = await api.saveProjectExtras(next);
-      setExtras(projectExtras(saved.extras));
+      const normalized = projectExtras(saved.extras);
+      setExtras(normalized);
+      setLastSaved(normalized);
       onReload();
       toast("Saved project extras");
+      return true;
     } catch (err) {
+      setExtras(lastSaved);
       toast("Save failed", err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -777,14 +855,19 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
           <button
             type="button"
             className="small"
+            disabled={importing || saving}
+            aria-busy={importing}
             onClick={() => {
+              setImporting(true);
               void api.importT3Actions().then((r) => {
-                setExtras(projectExtras(r.extras));
+                const next = projectExtras(r.extras);
+                setExtras(next);
+                setLastSaved(next);
                 toast("Imported actions from t3.json");
-              }).catch((err) => toast("Import failed", String(err)));
+              }).catch((err) => toast("Import failed", String(err))).finally(() => setImporting(false));
             }}
           >
-            Import from t3.json
+            {importing ? <><span className="spin" aria-hidden /> Importing…</> : "Import from t3.json"}
           </button>
         )}
       </div>
@@ -792,6 +875,7 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
       <div className="row gap wrap" style={{ marginTop: 8 }}>
         <select
           aria-label="Branch naming mode"
+          disabled={saving}
           value={extras.branch_naming.mode}
           onChange={(e) => void saveExtras({ ...extras, branch_naming: { ...extras.branch_naming, mode: e.target.value } })}
         >
@@ -802,6 +886,8 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
         </select>
         {extras.branch_naming.mode === "static_prefix" && (
           <input
+            aria-label="Static branch prefix"
+            disabled={saving}
             placeholder="e.g. feat/"
             value={extras.branch_naming.prefix ?? ""}
             onChange={(e) => setExtras((x) => ({ ...x, branch_naming: { ...x.branch_naming, prefix: e.target.value } }))}
@@ -811,6 +897,7 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
         <label className="small muted row" style={{ gap: 6 }}>
           <input
             type="checkbox"
+            disabled={saving}
             checked={!!extras.branch_naming.start_from_origin}
             onChange={(e) => void saveExtras({ ...extras, branch_naming: { ...extras.branch_naming, start_from_origin: e.target.checked } })}
           />
@@ -846,12 +933,12 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
         </pre>
       )}
       <div className="row gap wrap" style={{ marginTop: 8 }}>
-        <input placeholder="Action name" value={newActionName} onChange={(e) => setNewActionName(e.target.value)} />
-        <input className="grow" placeholder="Shell command (e.g. npm run lint)" value={newActionCmd} onChange={(e) => setNewActionCmd(e.target.value)} />
+        <input aria-label="New action name" disabled={saving} placeholder="Action name" value={newActionName} onChange={(e) => setNewActionName(e.target.value)} />
+        <input aria-label="New action command" disabled={saving} className="grow" placeholder="Shell command (e.g. npm run lint)" value={newActionCmd} onChange={(e) => setNewActionCmd(e.target.value)} />
         <button
           type="button"
           className="small"
-          disabled={!newActionName.trim() || !newActionCmd.trim()}
+          disabled={saving || !newActionName.trim() || !newActionCmd.trim()}
           onClick={() => {
             const next = {
               ...extras,
@@ -860,9 +947,12 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
                 { id: `act-${Date.now().toString(36)}`, name: newActionName.trim(), command: newActionCmd.trim() },
               ],
             };
-            setNewActionName("");
-            setNewActionCmd("");
-            void saveExtras(next);
+            void saveExtras(next).then((ok) => {
+              if (ok) {
+                setNewActionName("");
+                setNewActionCmd("");
+              }
+            });
           }}
         >
           Add action
@@ -871,6 +961,8 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
 
       <div className="row gap wrap" style={{ marginTop: 8 }}>
         <input
+          aria-label="Tracked folder path"
+          disabled={saving}
           className="grow"
           placeholder="Add tracked folder path (multi-repo worktree)"
           value={newFolderPath}
@@ -879,13 +971,14 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
         <button
           type="button"
           className="small"
-          disabled={!newFolderPath.trim()}
+          disabled={saving || !newFolderPath.trim()}
           onClick={() => {
             const p = newFolderPath.trim();
             const name = p.split("/").filter(Boolean).pop() ?? p;
             const next = { ...extras, tracked_folders: [...extras.tracked_folders, { path: p, name }] };
-            setNewFolderPath("");
-            void saveExtras(next);
+            void saveExtras(next).then((ok) => {
+              if (ok) setNewFolderPath("");
+            });
           }}
         >
           Add folder
@@ -899,6 +992,7 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
               <button
                 type="button"
                 className="icon"
+                disabled={saving}
                 aria-label={`Remove ${tf.name}`}
                 onClick={() => void saveExtras({ ...extras, tracked_folders: extras.tracked_folders.filter((x) => x.path !== tf.path) })}
               >
@@ -912,11 +1006,12 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
   );
 }
 
-const ConnectionTab = memo(function ConnectionTab({ daemon }: { daemon: DaemonSettings | undefined }) {
+const ConnectionTab = memo(function ConnectionTab({ daemon, loading }: { daemon: DaemonSettings | undefined; loading: boolean }) {
   const p = usePrefs();
   const health = useHealth();
   const [address, setAddress] = useState(server());
   const [other, setOther] = useState({ url: "", token: "" });
+  const unavailable = loading ? "Loading…" : "Unavailable";
 
   return (
     <>
@@ -926,7 +1021,7 @@ const ConnectionTab = memo(function ConnectionTab({ daemon }: { daemon: DaemonSe
             <div>Signed in on this device{health.data ? ` · by ${health.data.auth.methods.join(" or ")}` : ""}.</div>
             <div className="muted small">The pairing token is kept in this browser and never shown again.</div>
           </div>
-          <button className="ghost" onClick={() => setToken(null)}>
+          <button type="button" className="ghost" onClick={() => setToken(null)}>
             Sign out
           </button>
         </div>
@@ -934,15 +1029,17 @@ const ConnectionTab = memo(function ConnectionTab({ daemon }: { daemon: DaemonSe
 
       <Section title="Daemon address" note="Other daemons are kept in this browser and appear as cards in the gallery.">
         <form
-          className="row gap"
+          className="row gap wrap"
           onSubmit={(e) => {
             e.preventDefault();
-            setServer(address);
-            toast("Daemon address saved", address || window.location.origin);
+            const next = address.trim();
+            setServer(next);
+            setAddress(next);
+            toast("Daemon address saved", next || window.location.origin);
           }}
         >
-          <input className="grow" value={address} onChange={(e) => setAddress(e.target.value)} placeholder={`${window.location.origin} (this page's own server)`} />
-          <button className="small">Save</button>
+          <input className="grow" aria-label="Daemon address" value={address} onChange={(e) => setAddress(e.target.value)} placeholder={`${window.location.origin} (this page's own server)`} />
+          <button type="submit" className="small">Save</button>
         </form>
         <div className="muted small">
           Now: {server() || window.location.origin}
@@ -950,16 +1047,23 @@ const ConnectionTab = memo(function ConnectionTab({ daemon }: { daemon: DaemonSe
         </div>
         <ul className="plain-list">
           {p.daemons.map((d) => (
-            <li key={d.url} className="row between gap">
+            <li key={d.url} className="row between gap wrap">
               <span className="clip">{d.url}</span>
               <span className="row gap">
                 <button
+                  type="button"
                   className="icon"
+                  aria-label={`${d.pinned ? "Unpin" : "Pin"} saved daemon ${d.url}`}
                   onClick={() => setPrefs({ daemons: p.daemons.map((x) => (x.url === d.url ? { ...x, pinned: !x.pinned } : x)) })}
                 >
                   {d.pinned ? "unpin" : "pin"}
                 </button>
-                <button className="icon" onClick={() => setPrefs({ daemons: p.daemons.filter((x) => x.url !== d.url) })}>
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label={`Remove saved daemon ${d.url}`}
+                  onClick={() => setPrefs({ daemons: p.daemons.filter((x) => x.url !== d.url) })}
+                >
                   remove
                 </button>
               </span>
@@ -974,24 +1078,25 @@ const ConnectionTab = memo(function ConnectionTab({ daemon }: { daemon: DaemonSe
             if (!url) return;
             setPrefs({ daemons: [...p.daemons.filter((d) => d.url !== url), { url, token: other.token.trim() || null, pinned: false }] });
             setOther({ url: "", token: "" });
+            toast("Daemon added", url);
           }}
         >
           <input className="grow" aria-label="Another daemon's address" placeholder="Another daemon, http://100.x.y.z:8737" value={other.url} onChange={(e) => setOther({ ...other, url: e.target.value })} />
           <input type="password" aria-label="Its token" placeholder="its token (optional)" value={other.token} onChange={(e) => setOther({ ...other, token: e.target.value })} />
-          <button className="small">Add</button>
+          <button type="submit" className="small" disabled={!other.url.trim()}>Add</button>
         </form>
       </Section>
 
       <Section title="Project path" note="Switch git repositories live via ⌘K (or the TitleBar switcher), or launch directly with tm-daemon serve <project>.">
-        <div className="break">{daemon?.project ?? "…"}</div>
+        <div className="break">{daemon?.project ?? unavailable}</div>
         <ProjectYamlCard />
       </Section>
 
       <Section title="Commons" note={`Set in ${daemon?.config ?? daemon?.config_default ?? ".taskmaster/config.json"}; a change needs a config edit and a restart.`}>
-        <div className="break">{daemon?.commons ?? "…"}</div>
+        <div className="break">{daemon?.commons ?? unavailable}</div>
         <div className="muted small">
           {daemon ? (daemon.commons_remote ? "Shared with a remote Commons." : "Not shared with a remote Commons.") : ""} Records are kept as{" "}
-          {daemon?.store ?? "…"}.
+          {daemon?.store ?? unavailable}.
         </div>
       </Section>
     </>
@@ -1001,6 +1106,15 @@ const ConnectionTab = memo(function ConnectionTab({ daemon }: { daemon: DaemonSe
 function EditorSection() {
   const p = usePrefs();
   const { list: editorList, fallback } = useEditors();
+  const [rescanning, setRescanning] = useState(false);
+  const rescan = async () => {
+    setRescanning(true);
+    try {
+      await loadEditors(true);
+    } finally {
+      setRescanning(false);
+    }
+  };
   const options = [
     { value: "", label: `automatic (${editorList.find((e) => e.id === fallback)?.name ?? fallback})` },
     ...editorList.filter((e) => e.installed).map((e) => ({ value: e.id, label: e.name })),
@@ -1009,8 +1123,8 @@ function EditorSection() {
     <Section title="Editor" note="A path word opens in this editor, on the machine that holds the project.">
       <div className="row gap wrap">
         <SelectMenu ariaLabel="Default editor" value={p.editor ?? ""} onChange={(v) => setPrefs({ editor: v || null })} options={options} />
-        <button className="ghost small" onClick={() => void loadEditors(true)}>
-          Rescan
+        <button type="button" className="ghost small" disabled={rescanning} aria-busy={rescanning} onClick={() => void rescan()}>
+          {rescanning ? <><span className="spin" aria-hidden /> Rescanning…</> : "Rescan"}
         </button>
       </div>
       <ul className="editor-list small" data-testid="editors">
@@ -1040,8 +1154,8 @@ const ToolsTab = memo(function ToolsTab({ onImported }: { onImported: (next: Dae
             toast(endpoint.trim() ? "Search endpoint saved" : "Search endpoint removed");
           }}
         >
-          <input className="grow" placeholder="empty = http://127.0.0.1:8888/search?format=json&q={q}" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
-          <button className="small">Save</button>
+          <input className="grow" aria-label="Search endpoint" placeholder="empty = http://127.0.0.1:8888/search?format=json&q={q}" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
+          <button type="submit" className="small">Save</button>
         </form>
       </Section>
 
@@ -1073,63 +1187,122 @@ const OperationsTab = memo(function OperationsTab() {
   );
 });
 
+type ChoiceOption<T extends string | number> = {
+  value: T;
+  label: string;
+  content?: React.ReactNode;
+  disabled?: boolean;
+};
+
+/** A segmented radio group with roving focus and arrow-key selection. */
+function ChoiceGroup<T extends string | number>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  testId,
+  className = "seg",
+  activeClass = true,
+  disabled = false,
+}: {
+  value: T | undefined;
+  options: ChoiceOption<T>[];
+  onChange: (next: T) => void;
+  ariaLabel: string;
+  testId?: string;
+  className?: string;
+  activeClass?: boolean;
+  disabled?: boolean;
+}) {
+  const selectedIndex = Math.max(0, options.findIndex((option) => option.value === value));
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (disabled || event.altKey || event.ctrlKey || event.metaKey) return;
+    let next: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (selectedIndex + 1) % options.length;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (selectedIndex - 1 + options.length) % options.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = options.length - 1;
+    if (next === null) return;
+    const option = options[next];
+    if (!option || option.disabled) return;
+    event.preventDefault();
+    onChange(option.value);
+    event.currentTarget.querySelectorAll<HTMLButtonElement>(':scope > button[role="radio"]')[next]?.focus();
+  };
+  return (
+    <div className={className} role="radiogroup" aria-label={ariaLabel} data-testid={testId} onKeyDown={onKeyDown}>
+      {options.map((option, index) => {
+        const selected = option.value === value;
+        return (
+          <button
+            key={String(option.value)}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            className={activeClass && selected ? "on" : undefined}
+            tabIndex={index === selectedIndex ? 0 : -1}
+            disabled={disabled || option.disabled}
+            onClick={() => onChange(option.value)}
+          >
+            {option.content ?? option.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 const AppearanceTab = memo(function AppearanceTab() {
   const p = usePrefs();
+  const themeValue = p.theme === "dark" ? "dark" : p.lightFinish === "gold" ? "gold" : "light";
   return (
     <>
       <Section title="Theme">
-        <div className="theme-gallery" role="radiogroup" aria-label="Theme">
-          {([["dark", "Dark"], ["light", "Light"], ["gold", "White Gold"]] as const).map(([id, label]) => {
-            const selected = p.theme === "dark" ? id === "dark" : id === (p.lightFinish === "gold" ? "gold" : "light");
-            return (
-              <button key={id} type="button" role="radio" aria-checked={selected}
-                onClick={() => setPrefs({ theme: id === "dark" ? "dark" : "light", lightFinish: id === "dark" ? p.lightFinish : id === "gold" ? "gold" : "plain" })}>
+        <ChoiceGroup
+          className="theme-gallery"
+          activeClass={false}
+          ariaLabel="Theme"
+          value={themeValue}
+          options={([["dark", "Dark"], ["light", "Light"], ["gold", "White Gold"]] as const).map(([id, label]) => ({
+            value: id,
+            label,
+            content: (
+              <>
                 <span aria-hidden className={`theme-scene scene-${id}`}><i /><i /><i /></span>
                 <span>{label}</span>
-              </button>
-            );
-          })}
-        </div>
+              </>
+            ),
+          }))}
+          onChange={(id) => setPrefs({ theme: id === "dark" ? "dark" : "light", lightFinish: id === "dark" ? p.lightFinish : id === "gold" ? "gold" : "plain" })}
+        />
       </Section>
 
       <Section title="Dark surface tone" note="Choose a near-black background or a softer charcoal gray.">
-        <div className="seg" role="radiogroup" aria-label="Dark surface tone" data-testid="surface-tone-picker">
-          {([
-            ["obsidian", "Obsidian"],
-            ["slate", "Soft Slate"],
-          ] as const).map(([tone, label]) => (
-            <button
-              key={tone}
-              role="radio"
-              aria-checked={(p.surfaceTone ?? "obsidian") === tone}
-              className={(p.surfaceTone ?? "obsidian") === tone ? "on" : ""}
-              onClick={() => setPrefs({ surfaceTone: tone })}
-            >
-              <span className={`tone-sample surface-${tone}`} aria-hidden />
-              {label}
-            </button>
-          ))}
-        </div>
+        <ChoiceGroup
+          testId="surface-tone-picker"
+          ariaLabel="Dark surface tone"
+          value={p.surfaceTone ?? "obsidian"}
+          options={([["obsidian", "Obsidian"], ["slate", "Soft Slate"]] as const).map(([tone, label]) => ({
+            value: tone,
+            label,
+            content: (
+              <>
+                <span className={`tone-sample surface-${tone}`} aria-hidden />
+                {label}
+              </>
+            ),
+          }))}
+          onChange={(tone) => setPrefs({ surfaceTone: tone })}
+        />
       </Section>
 
       <Section title="Chat" note="What Enter does in a running run's composer. Ctrl/Cmd+Enter always does the other.">
-        <div className="seg" role="radiogroup" aria-label="While a run works">
-          {([
-            ["queue", "Queue for next turn"],
-            ["steer", "Steer active run"],
-          ] as const).map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              role="radio"
-              aria-checked={(p.chatSendMode ?? "queue") === value}
-              className={(p.chatSendMode ?? "queue") === value ? "on" : ""}
-              onClick={() => setPrefs({ chatSendMode: value })}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <ChoiceGroup
+          ariaLabel="While a run works"
+          value={p.chatSendMode ?? "queue"}
+          options={([["queue", "Queue for next turn"], ["steer", "Steer active run"]] as const).map(([value, label]) => ({ value, label }))}
+          onChange={(value) => setPrefs({ chatSendMode: value })}
+        />
       </Section>
 
       <Section title="Motion" note="The system's reduced-motion setting always wins.">
@@ -1140,85 +1313,54 @@ const AppearanceTab = memo(function AppearanceTab() {
       </Section>
 
       <Section title="Density">
-        <div className="seg" role="radiogroup" aria-label="Density">
-          {(["comfortable", "compact"] as const).map((d) => (
-            <button key={d} role="radio" aria-checked={p.density === d} className={p.density === d ? "on" : ""} onClick={() => setPrefs({ density: d })}>
-              {d}
-            </button>
-          ))}
-        </div>
+        <ChoiceGroup
+          ariaLabel="Density"
+          value={p.density}
+          options={(["comfortable", "compact"] as const).map((d) => ({ value: d, label: d }))}
+          onChange={(d) => setPrefs({ density: d })}
+        />
       </Section>
 
-      <Section title="ADE Studio" note="Keep the sidebar focused on Bots & Computer, or keep ADE Studio (Runs, Reviews, Files, Knowledge) expanded on the left.">
-        <div className="seg" role="radiogroup" aria-label="ADE Studio sidebar" data-testid="sidebar-focus-picker">
-          <button
-            role="radio"
-            aria-checked={!p.showCoding}
-            className={!p.showCoding ? "on" : ""}
-            onClick={() => setPrefs({ showCoding: false })}
-          >
-            Bots &amp; Computer
-          </button>
-          <button
-            role="radio"
-            aria-checked={Boolean(p.showCoding)}
-            className={p.showCoding ? "on" : ""}
-            onClick={() => setPrefs({ showCoding: true })}
-          >
-            Expand ADE Studio
-          </button>
-        </div>
+      <Section id="ade-studio" title="ADE Studio" note="Keep the sidebar focused on Bots & Computer, or keep ADE Studio (Runs, Reviews, Files, Knowledge) expanded on the left.">
+        <ChoiceGroup
+          testId="sidebar-focus-picker"
+          ariaLabel="ADE Studio sidebar"
+          value={p.showCoding ? "expanded" : "focused"}
+          options={[
+            { value: "focused", label: "Bots & Computer" },
+            { value: "expanded", label: "Expand ADE Studio" },
+          ]}
+          onChange={(value) => setPrefs({ showCoding: value === "expanded" })}
+        />
       </Section>
 
       <Section title="Run view" note="Choose whether to open a live preview alongside a run.">
-        <div className="seg" role="radiogroup" aria-label="Workspace complexity" data-testid="workspace-mode-picker">
-          {([
-            ["studio", "Standard"],
-            ["focused", "Preview first"],
-          ] as const).map(([wm, label]) => (
-            <button
-              key={wm}
-              role="radio"
-              aria-checked={(p.workspaceMode ?? "studio") === wm}
-              className={(p.workspaceMode ?? "studio") === wm ? "on" : ""}
-              onClick={() => setPrefs({ workspaceMode: wm })}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <ChoiceGroup
+          testId="workspace-mode-picker"
+          ariaLabel="Workspace complexity"
+          value={p.workspaceMode ?? "studio"}
+          options={([["studio", "Standard"], ["focused", "Preview first"]] as const).map(([value, label]) => ({ value, label }))}
+          onChange={(value) => setPrefs({ workspaceMode: value })}
+        />
       </Section>
 
       <Section title="Text size" note="Choose the interface text size. Browser zoom works independently.">
-        <div className="seg" role="radiogroup" aria-label="Text size" data-testid="font-scale-picker">
-          {([13, 14, 15, 16] as const).map((sz) => (
-            <button
-              key={sz}
-              role="radio"
-              aria-checked={p.fontScale === sz}
-              className={p.fontScale === sz ? "on" : ""}
-              onClick={() => setPrefs({ fontScale: sz })}
-            >
-              {sz}px
-            </button>
-          ))}
-        </div>
+        <ChoiceGroup
+          testId="font-scale-picker"
+          ariaLabel="Text size"
+          value={p.fontScale}
+          options={([13, 14, 15, 16] as const).map((sz) => ({ value: sz, label: `${sz}px` }))}
+          onChange={(sz) => setPrefs({ fontScale: sz })}
+        />
       </Section>
 
       <Section title="Diff layout" note="Applies across Files, Attempts and Review.">
-        <div className="seg" role="radiogroup" aria-label="Default diff layout">
-          {(["unified", "split"] as const).map((mode) => (
-            <button
-              key={mode}
-              role="radio"
-              aria-checked={p.diffStyle === mode}
-              className={p.diffStyle === mode ? "on" : ""}
-              onClick={() => setPrefs({ diffStyle: mode })}
-            >
-              {mode}
-            </button>
-          ))}
-        </div>
+        <ChoiceGroup
+          ariaLabel="Default diff layout"
+          value={p.diffStyle}
+          options={(["unified", "split"] as const).map((mode) => ({ value: mode, label: mode }))}
+          onChange={(mode) => setPrefs({ diffStyle: mode })}
+        />
       </Section>
 
       <Section
@@ -1236,7 +1378,7 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Theme & colors" note="Customize surfaces and syntax highlighting.">
+      <Section id="theme-studio" title="Theme & colors" note="Customize surfaces and syntax highlighting.">
         <ThemeEditorPanel />
       </Section>
 
@@ -1260,13 +1402,26 @@ const AppearanceTab = memo(function AppearanceTab() {
 
 function VoiceSection() {
   const [status, setStatus] = useState<import("../api").VoiceStatusView | null>(null);
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const load = async () => {
+    setState("loading");
+    try {
+      setStatus(await api.voiceStatus());
+      setState("ready");
+    } catch {
+      setStatus(null);
+      setState("error");
+    }
+  };
   useEffect(() => {
-    void api.voiceStatus().then(setStatus).catch(() => setStatus(null));
+    void load();
   }, []);
   return (
     <Section title="Voice" note="Dictation uses a cloud key when one is set, then a local whisper.cpp or faster-whisper. Replies can be read aloud.">
-      {!status ? (
-        <p className="muted small">Checking this machine…</p>
+      {state === "loading" ? (
+        <p className="muted small" role="status">Checking this machine…</p>
+      ) : state === "error" || !status ? (
+        <Problem error="Couldn’t check voice support on this machine." onRetry={() => void load()} />
       ) : (
         <div className="stack small" style={{ gap: 4 }} data-testid="voice-status">
           <div>
@@ -1323,19 +1478,16 @@ const AlertsTab = memo(function AlertsTab() {
           <span>Needs-you chime</span>
           <Switch on={p.attentionSound} label="Needs-you chime" onChange={(on) => (setPrefs({ attentionSound: on }), on && chime("bell"))} />
         </div>
-        <div className="seg" role="radiogroup" aria-label="Completion chime sound" style={{ marginTop: 8 }}>
-          {(["tick", "bell", "soft"] as const).map((name) => (
-            <button
-              key={name}
-              type="button"
-              role="radio"
-              aria-checked={p.chime === name}
-              className={p.chime === name ? "on" : ""}
-              onClick={() => (setPrefs({ chime: name }), chime(name))}
-            >
-              {name}
-            </button>
-          ))}
+        <div style={{ marginTop: 8 }}>
+          <ChoiceGroup
+            ariaLabel="Completion chime sound"
+            value={p.chime}
+            options={(["tick", "bell", "soft"] as const).map((name) => ({ value: name, label: name }))}
+            onChange={(name) => {
+              setPrefs({ chime: name });
+              chime(name);
+            }}
+          />
         </div>
       </Section>
 
@@ -1612,13 +1764,13 @@ const PermissionsTab = memo(function PermissionsTab({ daemon }: { daemon: Settin
           note="Choose which actions need your approval. Unanswered requests expire and are denied. Automatic safety checks always apply."
         >
           <div className="row gap wrap" data-testid="approval-policy">
-            <div className="seg" role="radiogroup" aria-label="Approval mode">
-              {APPROVAL_MODES.map((m) => (
-                <button key={m} disabled={saving} role="radio" aria-checked={savedPolicy?.mode === m} className={savedPolicy?.mode === m ? "on" : ""} onClick={() => savePolicy({ ...policy, mode: m })}>
-                  {approvalLabel(m)}
-                </button>
-              ))}
-            </div>
+            <ChoiceGroup
+              ariaLabel="Approval mode"
+              value={savedPolicy?.mode}
+              disabled={saving}
+              options={APPROVAL_MODES.map((m) => ({ value: m, label: approvalLabel(m) }))}
+              onChange={(m) => savePolicy({ ...policy, mode: m })}
+            />
             <label className="row gap small">
               <span className="muted">Deny after</span>
               <input
@@ -1795,7 +1947,10 @@ export function Settings() {
   }, []);
 
   const [filter, setFilter] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [activeMatch, setActiveMatch] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchWrapRef = useRef<HTMLDivElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   const roleSettings = useSettings();
   const { refetch } = roleSettings;
@@ -1856,6 +2011,21 @@ export function Settings() {
         .map(([id, title]) => ({ tabId: t.id, tabLabel: t.label, id, title })),
     );
   }, [filter]);
+  const showMatches = searchOpen && matches !== null;
+  const openMatch = (tabId: TabId, id: string) => {
+    setFilter("");
+    setSearchOpen(false);
+    setActiveMatch(0);
+    selectTab(tabId, id);
+  };
+  useEffect(() => {
+    if (!showMatches) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!searchWrapRef.current?.contains(event.target as Node)) setSearchOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [showMatches]);
 
   return (
     <div ref={pageRef} className="page settings settings-modern">
@@ -1864,45 +2034,80 @@ export function Settings() {
           <h1>Settings</h1>
           <p className="page-lede">{activeTabDef.note}</p>
         </div>
-        <div className="settings-search-wrap">
+        <div
+          className="settings-search-wrap"
+          ref={searchWrapRef}
+          onBlur={(event) => {
+            if (!searchWrapRef.current?.contains(event.relatedTarget as Node | null)) setSearchOpen(false);
+          }}
+        >
           <div className="settings-filter settings-search-pill">
             <Search size={13} aria-hidden />
             <input
               ref={searchInputRef}
               type="search"
               value={filter}
-              onChange={(e) => setFilter(e.target.value)}
+              onChange={(e) => {
+                setFilter(e.target.value);
+                setSearchOpen(true);
+                setActiveMatch(0);
+              }}
+              onFocus={() => {
+                if (filter.trim()) setSearchOpen(true);
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Escape") {
-                  setFilter("");
-                  searchInputRef.current?.blur();
-                } else if (e.key === "Enter" && matches && matches.length > 0) {
+                  if (showMatches) {
+                    e.preventDefault();
+                    setSearchOpen(false);
+                  } else {
+                    setFilter("");
+                    searchInputRef.current?.blur();
+                  }
+                  return;
+                }
+                if (!matches || matches.length === 0) return;
+                if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  const first = matches[0]!;
-                  setFilter("");
-                  selectTab(first.tabId, first.id);
+                  setSearchOpen(true);
+                  setActiveMatch((activeMatch + 1) % matches.length);
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setSearchOpen(true);
+                  setActiveMatch((activeMatch - 1 + matches.length) % matches.length);
+                } else if (e.key === "Home" && showMatches) {
+                  e.preventDefault();
+                  setActiveMatch(0);
+                } else if (e.key === "End" && showMatches) {
+                  e.preventDefault();
+                  setActiveMatch(matches.length - 1);
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  const picked = matches[Math.min(activeMatch, matches.length - 1)] ?? matches[0]!;
+                  openMatch(picked.tabId, picked.id);
                 }
               }}
               placeholder="Find a setting…"
               aria-label="Find a setting"
+              aria-expanded={showMatches}
+              aria-controls="settings-search-results"
+              aria-autocomplete="list"
             />
           </div>
-          {matches && (
-            <div className="settings-search-pop" role="group" aria-label="Matching settings">
+          {showMatches && (
+            <div id="settings-search-results" className="settings-search-pop" role="group" aria-label="Matching settings">
               {matches.length === 0 ? (
                 <div className="muted small" style={{ padding: "8px 10px" }}>
                   No matching settings.
                 </div>
               ) : (
-                matches.map((m) => (
+                matches.map((m, index) => (
                   <button
                     key={m.id}
                     type="button"
-                    className="toc-jump"
-                    onClick={() => {
-                      setFilter("");
-                      selectTab(m.tabId, m.id);
-                    }}
+                    className={`toc-jump ${index === activeMatch ? "is-active" : ""}`}
+                    onMouseEnter={() => setActiveMatch(index)}
+                    onClick={() => openMatch(m.tabId, m.id)}
                   >
                     <span>{m.title}</span>
                     <span className="muted">{m.tabLabel}</span>
@@ -1915,7 +2120,7 @@ export function Settings() {
       </header>
 
       <nav className="settings-bar-sticky" aria-label="Settings sections">
-        <select className="settings-category" aria-label="Settings category" value={tab}
+        <select className="settings-category" aria-label="Settings category" aria-controls="settings-panel" value={tab}
           onChange={event => selectTab(event.target.value as TabId)}>
           {TABS.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
         </select>
@@ -1926,9 +2131,11 @@ export function Settings() {
             return (
               <button
                 key={t.id}
+                id={`settings-tab-btn-${t.id}`}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                aria-controls="settings-panel"
                 tabIndex={active ? 0 : -1}
                 onKeyDown={event => {
                   const index = TABS.indexOf(t);
@@ -1954,7 +2161,7 @@ export function Settings() {
       </nav>
 
       <div className="settings-content-wrap">
-        <div className="settings-main" role="tabpanel" aria-label={activeTabDef.label}>
+        <div id="settings-panel" className="settings-main" role="tabpanel" aria-labelledby={`settings-tab-btn-${tab}`} aria-label={activeTabDef.label}>
           {["agents", "permissions", "connection"].includes(tab) && (
             roleSettings.isLoading ? <p role="status">Loading settings…</p> :
             <Problem error={roleSettings.error && "Couldn’t load project settings."} onRetry={refetchSettings} />
@@ -1998,7 +2205,7 @@ export function Settings() {
           )}
           {(tab === "connection" || visited.has("connection")) && (
             <div hidden={tab !== "connection"} className="settings-tab-pane">
-              <ConnectionTab daemon={daemon.data} />
+              <ConnectionTab daemon={daemon.data} loading={roleSettings.isLoading} />
             </div>
           )}
           {(tab === "tools" || visited.has("tools")) && (

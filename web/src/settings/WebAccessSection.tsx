@@ -63,15 +63,39 @@ export function WebAccessSection() {
   const [allowText, setAllowText] = useState<string | null>(null);
   const [apiKey, setApiKey] = useState("");
   const [saving, setSaving] = useState(false);
+  const [clearingKey, setClearingKey] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const data: WebAccessPayload | null = loaded.data ?? null;
-  const cfg: WebAccessSettings = draft ?? data?.web_access ?? DEFAULT_WEB;
+  const saved = data?.web_access ?? null;
+  const cfg: WebAccessSettings = draft ?? saved ?? DEFAULT_WEB;
   const hasKey = data?.providers_with_keys
     ? data.providers_with_keys.includes(cfg.provider)
     : Boolean(data?.has_api_key && cfg.provider === data?.web_access.provider);
   const domainsValue = allowText ?? cfg.allowlist.join(", ");
   const providers = data?.providers?.length ? data.providers : ["searxng", "brave", "tavily", "exa", "native"];
+  const dirty = Boolean(saved) && (
+    apiKey.trim().length > 0 ||
+    cfg.enabled !== saved!.enabled ||
+    cfg.provider !== saved!.provider ||
+    cfg.endpoint !== saved!.endpoint ||
+    cfg.planner_max_searches !== saved!.planner_max_searches ||
+    cfg.planner_max_fetches !== saved!.planner_max_fetches ||
+    cfg.max_fetch_bytes !== saved!.max_fetch_bytes ||
+    cfg.cache_ttl_secs !== saved!.cache_ttl_secs ||
+    cfg.cache_max_mb !== saved!.cache_max_mb ||
+    (["planner", "worker", "reviewer", "verifier"] as const).some((role) =>
+      cfg.roles[role].search !== saved!.roles[role].search || cfg.roles[role].fetch !== saved!.roles[role].fetch,
+    ) ||
+    parseDomains(domainsValue).join(",") !== saved!.allowlist.join(",")
+  );
+  const discard = () => {
+    setDraft(null);
+    setAllowText(null);
+    setApiKey("");
+    setSaveError(null);
+  };
 
   const patch = (next: Partial<WebAccessSettings>) => setDraft({ ...cfg, ...next });
 
@@ -87,6 +111,7 @@ export function WebAccessSection() {
 
   const save = async () => {
     setSaving(true);
+    setSaveError(null);
     try {
       const next = await api.updateWebAccess({
         enabled: cfg.enabled,
@@ -110,6 +135,7 @@ export function WebAccessSection() {
       setApiKey("");
       toast("Web access saved", next.web_access.enabled ? `Provider: ${next.web_access.provider}` : "Web access is off");
     } catch (err) {
+      setSaveError("Web access was not saved. Your changes are still here.");
       toast("Web access was not saved", err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
@@ -117,26 +143,30 @@ export function WebAccessSection() {
   };
 
   const clearKey = async () => {
-    setSaving(true);
+    setClearingKey(true);
+    setSaveError(null);
     try {
       const next = await api.updateWebAccess({ provider: cfg.provider, clear_api_key: true });
       loaded.setData(next);
       setApiKey("");
       toast("API key removed from vault");
     } catch (err) {
+      setSaveError("Could not clear the API key. Try again.");
       toast("Could not clear API key", err instanceof Error ? err.message : String(err));
     } finally {
-      setSaving(false);
+      setClearingKey(false);
     }
   };
 
   const clearCache = async () => {
     setClearingCache(true);
+    setSaveError(null);
     try {
       const res = await api.clearWebCache();
       if (data) loaded.setData({ ...data, cache: res.cache });
       toast("Web cache cleared", `${res.removed} cached page${res.removed === 1 ? "" : "s"} removed`);
     } catch (err) {
+      setSaveError("Could not clear the web cache. Try again.");
       toast("Could not clear web cache", err instanceof Error ? err.message : String(err));
     } finally {
       setClearingCache(false);
@@ -156,6 +186,13 @@ export function WebAccessSection() {
       <div className="settings-body">
 
       <div className="ops-stack web-access-panel" data-testid="web-access-section">
+        {loaded.error && (
+          <Problem error="Couldn’t load web access settings." onRetry={() => void loaded.reload()} />
+        )}
+        {!data ? (
+          loaded.error ? null : <p className="muted small" role="status">Loading web access…</p>
+        ) : (
+        <fieldset className="web-access-fieldset" disabled={saving || clearingKey}>
         <div className="row between gap" data-testid="web-access-enabled">
           <span>Enable agent web access</span>
           <Switch
@@ -213,8 +250,8 @@ export function WebAccessSection() {
               </span>
             )}
             {hasKey && (
-              <button type="button" className="ghost small" disabled={saving} onClick={() => void clearKey()}>
-                Clear key
+              <button type="button" className="ghost small" disabled={clearingKey} onClick={() => void clearKey()}>
+                {clearingKey ? <><span className="spin" aria-hidden /> Clearing…</> : "Clear key"}
               </button>
             )}
           </div>
@@ -222,78 +259,80 @@ export function WebAccessSection() {
 
         <div className="web-access-block">
           <div className="small strong">Per-role permissions</div>
-          <table className="table small web-access-roles">
-            <thead>
-              <tr>
-                <th scope="col">Role</th>
-                <th scope="col">Web search</th>
-                <th scope="col">Web fetch</th>
-                <th scope="col">Scope</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Planner</td>
-                <td>
-                  <Switch
-                    on={cfg.roles.planner.search}
-                    label="Planner web search"
-                    onChange={(v) => patchRole("planner", "search", v)}
-                  />
-                </td>
-                <td>
-                  <Switch
-                    on={cfg.roles.planner.fetch}
-                    label="Planner web fetch"
-                    onChange={(v) => patchRole("planner", "fetch", v)}
-                  />
-                </td>
-                <td className="muted">Budgeted research phase; writes compact decisions to PROJECT.md</td>
-              </tr>
-              <tr>
-                <td>Worker</td>
-                <td>
-                  <Switch
-                    on={cfg.roles.worker.search}
-                    label="Worker web search"
-                    onChange={(v) => patchRole("worker", "search", v)}
-                  />
-                </td>
-                <td>
-                  <Switch
-                    on={cfg.roles.worker.fetch}
-                    label="Worker web fetch"
-                    onChange={(v) => patchRole("worker", "fetch", v)}
-                  />
-                </td>
-                <td className="muted">Project-derived + extra allowlist; off-list domains go through Tool approvals</td>
-              </tr>
-              <tr>
-                <td>Reviewer</td>
-                <td>
-                  <Switch
-                    on={cfg.roles.reviewer.search}
-                    label="Reviewer web search"
-                    onChange={(v) => patchRole("reviewer", "search", v)}
-                  />
-                </td>
-                <td>
-                  <Switch
-                    on={cfg.roles.reviewer.fetch}
-                    label="Reviewer web fetch"
-                    onChange={(v) => patchRole("reviewer", "fetch", v)}
-                  />
-                </td>
-                <td className="muted">Security advisories &amp; changelogs ({data?.advisory_hosts?.length ?? 0} default hosts)</td>
-              </tr>
-              <tr>
-                <td>Verifier</td>
-                <td className="muted">Off</td>
-                <td className="muted">Off</td>
-                <td className="muted">Verifiers never get web access</td>
-              </tr>
-            </tbody>
-          </table>
+          <div className="settings-table-scroll" role="region" aria-label="Per-role web access table" tabIndex={0}>
+            <table className="table small web-access-roles">
+              <thead>
+                <tr>
+                  <th scope="col">Role</th>
+                  <th scope="col">Web search</th>
+                  <th scope="col">Web fetch</th>
+                  <th scope="col">Scope</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Planner</td>
+                  <td>
+                    <Switch
+                      on={cfg.roles.planner.search}
+                      label="Planner web search"
+                      onChange={(v) => patchRole("planner", "search", v)}
+                    />
+                  </td>
+                  <td>
+                    <Switch
+                      on={cfg.roles.planner.fetch}
+                      label="Planner web fetch"
+                      onChange={(v) => patchRole("planner", "fetch", v)}
+                    />
+                  </td>
+                  <td className="muted">Budgeted research phase; writes compact decisions to PROJECT.md</td>
+                </tr>
+                <tr>
+                  <td>Worker</td>
+                  <td>
+                    <Switch
+                      on={cfg.roles.worker.search}
+                      label="Worker web search"
+                      onChange={(v) => patchRole("worker", "search", v)}
+                    />
+                  </td>
+                  <td>
+                    <Switch
+                      on={cfg.roles.worker.fetch}
+                      label="Worker web fetch"
+                      onChange={(v) => patchRole("worker", "fetch", v)}
+                    />
+                  </td>
+                  <td className="muted">Project-derived + extra allowlist; off-list domains go through Tool approvals</td>
+                </tr>
+                <tr>
+                  <td>Reviewer</td>
+                  <td>
+                    <Switch
+                      on={cfg.roles.reviewer.search}
+                      label="Reviewer web search"
+                      onChange={(v) => patchRole("reviewer", "search", v)}
+                    />
+                  </td>
+                  <td>
+                    <Switch
+                      on={cfg.roles.reviewer.fetch}
+                      label="Reviewer web fetch"
+                      onChange={(v) => patchRole("reviewer", "fetch", v)}
+                    />
+                  </td>
+                  <td className="muted">Security advisories &amp; changelogs ({data?.advisory_hosts?.length ?? 0} default hosts)</td>
+                </tr>
+                <tr>
+                  <td>Verifier</td>
+                  <td className="muted">Off</td>
+                  <td className="muted">Off</td>
+                  <td className="muted">Verifiers never get web access</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
         <div className="web-access-block">
@@ -309,7 +348,7 @@ export function WebAccessSection() {
               onChange={(e) => setAllowText(e.target.value)}
             />
           </label>
-          {data && data.derived_allowlist.length > 0 && (
+          {data.derived_allowlist.length > 0 && (
             <div className="web-access-derived small">
               <span className="muted">Active worker allowlist ({data.derived_allowlist.length}): </span>
               <span className="mono">{data.derived_allowlist.slice(0, 10).join(", ")}{data.derived_allowlist.length > 10 ? "…" : ""}</span>
@@ -375,36 +414,42 @@ export function WebAccessSection() {
           </label>
         </div>
 
+        {saveError && <Problem error={saveError} />}
+
         <div className="row between gap wrap web-access-foot">
           <div className="muted small" data-testid="web-access-cache-stats">
-            {data
-              ? `Cache: ${data.cache.entries} page${data.cache.entries === 1 ? "" : "s"} (${formatBytes(data.cache.bytes)})`
-              : "Loading cache stats…"}
+            {`Cache: ${data.cache.entries} page${data.cache.entries === 1 ? "" : "s"} (${formatBytes(data.cache.bytes)})`}
           </div>
-          <div className="row gap wrap">
+          <div className="row gap wrap web-access-actions">
+            {dirty && <span className="muted small" role="status">Unsaved changes</span>}
+            {dirty && (
+              <button type="button" className="ghost small" disabled={saving || clearingKey} onClick={discard}>
+                Discard
+              </button>
+            )}
             <button
               type="button"
               className="ghost small"
               data-testid="web-access-clear-cache"
-              disabled={clearingCache}
+              disabled={clearingCache || saving || clearingKey}
               onClick={() => void clearCache()}
             >
-              {clearingCache ? "Clearing…" : "Clear cache"}
+              {clearingCache ? <><span className="spin" aria-hidden /> Clearing…</> : "Clear cache"}
             </button>
             <button
               type="button"
               className="primary small"
               data-testid="web-access-save"
-              disabled={saving}
+              disabled={saving || clearingKey || !dirty}
               onClick={() => void save()}
             >
-              {saving ? "Saving…" : "Save web access"}
+              {saving ? <><span className="spin" aria-hidden /> Saving…</> : "Save web access"}
             </button>
           </div>
         </div>
+        </fieldset>
+        )}
       </div>
-
-      <Problem error={loaded.error} onRetry={() => void loaded.reload()} />
       </div>
     </section>
   );

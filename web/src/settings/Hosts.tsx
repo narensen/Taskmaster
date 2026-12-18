@@ -98,10 +98,14 @@ export function Hosts() {
 
   return (
     <div data-testid="hosts">
-      <GitLine state={git.data} />
-      {hosts.loading && !hosts.data && <p className="muted">Asking the hosts…</p>}
-      <Problem error={hosts.error} />
-      {list.map((host) => (
+      <GitLine state={git.data} unavailable={Boolean(git.error) && !git.loading} />
+      {git.error && <Problem error="Couldn’t read this repository." onRetry={() => void git.reload()} />}
+      {hosts.error && <Problem error="Couldn’t load git hosts." onRetry={() => void hosts.reload()} />}
+      {action.error ? <Problem error={action.error} /> : null}
+      {hosts.loading && !hosts.data && !hosts.error && <p className="muted" role="status">Asking the hosts…</p>}
+      {list.map((host) => {
+        const hostBusy = action.busy === `connect:${host.id}` || action.busy === `forget:${host.id}`;
+        return (
         <div className="host-block" key={host.id} data-testid={host.kind === "github" ? "gh" : `host-${host.kind}`}>
           <div className="row between gap wrap">
             <div>
@@ -111,7 +115,7 @@ export function Hosts() {
             </div>
             {host.via === "token" && (
               <button type="button" className="ghost small" onClick={() => forget(host)} disabled={action.busy !== null}>
-                Forget token
+                {action.busy === `forget:${host.id}` ? "Forgetting…" : "Forget token"}
               </button>
             )}
           </div>
@@ -154,13 +158,14 @@ export function Hosts() {
                 onChange={(e) => setField(host.id, { token: e.target.value })}
               />
               <button type="submit" className="small" disabled={action.busy !== null}>
-                Connect
+                {hostBusy ? <><span className="spin" aria-hidden /> Connecting…</> : "Connect"}
               </button>
             </form>
           )}
           {!host.connected && <p className="hint">{HINT[host.kind]}</p>}
         </div>
-      ))}
+        );
+      })}
 
       {git.data?.repo && (
         <div className="host-block">
@@ -198,7 +203,7 @@ export function Hosts() {
                 Private
               </label>
               <button type="submit" className="small" disabled={action.busy !== null}>
-                Create and push
+                {action.busy === "create" ? <><span className="spin" aria-hidden /> Creating…</> : "Create and push"}
               </button>
             </form>
           )}
@@ -220,10 +225,10 @@ export function Hosts() {
               onChange={(e) => setRemoteUrl(e.target.value)}
             />
             <button type="submit" className="small" disabled={action.busy !== null}>
-              Set remote
+              {action.busy === "remote" ? <><span className="spin" aria-hidden /> Saving…</> : "Set remote"}
             </button>
             <button type="button" className="ghost small" onClick={push} disabled={action.busy !== null}>
-              Push
+              {action.busy === "push" ? <><span className="spin" aria-hidden /> Pushing…</> : "Push"}
             </button>
           </form>
           <p className="hint">Or set origin to any git address. A saved token is used for that host. Otherwise git uses the sign-in already on this machine.</p>
@@ -238,13 +243,12 @@ export function Hosts() {
           )}
         </div>
       )}
-      <Problem error={action.error} />
     </div>
   );
 }
 
-function GitLine({ state }: { state: GitState | null }) {
-  if (!state) return <p className="muted">Reading the repository…</p>;
+function GitLine({ state, unavailable }: { state: GitState | null; unavailable: boolean }) {
+  if (!state) return <p className="muted" role="status">{unavailable ? "Repository unavailable." : "Reading the repository…"}</p>;
   if (!state.repo) return <p className="muted">This folder is not a git repository.</p>;
   const where = state.detached || !state.branch ? "detached" : state.branch;
   return (

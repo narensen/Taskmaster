@@ -105,8 +105,9 @@ export function CustomConnector({ servers, onSaved }: {
           <label><input name="lazy" type="checkbox" />Load tools on demand</label>
           {!remote && <label><input name="pool" type="checkbox" />Reuse the server process</label>}
         </div>
+        {!servers && <p className="muted small" role="status">Waiting for the connector list before a new server can be added.</p>}
         <Problem error={error} />
-        <button className="primary" disabled={!servers}>{saving ? "Saving…" : "Add MCP server"}</button>
+        <button type="submit" className="primary" disabled={!servers}>{saving ? "Saving…" : "Add MCP server"}</button>
       </fieldset>
     </form>
   );

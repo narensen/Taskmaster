@@ -16,7 +16,7 @@ class WorkspaceTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
 
-    def run_tool(self, tool, request, setup=""):
+    def run_tool(self, tool, request, setup="", *, error=None):
         path = {"research": "research/library/library.py", "handoff": "handoff/handoff.py",
                 "swarm": "swarm/report.py"}[tool]
         code = (ROOT / path).read_text().split("if __name__ ==")[0]
@@ -26,6 +26,10 @@ class WorkspaceTests(unittest.TestCase):
             env={"HOME": str(self.home), "PATH": os.environ["PATH"]},
             input=json.dumps(request), capture_output=True, text=True, timeout=10,
         )
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            return
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -49,6 +53,22 @@ class WorkspaceTests(unittest.TestCase):
                                       dict(target, project="/other", name="Other")]))
         result = self.run_tool("handoff", {"action":"targets"})
         self.assertEqual(result["targets"], [{"name":"Lab","host":"lab","destination":"/work/new"}])
+
+    def test_transfer_checks_root_before_export(self):
+        config = self.home / ".taskmaster/handoff-targets.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps([dict(project=str(self.home), name="Lab", host="lab",
+                                           script="/tools/handoff.py", destination="/work/new")]))
+        request = {"action": "transfer", "name": "Lab"}
+        setup = "transfer_package = lambda *args: None"
+        self.run_tool("handoff", request, setup, error="Select the repository root")
+        def git(*args):
+            return subprocess.check_output(["git", "-C", self.home, *args], text=True).strip()
+        git("init", "-q")
+        git("add", ".taskmaster")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+        result = self.run_tool("handoff", request, setup)
+        self.assertEqual(result, {"commit": git("rev-parse", "HEAD"), "destination": "/work/new"})
 
     def test_empty_swarm(self):
         self.assertEqual(self.run_tool("swarm", {}), {"runs":[], "rows":[]})

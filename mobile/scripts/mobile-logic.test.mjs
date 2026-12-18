@@ -43,6 +43,21 @@ import {
   classifySpokenTurn as webClassifySpokenTurn,
   splitSpeechSentences,
 } from "../../web/src/voiceRouting.ts";
+import {
+  HANDOFF_FRAME_MAX_AGE_MS,
+  SECRET_HANDOFF_NOTICE,
+  freshFrameEligible,
+  handoffComposerAction,
+  handoffOptionAction,
+  handoffReplyAction,
+  handoffReturnAction,
+  handoffScope,
+  handoffStillCurrent,
+  handoffView,
+  sessionConversation,
+  sessionOpenRequest,
+  shouldResetHandoffInput,
+} from "../src/handoff.ts";
 const { TaskmasterClient } = await import("../src/transport/client.ts");
 
 test("TaskmasterClient pairSupabasePhone stores the session and not the password", async () => {
@@ -1579,4 +1594,135 @@ test("a consumed, late or future-dated desktop frame cannot authorize input", ()
   assert.equal(freshDesktopFrame(100, 6099), true);
   assert.equal(freshDesktopFrame(100, 6100), false);
   assert.equal(freshDesktopFrame(100, 99), false);
+});
+
+test("shared handoff rules scope options, secrets, blocked return and fresh frames", () => {
+  const base = {
+    id: "s1",
+    bot_id: "tester",
+    task: "Renew the domain",
+    status: "needs_human",
+    created_at: 1,
+  };
+  const choosing = {
+    ...base,
+    handoff: {
+      id: " h1 ",
+      category: "confirmation",
+      reason: "Which card?",
+      instructions: "Choose one.",
+      options: [" Yes ", "", "No", "Yes"],
+    },
+  };
+  const view = handoffView(choosing);
+  assert.ok(view);
+  assert.equal(view.scope, "s1:h1");
+  assert.deepEqual(view.options, ["Yes", "No"]);
+  assert.equal(view.secret, false);
+  assert.equal(view.canReturn, false);
+  assert.equal(view.canReply, false);
+  assert.equal(handoffScope(choosing), "s1:h1");
+  const choice = handoffOptionAction(choosing, "No");
+  assert.deepEqual(choice, { sessionId: "s1", handoffId: "h1", scope: "s1:h1", note: "No" });
+  assert.equal(handoffOptionAction(choosing, "Maybe"), null);
+  assert.equal(handoffReplyAction(choosing, "free text"), null);
+  assert.equal(handoffComposerAction(choosing, "No")?.note, "No");
+  assert.equal(handoffComposerAction(choosing, "no"), null);
+  assert.equal(handoffStillCurrent(choosing, choice), true);
+  assert.equal(
+    handoffStillCurrent({ ...choosing, handoff: { ...choosing.handoff, id: "h2" } }, choice),
+    false
+  );
+
+  const secret = {
+    ...base,
+    handoff: {
+      id: "h2",
+      category: "secret",
+      reason: "Password",
+      instructions: "Enter it on the computer.",
+      options: ["Yes"],
+    },
+  };
+  const secretView = handoffView(secret);
+  assert.equal(secretView.secret, true);
+  assert.equal(secretView.options.length, 0);
+  assert.equal(secretView.canReturn, false);
+  assert.equal(secretView.canReply, false);
+  assert.equal(SECRET_HANDOFF_NOTICE.includes("computer"), true);
+  assert.equal(handoffOptionAction(secret, "Yes"), null);
+  assert.equal(handoffReplyAction(secret, "hunter2"), null);
+  assert.equal(handoffComposerAction(secret, "hunter2"), null);
+  assert.equal(handoffReturnAction(secret), null);
+
+  const blocked = {
+    ...base,
+    handoff: {
+      id: "h3",
+      category: "blocked",
+      reason: "You have desktop control",
+      instructions: "Make your changes, then return control.",
+      options: [],
+    },
+  };
+  const blockedView = handoffView(blocked);
+  assert.equal(blockedView.canReturn, true);
+  assert.equal(blockedView.canReply, false);
+  assert.deepEqual(handoffReturnAction(blocked), {
+    sessionId: "s1",
+    handoffId: "h3",
+    scope: "s1:h3",
+  });
+  assert.equal(handoffComposerAction(blocked, "done"), null);
+  assert.equal(handoffReplyAction(blocked, "done"), null);
+
+  const question = {
+    ...base,
+    handoff: {
+      id: "h4",
+      category: "clarification",
+      reason: "Which account?",
+      instructions: "",
+      options: [],
+    },
+  };
+  assert.deepEqual(handoffReplyAction(question, "  personal  "), {
+    sessionId: "s1",
+    handoffId: "h4",
+    scope: "s1:h4",
+    note: "personal",
+  });
+
+  assert.equal(handoffView({ ...base, status: "done", handoff: blocked.handoff }), null);
+  assert.equal(handoffView({ ...base, handoff: { ...blocked.handoff, id: "  " } }), null);
+  assert.equal(handoffReturnAction({ ...base, status: "cancelled", handoff: blocked.handoff }), null);
+
+  assert.equal(shouldResetHandoffInput("", "s1:h1"), false);
+  assert.equal(shouldResetHandoffInput("s1:h1", "s1:h2"), true);
+  assert.equal(shouldResetHandoffInput("s1:h1", "s1:h1"), false);
+  assert.equal(shouldResetHandoffInput("s1:h1", ""), true);
+
+  const now = 10_000;
+  const fresh = {
+    session: blocked,
+    handoffId: "h3",
+    frameScope: "s1:h3",
+    receivedAt: now - HANDOFF_FRAME_MAX_AGE_MS,
+    now,
+    online: true,
+    busy: false,
+  };
+  assert.equal(freshFrameEligible(fresh), true);
+  assert.equal(freshFrameEligible({ ...fresh, receivedAt: now - HANDOFF_FRAME_MAX_AGE_MS - 1 }), false);
+  assert.equal(freshFrameEligible({ ...fresh, frameScope: "s1:old" }), false);
+  assert.equal(freshFrameEligible({ ...fresh, handoffId: "old" }), false);
+  assert.equal(freshFrameEligible({ ...fresh, busy: true }), false);
+  assert.equal(freshFrameEligible({ ...fresh, online: false }), false);
+  assert.equal(freshFrameEligible({ ...fresh, session: secret, handoffId: "h2", frameScope: "s1:h2" }), false);
+  assert.equal(freshFrameEligible({ ...fresh, session: { ...base, status: "done" } }), false);
+  assert.equal(freshFrameEligible({ ...fresh, receivedAt: 0 }), false);
+
+  assert.deepEqual(sessionConversation(choosing), { bot: "tester", session: "s1" });
+  assert.deepEqual(sessionConversation({ id: "s2" }), { bot: "taskmaster-pa", session: "s2" });
+  assert.deepEqual(sessionOpenRequest(choosing, 7), { bot: "tester", session: "s1", nonce: 7 });
 });

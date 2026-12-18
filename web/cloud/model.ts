@@ -1,9 +1,13 @@
 import type { ComputerSessionSummary } from "../../mobile/src/types";
+import {
+  MAIN_BOT as SHARED_MAIN_BOT,
+  botIdForSession,
+  isWaitingSession,
+} from "../../mobile/src/handoff";
 
-export const MAIN_BOT = "taskmaster-pa";
-export const botOf = (s: ComputerSessionSummary) => s.bot_id || MAIN_BOT;
-export const waiting = (s: ComputerSessionSummary) =>
-  Boolean(s.handoff) && !["done", "failed", "cancelled"].includes(s.status);
+export const MAIN_BOT = SHARED_MAIN_BOT;
+export const botOf = (s: ComputerSessionSummary) => botIdForSession(s);
+export const waiting = (s: ComputerSessionSummary) => isWaitingSession(s);
 
 /** "just now", "4 min ago", "3 h ago", then a short date. */
 export function ago(ms: number | null | undefined, now = Date.now()) {

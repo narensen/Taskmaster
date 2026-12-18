@@ -28,6 +28,16 @@ import type {
   T3ThreadSummary,
 } from "../types";
 import type { TaskmasterClient } from "../transport/client";
+import {
+  SECRET_HANDOFF_NOTICE,
+  handoffComposerAction,
+  handoffOptionAction,
+  handoffReturnAction,
+  handoffScope,
+  handoffView,
+  shouldResetHandoffInput,
+  type HandoffAction,
+} from "../handoff";
 import { Assistant } from "./Assistant";
 import { BotCardMobile } from "../components/BotCardMobile";
 import { PageReaderScreen } from "./PageReaderScreen";
@@ -82,6 +92,7 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
   const [choice, setChoice] = useState({ bot: "", harness: "", model: "" });
   const [checkpoint, setCheckpoint] = useState<{ id: string; answer: string }>();
   const [checking, setChecking] = useState(false);
+  const [handoffBusy, setHandoffBusy] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [pendingAside, setPendingAside] = useState<{ text: string; kind: "ask" | "steer" } | null>(null);
   const [autoSpeak, setAutoSpeak] = useState(true);
@@ -376,12 +387,25 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
 
     setSubmitting(true);
     try {
-      if (activeSession?.status === "needs_human" && activeSession.handoff?.category !== "secret") {
-        setDraft("");
-        await client.resumeComputerSession(activeSession.id, clean);
-        await loadData();
-        if (fromVoice || autoSpeak) await speakLine("Sent, resuming.");
-        return;
+      if (activeSession?.status === "needs_human" && activeSession.handoff) {
+        const view = handoffView(activeSession);
+        if (!view) {
+          setError("Refresh this conversation to answer the waiting step.");
+          return;
+        }
+        if (!view.secret) {
+          const action = handoffComposerAction(activeSession, clean);
+          if (!action) {
+            if (view.options.length > 0) setError("Choose one of the options above.");
+            else if (view.canReturn) setError("Return control to the bot when you finish on the computer.");
+            return;
+          }
+          setDraft("");
+          await client.resumeComputerSession(action.sessionId, action.note, action.handoffId);
+          await loadData();
+          if (fromVoice || autoSpeak) await speakLine("Sent, resuming.");
+          return;
+        }
       }
       if (route.action === "cancel_confirmed" && activeSession) {
         setDraft("");
@@ -499,6 +523,34 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
       activeSession.status === "paused")
       ? activeSession
       : null;
+  const liveHandoff = handoffView(liveJob);
+  const liveScope = handoffScope(liveJob);
+  const previousLiveScope = useRef(liveScope);
+  useEffect(() => {
+    if (shouldResetHandoffInput(previousLiveScope.current, liveScope)) {
+      setSteerInput("");
+      setSteeringOpen(false);
+      setCheckpoint(undefined);
+      setPendingAside(null);
+      setDraft("");
+      setError((old) => (old?.startsWith("Couldn’t refresh") ? old : null));
+    }
+    previousLiveScope.current = liveScope;
+  }, [liveScope]);
+
+  const handoffBlocksSend = Boolean(liveHandoff && !liveHandoff.canReply);
+  const canSendDraft = Boolean(draft.trim()) && !submitting && !handoffBusy && !handoffBlocksSend;
+  const composerPlaceholder = liveHandoff
+    ? liveHandoff.secret
+      ? "Enter secrets on your computer"
+      : liveHandoff.canReturn
+        ? "Return control to bot above"
+        : liveHandoff.options.length > 0
+          ? "Choose an option above"
+          : `Reply to ${activeBot.name}…`
+    : liveJob
+      ? "Ask about progress or steer…"
+      : `Message ${activeBot.name}…`;
 
   const accent = botShade(activeBot.id);
   const selected = choice.bot === activeBot.id ? providers?.find(p => p.id === choice.harness) : undefined;
@@ -521,6 +573,19 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
       setError(e instanceof Error ? e.message : "Could not check progress.");
     } finally {
       setChecking(false);
+    }
+  }
+  async function runHandoffAction(action: HandoffAction | null) {
+    if (!action || handoffBusy) return;
+    setHandoffBusy(true);
+    setError(null);
+    try {
+      await client.resumeComputerSession(action.sessionId, action.note, action.handoffId);
+      await loadData();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setHandoffBusy(false);
     }
   }
 
@@ -945,6 +1010,62 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
           {voiceLine ? (
             <Text style={[styles.voiceState, { color: theme.muted }]}>{voiceLine}</Text>
           ) : null}
+          {liveHandoff && liveJob.status === "needs_human" ? (
+            <View style={styles.handoffView}>
+              {liveHandoff.instructions ? (
+                <Text style={[styles.handoffText, { color: theme.muted }]}>{liveHandoff.instructions}</Text>
+              ) : null}
+              {liveHandoff.secret ? (
+                <Text accessibilityLiveRegion="polite" style={[styles.handoffNotice, { color: theme.ink, borderLeftColor: theme.line }]}>
+                  {SECRET_HANDOFF_NOTICE}
+                </Text>
+              ) : liveHandoff.canReturn ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Return control to bot"
+                  disabled={handoffBusy || submitting}
+                  onPress={() => void runHandoffAction(handoffReturnAction(liveJob))}
+                  style={[
+                    styles.ghostBtn,
+                    {
+                      borderColor: theme.line,
+                      backgroundColor: theme.surfaceElevated,
+                      alignSelf: "flex-start",
+                      opacity: handoffBusy || submitting ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.ink, fontSize: 13, fontWeight: "600" }}>
+                    {handoffBusy ? "Returning…" : "Return control to bot"}
+                  </Text>
+                </Pressable>
+              ) : liveHandoff.options.length > 0 ? (
+                <View style={styles.handoffOptions}>
+                  {liveHandoff.options.map((option) => (
+                    <Pressable
+                      key={option}
+                      accessibilityRole="button"
+                      accessibilityLabel={option}
+                      disabled={handoffBusy || submitting}
+                      onPress={() => void runHandoffAction(handoffOptionAction(liveJob, option))}
+                      style={[
+                        styles.ghostBtn,
+                        {
+                          borderColor: theme.line,
+                          backgroundColor: theme.surfaceElevated,
+                          opacity: handoffBusy || submitting ? 0.5 : 1,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.ink, fontSize: 13 }}>{option}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : liveHandoff.canReply ? (
+                <Text style={[styles.handoffText, { color: theme.muted }]}>Reply below or hold to talk.</Text>
+              ) : null}
+            </View>
+          ) : null}
           {checkpoint?.id === liveJob.id && <Text accessibilityLiveRegion="polite" style={{ color: theme.ink, lineHeight: 20 }}>{checkpoint.answer}</Text>}
           <View style={styles.jobActions}>
             {liveJob.status === "running" && <Pressable disabled={checking}
@@ -952,20 +1073,23 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
               style={[styles.ghostBtn, { borderColor: theme.line, backgroundColor: theme.surfaceElevated }]}>
               <Text style={{ color: theme.ink, fontSize: 13 }}>{checking ? "Checking…" : "Check progress"}</Text>
             </Pressable>}
+            {liveJob.status === "running" && (
+              <Pressable
+                onPress={() => setSteeringOpen((v) => !v)}
+                style={[styles.ghostBtn, { borderColor: theme.line }]}
+              >
+                <Text style={{ color: theme.ink, fontSize: 12 }}>Steer</Text>
+              </Pressable>
+            )}
             <Pressable
-              onPress={() => setSteeringOpen((v) => !v)}
-              style={[styles.ghostBtn, { borderColor: theme.line }]}
-            >
-              <Text style={{ color: theme.ink, fontSize: 12 }}>Steer</Text>
-            </Pressable>
-            <Pressable
+              disabled={handoffBusy}
               onPress={() => void client.cancelComputerSession(liveJob.id).then(() => loadData())}
               style={[styles.ghostBtn, { borderColor: theme.line }]}
             >
               <Text style={{ color: theme.ink, fontSize: 12 }}>Stop</Text>
             </Pressable>
           </View>
-          {steeringOpen ? (
+          {liveJob.status === "running" && steeringOpen ? (
             <View style={styles.steerRow}>
               <TextInput
                 value={steerInput}
@@ -996,7 +1120,7 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
         </View>
       ) : null}
 
-      {error ? <Text style={[styles.errorLine, { color: theme.ink }]}>{error}</Text> : null}
+      {error ? <Text accessibilityLiveRegion="polite" style={[styles.errorLine, { color: theme.ink }]}>{error}</Text> : null}
 
       {cards.length > 0 ? (
         <View style={{ paddingHorizontal: 12, gap: 6, marginBottom: 6 }}>
@@ -1114,8 +1238,13 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
 
       <View style={[styles.composer, { borderColor: theme.line, backgroundColor: theme.surface }]}>
         <TextInput
-          value={draft} onChangeText={setDraft} accessibilityLabel="Message" multiline
-          placeholder={liveJob ? "Ask about progress or steer…" : `Message ${activeBot.name}…`}
+          value={draft}
+          onChangeText={setDraft}
+          accessibilityLabel={liveHandoff?.canReply ? "Reply" : "Message"}
+          accessibilityState={{ disabled: handoffBlocksSend }}
+          editable={!handoffBlocksSend}
+          multiline
+          placeholder={composerPlaceholder}
           placeholderTextColor={theme.muted}
           style={{ color: theme.ink, minHeight: 48, maxHeight: 112, fontSize: 16, paddingHorizontal: 6 }}
         />
@@ -1158,7 +1287,7 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
           </Text>
         </Pressable>
         <View style={{ flex: 1 }} />
-        {liveJob && draft.trim() ? (
+        {liveJob?.status === "running" && draft.trim() ? (
           <Pressable
             disabled={submitting}
             onPress={async () => {
@@ -1183,15 +1312,17 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
           </Pressable>
         ) : null}
         <Pressable
-          accessibilityRole="button" disabled={submitting || !draft.trim()}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: !canSendDraft }}
+          disabled={!canSendDraft}
           onPress={() => void dispatchText(draft, false)}
-          style={[styles.sendBtn, { backgroundColor: theme.accentBg, opacity: submitting || !draft.trim() ? 0.5 : 1 }]}
+          style={[styles.sendBtn, { backgroundColor: theme.accentBg, opacity: canSendDraft ? 1 : 0.5 }]}
         >
           {submitting ? (
             <ActivityIndicator size="small" color={theme.accentInk} />
           ) : (
             <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "700" }}>
-              {liveJob ? "Ask" : "Send"}
+              {liveHandoff?.canReply ? "Reply" : liveJob ? "Ask" : "Send"}
             </Text>
           )}
         </Pressable>
@@ -1210,6 +1341,10 @@ const styles = StyleSheet.create({
   botTab: { borderWidth: 1, borderTopWidth: 3, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
   jobCard: { marginHorizontal: 12, marginBottom: 8, padding: 12, borderWidth: 1, borderRadius: 16, gap: 6 },
   jobStatus: { fontSize: 13, fontWeight: "600" },
+  handoffView: { gap: 8 },
+  handoffText: { fontSize: 13, lineHeight: 19 },
+  handoffNotice: { fontSize: 13, lineHeight: 19, borderLeftWidth: 2, paddingLeft: 10 },
+  handoffOptions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   jobMilestone: { fontSize: 12 },
   voiceState: { fontSize: 11, fontFamily: "monospace" },
   voiceOnlyWrap: { paddingHorizontal: 14, paddingBottom: 4 },

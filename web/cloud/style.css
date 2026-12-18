@@ -1094,3 +1094,96 @@ body {
 .cloud-screen > div { display: flex; align-items: center; justify-content: space-between; }
 .cloud-screen img { display: block; max-height: 32dvh; object-fit: contain; }
 .cloud-screen p { max-height: 20dvh; overflow: auto; overflow-wrap: anywhere; }
+
+/* Session handoff controls, recovery and narrow-phone polish */
+.cloud-handoff {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cloud-handoff .cloud-actions {
+  margin-top: 0;
+}
+.cloud-handoff .cloud-chip {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding-block: 6px;
+  line-height: 1.25;
+  text-align: center;
+  white-space: normal;
+}
+.cloud-secret-notice {
+  border-left: 2px solid var(--line-strong);
+  padding-left: 10px;
+}
+.cloud-inline-reply input:disabled,
+.cloud-composer textarea:disabled {
+  opacity: 0.65;
+}
+.cloud-inline-reply input {
+  min-width: 0;
+}
+.cloud-error-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.cloud-error-row .cloud-chip {
+  min-height: 32px;
+}
+.cloud-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cloud-banner-row > span {
+  flex: 1;
+  min-width: 0;
+}
+.cloud-chat-error {
+  margin: 0 0 8px;
+}
+.cloud-screen {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.cloud-screen > div {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cloud-screen .cloud-actions {
+  gap: 6px;
+}
+.cloud-screen .cloud-chip,
+.cloud-screen .cloud-ghost {
+  max-width: 100%;
+  line-height: 1.2;
+  white-space: normal;
+}
+@media (max-width: 380px) {
+  .cloud-chat-head {
+    gap: 4px;
+    padding-inline: 2px;
+  }
+  .cloud-chat-head h2 {
+    font-size: 16px;
+  }
+  .cloud-composer {
+    width: calc(100% - 16px);
+    padding-left: 12px;
+  }
+  .cloud-handoff {
+    padding: 12px;
+  }
+}
+@media (max-height: 560px) {
+  .cloud-screen img {
+    max-height: 26dvh;
+  }
+  .cloud-screen p {
+    max-height: 16dvh;
+  }
+}

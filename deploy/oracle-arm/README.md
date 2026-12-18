@@ -1,14 +1,14 @@
-# Oracle Cloud Always-Free ARM64 VM (`Ampere A1`) Host
+# Oracle Cloud Linux VM host
 
-Run Taskmaster 24/7 on an Oracle Cloud Always-Free ARM64 instance (**4 OCPUs, 24 GB RAM, up to 200 GB boot volume — $0/month**) so your coding agents keep building, testing, and verifying PRs even when your laptop is closed, while you steer and review from your laptop or the **Taskmaster React Native mobile app**.
+Run Taskmaster on an Ubuntu VM so jobs started there can continue while your laptop is asleep. Check the estimated cost and free tier eligibility in your tenancy before provisioning.
 
-## Quick Setup (2 minutes)
+## Setup
 
 ### Option A — Automated on Instance Creation (`cloud-init.yaml`)
 1. In Oracle Cloud Console, create an instance:
    - **Image:** Ubuntu 24.04 Minimal/Standard (aarch64)
-   - **Shape:** `VM.Standard.A1.Flex` — **4 OCPUs, 24 GB memory** (Always Free eligible)
-   - **Boot Volume:** 100–200 GB (Always Free eligible)
+   - **Shape:** `VM.Standard.A1.Flex` with resources sized for your workloads
+   - **Boot Volume:** Allow space for builds, project worktrees and datasets.
 2. Expand **Show advanced options → Management → Cloud-init script** and paste [`cloud-init.yaml`](./cloud-init.yaml).
 3. SSH into the VM once booted, sign in to Tailscale, and start the installed service:
    ```bash
@@ -45,4 +45,4 @@ For unattended Tailscale login, pass `TAILSCALE_AUTHKEY=tskey-auth-...` (the scr
 5. *(Optional)* To switch between this VM and your laptop in the web app, open **Devices → Other machines** (`/connect`) on your laptop and paste a fresh pairing link created on the VM’s Devices page (or printed by the daemon). Each pairing link works once and expires in 10 minutes.
 6. Authenticate coding CLIs over SSH (or add OpenRouter under **Providers** in the app).
 
-The setup script does not store secrets. The systemd unit lives at `~/.config/systemd/user/taskmaster.service`, and `--preflight` plus the offline shell tests in [`tests/`](./tests) safely validate the deployment without touching the host.
+For unattended login the installer uses [Tailscale’s file input](https://tailscale.com/docs/reference/tailscale-cli/up) through standard input to keep the key out of command arguments. The systemd unit lives at `~/.config/systemd/user/taskmaster.service`, and `--preflight` plus the offline shell tests in [`tests/`](./tests) safely validate the deployment without touching the host.

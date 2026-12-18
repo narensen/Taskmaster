@@ -289,13 +289,19 @@ grep -q 'value not shown' "$out" || fail "missing auth key redaction notice"
 assert_no_mutations
 
 new_fakes authkey-install
+mkdir -p "$HOME_DIR/Taskmaster"
+echo "existing notes" > "$HOME_DIR/Taskmaster/README.md"
 EXTRA_ENV=(MOCK_TS_MODE=valid MOCK_TS_IP=100.64.1.2 TAILSCALE_AUTHKEY="$secret")
 out="$TMP/authkey-install.out"
 run_script "$out"
 [ "$RUN_RC" -eq 0 ] || { cat "$out" >&2; fail "setup failed with an auth key"; }
 if grep -q "$secret" "$out"; then fail "setup printed TAILSCALE_AUTHKEY"; fi
 if grep -q "$secret" "$HOME_DIR/.config/systemd/user/taskmaster.service"; then fail "service unit contains TAILSCALE_AUTHKEY"; fi
-pass "TAILSCALE_AUTHKEY is not printed or persisted"
+if grep -Fq "$secret" "$LOG"; then fail "key leaked into command arguments"; fi
+grep -Fq 'sudo tailscale up --auth-key=file:/dev/stdin' "$LOG" || fail "missing key input"
+[ "$(cat "$HOME_DIR/Taskmaster/README.md")" = "existing notes" ] || fail "existing README overwritten"
+[ -z "$(git -C "$HOME_DIR/Taskmaster" ls-files)" ] || fail "existing files committed"
+pass "setup protects key arguments and preserves existing workspace files"
 
 # 7. Setup generates a tailnet-only service with --tailscale on the default port.
 new_fakes install-default

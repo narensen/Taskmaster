@@ -366,7 +366,7 @@ if ! command -v tailscale >/dev/null; then
 fi
 if [ -n "$AUTHKEY" ]; then
   echo "==> Signing Tailscale in with TAILSCALE_AUTHKEY (value not shown)..."
-  sudo tailscale up --authkey="$AUTHKEY" --ssh
+  printf '%s' "$AUTHKEY" | sudo tailscale up --auth-key=file:/dev/stdin --ssh
 else
   detect_tailscale
   if [ "$TAILSCALE_STATE" = valid ]; then
@@ -444,13 +444,11 @@ fi
 
 echo "==> 5/6 Initializing workspace & systemd user service (survives logout & reboots)..."
 mkdir -p "$WORKSPACE"
-if [ ! -d "$WORKSPACE/.git" ]; then
+if [ ! -e "$WORKSPACE/.git" ]; then
   git -C "$WORKSPACE" init -q
   git -C "$WORKSPACE" config user.name "${GIT_AUTHOR_NAME:-Taskmaster VM}"
   git -C "$WORKSPACE" config user.email "${GIT_AUTHOR_EMAIL:-vm@taskmaster.local}"
-  printf '# Taskmaster Oracle VM Workspace\n' > "$WORKSPACE/README.md"
-  git -C "$WORKSPACE" add README.md
-  git -C "$WORKSPACE" commit -qm "init workspace"
+  git -C "$WORKSPACE" commit --allow-empty -qm "init workspace"
 fi
 
 if [ "$PORT" = "$DEFAULT_PORT" ]; then
@@ -466,6 +464,8 @@ else
 fi
 
 sudo loginctl enable-linger "$USER"
+# cloud-init runs through su without an interactive login environment.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 svc_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$svc_dir"
 unit_file="$svc_dir/taskmaster.service"
@@ -482,7 +482,7 @@ Type=simple
 Environment="PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 Environment=TASKMASTER_LOG_FORMAT=json
 Environment="TASKMASTER_PROJECT=$WORKSPACE"
-ExecStartPre=/bin/sh -c 'mkdir -p "$WORKSPACE"; [ -d "$WORKSPACE/.git" ] || git -C "$WORKSPACE" init -q'
+ExecStartPre=/bin/sh -c 'mkdir -p "$WORKSPACE"; [ -e "$WORKSPACE/.git" ] || git -C "$WORKSPACE" init -q'
 ExecStart="$HOME/.local/bin/tm-daemon" serve "$WORKSPACE" $BIND_ARGS --auto-resume
 Restart=on-failure
 RestartSec=3

@@ -310,6 +310,7 @@ test("run history searches outcomes and Inbox replies only to the selected older
     route.fulfill({ contentType: "text/event-stream", body: ": keepalive\n\n" }));
   let answered = "";
   await page.route("**/api/computer/sessions/*/resume", route => {
+    expect(route.request().postDataJSON().handoff_id).toBe("cal");
     answered = new URL(route.request().url()).pathname + " " + route.request().postDataJSON().note;
     return route.fulfill({ json: { ...waiting, status: "done", handoff: null } });
   });
@@ -365,4 +366,42 @@ test("T3 welcome cards use coding access, respect custom prompts and never auto-
   await page.reload();
   await expect(cards).toBeVisible();
   await expect(cards.getByText("Recent threads")).toHaveCount(0);
+});
+
+test("a changed intervention never replays the draft into the new choices", async ({ openFixture, page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const session = {
+    id: "intervention", bot_id: scout.id, bot_name: scout.name, task: "Review calendar",
+    status: "needs_human", created_at: 10, agents: [], steps: [],
+    handoff: { id: "takeover", category: "blocked", reason: "You have control", instructions: "", options: [] as string[] },
+  };
+  const replies: unknown[] = [];
+  await page.route("**/api/bots", route => route.fulfill({ json: roster }));
+  await page.route("**/api/computer/sessions", route => route.fulfill({ json: { sessions: [session] } }));
+  await page.route("**/api/computer/sessions/intervention", route => route.fulfill({ json: session }));
+  await page.route("**/api/computer/sessions/intervention/stream*", route =>
+    route.fulfill({ contentType: "text/event-stream", body: ": keepalive\n\n" }));
+  await page.route("**/api/computer/sessions/intervention/resume", route => {
+    replies.push(route.request().postDataJSON());
+    if (replies.length === 1) {
+      session.handoff = { id: "pick", category: "clarification", reason: "Which calendar?", instructions: "", options: ["Work", "Home"] };
+      return route.fulfill({ status: 409, json: { error: "This intervention has ended." } });
+    }
+    return route.fulfill({ json: { ...session, status: "done", handoff: null } });
+  });
+  await openFixture("/bots?bot=scout&session=intervention");
+  const card = page.locator(".comp-handoff-card");
+  const giveBack = card.getByRole("button", { name: "Return control to bot" });
+  await expect(giveBack).toBeVisible();
+  const draft = page.getByLabel("Bot message");
+  await draft.fill("A separate task");
+  await draft.press("Enter");
+  await expect(giveBack).toBeFocused();
+  expect(replies).toEqual([]);
+  await giveBack.click();
+  await expect(card).toContainText("Which calendar?");
+  await expect(card.locator("input")).toHaveCount(0);
+  await expect(draft).toHaveValue("A separate task");
+  await card.getByRole("button", { name: "Work" }).click();
+  await expect.poll(() => replies).toEqual([{ handoff_id: "takeover" }, { handoff_id: "pick", note: "Work" }]);
 });

@@ -49,6 +49,7 @@ import {
 } from "lucide-react";
 import {
   api,
+  ApiError,
   type AvatarPreset,
   type Bot,
   type BotCapabilityMeta,
@@ -284,6 +285,7 @@ function buildReasoningHints(turn: ComputerSession): string[] {
 }
 
 function handoffChoices(handoff: NonNullable<ComputerSession["handoff"]>): string[] {
+  if (handoff.category === "secret") return [];
   if (handoff.options && handoff.options.length > 0) return handoff.options;
   return handoff.category === "confirmation" || handoff.category === "confirm_target" ? ["Yes", "No"] : [];
 }
@@ -291,6 +293,7 @@ function handoffChoices(handoff: NonNullable<ComputerSession["handoff"]>): strin
 function handoffSubmitLabel(turn: ComputerSession, submitting: boolean): string {
   if (submitting) return "Sending…";
   if (turn.handoff?.category === "secret") return "Save Secret";
+  if (turn.handoff?.category === "blocked") return "Return control to bot";
   return turn.verification?.verified === false ? "Check again" : "Done";
 }
 
@@ -1520,19 +1523,24 @@ export function AssistantWorkspace({
   const sendPrompt = async (promptText: string, parentOverride?: string | null) => {
     const prompt = promptText.trim();
     const isRunning = activeSession?.status === "running";
-    if (!prompt || launching || isRunning) return;
+    if (!prompt || launching || isRunning || resuming) return;
+    if (activeSession?.status === "needs_human" && parentOverride === undefined) {
+      const request = activeSession.handoff;
+      if (!request?.id) {
+        setError("This request changed. Refresh the conversation to continue.");
+      } else if (request.category === "secret" || request.category === "blocked" || handoffChoices(request).length) {
+        focusHandoff(activeSession.id);
+      } else if (await resumeHandoff(activeSession, undefined, prompt)) {
+        setDraft(current => current.trim() === prompt ? "" : current);
+        loadSessions();
+      }
+      return;
+    }
     setLaunching(true);
     setSendingPrompt(prompt);
     setDraft("");
     setError(null);
     try {
-      if (activeSession?.status === "needs_human" && parentOverride === undefined) {
-        const updated = await api.resumeComputerSession(activeSession.id, prompt);
-        setTurns((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
-        setDraft("");
-        loadSessions();
-        return;
-      }
       const useBotDefaults = !userPicked.current && Boolean(activeBot?.harness?.trim());
       const harness = useBotDefaults
         ? activeBot?.harness?.trim() || undefined
@@ -1854,9 +1862,10 @@ export function AssistantWorkspace({
   const resumeHandoff = async (turn: ComputerSession, e?: FormEvent, replyOverride?: string) => {
     e?.preventDefault();
     const request = turn.handoff;
-    if (!request || resuming) return;
+    if (!request?.id || resuming || launching) return;
     const key = `${turn.id}:${request.id}`;
-    const noteText = replyOverride ?? handoffNotes[request.id]?.trim();
+    const noteText = replyOverride ?? handoffNotes[key]?.trim();
+    if (request.category === "secret" && !noteText) return;
     setResuming(true);
     setHandoffError(null);
     setError(null);
@@ -1864,17 +1873,27 @@ export function AssistantWorkspace({
       const next = await api.resumeComputerSession(
         turn.id,
         noteText || undefined,
+        { handoff_id: request.id },
       );
       setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
       invalidateComputerSessions();
       setHandoffNotes(prev => {
         const notes = { ...prev };
-        delete notes[request.id];
+        delete notes[key];
         return notes;
       });
       setHandoffError((cur) => (cur?.key === key ? null : cur));
-      toast(`Reply sent to ${activeBot?.name || "bot"}`);
+      toast(request.category === "blocked" && !request.options?.length
+        ? "Control returned to bot" : `Reply sent to ${activeBot?.name || "bot"}`);
+      return true;
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const current = await api.getComputerSession(turn.id).catch(() => null);
+        if (current) {
+          setTurns(prev => prev.map(t => t.id === turn.id && t.handoff?.id === request.id ? current : t));
+          toast("Request changed", "Check the latest message before replying.");
+        }
+      }
       setHandoffError({ key, message: err instanceof Error ? err.message : String(err) });
     } finally {
       setResuming(false);
@@ -1939,7 +1958,46 @@ export function AssistantWorkspace({
   const focusHandoff = (turnId: string) => {
     const form = document.getElementById(`handoff-${turnId}`);
     form?.scrollIntoView({ block: "center" });
-    form?.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+    form?.querySelector<HTMLElement>("input, button:not(:disabled)")?.focus({ preventScroll: true });
+  };
+
+  const handoffControls = (turn: ComputerSession) => {
+    const request = turn.handoff;
+    if (!request) return null;
+    const choices = handoffChoices(request);
+    const secret = request.category === "secret";
+    const busy = launching || resuming || !request.id;
+    if (choices.length) {
+      return (
+        <div className="comp-handoff-options">
+          {choices.map(option => (
+            <button key={option} type="button" className="small comp-handoff-opt"
+              disabled={busy} onClick={() => void resumeHandoff(turn, undefined, option)}>
+              {option}
+            </button>
+          ))}
+        </div>
+      );
+    }
+    const key = `${turn.id}:${request.id}`;
+    const value = handoffNotes[key] ?? "";
+    return (
+      <div className="comp-handoff-row">
+        {request.category !== "blocked" && (
+          <input key={request.id} className="grow" type={secret ? "password" : "text"}
+            autoComplete="off" aria-label={secret ? "Secret value" : "Reply or note"}
+            placeholder={secret ? "Enter secret to save in the OS keychain" : "Reply or add a note…"}
+            value={value} disabled={busy}
+            onChange={event => {
+              const next = event.target.value;
+              setHandoffNotes(prev => ({ ...prev, [key]: next }));
+            }} />
+        )}
+        <button type="submit" className="primary small" disabled={busy || (secret && !value.trim())}>
+          <Play size={11} aria-hidden /> {handoffSubmitLabel(turn, resuming)}
+        </button>
+      </div>
+    );
   };
 
   const cards = useMemo(() => activeBot ? welcomeCards(activeBot) : [], [activeBot]);
@@ -2913,7 +2971,7 @@ export function AssistantWorkspace({
                               <div className="row between">
                                 <div className="row gap small">
                                   <Hand size={14} aria-hidden />
-                                  <span className="strong">Human action needed</span>
+                                  <span className="strong">Waiting for you</span>
                                   <span className="mono small muted">
                                     · {turn.handoff.category}
                                   </span>
@@ -2922,46 +2980,7 @@ export function AssistantWorkspace({
                               </div>
                               <div className="strong small">{turn.handoff.reason}</div>
                               <p className="small muted">{turn.handoff.instructions}</p>
-                              {(() => {
-                                const opts = handoffChoices(turn.handoff);
-                                if (opts.length === 0) return null;
-                                return (
-                                  <div className="comp-handoff-options">
-                                    {opts.map((opt) => (
-                                      <button
-                                        key={opt}
-                                        type="button"
-                                        className={`small comp-handoff-opt ${opt.toLowerCase() === "yes" ? "primary" : ""}`}
-                                        disabled={resuming}
-                                        onClick={() => void resumeHandoff(turn, undefined, opt)}
-                                      >
-                                        {opt}
-                                      </button>
-                                    ))}
-                                  </div>
-                                );
-                              })()}
-                              <div className="comp-handoff-row">
-                                <input
-                                  className="grow"
-                                  type={turn.handoff.category === "secret" ? "password" : "text"}
-                                  autoComplete="off"
-                                  aria-label={turn.handoff.category === "secret" ? "Secret value" : "Reply or note"}
-                                  value={handoffNotes[turn.handoff.id] ?? ""}
-                                  onChange={e => {
-                                    const value = e.target.value;
-                                    setHandoffNotes(prev => ({ ...prev, [turn.handoff!.id]: value }));
-                                  }}
-                                  placeholder={
-                                    turn.handoff.category === "secret"
-                                      ? "Enter secret value (stored encrypted in OS Keychain)…"
-                                      : "Answer Computer's question or add a note…"
-                                  }
-                                />
-                                <button type="submit" className="primary small" disabled={resuming}>
-                                  <Play size={11} aria-hidden /> {handoffSubmitLabel(turn, resuming)}
-                                </button>
-                              </div>
+                              {handoffControls(turn)}
                               {handoffError?.key === handoffKey && (
                                 <p className="comp-handoff-error" role="alert">{handoffError.message}</p>
                               )}
@@ -3905,38 +3924,7 @@ export function AssistantWorkspace({
                     <span className="strong">{activeSession.handoff.reason}</span>
                     <span className="muted">— {activeSession.handoff.instructions}</span>
                   </div>
-                  <div className="row gap wrap">
-                    {handoffChoices(activeSession.handoff).map((opt) => (
-                      <button
-                        key={opt}
-                        type="button"
-                        className={`small comp-handoff-opt ${opt.toLowerCase() === "yes" ? "primary" : ""}`}
-                        disabled={resuming}
-                        onClick={() => void resumeHandoff(activeSession, undefined, opt)}
-                      >
-                        {opt}
-                      </button>
-                    ))}
-                    <input
-                      className="grow"
-                      value={handoffNotes[activeSession.handoff.id] ?? ""}
-                      onChange={e => {
-                        const value = e.target.value;
-                        setHandoffNotes(prev => ({ ...prev, [activeSession.handoff!.id]: value }));
-                      }}
-                      type={activeSession.handoff.category === "secret" ? "password" : "text"}
-                      autoComplete="off"
-                      aria-label={activeSession.handoff.category === "secret" ? "Secret value" : "Reply or note"}
-                      placeholder={
-                        activeSession.handoff.category === "secret"
-                          ? "Enter secret value (stored encrypted in OS Keychain)…"
-                          : "Reply or add note…"
-                      }
-                    />
-                    <button type="submit" className="primary small" disabled={resuming}>
-                      <Play size={11} aria-hidden /> {handoffSubmitLabel(activeSession, resuming)}
-                    </button>
-                  </div>
+                  {handoffControls(activeSession)}
                   {handoffError?.key === activeHandoffKey && (
                     <p className="comp-handoff-error" role="alert">{handoffError.message}</p>
                   )}

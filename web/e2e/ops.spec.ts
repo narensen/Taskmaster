@@ -821,6 +821,7 @@ test("stress-tests live SSE streaming, asking mid-run, slide revision, secret ma
     }
     if (url.pathname === "/api/computer/sessions/comp-live-1/resume" && req.method() === "POST") {
       const parsed = JSON.parse(req.postData() || "{}");
+      expect(parsed.handoff_id).toBe("ho-sec-1");
       secretSubmittedNote = String(parsed.note ?? "");
       streamCompleted = true;
       await route.fulfill({

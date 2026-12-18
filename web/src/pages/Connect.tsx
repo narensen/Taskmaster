@@ -26,6 +26,7 @@ import {
   type SupabasePairResult,
   type SupabasePhone,
 } from "../api";
+import { ProjectTransfer } from "../components/ProjectTransfer";
 import { QrCode } from "../components/QrCode";
 import { ago } from "../format";
 import { toast } from "../overlay";
@@ -1806,6 +1807,7 @@ export function Connect() {
           <a href="#t3-code" onClick={jumpTo}>T3 Code</a>
           <a href="#pair" onClick={jumpTo}>Pair</a>
           <a href="#devices" onClick={jumpTo}>Signed in</a>
+          <a href="#transfer" onClick={jumpTo}>Transfer</a>
           <a href="#chrome-extension" onClick={jumpTo}>Chrome</a>
           <a href="#cloud-supabase" onClick={jumpTo}>Cloud relay</a>
         </nav>
@@ -1817,6 +1819,7 @@ export function Connect() {
         <PairCard view={view.data} devices={devices.data} onChange={reload} />
         <T3CodeCard />
         <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />
+        <ProjectTransfer />
         <ChromeExtensionCard view={view.data} />
         <DirectLoginCard onChange={reload} />
         <SupabaseCard routes={view.data?.routes} />

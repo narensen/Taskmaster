@@ -1,0 +1,190 @@
+/* Project transfer: scoped to the Devices page transfer card. */
+.project-transfer .project-transfer-form {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.project-transfer .project-transfer-field {
+  display: grid;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 13px;
+  min-width: 0;
+}
+
+.project-transfer .project-transfer-field select {
+  width: 100%;
+  min-height: 36px;
+  min-width: 0;
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+}
+
+.project-transfer .project-transfer-selected {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.project-transfer .project-transfer-selected-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.project-transfer .project-transfer-selected-head strong {
+  color: var(--ink);
+  font-size: 15px;
+}
+
+.project-transfer .project-transfer-facts {
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 5px;
+  list-style: none;
+}
+
+.project-transfer .project-transfer-facts > div {
+  display: grid;
+  grid-template-columns: minmax(110px, auto) minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+}
+
+.project-transfer .project-transfer-facts dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.project-transfer .project-transfer-facts dd,
+.project-transfer .project-transfer-facts li {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.project-transfer .project-transfer-setup {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.project-transfer .project-transfer-setup p {
+  margin: 0;
+  line-height: 1.55;
+}
+
+.project-transfer .project-transfer-config {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  color: var(--ink);
+}
+
+.project-transfer .project-transfer-setup .project-transfer-facts {
+  padding-left: 18px;
+  list-style: disc;
+  gap: 6px;
+}
+
+.project-transfer .project-transfer-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.project-transfer .project-transfer-confirm input {
+  margin: 3px 0 0;
+  flex: none;
+  accent-color: var(--ink);
+}
+
+.project-transfer .project-transfer-confirm strong {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.project-transfer .project-transfer-notes {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.project-transfer .project-transfer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.project-transfer .project-transfer-actions button {
+  min-height: 36px;
+}
+
+.project-transfer .project-transfer-result {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.project-transfer .project-transfer-result strong {
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.project-transfer .project-transfer-result p {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.project-transfer .project-transfer-result code {
+  color: var(--ink);
+}
+
+.project-transfer .problem {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .project-transfer .project-transfer-field select,
+  .project-transfer .project-transfer-actions button {
+    min-height: 44px;
+  }
+  .project-transfer .project-transfer-actions button {
+    width: 100%;
+  }
+  .project-transfer .project-transfer-facts > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+}

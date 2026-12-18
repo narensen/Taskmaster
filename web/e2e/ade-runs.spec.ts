@@ -191,6 +191,14 @@ test("Global Sudo/Secret popup captures password securely and finished RunView r
   await finishedRun(fixture, "ade-handoff-run", "Plan this small product quickly. A small billing UI.");
 
   let secretSubmitted: { id: string; value: string } | null = null;
+  // The shell only watches for prompts when a run reports pending work.
+  await page.route("**/api/runs", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const run = body.runs.find((item: { id: string }) => item.id === "ade-handoff-run");
+    run.pending_interactions = secretSubmitted ? 0 : 1;
+    await route.fulfill({ response, json: body });
+  });
   await page.route(/\/api\/interactions(?:\/|\?|$)/, async (route) => {
     const req = route.request();
     const url = new URL(req.url());

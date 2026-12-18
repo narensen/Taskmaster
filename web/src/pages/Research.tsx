@@ -425,7 +425,7 @@ export function Research() {
 
     const confirmed = await confirmDialog({
       title: "Schedule this arXiv research routine?",
-      body: `“${name}” will run ${formatSchedule(schedule)}. It searches arXiv for “${topic}”, saves useful metadata locally, and prepares a digest in Routines for your review. It will never send email or messages automatically.`,
+      body: `“${name}” will run ${formatSchedule(schedule)}. It searches arXiv for “${topic}”, saves useful metadata locally, and prepares a digest in Routines for your review. The bot is instructed to never send email or messages automatically.`,
       confirmLabel: "Create routine",
     });
     if (!confirmed) return;
@@ -553,7 +553,7 @@ export function Research() {
               </button>
             </div>
             <p className="research-hint">
-              Exports selected papers, or the current saved list when none are selected. Nothing is sent automatically.
+              Exports selected papers, or all matching saved papers when none are selected. Nothing is sent automatically.
             </p>
             <ul className="research-paper-list">
               {library.map((paper) => (
@@ -728,7 +728,7 @@ export function Research() {
             </h2>
             <p className="research-note">
               Create a recurring routine that checks arXiv on a schedule, saves useful papers, and prepares a local
-              digest for review in Routines. It never sends email or messages on its own.
+              digest for review in Routines. The bot is instructed to keep outreach in drafts.
             </p>
           </div>
           <div className="research-actions">

@@ -174,7 +174,7 @@ test("research workspace searches offline, opts into online search and saves aft
   }
 });
 
-test("scheduling an arXiv research routine requires confirmation and never auto-sends", async ({ open, page }) => {
+test("scheduling an arXiv research routine requires confirmation and instructs the bot to keep outreach local", async ({ open, page }) => {
   const routines: Record<string, unknown>[] = [];
   let createBody: RoutineBody | null = null;
 

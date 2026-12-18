@@ -259,8 +259,16 @@ export function useDrawerSwipe({
       finishGesture(e, true);
     }
 
+    // Native link dragging cancels the active pointer before the drawer can settle.
+    const preventLinkDrag = (event: DragEvent) => {
+      if (activeId !== null && event.target instanceof Element && event.target.closest("a, img")) {
+        event.preventDefault();
+      }
+    };
+    panel.addEventListener("dragstart", preventLinkDrag);
     panel.addEventListener("pointerdown", onPointerDown);
     return () => {
+      panel.removeEventListener("dragstart", preventLinkDrag);
       panel.removeEventListener("pointerdown", onPointerDown);
       resetTracking();
       if (swallow) window.removeEventListener("click", swallow, true);

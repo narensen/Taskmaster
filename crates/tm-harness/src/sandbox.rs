@@ -299,6 +299,31 @@ pub fn sandbox_usable() -> bool {
     bwrap_usable() || seatbelt_usable()
 }
 
+/// The Linux OpenCode desktop package puts a GUI launcher at `/usr/bin/opencode` and its
+/// CLI at `/usr/share/opencode/opencode-cli`. Running the GUI launcher with `models` or
+/// `acp` opens the desktop app instead of answering the CLI, so never resolve it as the
+/// harness.
+fn is_opencode_desktop_launcher(name: &str, path: &Path) -> bool {
+    name == "opencode"
+        && path.file_name().and_then(|n| n.to_str()) == Some("opencode")
+        && path.starts_with("/usr/bin")
+        && Path::new("/usr/share/opencode/opencode-cli").is_file()
+}
+
+fn resolve_in_dirs(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    for dir in dirs {
+        for file in program_names(name) {
+            if let Ok(found) = std::fs::canonicalize(dir.join(&file))
+                && found.is_file()
+                && !is_opencode_desktop_launcher(name, &found)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Find `name` on `PATH` and resolve symlinks, so the real file can be mounted in the sandbox.
 pub fn resolve_binary(name: &str) -> anyhow::Result<PathBuf> {
     let candidate = Path::new(name);
@@ -307,13 +332,15 @@ pub fn resolve_binary(name: &str) -> anyhow::Result<PathBuf> {
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     // Installers put a harness in its own directory and add that to the shell profile.
-    // A daemon started from somewhere else does not have that profile, so look there too.
-    for dir in std::env::split_paths(&path).chain(crate::setup::install_dirs()) {
-        for file in program_names(name) {
-            if let Ok(found) = std::fs::canonicalize(dir.join(&file))
-                && found.is_file() {
-                    return Ok(found);
-                }
+    // A daemon started from somewhere else does not have that profile, so look there
+    // first: a GUI with the same name (OpenCode desktop in /usr/bin) must not shadow the CLI.
+    if let Some(found) = resolve_in_dirs(name, crate::setup::install_dirs().into_iter().chain(std::env::split_paths(&path))) {
+        return Ok(found);
+    }
+    if name == "opencode" {
+        let cli = Path::new("/usr/share/opencode/opencode-cli");
+        if cli.is_file() {
+            return Ok(cli.to_path_buf());
         }
     }
     bail!("`{name}` was not found on PATH")
@@ -353,6 +380,21 @@ mod tests {
         assert!(position(&["--tmpfs", "/tmp"]) < worktree_bind);
         assert!(home_scratch < position(&["--bind", "/home/u/.gemini"]));
         assert_eq!(&args[args.len() - 3..], ["--", "/home/u/.local/bin/agy", "acp"]);
+    }
+
+    #[test]
+    fn resolver_prefers_earlier_install_directory() {
+        let root = std::env::temp_dir().join(format!("tm-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let user = root.join("user");
+        let system = root.join("system");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&system).unwrap();
+        std::fs::write(user.join("tool"), "#!/bin/sh\n").unwrap();
+        std::fs::write(system.join("tool"), "#!/bin/sh\n").unwrap();
+        let found = resolve_in_dirs("tool", vec![user.clone(), system]).unwrap();
+        assert_eq!(found, std::fs::canonicalize(user.join("tool")).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -92,6 +92,8 @@ The default limit is 50.
 library.py export [--query QUERY] [--id ARXIV_ID]... [--out FILE]
 ```
 
+With `--out`, choose a new filename. The library creates a private file (0600) and refuses to overwrite existing files or symbolic links.
+
 Exports saved papers as a numbered Markdown citation list. Without filters, all
 saved papers are exported newest-first. `--query` applies the same offline
 search as `search`; `--id` restricts export to specific saved IDs and is

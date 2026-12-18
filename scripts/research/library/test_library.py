@@ -444,6 +444,22 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("not in library", err)
 
+    def test_export_preserves_database_and_existing_files(self) -> None:
+        self.assertEqual(self.save_fixture()[0], 0)
+        output = self.tmp / "citations.md"
+        args = ["export", "--db", str(self.db), "--out"]
+        self.assertEqual(self.run_main([*args, str(output)])[0], 0)
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        output.write_text("my notes", encoding="utf-8")
+        link = self.tmp / "link"
+        link.symlink_to(output)
+        for path in (output, link, self.db):
+            code, _, err = self.run_main([*args, str(path)])
+            self.assertEqual(code, 1)
+            self.assertIn("refusing to overwrite", err)
+        self.assertEqual(output.read_text(encoding="utf-8"), "my notes")
+        self.assertEqual(self.run_main(["list", "--db", str(self.db)])[0], 0)
+
     def test_export_escapes_markdown_metadata_and_handles_empty_library(self) -> None:
         conn = library.open_library(self.db)
         try:

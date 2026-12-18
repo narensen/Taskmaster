@@ -832,7 +832,7 @@ def _cmd_export(argv: Sequence[str]) -> int:
     parser.add_argument(
         "--out",
         metavar="FILE",
-        help="Write Markdown to FILE instead of stdout",
+        help="Write Markdown to a new private FILE instead of stdout",
     )
     _db_path_argument(parser)
     args = parser.parse_args(argv)
@@ -852,7 +852,11 @@ def _cmd_export(argv: Sequence[str]) -> int:
     if args.out:
         out_path = Path(args.out).expanduser()
         try:
-            out_path.write_text(markdown, encoding="utf-8")
+            fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                output.write(markdown)
+        except FileExistsError as exc:
+            raise LibraryError(f"refusing to overwrite existing file: {out_path}") from exc
         except OSError as exc:
             raise LibraryError(
                 f"could not write citations to {out_path}: {exc}"

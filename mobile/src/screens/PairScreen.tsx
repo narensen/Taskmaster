@@ -5,12 +5,11 @@ import {
   Image,
   Linking,
   Platform,
-  Pressable,
   ScrollView,
   StyleSheet,
   View,
 } from "react-native";
-import { Text, TextInput } from "../components/UI";
+import { Pressable, Text, TextInput } from "../components/UI";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { scanOffer } from "../store/machineLogic";
 import type { ThemePalette } from "../theme";

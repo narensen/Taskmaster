@@ -42,7 +42,7 @@ export function Pressable({ style, disabled, ...props }: PressableProps) {
       style={(state) => [
         ui.touch, typeof style === "function" ? style(state) : style,
         disabled && { opacity: 0.45 },
-        !disabled && state.pressed && { opacity: 0.62, transform: [{ scale: 0.97 }] },
+        !disabled && state.pressed && { opacity: 0.62 },
       ]}
     />
   );
@@ -63,7 +63,7 @@ export function Action({ theme, label, glyph, primary, selected, ...props }: Pre
       style={[ui.action, glyph ? ui.glyph : primary && [ui.primary, { backgroundColor: theme.accentBg }]]}
     >
       <Text style={{
-        fontSize: glyph ? 23 : 15, fontWeight: "600",
+        fontSize: glyph ? 23 : 15, fontWeight: "600", textAlign: "center", flexShrink: 1,
         color: primary && !glyph ? theme.accentInk : selected === false ? theme.muted : theme.ink,
       }}>{glyph ?? label}</Text>
     </Pressable>

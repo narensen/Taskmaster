@@ -157,6 +157,9 @@ if log_path:
             "tty_disabled": tty_disabled,
             "command": command,
         }), file=log)
+if "HANDOFF_FAKE_STAGE" in os.environ:
+    print(os.environ["HANDOFF_FAKE_STAGE"])
+    sys.exit(0)
 corrupt = os.environ.get("HANDOFF_FAKE_SSH_CORRUPT_BUNDLE") == "1"
 corrupt_target = None
 if corrupt:
@@ -589,7 +592,7 @@ sys.exit(result.returncode)
         self.assertTrue(stage.startswith("/"))
         self.assertFalse(Path(stage).exists())
         self.assertIn(stage, commands[-1])
-        self.assertIn("rmtree", commands[-1])
+        self.assertIn("stage.rmdir()", commands[-1])
 
     def test_ssh_transfer_remote_verification_failure_blocks_import_and_cleans_up(self) -> None:
         package, _head, _manifest = self.export_simple_package()
@@ -620,7 +623,7 @@ sys.exit(result.returncode)
         commands = [entry["command"] for entry in invocations]
         self.assertTrue(any(" verify --package " in c for c in commands))
         self.assertFalse(any(" import --package " in c for c in commands))
-        self.assertIn("rmtree", commands[-1])
+        self.assertIn("stage.rmdir()", commands[-1])
         stage = shlex.split(
             next(c for c in commands if " verify --package " in c)
         )[-1]
@@ -658,7 +661,7 @@ sys.exit(result.returncode)
         invocations = self.read_fake_ssh_log(log_path)
         self.verify_fake_ssh_security(invocations)
         commands = [entry["command"] for entry in invocations]
-        self.assertIn("rmtree", commands[-1])
+        self.assertIn("stage.rmdir()", commands[-1])
         stage = shlex.split(
             next(c for c in commands if " verify --package " in c)
         )[-1]
@@ -700,6 +703,18 @@ sys.exit(result.returncode)
         self.assertIn(shlex.quote(str(remote_script)), "\n".join(commands))
         self.assertIn(shlex.quote(str(remote_dest)), "\n".join(commands))
 
+    def test_unexpected_staging_path_stops_before_upload_or_cleanup(self) -> None:
+        package, _, _ = self.export_simple_package()
+        env, log = self.install_fake_ssh()
+        env["HANDOFF_FAKE_STAGE"] = str(self.tmp / "git-handoff-unrelated")
+        result = self.run_cli(
+            "transfer", "--package", package, "--host", "handoff-test-host",
+            "--remote-script", SCRIPT, "--remote-dest", self.tmp / "new", env=env,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsafe remote staging", result.stderr)
+        self.assertEqual(len(self.read_fake_ssh_log(log)), 1)
+
     def test_ssh_transfer_rejects_invalid_host_and_remote_arguments_without_connecting(self) -> None:
         package, _head, _manifest = self.export_simple_package()
         env, log_path = self.install_fake_ssh()
@@ -713,6 +728,7 @@ sys.exit(result.returncode)
             {"--host": "-oProxyCommand=sh"},
             {"--host": "user@host"},
             {"--host": "host name"},
+            {"--host": "host\n"},
             {"--host": "host;touch owned"},
             {"--host": "host$(id)"},
             {"--host": "host/path"},

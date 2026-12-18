@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -49,8 +50,8 @@ SSH_OPTIONS = (
     "ConnectTimeout=15",
 )
 _REMOTE_MKTEMP_CODE = (
-    "import tempfile\n"
-    "print(tempfile.mkdtemp(prefix='git-handoff-'))\n"
+    "import sys, tempfile\n"
+    "print(tempfile.mkdtemp(prefix=sys.argv[1]))\n"
 )
 _REMOTE_UPLOAD_CODE = (
     "import os, shutil, sys\n"
@@ -59,8 +60,12 @@ _REMOTE_UPLOAD_CODE = (
     "    shutil.copyfileobj(sys.stdin.buffer, dst)\n"
 )
 _REMOTE_CLEANUP_CODE = (
-    "import shutil, sys\n"
-    "shutil.rmtree(sys.argv[1])\n"
+    "import pathlib, sys\n"
+    "stage = pathlib.Path(sys.argv[1])\n"
+    "if stage.is_symlink(): raise SystemExit('Invalid staging directory')\n"
+    "for name in ('manifest.json', 'project.bundle'):\n"
+    "    (stage / name).unlink(missing_ok=True)\n"
+    "stage.rmdir()\n"
 )
 
 
@@ -654,7 +659,7 @@ def import_package(package_arg: str, dest_arg: str) -> dict[str, Any]:
 
 
 def validate_host_alias(host: str) -> str:
-    if not isinstance(host, str) or not SSH_HOST_RE.match(host):
+    if not isinstance(host, str) or not SSH_HOST_RE.fullmatch(host):
         raise HandoffError(
             "host must be a plain SSH host alias (letters, digits, '.', '_', '-'; "
             "no user@, whitespace, shell syntax, or leading '-')"
@@ -765,13 +770,16 @@ def transfer_package(
     verified = verify_package(package)
     manifest = verified["manifest"]
     bundle_file = manifest["bundle"]["file"]
+    if bundle_file != BUNDLE_FILENAME:
+        raise HandoffError("SSH transfer requires the exported project.bundle filename")
     uploads = [
         (MANIFEST_FILENAME, package / MANIFEST_FILENAME),
         (bundle_file, verified["bundle_path"]),
     ]
 
     stage_placeholder = "<remote-temp-package>"
-    create_command = shlex.join([remote_python, "-c", _REMOTE_MKTEMP_CODE])
+    prefix = f"git-handoff-{secrets.token_hex(16)}-"
+    create_command = shlex.join([remote_python, "-c", _REMOTE_MKTEMP_CODE, prefix])
     if dry_run:
         print(f"dry-run: verified local package {package}")
         print(f"dry-run: {shlex.join(ssh_command(host, create_command))}")
@@ -826,7 +834,12 @@ def transfer_package(
             f"unexpected remote staging directory output: {proc.stdout.strip()!r}"
         )
     stage = lines[0].strip()
-    if not stage.startswith("/") or any(ord(char) < 32 or ord(char) == 127 for char in stage):
+    if (
+        not stage.startswith("/")
+        or not Path(stage).name.startswith(prefix)
+        or ".." in Path(stage).parts
+        or any(ord(char) < 32 or ord(char) == 127 for char in stage)
+    ):
         raise HandoffError(f"unsafe remote staging directory returned by host: {stage!r}")
 
     try:

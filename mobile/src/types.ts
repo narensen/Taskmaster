@@ -286,6 +286,8 @@ export interface BotJobState {
 }
 
 export interface ComputerSessionSummary {
+  status_line?: string;
+  latest_milestone?: string | null;
   harness?: string;
   model?: string | null;
   id: string;

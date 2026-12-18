@@ -1558,3 +1558,25 @@ test("phone typing stays direct and never retries through the relay", async () =
   });
   await direct.typeDuringHandoff("job","ho","id","hello");
 });
+
+import { desktopPoint, freshDesktopFrame } from "../src/desktopPreview.ts";
+
+test("desktop clicks respect wide and tall image bounds and ignore letterboxing", () => {
+  const view = { width: 320, height: 200 };
+  const wide = { width: 1920, height: 600 };
+  const tall = { width: 600, height: 1200 };
+  assert.equal(desktopPoint(view, wide, 160, 49), null);
+  assert.equal(desktopPoint(view, tall, 109, 100), null);
+  assert.deepEqual(desktopPoint(view, wide, 0, 50), { x: 0, y: 0 });
+  assert.deepEqual(desktopPoint(view, tall, 210, 200), { x: 999, y: 999 });
+  assert.deepEqual(desktopPoint(view, wide, 160, 100), { x: 500, y: 500 });
+  assert.equal(desktopPoint(view, wide, NaN, 100), null);
+  assert.equal(desktopPoint(view, { width: 0, height: 0 }, 0, 0), null);
+});
+
+test("a consumed, late or future-dated desktop frame cannot authorize input", () => {
+  assert.equal(freshDesktopFrame(0, 100), false);
+  assert.equal(freshDesktopFrame(100, 6099), true);
+  assert.equal(freshDesktopFrame(100, 6100), false);
+  assert.equal(freshDesktopFrame(100, 99), false);
+});

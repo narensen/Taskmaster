@@ -10,6 +10,14 @@ For direct access, scan a reachable HTTPS device link from **Pair a device**. An
 
 Android bundles the phone web UI from `web/cloud` during Metro startup. Install dependencies with `npm ci --prefix web` and `npm ci --prefix mobile` before building.
 
+## Computer
+
+Open **Computer** to see requests under **Waiting for you**. Use the choices on the request or reply in its own field. **Message Taskmaster** sends a message to Taskmaster. If the computer needs a secret, enter it there. The phone hides the preview and remote input until the secret request clears.
+
+**Show diagnostics** lists screen capture and input support. On Wayland, grant cursor permission on the computer. Select the display, enable **Allow Remote Interaction**, then select **Share**. **Use virtual** requires an available virtual desktop.
+
+In **Live view**, tap **Refresh view** for one image. With automatic refresh on, the foreground screen checks the image every four seconds and status every twelve seconds. A desktop image expires for input after six seconds. Refresh and check the result before sending another action, especially if the connection dropped. Chrome tab previews cannot send desktop input.
+
 ## Watch and guide a bot
 
 Open a bot chat and tap the monitor icon. The viewer requests a desktop image, then checks for changes two seconds after each response. On a direct connection, **Live stream** delivers up to five compressed frames per second. It skips unchanged images and renews authorization every five seconds. If the stream is unavailable, the viewer falls back to snapshots. Closing the viewer or hiding the chat page stops the checks. The viewer shows the desktop, so private windows may be visible. Use the chat composer to guide a running bot.

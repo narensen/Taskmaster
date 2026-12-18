@@ -20,32 +20,7 @@ import type {
 import type { TaskmasterClient } from "../transport/client";
 import { Action, Pressable, Text, ui } from "../components/UI";
 
-interface VirtualDesktopInfo {
-  available?: boolean;
-  xvfb_installed?: boolean;
-  wm?: string | null;
-  running?: boolean;
-  display?: string | null;
-  width?: number;
-  height?: number;
-  install_hint?: string | null;
-}
-
-interface ComputerStatusDetail extends ComputerStatusSummary {
-  display?: string | null;
-  display_scale?: number;
-  virtual_desktop?: VirtualDesktopInfo | null;
-  wayland?: string | null;
-  wayland_remote_connected?: boolean;
-  keyboard_backend?: string | null;
-  clipboard_backend?: string | null;
-  install_hint?: string | null;
-}
-
-type SessionSummaryDetail = ComputerSessionSummary & {
-  status_line?: string;
-  latest_milestone?: string | null;
-};
+import { desktopPoint, freshDesktopFrame, PREVIEW_FRESH_MS } from "../desktopPreview";
 
 type PreviewSource = "desktop" | "chrome";
 
@@ -56,7 +31,6 @@ export interface ComputerScreenProps {
   onOpenSession?: (session: ComputerSessionSummary) => void;
 }
 
-const PREVIEW_FRESH_MS = 6000;
 const TAKEOVER_MS = 60000;
 const IMAGE_MIME = /^image\/(jpeg|png|webp)$/;
 const CONTROL_KEYS = [
@@ -64,8 +38,8 @@ const CONTROL_KEYS = [
   { label: "Scroll down", control: "down" },
   { label: "Tab", control: "Tab" },
   { label: "Escape", control: "Escape" },
-  { label: "BackSpace", control: "BackSpace" },
-  { label: "Return", control: "Return" },
+  { label: "Backspace", control: "BackSpace" },
+  { label: "Enter", control: "Return" },
 ] as const;
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -85,102 +59,11 @@ function newClickId(): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function decodeBase64Prefix(data: string, maxBytes: number): Uint8Array {
-  const limit = Math.min(data.length, Math.ceil(maxBytes / 3) * 4);
-  const out = new Uint8Array(Math.ceil((limit * 3) / 4));
-  let bits = 0;
-  let value = 0;
-  let index = 0;
-  for (let i = 0; i < limit && index < out.length; i += 1) {
-    const code = data.charCodeAt(i);
-    let digit: number;
-    if (code >= 65 && code <= 90) digit = code - 65;
-    else if (code >= 97 && code <= 122) digit = code - 97 + 26;
-    else if (code >= 48 && code <= 57) digit = code - 48 + 52;
-    else if (code === 43) digit = 62;
-    else if (code === 47) digit = 63;
-    else if (code === 61) break;
-    else continue;
-    bits += 6;
-    value = ((value << 6) | digit) & 0xffffff;
-    if (bits >= 8) {
-      bits -= 8;
-      out[index] = (value >> bits) & 0xff;
-      index += 1;
-      value &= bits > 0 ? (1 << bits) - 1 : 0;
-    }
-  }
-  return out.subarray(0, index);
+function handoffKey(session: ComputerSessionSummary) {
+  return JSON.stringify([session.id, session.handoff?.id]);
 }
 
-// The tapped preview is resized with resizeMode="contain", so coordinates must be mapped
-// back through the image's own pixel dimensions and the letterboxed content rect.
-function imageDimensions(data: string): { width: number; height: number } | null {
-  const bytes = decodeBase64Prefix(data, 65536);
-  const b = (index: number) => bytes[index] ?? 0;
-  if (bytes.length < 24) return null;
-
-  if (b(0) === 0x89 && b(1) === 0x50 && b(2) === 0x4e && b(3) === 0x47) {
-    const width = (b(16) << 24) | (b(17) << 16) | (b(18) << 8) | b(19);
-    const height = (b(20) << 24) | (b(21) << 16) | (b(22) << 8) | b(23);
-    return width > 0 && height > 0 ? { width, height } : null;
-  }
-
-  if (b(0) === 0xff && b(1) === 0xd8) {
-    let i = 2;
-    while (i + 9 < bytes.length) {
-      if (b(i) !== 0xff) {
-        i += 1;
-        continue;
-      }
-      while (i < bytes.length && b(i) === 0xff) i += 1;
-      const marker = b(i);
-      i += 1;
-      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-      if (marker === 0xd9 || marker === 0xda) break;
-      const size = (b(i) << 8) | b(i + 1);
-      if (size < 2) break;
-      const isSof = marker >= 0xc0 && marker <= 0xcf
-        && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-      if (isSof) {
-        if (i + 6 >= bytes.length) return null;
-        const height = (b(i + 3) << 8) | b(i + 4);
-        const width = (b(i + 5) << 8) | b(i + 6);
-        return width > 0 && height > 0 ? { width, height } : null;
-      }
-      i += size;
-    }
-    return null;
-  }
-
-  if (
-    bytes.length >= 30
-    && b(0) === 0x52 && b(1) === 0x49 && b(2) === 0x46 && b(3) === 0x46
-    && b(8) === 0x57 && b(9) === 0x45 && b(10) === 0x42 && b(11) === 0x50
-  ) {
-    const chunk = String.fromCharCode(b(12), b(13), b(14), b(15));
-    if (chunk === "VP8X") {
-      const width = 1 + (b(24) | (b(25) << 8) | (b(26) << 16));
-      const height = 1 + (b(27) | (b(28) << 8) | (b(29) << 16));
-      return width > 0 && height > 0 ? { width, height } : null;
-    }
-    if (chunk === "VP8 " && b(23) === 0x9d && b(24) === 0x01 && b(25) === 0x2a) {
-      const width = (b(26) | (b(27) << 8)) & 0x3fff;
-      const height = (b(28) | (b(29) << 8)) & 0x3fff;
-      return width > 0 && height > 0 ? { width, height } : null;
-    }
-    if (chunk === "VP8L" && b(20) === 0x2f) {
-      const bits = ((b(21) | (b(22) << 8) | (b(23) << 16) | (b(24) << 24)) >>> 0);
-      const width = (bits & 0x3fff) + 1;
-      const height = ((bits >>> 14) & 0x3fff) + 1;
-      return width > 0 && height > 0 ? { width, height } : null;
-    }
-  }
-
-  return null;
-}
-
-function sessionStatusLine(session: SessionSummaryDetail): string {
+function sessionStatusLine(session: ComputerSessionSummary): string {
   return session.job?.status_line
     || session.status_line
     || session.latest_milestone
@@ -193,7 +76,7 @@ export function ComputerScreen({
   onOpenBots,
   onOpenSession,
 }: ComputerScreenProps) {
-  const [status, setStatus] = useState<ComputerStatusDetail | null>(null);
+  const [status, setStatus] = useState<ComputerStatusSummary | null>(null);
   const [dexter, setDexter] = useState<DexterStatusSummary | null>(null);
   const [t3Code, setT3Code] = useState<T3CodeStatusSummary | null>(null);
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
@@ -218,7 +101,8 @@ export function ComputerScreen({
   const [typed, setTyped] = useState("");
   const [previewLayout, setPreviewLayout] = useState({ width: 0, height: 0 });
   const [frameAt, setFrameAt] = useState(0);
-  const [clock, setClock] = useState(() => Date.now());
+  const [imageVersion, setImageVersion] = useState(0);
+  const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
   const [takeoverPendingFor, setTakeoverPendingFor] = useState<string | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
 
@@ -243,39 +127,45 @@ export function ComputerScreen({
     return () => { alive = false; clearTimeout(timer); listener.remove(); };
   }, [client, probe]);
 
+  const statusVersion = useRef(0);
+  const checkingStatus = useRef(false);
+  const previewBlocked = useRef(true);
   const loadStatus = useCallback(async () => {
+    const version = ++statusVersion.current;
+    checkingStatus.current = true;
     try {
       const [st, sess, dex] = await Promise.all([
         client.getComputerStatus(),
-        client.listComputerSessions().catch(() => [] as ComputerSessionSummary[]),
+        client.listComputerSessions(),
         client.getDexterStatus().catch(() => null),
       ]);
-      // Direct session lists omit handoff details; hydrate waiting sessions so the
-      // real handoff id/options and secret status are available before acting.
-      let nextSessions = sess;
-      const missingHandoff = sess.filter((s) => s.status === "needs_human" && !s.handoff);
-      if (missingHandoff.length > 0) {
-        const details = await Promise.all(
-          missingHandoff.map((s) => client.getComputerSession(s.id).catch(() => null)),
-        );
-        const byId = new Map<string, ComputerSessionSummary>();
-        for (const detail of details) if (detail) byId.set(detail.id, detail);
-        nextSessions = sess.map((s) => byId.get(s.id) ?? s);
+      if (version !== statusVersion.current) return;
+      if (sess.some(s => s.status === "needs_human" && !s.handoff?.id)) {
+        throw new Error("A waiting request is missing details. Refresh or update Taskmaster on your computer.");
       }
-      setStatus(st as ComputerStatusDetail);
-      setSessions(nextSessions);
+      previewBlocked.current = sess.some(s => s.status === "needs_human" && s.handoff?.category === "secret");
+      setStatus(st);
+      setSessions(sess);
       setDexter(st.dexter ?? dex);
       setStatusError(null);
     } catch (err) {
+      if (version !== statusVersion.current) return;
+      previewBlocked.current = true;
+      setSessions([]);
+      setStatus(null);
+      setDexter(null);
       setStatusError(errorMessage(err, "Could not reach computer status."));
     } finally {
-      setLoading(false);
+      if (version === statusVersion.current) {
+        checkingStatus.current = false;
+        setLoading(false);
+      }
     }
   }, [client]);
 
   const waitingSessions = useMemo(
     () => sessions.filter(
-      (s) => Boolean(s.handoff) && !["done", "failed", "cancelled"].includes(s.status),
+      (s) => s.status === "needs_human" && Boolean(s.handoff?.id),
     ),
     [sessions],
   );
@@ -285,9 +175,8 @@ export function ComputerScreen({
   );
   const activeWait = waitingSessions[0] ?? null;
   const activeHandoff = activeWait?.handoff ?? null;
-  const activeHandoffKey = activeWait && activeHandoff ? `${activeWait.id}:${activeHandoff.id}` : "";
-  const hasSecretWaiting = waitingSessions.some((s) => s.handoff?.category === "secret");
-  const activeRunning = (runningSessions[0] ?? null) as SessionSummaryDetail | null;
+  const activeHandoffKey = activeWait ? handoffKey(activeWait) : "";
+  const hasSecretWaiting = useMemo(() => waitingSessions.some(s => s.handoff?.category === "secret"), [waitingSessions]);
   const canReturn = activeHandoff?.category === "blocked"
     && !(activeHandoff.options && activeHandoff.options.length > 0);
 
@@ -296,15 +185,24 @@ export function ComputerScreen({
     source: "desktop",
   });
   const frameAtRef = useRef(0);
-  const secretRef = useRef(hasSecretWaiting);
-  secretRef.current = hasSecretWaiting;
+  const hidePreview = !status || hasSecretWaiting;
   const busyRef = useRef<string | null>(null);
   const lastHandoffKey = useRef("");
-  const wasSecret = useRef(hasSecretWaiting);
+
+  const clearPreview = useCallback((target: PreviewSource = preview.current.source) => {
+    preview.current = { busy: false, source: target };
+    frameAtRef.current = 0;
+    setFrameAt(0);
+    setScreenShot(null);
+    setImageSize(null);
+    setCapturing(false);
+    setArmed(false);
+    setTyped("");
+  }, []);
 
   const captureFrame = useCallback(
     async (targetSource: PreviewSource) => {
-      if (secretRef.current || AppState.currentState !== "active") return;
+      if (previewBlocked.current || AppState.currentState !== "active") return;
       const current = preview.current;
       if (current.busy || current.source !== targetSource) return;
       current.busy = true;
@@ -312,19 +210,24 @@ export function ComputerScreen({
       const requested = Date.now();
       try {
         const frame = await client.captureComputerScreen(targetSource, current.hash);
-        if (preview.current !== current) return;
+        if (preview.current !== current || previewBlocked.current || AppState.currentState !== "active") return;
+        if (frame.source !== targetSource || (frame.stale && targetSource === "desktop")) {
+          throw new Error("The requested preview is unavailable. Refresh the view.");
+        }
         if (!IMAGE_MIME.test(frame.mime)) throw new Error("Unsupported desktop image format.");
         if (frame.unchanged && current.hash && (!frame.hash || frame.hash === current.hash)) {
-          // The host confirmed the displayed frame is still current; keep the image.
+          // The same image can now be coming through a different route.
+          setScreenShot(prev => prev && prev.direct !== frame.direct ? { ...prev, direct: frame.direct } : prev);
           frameAtRef.current = requested;
           setFrameAt(requested);
-          setClock(requested);
         } else if (frame.data) {
           current.hash = targetSource === "desktop" ? frame.hash || undefined : undefined;
           setScreenShot({ ...frame, source: targetSource });
           frameAtRef.current = requested;
           setFrameAt(requested);
-          setClock(requested);
+          setImageVersion(n => n + 1);
+          setImageSize(null);
+          setArmed(false);
         } else {
           current.hash = undefined;
           frameAtRef.current = 0;
@@ -356,11 +259,8 @@ export function ComputerScreen({
 
   // One visible viewer × one capture per four seconds, skipping slow requests.
   useEffect(() => {
-    preview.current = { busy: false, source: preview.current.source, hash: undefined };
-    frameAtRef.current = 0;
-    setFrameAt(0);
-    setScreenShot(null);
-    setCapturing(false);
+    clearPreview();
+    previewBlocked.current = true;
     setLoading(true);
     setStatus(null);
     setSessions([]);
@@ -381,9 +281,11 @@ export function ComputerScreen({
     setTyped("");
     setTakeoverPendingFor(null);
     return () => {
-      preview.current = { busy: false, source: preview.current.source, hash: undefined };
+      ++statusVersion.current;
+      previewBlocked.current = true;
+      preview.current = { busy: false, source: preview.current.source };
     };
-  }, [client]);
+  }, [client, clearPreview]);
 
   useEffect(() => {
     void loadStatus();
@@ -394,12 +296,12 @@ export function ComputerScreen({
     let active = true;
     // Capture at 4 s; status/sessions/dexter move much less often.
     const capture = setInterval(() => {
-      if (active && AppState.currentState === "active" && !secretRef.current) {
+      if (active && AppState.currentState === "active" && !previewBlocked.current && !busyRef.current) {
         void captureFrame(source);
       }
     }, 4000);
     const statusTimer = setInterval(() => {
-      if (active && AppState.currentState === "active") void loadStatus();
+      if (active && AppState.currentState === "active" && !busyRef.current && !checkingStatus.current) void loadStatus();
     }, 12000);
     return () => {
       active = false;
@@ -408,33 +310,36 @@ export function ComputerScreen({
     };
   }, [autoRefresh, loadStatus, captureFrame, source]);
 
-  const frameFresh = frameAt > 0 && clock - frameAt <= PREVIEW_FRESH_MS;
-  const controlsNeeded = Boolean(activeWait || activeRunning);
-
+  const frameFresh = freshDesktopFrame(frameAt, Date.now());
+  // One expiry per capture, without re-rendering every waiting row each second.
   useEffect(() => {
-    if (!controlsNeeded) return;
-    setClock(Date.now());
-    const timer = setInterval(() => {
-      if (AppState.currentState === "active") setClock(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [controlsNeeded]);
+    if (!frameAt) return;
+    const timer = setTimeout(() => {
+      if (frameAtRef.current !== frameAt) return;
+      frameAtRef.current = 0;
+      setFrameAt(0);
+      setArmed(false);
+    }, Math.max(0, frameAt + PREVIEW_FRESH_MS - Date.now()));
+    return () => clearTimeout(timer);
+  }, [frameAt]);
 
   useEffect(() => {
     const listener = AppState.addEventListener("change", (state) => {
       if (state !== "active") {
-        setArmed(false);
-        setTyped("");
+        previewBlocked.current = true;
+        clearPreview();
       } else {
-        setClock(Date.now());
+        void loadStatus();
       }
     });
     return () => listener.remove();
-  }, []);
+  }, [clearPreview, loadStatus]);
 
   useEffect(() => {
     if (lastHandoffKey.current !== activeHandoffKey) {
       lastHandoffKey.current = activeHandoffKey;
+      frameAtRef.current = 0;
+      setFrameAt(0);
       setArmed(false);
       setTyped("");
       setControlError(null);
@@ -460,7 +365,7 @@ export function ComputerScreen({
   }, [runningSessions, takeoverPendingFor]);
 
   useEffect(() => {
-    const ids = new Set(waitingSessions.map((s) => s.id));
+    const ids = new Set(waitingSessions.map(handoffKey));
     setReplyNotes((prev) => {
       const keys = Object.keys(prev);
       if (keys.every((key) => ids.has(key))) return prev;
@@ -479,35 +384,22 @@ export function ComputerScreen({
 
   const refreshPreviewNow = useCallback(
     (targetSource: PreviewSource) => {
-      preview.current = { busy: false, source: targetSource, hash: undefined };
-      frameAtRef.current = 0;
-      setFrameAt(0);
-      setPreviewLayout({ width: 0, height: 0 });
-      setScreenShot(null);
-      setCapturing(false);
+      clearPreview(targetSource);
       void captureFrame(targetSource);
     },
-    [captureFrame],
+    [captureFrame, clearPreview],
   );
 
   useEffect(() => {
-    if (hasSecretWaiting) {
-      preview.current = { busy: false, source: preview.current.source, hash: undefined };
-      frameAtRef.current = 0;
-      setFrameAt(0);
-      setPreviewLayout({ width: 0, height: 0 });
-      setScreenShot(null);
-      setCapturing(false);
+    if (hidePreview) {
+      clearPreview();
       setPreviewError(null);
       setControlError(null);
       setArmed(false);
       setTyped("");
       setTakeoverPendingFor(null);
-    } else if (wasSecret.current) {
-      refreshPreviewNow(source);
     }
-    wasSecret.current = hasSecretWaiting;
-  }, [hasSecretWaiting, refreshPreviewNow, source]);
+  }, [hidePreview, clearPreview]);
 
   const runAction = async (
     key: string,
@@ -525,6 +417,7 @@ export function ComputerScreen({
       return true;
     } catch (err) {
       setFailure(errorMessage(err, "Action failed."));
+      if (key.startsWith("handoff-")) await loadStatus();
       return false;
     } finally {
       busyRef.current = null;
@@ -537,18 +430,10 @@ export function ComputerScreen({
       void captureFrame(next);
       return;
     }
-    preview.current = { busy: false, source: next, hash: undefined };
     setSource(next);
-    setScreenShot(null);
-    frameAtRef.current = 0;
-    setFrameAt(0);
-    setPreviewLayout({ width: 0, height: 0 });
     setPreviewError(null);
     setControlError(null);
-    setArmed(false);
-    setTyped("");
-    setCapturing(false);
-    void captureFrame(next);
+    refreshPreviewNow(next);
   };
 
   const sendDesktopInput = async (
@@ -559,7 +444,7 @@ export function ComputerScreen({
     text?: string,
   ): Promise<boolean> => {
     if (busyRef.current) return false;
-    if (Date.now() - frameAtRef.current > PREVIEW_FRESH_MS) {
+    if (!freshDesktopFrame(frameAtRef.current, Date.now())) {
       setArmed(false);
       setControlError("Wait for a fresh desktop image. Refresh the view and check the screen before trying again.");
       return false;
@@ -577,9 +462,17 @@ export function ComputerScreen({
     } else if (!control && !coords) {
       return false;
     }
+    if (AppState.currentState !== "active" || !status?.bot_desktop || previewBlocked.current || !imageSize ||
+        lastHandoffKey.current !== activeHandoffKey || activeWait?.id !== session.id ||
+        activeHandoff?.id !== handoffId || !handoffId) return false;
+    // Consume the frame synchronously, even if the request later times out.
+    frameAtRef.current = 0;
+    setFrameAt(0);
+    setArmed(false);
     const clickId = newClickId();
     setControlError(null);
-    if (control !== "type") setArmed(false);
+    preview.current = { busy: false, source: "desktop" };
+    setCapturing(false);
     return runAction(
       control === "type" ? "type" : "control",
       async () => {
@@ -597,8 +490,7 @@ export function ComputerScreen({
         }
       },
       (message) => {
-        setControlError(message);
-        if (control !== "type") setArmed(false);
+        setControlError(`${message} Check the desktop before sending another action.`);
       },
       () => {
         if (control === "type") setTyped("");
@@ -611,17 +503,12 @@ export function ComputerScreen({
     () => screenShot?.data ? `data:${screenShot.mime || "image/jpeg"};base64,${screenShot.data}` : null,
     [screenShot],
   );
-  const imageSize = useMemo(
-    () => screenShot?.source === "desktop" && screenShot.data
-      ? imageDimensions(screenShot.data)
-      : null,
-    [screenShot?.source, screenShot?.data],
-  );
   const desktopPreview = source === "desktop" && screenShot?.source === "desktop";
   const isDirect = screenShot?.direct === true;
   const canControlDesktop = Boolean(
     activeWait
     && activeHandoff
+    && status?.bot_desktop
     && activeHandoff.category !== "secret"
     && desktopPreview
     && screenShot?.data
@@ -629,11 +516,11 @@ export function ComputerScreen({
     && previewLayout.width > 0
     && previewLayout.height > 0,
   );
-  const extConnected = Boolean(status?.chrome_extension_connected || status?.chrome_extension?.connected);
-  const extPaused = Boolean(status?.chrome_extension_paused || status?.chrome_extension?.paused);
-  const extTabs = status?.chrome_extension_tabs ?? status?.chrome_extension?.tab_count ?? 0;
+  const extConnected = status?.chrome_extension_connected;
+  const extPaused = status?.chrome_extension_paused;
+  const extTabs = status?.chrome_extension_tabs ?? 0;
   const virtualInfo = status?.virtual_desktop ?? null;
-  const virtualAvailable = virtualInfo ? virtualInfo.available !== false : true;
+  const virtualAvailable = virtualInfo?.available === true;
   const virtualHint = virtualInfo?.install_hint ?? null;
 
   const handlePreviewPress = (event?: {
@@ -648,31 +535,18 @@ export function ComputerScreen({
       setControlError("Wait for the desktop image before sending a click.");
       return;
     }
-    if (Date.now() - frameAtRef.current > PREVIEW_FRESH_MS) {
+    if (!freshDesktopFrame(frameAtRef.current, Date.now())) {
       setArmed(false);
       setControlError("Wait for a fresh desktop image. Refresh the view and check the screen before trying again.");
       return;
     }
-    const scale = Math.min(
-      previewLayout.width / imageSize.width,
-      previewLayout.height / imageSize.height,
-    );
-    if (!(scale > 0)) return;
-    const drawnWidth = imageSize.width * scale;
-    const drawnHeight = imageSize.height * scale;
-    const offsetX = (previewLayout.width - drawnWidth) / 2;
-    const offsetY = (previewLayout.height - drawnHeight) / 2;
-    const nx = (locationX - offsetX) / drawnWidth;
-    const ny = (locationY - offsetY) / drawnHeight;
-    if (!(nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1)) {
+    const point = desktopPoint(previewLayout, imageSize, locationX, locationY);
+    if (!point) {
       setControlError("Tap inside the desktop image.");
       return;
     }
     setArmed(false);
-    void sendDesktopInput(activeWait, activeHandoff.id, undefined, {
-      x: Math.round(nx * 999),
-      y: Math.round(ny * 999),
-    });
+    void sendDesktopInput(activeWait, activeHandoff.id, undefined, point);
   };
 
   const sendControl = (control: string) => {
@@ -702,16 +576,9 @@ export function ComputerScreen({
       setAccessError,
       () => {
         if (next) {
-          if (!secretRef.current) refreshPreviewNow(source);
+          if (!previewBlocked.current) refreshPreviewNow(source);
         } else {
-          preview.current = { busy: false, source: preview.current.source, hash: undefined };
-          frameAtRef.current = 0;
-          setFrameAt(0);
-          setPreviewLayout({ width: 0, height: 0 });
-          setScreenShot(null);
-          setCapturing(false);
-          setArmed(false);
-          setTyped("");
+          clearPreview();
         }
       },
     );
@@ -727,7 +594,7 @@ export function ComputerScreen({
       () => client.setComputerMode(next),
       setAccessError,
       () => {
-        if (!secretRef.current) refreshPreviewNow(source);
+        if (!previewBlocked.current) refreshPreviewNow(source);
       },
     );
   };
@@ -766,21 +633,22 @@ export function ComputerScreen({
     fn: () => Promise<void>,
     refreshPreview: boolean,
   ) => {
+    const requestKey = handoffKey(sess);
     setHandoffErrors((prev) => {
-      if (!(sess.id in prev)) return prev;
+      if (!(requestKey in prev)) return prev;
       const next = { ...prev };
-      delete next[sess.id];
+      delete next[requestKey];
       return next;
     });
     void runAction(
       `handoff-${sess.id}-${key}`,
       fn,
-      (message) => setHandoffErrors((prev) => ({ ...prev, [sess.id]: message })),
+      (message) => setHandoffErrors((prev) => ({ ...prev, [requestKey]: message })),
       () => {
         setReplyNotes((prev) => {
-          if (!(sess.id in prev)) return prev;
+          if (!(requestKey in prev)) return prev;
           const next = { ...prev };
-          delete next[sess.id];
+          delete next[requestKey];
           return next;
         });
         if (activeWait?.id === sess.id) {
@@ -788,17 +656,7 @@ export function ComputerScreen({
           setTyped("");
           setControlError(null);
         }
-        if (refreshPreview && !secretRef.current) {
-          preview.current = { busy: false, source: preview.current.source, hash: undefined };
-          frameAtRef.current = 0;
-          setFrameAt(0);
-          setPreviewLayout({ width: 0, height: 0 });
-          setScreenShot(null);
-          setCapturing(false);
-          setArmed(false);
-          setTyped("");
-          void captureFrame(source);
-        }
+        if (refreshPreview && !previewBlocked.current && screenShot) refreshPreviewNow(source);
       },
     );
   };
@@ -837,17 +695,15 @@ export function ComputerScreen({
   return (
     <ScrollView
       style={[ui.flex, { backgroundColor: theme.bg }]}
+      keyboardShouldPersistTaps="handled"
       contentContainerStyle={styles.body}
       refreshControl={
         <RefreshControl
           refreshing={loading}
           onRefresh={() => {
             refreshProbe((n) => n + 1);
-            setClock(Date.now());
-            void Promise.all([
-              loadStatus(),
-              hasSecretWaiting ? Promise.resolve() : captureFrame(source),
-            ]);
+            setLoading(true);
+            void loadStatus().then(() => captureFrame(source));
           }}
           tintColor={theme.ink}
         />
@@ -858,13 +714,14 @@ export function ComputerScreen({
           <Text accessibilityRole="header" style={[ui.title, { color: theme.ink }]}>Waiting for you</Text>
           {waitingSessions.map((sess) => {
             const h = sess.handoff!;
-            const note = replyNotes[sess.id] ?? "";
+            const requestKey = handoffKey(sess);
+            const note = replyNotes[requestKey] ?? "";
             const hasOptions = Boolean(h.options && h.options.length > 0);
             const secret = h.category === "secret";
             const needsReturn = h.category === "blocked" && !hasOptions;
-            const sessError = handoffErrors[sess.id];
+            const sessError = handoffErrors[requestKey];
             return (
-              <View key={sess.id} style={[styles.handoffBlock, { borderColor: theme.line }]}>
+              <View key={requestKey} style={[styles.handoffBlock, { borderColor: theme.line }]}>
                 <Text style={[ui.meta, { color: theme.muted }]} numberOfLines={2}>
                   {[sess.bot_name || "Taskmaster", sess.task].filter(Boolean).join(" · ")}
                 </Text>
@@ -920,8 +777,9 @@ export function ComputerScreen({
                   <>
                     <TextInput
                       value={note}
-                      onChangeText={(text) => setReplyNotes((prev) => ({ ...prev, [sess.id]: text }))}
-                      placeholder="Message Taskmaster…"
+                      onChangeText={(text) => setReplyNotes((prev) => ({ ...prev, [requestKey]: text }))}
+                      accessibilityLabel="Reply to bot"
+                      placeholder="Reply to bot…"
                       placeholderTextColor={theme.muted}
                       style={[styles.input, { color: theme.ink, borderColor: theme.line, backgroundColor: theme.surface }]}
                     />
@@ -976,16 +834,19 @@ export function ComputerScreen({
       <View style={[styles.section, { borderColor: theme.line }]}>
         <Text accessibilityRole="header" style={[ui.title, { color: theme.ink }]}>Computer access</Text>
         {statusError ? (
-          <Text accessibilityRole="alert" style={[ui.meta, { color: theme.diffDelInk }]}>{statusError}</Text>
+          <>
+            <Text accessibilityRole="alert" style={[ui.meta, { color: theme.diffDelInk }]}>{statusError}</Text>
+            <Action theme={theme} label="Retry" disabled={loading} onPress={() => { setLoading(true); void loadStatus(); }} />
+          </>
         ) : null}
         <Text style={[ui.meta, { color: theme.muted }]}>
           {status
             ? `Desktop: ${status.enabled ? "On" : "Off"} · Mode: ${status.mode === "virtual" ? "Virtual desktop" : "My screen"}`
-            : "Checking computer status…"}
+            : loading ? "Checking computer status…" : "Status unavailable"}
         </Text>
-        {status?.wayland && !status.wayland_remote_connected ? (
+        {status?.wayland ? (
           <Text style={[ui.meta, { color: theme.muted }]}>
-            Wayland cursor permission needed · see Diagnostics for guidance.
+            {status.wayland_remote_connected ? "Wayland cursor · connected" : "Wayland cursor · grant needed on computer. See diagnostics."}
           </Text>
         ) : null}
         {virtualInfo && virtualInfo.available === false ? (
@@ -993,11 +854,11 @@ export function ComputerScreen({
             {`Virtual desktop unavailable${virtualHint ? ` · ${virtualHint}` : ""}`}
           </Text>
         ) : null}
-        <Text style={[ui.meta, { color: theme.muted }]}>
+        {status && <Text style={[ui.meta, { color: theme.muted }]}>
           {extConnected
             ? `Chrome extension: ${extPaused ? "Paused" : "Connected"} · ${extTabs} ${extTabs === 1 ? "tab" : "tabs"}`
             : "Chrome extension: Not connected"}
-        </Text>
+        </Text>}
         {dexter && (
           <Text style={[ui.meta, { color: theme.muted }]}>
             {`Dexter-1 motor: ${dexter.running ? "Running" : dexter.installed ? "Ready (auto-starts)" : "Not installed"}`}
@@ -1033,7 +894,7 @@ export function ComputerScreen({
               }}
             />
           )}
-          {dexter?.installed && (
+          {!hidePreview && showDiagnostics && dexter?.installed && (
             <Action
               theme={theme}
               label={dexter.running ? "Stop Dexter" : "Start Dexter"}
@@ -1045,7 +906,7 @@ export function ComputerScreen({
         {accessError ? (
           <Text accessibilityRole="alert" style={[ui.meta, { color: theme.diffDelInk }]}>{accessError}</Text>
         ) : null}
-        {dexter?.installed && (
+        {!hidePreview && showDiagnostics && dexter?.installed && (
           <View style={{ gap: 6, marginTop: 8 }}>
             <TextInput
               value={dexterCmd}
@@ -1113,7 +974,7 @@ export function ComputerScreen({
         )}
       </View>
 
-      {hasSecretWaiting ? (
+      {!status ? null : hasSecretWaiting ? (
         <View style={[styles.section, { borderColor: theme.line }]}>
           <Text accessibilityRole="header" style={[ui.title, { color: theme.ink }]}>Live view</Text>
           <Text style={[ui.meta, { color: theme.muted }]}>
@@ -1175,29 +1036,29 @@ export function ComputerScreen({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={armed ? "Tap desktop once to send one click" : "Computer desktop preview"}
-                onPress={(event?: any) => handlePreviewPress(event)}
+                onPress={handlePreviewPress}
                 style={styles.previewInner}
-                {...({
-                  onLayout: (event: any) => {
-                    const width = event?.nativeEvent?.layout?.width;
-                    const height = event?.nativeEvent?.layout?.height;
-                    if (typeof width === "number" && typeof height === "number") {
-                      setPreviewLayout((prev) => (
-                        prev.width === width && prev.height === height ? prev : { width, height }
-                      ));
-                    }
-                  },
-                } as any)}
+                onLayout={({ nativeEvent: { layout: { width, height } } }) => setPreviewLayout({ width, height })}
               >
                 <Image
+                  key={imageVersion}
                   source={{ uri: screenUri }}
+                  fadeDuration={0}
+                  onLoad={({ nativeEvent: { source: { width, height } } }) => {
+                    setImageSize(width > 0 && height > 0 ? { width, height } : null);
+                  }}
+                  onError={() => {
+                    setImageSize(null);
+                    preview.current.hash = undefined;
+                    setPreviewError("Couldn’t display the image. Refresh the view.");
+                  }}
                   style={styles.previewImg}
                   resizeMode="contain"
                 />
                 {armed && (
                   <View
                     style={[styles.armedOverlay, { borderColor: theme.ink }]}
-                    {...({ pointerEvents: "none" } as any)}
+                    pointerEvents="none"
                   >
                     <View style={[styles.armedBadge, { backgroundColor: theme.bg, borderColor: theme.line }]}>
                       <Text style={[ui.meta, { color: theme.ink }]}>Tap once to send one click</Text>
@@ -1226,6 +1087,9 @@ export function ComputerScreen({
               <Text style={[ui.meta, { color: theme.muted }]} numberOfLines={2}>
                 {`Desktop controls · ${activeWait.bot_name || "Taskmaster"}: ${activeWait.task}`}
               </Text>
+              {!status.bot_desktop && (
+                <Text style={[ui.meta, { color: theme.muted }]}>Enable computer control on your computer to send input.</Text>
+              )}
               {!desktopPreview && (
                 <Text style={[ui.meta, { color: theme.muted }]}>
                   Switch to Desktop view to use desktop controls.
@@ -1305,8 +1169,11 @@ export function ComputerScreen({
             </View>
           )}
 
-          {activeRunning && screenShot && source === "desktop" && (
-            <View style={[styles.controlBlock, { borderColor: theme.line }]}>
+          {runningSessions.length > 0 && (
+            <Text accessibilityRole="header" style={[ui.title, { color: theme.ink }]}>Active sessions</Text>
+          )}
+          {runningSessions.map(activeRunning => (
+            <View key={activeRunning.id} style={[styles.controlBlock, { borderColor: theme.line }]}>
               <Text style={[ui.meta, { color: theme.muted }]} numberOfLines={2}>
                 {`Running · ${activeRunning.bot_name || "Taskmaster"}: ${sessionStatusLine(activeRunning)}`}
               </Text>
@@ -1320,7 +1187,7 @@ export function ComputerScreen({
                         ? "Cancel request"
                         : "Request control"
                   }
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || !status.bot_desktop || Boolean(takeoverPendingFor && takeoverPendingFor !== activeRunning.id)}
                   onPress={() => {
                     const id = activeRunning.id;
                     const pending = takeoverPendingFor === id;
@@ -1343,11 +1210,11 @@ export function ComputerScreen({
               </View>
               {takeoverPendingFor === activeRunning.id && (
                 <Text style={[ui.meta, { color: theme.muted }]}>
-                  Waiting up to 60 seconds for the next desktop action. You can cancel this request.
+                  Waiting for the next desktop action. Pull to refresh or cancel within 60 seconds.
                 </Text>
               )}
             </View>
-          )}
+          ))}
 
           {controlError ? (
             <Text accessibilityRole="alert" style={[ui.meta, { color: theme.diffDelInk }]}>{controlError}</Text>
@@ -1360,19 +1227,11 @@ export function ComputerScreen({
           <Text accessibilityRole="header" style={[ui.title, { color: theme.ink }]}>Message Taskmaster</Text>
           {onOpenBots && <Action theme={theme} label="Open Bots" onPress={onOpenBots} />}
         </View>
-        {activeRunning && (
-          <View style={[ui.row, { justifyContent: "space-between", alignItems: "center" }]}>
-            <Text style={[ui.meta, { color: theme.muted }]} numberOfLines={2}>
-              Active: {sessionStatusLine(activeRunning)}
-            </Text>
-            {onOpenSession && (
-              <Action theme={theme} label="Open session" onPress={() => onOpenSession(activeRunning)} />
-            )}
-          </View>
-        )}
         <TextInput
           value={prompt}
           onChangeText={setPrompt}
+          editable={busyAction !== "send"}
+          accessibilityLabel="Message Taskmaster"
           placeholder="Ask Taskmaster to open a tab, check email, or run a desktop task…"
           placeholderTextColor={theme.muted}
           multiline
@@ -1381,7 +1240,7 @@ export function ComputerScreen({
         <View style={styles.actionsRow}>
           <Action
             theme={theme}
-            label={busyAction === "send" ? "Sending…" : "Send task"}
+            label={busyAction === "send" ? "Sending…" : "Send message"}
             disabled={!prompt.trim() || busyAction !== null}
             onPress={() => void sendTask()}
           />

@@ -743,6 +743,8 @@ pub struct ComputerSession {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ComputerSessionSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HumanHandoff>,
     pub id: String,
     pub bot_id: String,
     pub bot_name: String,
@@ -1007,6 +1009,9 @@ impl ComputerTeamManager {
             .into_iter()
             .filter_map(|id| {
                 sessions.get(&id).map(|s| ComputerSessionSummary {
+                    // List polls × retained sessions. Only waiting rows copy a prompt,
+                    // never screen data, transcripts, or a user's response.
+                    handoff: if s.status == "needs_human" { s.handoff.clone() } else { None },
                     id: s.id.clone(),
                     bot_id: s.bot_id.clone(),
                     bot_name: s.bot_name.clone(),
@@ -6986,6 +6991,9 @@ for line in sys.stdin:
             wrapped.call(&grant, "computer_act", &args),
             async {
                 assert_eq!(manager.get("takeover").unwrap().status, "needs_human");
+                let prompt = manager.list().remove(0).handoff.unwrap();
+                assert_eq!(prompt.category, "blocked");
+                assert_eq!(prompt.id, manager.get("takeover").unwrap().handoff.unwrap().id);
                 assert!(!manager.request_takeover("takeover", true));
                 assert!(manager.resume_handoff("takeover", None));
             }

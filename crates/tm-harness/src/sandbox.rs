@@ -332,9 +332,10 @@ pub fn resolve_binary(name: &str) -> anyhow::Result<PathBuf> {
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     // Installers put a harness in its own directory and add that to the shell profile.
-    // A daemon started from somewhere else does not have that profile, so look there
-    // first: a GUI with the same name (OpenCode desktop in /usr/bin) must not shadow the CLI.
-    if let Some(found) = resolve_in_dirs(name, crate::setup::install_dirs().into_iter().chain(std::env::split_paths(&path))) {
+    // A daemon started from somewhere else does not have that profile, so look there too.
+    // `resolve_in_dirs` skips the OpenCode desktop launcher in `/usr/bin`, so it cannot
+    // shadow the CLI on PATH or in an installer directory.
+    if let Some(found) = resolve_in_dirs(name, std::env::split_paths(&path).chain(crate::setup::install_dirs())) {
         return Ok(found);
     }
     if name == "opencode" {
@@ -383,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn resolver_prefers_earlier_install_directory() {
+    fn resolver_uses_first_matching_directory() {
         let root = std::env::temp_dir().join(format!("tm-resolve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let user = root.join("user");

@@ -1,3 +1,5 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expectNeutral } from "./appearance";
 import { test, expect, lowContrast } from "./fixtures";
 
@@ -244,4 +246,22 @@ test("Swarm retries after an error and stays inside phone and 320px viewports", 
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `document overflow at ${width}px`).toBeTruthy();
   }
   expect(await lowContrast(page)).toEqual([]);
+});
+
+test("Swarm reads the selected project through the authenticated daemon", async ({ daemon, open, page }) => {
+  const root = join(daemon.project, ".taskmaster", "runs");
+  mkdirSync(root, { recursive: true });
+  const run = mkdtempSync(join(root, "dashboard-"));
+  try {
+    writeFileSync(join(run, "ledger.jsonl"), JSON.stringify({
+      role: "planner", harness: "opencode", model_used: "fixture-swarm-model",
+      input: 100, output: 20, cache_read: 0, cache_write: 0, seconds: 2, ok: true,
+    }) + "\n");
+    await open("/swarm");
+    const row = page.getByRole("row", { name: /fixture-swarm-model 1 row/ });
+    await expect(row).toBeVisible();
+    await expect(row).toContainText("120");
+  } finally {
+    rmSync(run, { recursive: true, force: true });
+  }
 });

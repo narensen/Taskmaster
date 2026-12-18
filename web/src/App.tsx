@@ -2,6 +2,7 @@ import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useR
 import {
   Archive,
   ArchiveRestore,
+  ChartNoAxesColumn,
   BookOpen,
   ChevronDown,
   ChevronRight,
@@ -94,6 +95,7 @@ const BOT_DESTINATIONS: NavItem[] = [
 
 const ADE_DESTINATIONS: NavItem[] = [
   { to: "/runs", label: "Runs", icon: LayoutGrid, active: (p) => p === "/runs" || p === "/runs/new" || p.startsWith("/runs/") || p.startsWith("/races/") },
+  { to: "/swarm", label: "Swarm", icon: ChartNoAxesColumn },
   { to: "/reviews", label: "Reviews", icon: GitPullRequest },
   { to: "/files", label: "Files", icon: FolderTree },
   { to: "/knowledge", label: "Knowledge", icon: Compass, active: (p) => ["/knowledge", "/dictionary", "/errorography", "/skills"].includes(p) },
@@ -108,6 +110,7 @@ function isAdePath(path: string): boolean {
     path.startsWith("/reviews/") ||
     path === "/files" ||
     path.startsWith("/files/") ||
+    path === "/swarm" ||
     path === "/knowledge" ||
     path === "/dictionary" ||
     path === "/errorography" ||
@@ -211,6 +214,7 @@ function useSignedIn(): boolean {
 // the home screen draws. Once the app is idle the rest is fetched, so later switches do not wait.
 const loaders = {
   research: () => import("./pages/Research"),
+  swarm: () => import("./pages/Swarm"),
   knowledge: () => import("./pages/Knowledge"),
   inbox: () => import("./pages/Inbox"),
   bots: () => import("./pages/Bots"),
@@ -226,6 +230,7 @@ const loaders = {
   race: () => import("./pages/Race"),
 };
 const Research = lazy(() => loaders.research().then((m) => ({ default: m.Research })));
+const Swarm = lazy(() => loaders.swarm().then((m) => ({ default: m.Swarm })));
 const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
 const InboxPage = lazy(loaders.inbox);
 const BotsPage = lazy(() => loaders.bots().then((m) => ({ default: m.Bots })));
@@ -341,6 +346,7 @@ function Screen({ path }: { path: string }) {
   if (path === "/routines") return <RoutinesPage />;
   if (path === "/files") return <Files />;
   if (path === "/research") return <Research />;
+  if (path === "/swarm") return <Swarm />;
   if (path === "/knowledge") return <Knowledge />;
   if ((params = match(path, "/runs/:id/subagents/:subId"))) return <RunSubagentView key={`${params.id}:${params.subId}`} runId={params.id!} subId={params.subId!} />;
   if ((params = match(path, "/bots/subagents/:sessionId/:agentId"))) return <BotSubagentView key={`${params.sessionId}:${params.agentId}`} sessionId={params.sessionId!} agentId={params.agentId!} />;
@@ -377,6 +383,7 @@ const PAGE_NAMES: Record<string, string> = {
   "/routines": "Routines",
   "/files": "Files",
   "/research": "Research",
+  "/swarm": "Swarm",
   "/knowledge": "Knowledge",
   "/dictionary": "Dictionary",
   "/errorography": "Mistakes",

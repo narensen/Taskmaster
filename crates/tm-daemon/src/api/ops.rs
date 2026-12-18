@@ -4,8 +4,8 @@
 //! run attachments, PR CI/review sync, mid-flight Contract RFCs, stratified scorecard,
 //! and eval suite inspection.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
@@ -839,24 +839,206 @@ pub(crate) async fn computer_screen(
     ok(json!(preview))
 }
 
-fn validate_phone_click(body: &serde_json::Value, now: u64) -> Result<(), &'static str> {
+const PHONE_CLICK_WINDOW_MS: u64 = 8_000;
+const PHONE_CLICK_DEDUP_LIMIT: usize = 1024;
+/// A sent timestamp can remain inside the freshness window for up to two windows
+/// after the click was accepted, so keep dedup keys at least that long.
+const PHONE_CLICK_DEDUP_TTL_MS: u64 = PHONE_CLICK_WINDOW_MS * 2;
+
+#[derive(Debug, PartialEq, Eq)]
+struct PhoneClick {
+    handoff_id: String,
+    click_id: String,
+    x: u64,
+    y: u64,
+}
+
+/// Validate a phone-originated desktop click (`action: "phone_click"`).
+///
+/// The request must include `session_id`, `x`, `y`, `sent_ms`, a nonempty
+/// `handoff_id` matching the session's current handoff, and a nonempty
+/// per-click `click_id`. Accepted `(handoff_id, click_id)` pairs are recorded
+/// in a bounded, single-use dedup cache so retries and replays are rejected.
+///
+/// Compatibility with older daemons:
+/// - Old daemons ignore the new `handoff_id` and `click_id` fields, so updated
+///   phone clients keep working against them, but those daemons retain the
+///   weaker replay/staleness checks until upgraded.
+/// - Old phone clients that omit `handoff_id` or `click_id` are rejected by
+///   this daemon with HTTP 400 and must refresh/update the phone client.
+fn parse_phone_click(body: &serde_json::Value, now: u64) -> Result<PhoneClick, &'static str> {
     let sent = body["sent_ms"].as_u64().ok_or("Missing click time.")?;
-    if now.abs_diff(sent) > 8000 {
+    if now.abs_diff(sent) > PHONE_CLICK_WINDOW_MS {
         return Err("Click expired. Check the desktop and try again.");
     }
-    if !["x", "y"].iter().all(|k| body[*k].as_u64().is_some_and(|n| n <= 1000)) {
+    let (Some(x), Some(y)) = (
+        body["x"].as_u64().filter(|n| *n <= 1000),
+        body["y"].as_u64().filter(|n| *n <= 1000),
+    ) else {
         return Err("Click is outside the desktop.");
+    };
+    let handoff_id = body["handoff_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("Missing click handoff.")?;
+    let click_id = body["click_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("Missing click id.")?;
+    Ok(PhoneClick {
+        handoff_id: handoff_id.to_string(),
+        click_id: click_id.to_string(),
+        x,
+        y,
+    })
+}
+
+#[cfg(test)]
+fn validate_phone_click(body: &serde_json::Value, now: u64) -> Result<(), &'static str> {
+    parse_phone_click(body, now).map(|_| ())
+}
+
+fn validate_phone_click_handoff(
+    status: &str,
+    handoff: Option<&crate::computer_team::HumanHandoff>,
+    handoff_id: &str,
+) -> Result<(), &'static str> {
+    let Some(handoff) = handoff.filter(|_| status == "needs_human") else {
+        return Err("The bot is no longer waiting for help.");
+    };
+    if handoff.category == "secret" {
+        return Err("The bot is no longer waiting for help.");
+    }
+    if handoff.id.trim().is_empty() || handoff.id != handoff_id {
+        return Err("The bot is no longer waiting for help.");
     }
     Ok(())
 }
 
+/// Bounded FIFO cache of accepted phone clicks, keyed per handoff.
+#[derive(Default)]
+struct PhoneClickDedup {
+    order: VecDeque<(u64, String, String)>,
+    seen: HashSet<(String, String)>,
+}
+
+impl PhoneClickDedup {
+    fn prune(&mut self, now: u64) {
+        while let Some((recorded_at, _, _)) = self.order.front() {
+            if now.saturating_sub(*recorded_at) <= PHONE_CLICK_DEDUP_TTL_MS {
+                break;
+            }
+            if let Some((_, handoff_id, click_id)) = self.order.pop_front() {
+                self.seen.remove(&(handoff_id, click_id));
+            }
+        }
+    }
+
+    /// Returns `true` the first time `click_id` is used within `handoff_id`.
+    fn accept(&mut self, handoff_id: &str, click_id: &str, now: u64) -> bool {
+        self.prune(now);
+        let key = (handoff_id.to_string(), click_id.to_string());
+        if !self.seen.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back((now, key.0, key.1));
+        while self.order.len() > PHONE_CLICK_DEDUP_LIMIT {
+            if let Some((_, handoff_id, click_id)) = self.order.pop_front() {
+                self.seen.remove(&(handoff_id, click_id));
+            }
+        }
+        true
+    }
+}
+
+fn phone_click_dedup() -> &'static Mutex<PhoneClickDedup> {
+    static DEDUP: OnceLock<Mutex<PhoneClickDedup>> = OnceLock::new();
+    DEDUP.get_or_init(|| Mutex::new(PhoneClickDedup::default()))
+}
+
 #[test]
 fn phone_click_rejects_late_and_invalid_input() {
-    let mut click = json!({"sent_ms": 10000, "x": 500, "y": 0});
+    let mut click = json!({
+        "sent_ms": 10000, "x": 500, "y": 0,
+        "handoff_id": "ho-1", "click_id": "click-1"
+    });
     assert!(validate_phone_click(&click, 10100).is_ok());
     assert_eq!(validate_phone_click(&click, 19000), Err("Click expired. Check the desktop and try again."));
+    assert_eq!(validate_phone_click(&click, 1999), Err("Click expired. Check the desktop and try again."));
     click["y"] = json!(1001);
     assert_eq!(validate_phone_click(&click, 10100), Err("Click is outside the desktop."));
+}
+
+#[test]
+fn phone_click_requires_nonempty_handoff_and_click_ids() {
+    let base = json!({
+        "sent_ms": 10000, "x": 500, "y": 0,
+        "handoff_id": "ho-1", "click_id": "click-1"
+    });
+    for field in ["handoff_id", "click_id"] {
+        let mut missing = base.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(validate_phone_click(&missing, 10100).is_err(), "missing {field}");
+        for bad in [json!(""), json!("   "), json!(42)] {
+            let mut click = base.clone();
+            click[field] = bad;
+            assert!(validate_phone_click(&click, 10100).is_err(), "invalid {field}");
+        }
+    }
+    for bad_coord in [json!(-1), json!(1001), json!(1.5), json!("500")] {
+        let mut click = base.clone();
+        click["x"] = bad_coord;
+        assert_eq!(validate_phone_click(&click, 10100), Err("Click is outside the desktop."));
+    }
+    let mut missing_time = base.clone();
+    missing_time.as_object_mut().unwrap().remove("sent_ms");
+    assert_eq!(validate_phone_click(&missing_time, 10100), Err("Missing click time."));
+}
+
+#[test]
+fn phone_click_requires_matching_non_secret_needs_human_handoff() {
+    let handoff = crate::computer_team::HumanHandoff {
+        id: "ho-current".into(),
+        agent_name: "Main Agent".into(),
+        category: "confirmation".into(),
+        reason: "Approve".into(),
+        instructions: String::new(),
+        options: Vec::new(),
+    };
+    assert!(validate_phone_click_handoff("needs_human", Some(&handoff), "ho-current").is_ok());
+    assert!(validate_phone_click_handoff("running", Some(&handoff), "ho-current").is_err());
+    assert!(validate_phone_click_handoff("needs_human", None, "ho-current").is_err());
+    assert!(validate_phone_click_handoff("needs_human", Some(&handoff), "ho-stale").is_err());
+    assert!(validate_phone_click_handoff("needs_human", Some(&handoff), "ho-current ").is_err());
+    assert!(validate_phone_click_handoff("needs_human", Some(&handoff), "").is_err());
+    let secret = crate::computer_team::HumanHandoff { category: "secret".into(), ..handoff };
+    assert!(validate_phone_click_handoff("needs_human", Some(&secret), "ho-current").is_err());
+}
+
+#[test]
+fn phone_click_dedup_is_per_handoff_single_use_and_bounded() {
+    let mut dedup = PhoneClickDedup::default();
+    assert!(dedup.accept("ho-1", "click-1", 10_000));
+    assert!(!dedup.accept("ho-1", "click-1", 10_100));
+    assert!(dedup.accept("ho-2", "click-1", 10_100));
+    assert!(dedup.accept("ho-1", "click-2", 10_200));
+    assert_eq!(dedup.seen.len(), 3);
+
+    for i in 0..PHONE_CLICK_DEDUP_LIMIT {
+        assert!(dedup.accept("ho-flood", &format!("flood-{i}"), 10_300));
+    }
+    assert_eq!(dedup.seen.len(), PHONE_CLICK_DEDUP_LIMIT);
+    assert_eq!(dedup.order.len(), PHONE_CLICK_DEDUP_LIMIT);
+    assert!(!dedup.accept(
+        "ho-flood",
+        &format!("flood-{}", PHONE_CLICK_DEDUP_LIMIT - 1),
+        10_300
+    ));
+
+    let mut ttl = PhoneClickDedup::default();
+    assert!(ttl.accept("ho-old", "c-old", 10_000));
+    assert!(!ttl.accept("ho-old", "c-old", 10_000 + PHONE_CLICK_DEDUP_TTL_MS));
+    assert!(ttl.accept("ho-old", "c-old", 10_000 + PHONE_CLICK_DEDUP_TTL_MS + 1));
 }
 
 pub(crate) async fn computer_act(
@@ -873,12 +1055,28 @@ pub(crate) async fn computer_act(
         .to_string();
     let (action, body) = if action == "phone_click" {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        validate_phone_click(&body, now).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+        let click = parse_phone_click(&body, now).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
         let session = body["session_id"].as_str().and_then(|id| app.computer_team.get(id));
-        if !session.is_some_and(|s| s.status == "needs_human" && s.handoff.is_some_and(|h| h.category != "secret")) {
-            return Err(fail(StatusCode::CONFLICT, "The bot is no longer waiting for help."));
+        validate_phone_click_handoff(
+            session.as_ref().map(|s| s.status.as_str()).unwrap_or_default(),
+            session.as_ref().and_then(|s| s.handoff.as_ref()),
+            &click.handoff_id,
+        )
+        .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+        let accepted = phone_click_dedup()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accept(&click.handoff_id, &click.click_id, now);
+        if !accepted {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "Click already used. Check the desktop and try again.",
+            ));
         }
-        ("click".to_string(), json!({"x": body["x"], "y": body["y"], "coord_space": "normalized"}))
+        (
+            "click".to_string(),
+            json!({"x": click.x, "y": click.y, "coord_space": "normalized"}),
+        )
     } else {
         (action, body)
     };

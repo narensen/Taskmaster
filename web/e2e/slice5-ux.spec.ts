@@ -176,12 +176,14 @@ test("Slice 5 UX: flat sidebar, desktop<->320px draft/evidence preservation, tru
 
     // Completed run's worktree was cleaned up: confirm explicit project-root fallback before running actions!
     const fallbackBtn = bottomDrawer.getByTestId("actions-fallback-root");
-    if (await fallbackBtn.isVisible({ timeout: 2_000 }).catch(() => false)) {
+    const delayed = bottomDrawer.getByTestId("run-action-btn-delayed-srv");
+    await expect(fallbackBtn.or(delayed.and(page.locator(":enabled"))).first()).toBeVisible();
+    if (await fallbackBtn.isVisible()) {
       await fallbackBtn.click();
     }
 
     // Launch Delayed Server from bottom drawer (approve first!).
-    await bottomDrawer.getByTestId("run-action-btn-delayed-srv").click();
+    await delayed.click();
     await expect(bottomDrawer.getByTestId("action-approval-card")).toBeVisible();
     await bottomDrawer.getByTestId("approval-confirm").click();
 

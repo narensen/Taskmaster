@@ -580,3 +580,11 @@ All files are in `docs/ui-shots/`. Naming: `d-` desktop 1440x900, `m-` mobile we
 - **Empty states** (fresh daemon): `d-dark-empty-home`, `-empty-reviews`, `-empty-routines`, `-empty-files`, `-empty-skills`, `-empty-dictionary`, `-empty-errorography`.
 - **Error states** (API blocked): `d-dark-error-bots`, `-error-reviews`, `-error-providers`, `-error-skills`, `-error-dictionary`.
 - **Sign-in**: `d-dark-signin`, `m-dark-signin`.
+
+## December 19 follow-up
+
+Checked the bot directory, Computer conversation, new-run composer, Inbox and Settings in Chrome with an isolated fixture at 375, 768 and 1280 pixels wide. At phone width the composer now groups secondary actions above a separate approval row. Connectors no longer highlights Devices. A link drag in the open navigation drawer used to cancel the swipe before it settled. The drawer now keeps the gesture until release.
+
+The direct session list omitted the handoff that the phone used to decide whether to show a waiting request. Waiting rows now include the prompt and its ID. The global popup sends that ID with each reply, opens the specific conversation and omits screenshots, options and text entry for secret prompts. The run password prompt no longer takes focus from an editor when it appears.
+
+These viewport checks cover the web client. They do not establish native iOS or Android behaviour.

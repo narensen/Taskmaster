@@ -1455,3 +1455,11 @@ site/build.mjs                   | +6 -5
 site/src/site.css                | +8 -2
 site/test.mjs                    | +2 -0
 ```
+
+## December 19 · Navigation, composer and recovery
+
+The web app reports the current destination to screen readers and keeps room for the run list on short laptops. Opening a menu focuses the current option. Escape returns focus from issue import without clearing the URL. Connection retries share a single in-flight probe, and screen readers hear the connection state without a countdown every second.
+
+The phone’s Devices screen reports measured latency only. Removing a pairing has its own confirmation, separate from switching computers. Touch feedback changes opacity without scaling controls.
+
+A Chrome fixture run measured 5–33 ms from a simulated keystroke to the updated editor and 101 ms from clicking Inbox to its waiting heading. These are local samples from the web app.

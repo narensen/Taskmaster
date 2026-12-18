@@ -3,6 +3,100 @@
 What changed in each release, for the people who use Taskmaster. The section for a version is
 also its GitHub release notes (`scripts/release-notes.sh` takes it from here).
 
+## 3.0.0
+
+### Bots
+
+- Bots are the home screen. The bot cards are replaced by an activity directory with inline
+  setup, bot portraits and an avatar picker, and a reactive rounded 3D T mascot that sleeps
+  when idle and respects reduced motion.
+- The built-in Taskmaster assistant is always present. Bot names are unique, and bots stay
+  linked by a stable ID when renamed.
+- Bot jobs run in the background: ask without interrupting a job, steer it while it runs, and
+  follow its milestones. Progress for a bot is one timeline, and saved results moved out of the chat.
+- Bots check the results of their actions. When a goal cannot be verified, the bot asks for
+  help instead of reporting success, and the chat shows the completion check and recorded tool activity.
+- Bot jobs pause on transient provider quota limits, with Resume and Switch provider actions.
+- Approvals apply to one prompt at a time, and popup replies are scoped to the request that is waiting.
+- Bot chat opens without a loading delay, with greetings, suggestions and welcome prompts per bot.
+
+### Local chat and voice
+
+- Everyday bot chat can run on a local Ollama model. Replies stream to the desktop and to
+  paired phones, and paired phone conversations can be answered locally with bounded context.
+- Chat routing is a setting: local only, local first with provider fallback, or always provider.
+- Local-first voice assistant across the daemon, the relay, web and mobile, with optional
+  wake word gating.
+- PersonaPlex voice calls: a verified local worker, streaming audio over a direct connection or
+  encrypted over Supabase Broadcast, and calls that continue on Android with the screen locked.
+
+### Phone and devices
+
+- A standalone phone web app (web/cloud) that signs in with a Supabase device session and
+  sends commands through the relay to the daemon. The Android app shares the same interface.
+- Pairing by scanning a one-time QR code that covers cloud and direct routes. Supabase
+  activation is bound to the intended phone.
+- Paired phones can list installed providers and models, follow progress updates, and download
+  local file links.
+- Devices puts pairing and revocation first, shows a live device count, and makes device
+  selection, connection status and unpairing explicit on phones.
+- Opt-in phone notifications: background bot and run outcomes go to Web Push and Expo devices.
+- Project transfer between machines from Devices, with offline Git bundles or an explicit SSH
+  transfer and verification. VMware guests can be paired, with a machine switch when the laptop goes offline.
+- Tagged releases publish compatible Expo app updates when the Expo project is configured.
+
+### Computer use and handoffs
+
+- Computer handoffs are scoped to the owning bot conversation and shared across native and
+  cloud chat. A phone can pause at the next desktop action, intervene, and return control.
+- A Chrome extension bridge with synced computer controls, and incremental desktop previews
+  over direct and relay connections.
+- On Wayland, remote interaction requires permission and portal dialogs no longer open on their own.
+
+### Drafts, Inbox, routines and connectors
+
+- Inbox collects run decisions, pending bot requests across assistants, and recent watch scans,
+  on desktop and on phones.
+- Draft delivery is bound to the exact reviewed arguments, and stale connector edits are rejected
+  before they can restore revoked access.
+- Bot and specialist connector calls go through live grants and reviewed drafts. Custom MCP setup
+  is validated and manual header values are vaulted. Legacy HTTP+SSE MCP transport is supported.
+- Feed watches with previews of filtered matches, read-only MCP and HTML watch adapters,
+  independent digests, and routine history.
+
+### Integrations
+
+- T3 Code connects through local OAuth and bots reach it over MCP. Remote sign-in is bound to
+  paired phones, and access is approved from the phone Inbox.
+- Scoped multi-repo runs and exact-target pull request publishing.
+- OpenCode Go Flash workers with Pro escalation.
+- A research workspace with an offline-first arXiv paper library and schedules, a local
+  experiment runner, and a Swarm report dashboard.
+
+### Runs and review
+
+- Run progress heartbeats, diffstat summaries, and runtime checks scoped to the changed areas.
+  Worker output is kept when a worktree's .git is repointed, and occupied worktrees are preserved.
+- Inline clickable subagent links with dedicated run and bot subagent pages.
+- RunView groups work summaries inline with the prose. Checkpoints are consolidated in Activity
+  with retry, fork settings and confirmed restore.
+- A local run performance report.
+
+### Appearance
+
+- Dark red accents over white and layered charcoal. A White Gold finish, and neutral Obsidian
+  and Soft Slate palettes with live appearance previews.
+- A fluid, interruptible mobile drawer gesture, and Settings and Inbox layouts that fit narrow screens.
+
+### Performance
+
+- Cached run logs, less daemon, mobile and relay polling, compressed assets and split web chunks.
+
+### Fixes
+
+- Fixed the desktop build errors that stopped the 2.2.0 desktop installers.
+- Fixed a bot completion mutex deadlock.
+
 ## 2.2.0
 
 ### Studio

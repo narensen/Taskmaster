@@ -2658,6 +2658,8 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                         "title": frame.get("title"),
                     }));
                 }
+                // A tab-only request must never capture the entire desktop.
+                return Err("Chrome tab unavailable. Check the extension on your computer.".into());
             }
             let body: crate::api::ops::ScreenPreviewBody =
                 serde_json::from_value(relay_screen_body(payload)).map_err(|e| format!("{e}"))?;

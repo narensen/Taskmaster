@@ -83,8 +83,11 @@ export { typing };
 
 type NavItem = { to: string; label: string; icon: ComponentType<{ size: number; strokeWidth?: number }>; active?: (p: string) => boolean };
 
+const botsActive = (path: string) => path === "/" || path === "/bots" || path.startsWith("/bots/");
+const runsActive = (path: string) => path === "/runs" || path.startsWith("/runs/") || path.startsWith("/races/");
+
 const BOT_DESTINATIONS: NavItem[] = [
-  { to: "/", label: "Bots", icon: TaskmasterMark, active: (p) => p === "/" || p === "/bots" || p.startsWith("/bots/") },
+  { to: "/", label: "Bots", icon: TaskmasterMark, active: botsActive },
   { to: "/routines", label: "Routines", icon: Clock },
   { to: "/research", label: "Research", icon: BookOpen },
   { to: "/inbox", label: "Inbox", icon: Inbox },
@@ -94,7 +97,7 @@ const BOT_DESTINATIONS: NavItem[] = [
 ];
 
 const ADE_DESTINATIONS: NavItem[] = [
-  { to: "/runs", label: "Runs", icon: LayoutGrid, active: (p) => p === "/runs" || p === "/runs/new" || p.startsWith("/runs/") || p.startsWith("/races/") },
+  { to: "/runs", label: "Runs", icon: LayoutGrid, active: runsActive },
   { to: "/swarm", label: "Swarm", icon: ChartNoAxesColumn },
   { to: "/reviews", label: "Reviews", icon: GitPullRequest },
   { to: "/files", label: "Files", icon: FolderTree },
@@ -1108,6 +1111,7 @@ function SideBots({
               type="button"
               className={`side-bot-row ${picked ? "on" : ""} ${isNew ? "is-entering" : ""}`}
               style={{ "--bot-i": index } as CSSProperties}
+              aria-current={picked ? "true" : undefined}
               data-bot-id={b.id}
               data-testid={`bot-roster-${b.id}`}
               onClick={() => {
@@ -1627,6 +1631,8 @@ export function App() {
   const adeOpen = Boolean(p.showCoding) || inAdeStudio;
   const showGit = inAdeStudio && path !== "/runs";
   const showBots = p.showBots !== false;
+  const quickActive = showBots ? path === "/routines" : runsActive(path);
+  const devicesActive = path === "/connect" || path.startsWith("/connect/");
   const toggleAdeStudio = () => {
     if (adeOpen) {
       setPrefs({ showCoding: false });
@@ -1764,14 +1770,16 @@ export function App() {
             <nav inert={drawer} className="mobile-bottom-bar" aria-label="Quick navigation">
               <Link
                 to="/"
-                className={`mbar-item ${path === "/" || path.startsWith("/bots") ? "on" : ""}`}
+                aria-current={botsActive(path) ? "page" : undefined}
+                className={`mbar-item ${botsActive(path) ? "on" : ""}`}
                 onClick={closeDrawer}
               >
                 <TaskmasterMark size={20} />
                 <span>Bots</span>
                 {waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
               </Link>
-              <Link to={showBots ? "/routines" : "/runs"} className={`mbar-item ${path === (showBots ? "/routines" : "/runs") ? "on" : ""}`} onClick={closeDrawer}>
+              <Link to={showBots ? "/routines" : "/runs"} aria-current={quickActive ? "page" : undefined}
+                className={`mbar-item ${quickActive ? "on" : ""}`} onClick={closeDrawer}>
                 {showBots ? <Clock size={17} /> : <LayoutGrid size={17} />}
                 <span>{showBots ? "Routines" : "Runs"}</span>
               </Link>
@@ -1782,7 +1790,8 @@ export function App() {
               </Link>
               <Link
                 to="/connect"
-                className={`mbar-item ${path.startsWith("/connect") ? "on" : ""}`}
+                aria-current={devicesActive ? "page" : undefined}
+                className={`mbar-item ${devicesActive ? "on" : ""}`}
                 onClick={closeDrawer}
               >
                 <Laptop size={16} strokeWidth={1.7} />

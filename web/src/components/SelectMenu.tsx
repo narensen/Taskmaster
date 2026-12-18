@@ -87,6 +87,15 @@ export function SelectMenu<V extends string = string>({
             align={align}
             sideOffset={6}
             collisionPadding={12}
+            onOpenAutoFocus={(event) => {
+              const selected = (event.target as HTMLElement).querySelector<HTMLElement>(
+                '[role="option"][aria-selected="true"]:not(:disabled)',
+              );
+              if (selected) {
+                event.preventDefault();
+                selected.focus();
+              }
+            }}
             sticky="always"
             hideWhenDetached
           >

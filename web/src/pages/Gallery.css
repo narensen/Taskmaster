@@ -312,3 +312,22 @@
 .shell .start-options .role-deck .seat .prov-btn:hover { background: var(--bg-hover) !important; }
 .shell .start-options .role-deck .seat { min-height: auto; }
 .shell .start-options .deck-suggest-actions button:disabled { opacity: 1; color: var(--muted); }
+
+/* Keep the secondary actions in reading order when the approval wraps. */
+@media (max-width: 480px) {
+  .shell .start-page .start-tools {
+    padding-inline: 0;
+    gap: 2px 14px;
+  }
+  .shell .start-page .start-tools :is(.start-text, .icon, .start-check) {
+    min-height: 44px;
+    margin-inline: 0;
+  }
+  .shell .start-page .start-tools .icon { margin-left: auto; min-width: 44px; }
+  .shell .start-page .start-tools .start-check {
+    flex-basis: 100%;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+  }
+  .shell .start-page .ask-issue-bar input { min-width: 0; }
+}

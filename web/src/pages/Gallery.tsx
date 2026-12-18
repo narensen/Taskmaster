@@ -5,7 +5,7 @@ import {
   ChevronDown,
   Coins,
   Link2,
-  ListChecks,
+  Copy,
   Paperclip,
   Settings2,
   X,
@@ -195,6 +195,11 @@ export function Gallery({ currentProject = false }: { currentProject?: boolean }
   const [remember, setRemember] = useState(false);
   const [budgetCap, setBudgetCap] = useState<string>("");
   const [issueOpen, setIssueOpen] = useState(false);
+  const issueTrigger = useRef<HTMLButtonElement>(null);
+  const closeIssue = () => {
+    setIssueOpen(false);
+    issueTrigger.current?.focus();
+  };
   const [issueUrl, setIssueUrl] = useState("");
   const [readingFiles, setReadingFiles] = useState(false);
   const [importingIssue, setImportingIssue] = useState(false);
@@ -563,12 +568,12 @@ export function Gallery({ currentProject = false }: { currentProject?: boolean }
         <AttachmentStrip testId={currentProject ? "staged-attachments" : "gallery-staged-attachments"} files={stagedFiles} onRemove={(idx) => setStagedFiles((prev) => prev.filter((_, i) => i !== idx))} />
           <div className="start-tools">
             <button type="button" className="start-text" aria-expanded={templatesOpen}
-              onClick={() => setTemplatesOpen(!templatesOpen)}
+              onClick={() => { setIssueOpen(false); setTemplatesOpen(!templatesOpen); }}
               data-testid="templates-toggle">
               {template || "Templates"} <ChevronDown size={13} />
             </button>
             <button type="button" className="start-text" aria-label="Import issue" aria-expanded={issueOpen}
-              data-testid="gallery-issue-btn" onClick={() => setIssueOpen(!issueOpen)}>
+              ref={issueTrigger} data-testid="gallery-issue-btn" onClick={() => { setTemplatesOpen(false); setIssueOpen(!issueOpen); }}>
               <Link2 size={14} />Import issue
             </button>
             {currentProject && <button className="icon" type="button" title="Copy prompt link" data-testid="copy-prompt-link"
@@ -577,7 +582,7 @@ export function Gallery({ currentProject = false }: { currentProject?: boolean }
                 if (!text) return toast("Write a prompt first");
                 try { await navigator.clipboard.writeText(promptLink(text, runMode)); toast("Prompt link copied"); }
                 catch { toast("Couldn’t copy the link", "Allow clipboard access and try again."); }
-              }}><ListChecks size={16} /></button>}
+              }}><Copy size={16} /></button>}
             {currentProject && approve}
             {needsChoice && !setup && !providers.error && !providers.isLoading && (
               <button type="button" className="start-text start-choose" onClick={(event) => { optionOpener.current = event.currentTarget; setAdvanced(true); }}>Choose providers</button>
@@ -597,6 +602,12 @@ export function Gallery({ currentProject = false }: { currentProject?: boolean }
         {issueOpen && (
           <form
             className="ask-issue-bar"
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                event.stopPropagation();
+                closeIssue();
+              }
+            }}
             data-testid={currentProject ? "issue-import-bar" : "gallery-issue-bar"}
             onSubmit={(e) => {
               e.preventDefault();
@@ -613,7 +624,7 @@ export function Gallery({ currentProject = false }: { currentProject?: boolean }
             <button className="small primary" disabled={importingIssue || !issueUrl.trim()}>
               {importingIssue ? "Importing…" : "Import"}
             </button>
-            <button type="button" className="icon" onClick={() => setIssueOpen(false)} aria-label="Close issue import">
+            <button type="button" className="icon" onClick={closeIssue} aria-label="Close issue import">
               <X size={14} />
             </button>
           </form>

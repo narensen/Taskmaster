@@ -28624,3 +28624,23 @@ a,
 @media (prefers-reduced-motion: reduce) {
   .sheet.is-swiping { will-change: auto; }
 }
+
+/* Menus can open inside a short dialog or above the software keyboard. */
+.pop.select-pop {
+  min-width: min(max(168px, var(--radix-popover-trigger-width)), calc(100vw - 24px));
+  max-height: min(300px, var(--radix-popover-content-available-height, 80dvh));
+  overscroll-behavior: contain;
+  scroll-padding: 4px;
+}
+.select-pop .select-item-label,
+.select-pop .select-item-hint {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.select-pop .select-item:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  .select-pop .select-item { min-height: 44px; }
+}

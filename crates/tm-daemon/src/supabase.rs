@@ -1921,10 +1921,7 @@ async fn collect_snapshot(
     // relay row and cloud snapshot carry the exact desktop fields (bot_desktop, backends,
     // display_scale, virtual desktop availability/hints and Chrome flags).
     let ext_state_snap = crate::chrome_extension::ChromeExtensionHub::global().status();
-    let comp_caps_snap = normalize_relay_computer_capabilities(comp_caps.clone(), &ext_state_snap);
-    let ext_connected = ext_state_snap.connected;
-    let ext_paused = ext_state_snap.paused;
-    let ext_tabs = ext_state_snap.tab_count;
+    let comp_caps_snap = normalize_relay_computer_capabilities(comp_caps, &ext_state_snap);
     let computer_row = json!({
         "machine_id": cfg.machine_id,
         "enabled": comp_enabled,
@@ -1934,8 +1931,8 @@ async fn collect_snapshot(
         "screen_hash": next_hash,
         "screen_updated_at": screen_upload.as_ref().map(|_| rfc3339_now()),
         "sessions_json": Value::Array(sessions_detail),
-        "chrome_extension_json": ext_state_snap.clone(),
-        "capabilities_json": comp_caps_snap.clone(),
+        "chrome_extension_json": ext_state_snap,
+        "capabilities_json": comp_caps_snap,
         "updated_at": rfc3339_now(),
     });
 
@@ -2077,8 +2074,8 @@ async fn collect_snapshot(
             "machine_id": cfg.machine_id,
             "namespace": "computer_status",
             "state_json": {
-                "capabilities": comp_caps_snap.clone(),
-                "chrome_extension": ext_state_snap.clone(),
+                "capabilities": comp_caps_snap,
+                "chrome_extension": ext_state_snap,
             },
             "updated_at": now_ts,
         }),
@@ -2113,9 +2110,9 @@ async fn collect_snapshot(
             "memory_count": memory_ids.len(),
             "computer_enabled": comp_enabled,
             "computer_mode": comp_mode,
-            "chrome_extension_connected": ext_connected,
-            "chrome_extension_paused": ext_paused,
-            "chrome_extension_tabs": ext_tabs,
+            "chrome_extension_connected": ext_state_snap.connected,
+            "chrome_extension_paused": ext_state_snap.paused,
+            "chrome_extension_tabs": ext_state_snap.tab_count,
         },
     });
 

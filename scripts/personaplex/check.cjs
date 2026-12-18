@@ -63,6 +63,12 @@ async function test() {
   await rejected({}, 401);
   await rejected({headers: {...headers, "X-Taskmaster-Audio": "invalid"}}, 400);
   if (opus) headers["X-Taskmaster-Audio"] = "opus-v1";
+  if (opus && process.env.TM_VOICE_PREPARE === "1") {
+    const prepare = new URL("/api/voice/prepare", origin);
+    assert.equal((await fetch(prepare, { method: "POST" })).status, 401);
+    assert.equal((await fetch(prepare, { method: "POST", headers })).status, 200);
+    await new Promise(resolve => setTimeout(resolve, 14000));
+  }
   const start = performance.now();
   const ws = new WebSocket(url, { headers });
   const [ready] = await once(ws, "message");
@@ -109,6 +115,18 @@ async function test() {
   }
   ws.send(Buffer.alloc(7));
   await once(ws, "close");
+  if (opus && process.env.TM_VOICE_RECONNECT === "1") {
+    await new Promise(resolve => setTimeout(resolve, 14000));
+    const before = performance.now();
+    const next = new WebSocket(url, { headers });
+    const [hello] = await once(next, "message");
+    assert.equal(hello.toString(), "opus-v1");
+    const elapsed = Math.round(performance.now() - before);
+    console.log("Fresh standby call ready in", elapsed, "ms");
+    assert.ok(elapsed < 2000, "Standby worker missed");
+    next.close();
+    await once(next, "close");
+  }
   const decoded = opus ? convert("decode", output) : output;
   assert.equal(decoded.length, count * 3840);
   if (process.argv[3]) fs.writeFileSync(process.argv[3], decoded);

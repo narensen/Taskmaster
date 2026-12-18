@@ -916,6 +916,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/macros/{name}/run", post(ops::run_computer_macro))
         .route("/api/computer/macros/{name}/remove", post(ops::remove_computer_macro))
         .route("/api/computer/open-file", post(ops::open_computer_file))
+        .route("/api/voice/prepare", post(duplex::prepare))
         .route("/api/voice/duplex", get(duplex::connect))
         .route("/api/voice/conversation", post(ops::voice_conversation))
         .route("/api/computer/voice/speak", post(ops::computer_voice_speak))
@@ -1079,7 +1080,7 @@ fn router(app: Arc<App>) -> Router {
 // Access.
 
 fn required_scope(method: &Method, path: &str) -> &'static str {
-    if path == "/api/voice/duplex" { return "runs:write"; }
+    if matches!(path, "/api/voice/duplex" | "/api/voice/prepare") { return "runs:write"; }
     if path.starts_with("/api/connect/supabase") || matches!(path,
         "/api/connect/network" | "/api/t3-code/connect" | "/api/t3-code/sync") {
         return "admin";

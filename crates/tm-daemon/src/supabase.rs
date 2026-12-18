@@ -783,14 +783,18 @@ impl SupabaseBridge {
         let cmd_task = tokio::task::spawn_blocking(move || cmd_client.fetch_pending_commands(&mid_cmds));
         let mem_task = tokio::task::spawn_blocking(move || mem_client.fetch_user_memories(&mid_mem));
         let commands_res = cmd_task.await;
-        let remote_mems = mem_task.await.unwrap_or_else(|_| Ok(Vec::new()));
-        let Ok(Ok(commands)) = commands_res else {
+
+        let Ok(Ok(mut commands)) = commands_res else {
             let mut rt = self.runtime.lock().unwrap();
             rt.online = false;
             rt.last_error = Some("Could not read phone commands. Check relay permissions and sync again.".into());
             return false;
         };
 
+        // A phone checking T3 can also be starting a call. Prioritize one
+        // bounded batch of commands before memory sync and slow tool discovery.
+        commands.sort_by_key(|cmd| !matches!(cmd.kind.as_str(), "voice.duplex" | "voice.prepare"));
+        let phone_active = !commands.is_empty();
         for cmd in commands {
             let claim_client = client.clone();
             let mid_claim = cfg.machine_id.clone();
@@ -805,13 +809,23 @@ impl SupabaseBridge {
                 continue;
             }
             let clear_payload = matches!(cmd.kind.as_str(), "t3_code.auth.finish" | "push.phone" | "voice.conversation");
-            let outcome = if cmd.kind == "voice.duplex" {
+            let outcome = if matches!(cmd.kind.as_str(), "voice.duplex" | "voice.prepare") {
                 let relay = client.clone();
                 let machine = cfg.machine_id.clone();
                 let user = cmd.user_id.clone();
                 let paired = tokio::task::spawn_blocking(move || !user.is_empty() && relay.list_phones(&machine)
                     .is_ok_and(|phones| phones.iter().any(|p| p.user_id == user))).await.unwrap_or(false);
-                if paired {
+                if paired && cmd.kind == "voice.prepare" {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default().as_secs();
+                    let requested = cmd.payload_json["at"].as_u64().unwrap_or_default();
+                    if requested.abs_diff(now) <= 30 {
+                        crate::api::duplex::prepare_next().map(|()| json!({"ok":true}))
+                            .map_err(|_| "Install the PersonaPlex worker first.".to_string())
+                    } else {
+                        Err("Voice preparation expired.".into())
+                    }
+                } else if paired {
                     crate::api::duplex::start_cloud_call(&cfg.url, &cfg.publishable_key, &cmd.payload_json).await
                 } else {
                     Err("Phone pairing could not be verified.".into())
@@ -841,7 +855,7 @@ impl SupabaseBridge {
         }
 
         // 2.5 Merge any remote personal user memories saved from paired devices before pushing
-        if let Ok(remote_mems) = remote_mems {
+        if let Ok(Ok(remote_mems)) = mem_task.await {
             crate::user_memory::UserMemoryStore::global().merge_remote(remote_mems);
         }
 
@@ -908,7 +922,7 @@ impl SupabaseBridge {
                 rt.last_error = Some(redact_text(&format!("{err:#}")));
             }
         }
-        has_active
+        has_active || phone_active
     }
 
     /// Provision a new paired phone user + one-time pairing offer in Supabase.

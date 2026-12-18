@@ -52,8 +52,7 @@ int main(int argc, char **argv) {
     auto decoder = mimi_decode_alloc_context(codec);
     if (moshi_lm_personaplex_load_voice(ctx, gen, (root + "voices/NATF0.gguf").c_str())) return 6;
     moshi_lm_personaplex_system_prompt(ctx, gen, tokenizer,
-        "You are Taskmaster, a friendly voice companion. Talk naturally in concise English. "
-        "You can only talk. You cannot perform actions or access devices.");
+        "Taskmaster. Concise English conversation only. No tools.");
     moshi_lm_start(ctx, gen, 0.8f, 0.7f);
 
     std::array<int16_t, 1920> pcm{};

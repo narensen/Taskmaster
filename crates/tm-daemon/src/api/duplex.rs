@@ -77,26 +77,90 @@ pub(super) async fn connect(mut req: Request) -> Result<Response, ApiError> {
     Ok(response)
 }
 
-async fn conversation(socket: &mut Socket, dir: PathBuf, opus: bool) -> anyhow::Result<()> {
+struct Worker {
+    child: tokio::process::Child,
+    chat: tokio::sync::watch::Receiver<()>,
+    _gpu: tokio::sync::RwLockWriteGuard<'static, ()>,
+}
+
+// Only unused workers can enter standby. Never recycle a conversation or its audio.
+static NEXT: tokio::sync::Mutex<Option<Worker>> = tokio::sync::Mutex::const_new(None);
+
+async fn launch(dir: &std::path::Path, opus: bool) -> anyhow::Result<Worker> {
     use crate::computer_team::{CHAT_REQUESTED, LOCAL_GPU};
     let mut chat = CHAT_REQUESTED.subscribe();
-    let _gpu = LOCAL_GPU.try_write()?;
+    let gpu = LOCAL_GPU.try_write()?;
     tokio::select! {
         _ = chat.changed() => anyhow::bail!("Local chat needs the GPU"),
         result = check_gpu() => result?,
     }
-    let mut worker = Command::new(dir.join("tm-voice")).current_dir(dir).args(opus.then_some("--opus"))
+    let child = Command::new(dir.join("tm-voice")).current_dir(dir).args(opus.then_some("--opus"))
         .kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let result = tokio::select! {
-        _ = chat.changed() => Err(anyhow::anyhow!("Local chat needs the GPU")),
-        result = stream_audio(socket, &mut worker, opus) => result,
+    Ok(Worker { child, chat, _gpu: gpu })
+}
+
+pub(crate) fn prepare_next() -> Result<(), ApiError> {
+    let dir = worker_dir()?;
+    tokio::spawn(standby(dir));
+    Ok(())
+}
+
+pub(super) async fn prepare(req: Request) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    if bearer(req.headers()).is_none() || req.headers().contains_key("cookie") {
+        return Err(fail(StatusCode::UNAUTHORIZED, "Pair the phone to prepare voice."));
+    }
+    prepare_next()?;
+    Ok(axum::Json(serde_json::json!({"ok": true})))
+}
+
+async fn standby(dir: PathBuf) {
+    let mut slot = NEXT.lock().await;
+    if slot.is_some() || CALL.available_permits() == 0 { return; }
+    let Ok(worker) = launch(&dir, true).await else { return };
+    let id = worker.child.id();
+    let mut chat = worker.chat.clone();
+    *slot = Some(worker);
+    drop(slot);
+    tokio::select! {
+        _ = chat.changed() => {},
+        _ = tokio::time::sleep(Duration::from_secs(45)) => {},
+    }
+    let mut slot = NEXT.lock().await;
+    if slot.as_ref().is_some_and(|w| w.child.id() == id)
+        && let Some(mut worker) = slot.take() {
+        let _ = worker.child.kill().await;
+    }
+}
+
+async fn conversation(socket: &mut Socket, dir: PathBuf, opus: bool) -> anyhow::Result<()> {
+    let mut cached = NEXT.lock().await.take();
+    if let Some(w) = &mut cached
+        && (!opus || w.child.try_wait()?.is_some()) {
+        let _ = w.child.kill().await;
+        cached = None;
+    }
+    let mut worker = match cached {
+        Some(worker) => worker,
+        None => launch(&dir, opus).await?,
     };
-    // Reap the process before releasing the GPU lock to a waiting chat.
-    timeout(Duration::from_secs(3), worker.kill()).await??;
+    let mut spoke = false;
+    let result = tokio::select! {
+        _ = worker.chat.changed() => Err(anyhow::anyhow!("Local chat needs the GPU")),
+        result = stream_audio(socket, &mut worker.child, opus, &mut spoke) => result,
+    };
+    timeout(Duration::from_secs(3), worker.child.kill()).await??;
+    drop(worker);
+    if opus && spoke && result.is_ok() {
+        tokio::spawn(async move {
+            // Let the outgoing call release its single-call permit first.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            standby(dir).await;
+        });
+    }
     result
 }
 
-async fn stream_audio(socket: &mut Socket, worker: &mut tokio::process::Child, opus: bool) -> anyhow::Result<()> {
+async fn stream_audio(socket: &mut Socket, worker: &mut tokio::process::Child, opus: bool, spoke: &mut bool) -> anyhow::Result<()> {
     let mut input = worker.stdin.take().unwrap();
     let mut output = worker.stdout.take().unwrap();
     let mut ready = [0; 5];
@@ -114,6 +178,7 @@ async fn stream_audio(socket: &mut Socket, worker: &mut tokio::process::Child, o
                     input.write_all(&data).await?;
                     output.read_exact(&mut reply).await?;
                     socket.send(Message::Binary(reply.clone().into())).await?;
+                    *spoke = true;
                     Ok::<_, anyhow::Error>(())
                 }).await??;
             }

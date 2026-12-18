@@ -2,6 +2,7 @@ import { toByteArray } from "base64-js";
 import type { MachineProfile, MachineRole, TransportTier } from "../types";
 
 export interface ParsedPairingPayload {
+  alternate?: { url: string; code: string };
   directUrl?: string;
   tailscaleUrl?: string;
   code?: string;
@@ -551,7 +552,17 @@ export function scanOffer(raw: string): ParsedPairingPayload | null {
     if (!/^https:\/\/[a-z0-9.-]+(:\d+)?\/?$/i.test(offer.supabaseUrl) ||
         !offer.email || !offer.password || !offer.supabaseAnonKey || !offer.supabaseMachineId) return null;
     // A hosted phone page is not a daemon.
-    return { ...offer, directUrl: undefined, tailscaleUrl: undefined };
+    // Only the distinct direct offer can be sent to the HTTPS route.
+    // Never forward the relay password, claim code or session to the web host.
+    let alternate: ParsedPairingPayload["alternate"];
+    try {
+      const params = new URLSearchParams(new URL(raw).hash.slice(1));
+      const route = params.get("https");
+      const code = params.get("device");
+      if (route && code && code !== offer.code && /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(route))
+        alternate = { url: new URL(route).origin, code };
+    } catch { /* Standalone JSON offers have no URL fragment. */ }
+    return { ...offer, alternate, directUrl: undefined, tailscaleUrl: undefined };
   }
   if (!/^https?:\/\/[^/?#@]+\/pair#code=[^&]+$/i.test(raw)) return null;
   return offer;

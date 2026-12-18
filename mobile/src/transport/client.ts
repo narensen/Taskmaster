@@ -299,7 +299,7 @@ export class TaskmasterClient {
       }
     );
     const scopedPayload =
-      this.machine.activeProject && !payload.project && kind !== "project.open"
+      this.machine.activeProject && !payload.project && kind !== "project.open" && kind !== "voice.duplex"
         ? { ...payload, project: this.machine.activeProject }
         : payload;
 
@@ -389,6 +389,15 @@ export class TaskmasterClient {
       () => this.directJson<{ project: string }>("/api/projects/open", { method: "POST", body: { path } }),
       () => this.sendRelayCommand<{ project: string }>("project.open", { path })
     );
+  }
+
+  async cloudVoiceOffer(publicKey: string) {
+    const base = normalizeBaseUrl(this.machine.supabaseUrl || "");
+    const key = this.machine.supabaseAnonKey;
+    if (!/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(base) || !key) throw Error("Pair Cloud relay first.");
+    const answer = await this.sendRelayCommand<{ topic: string; publicKey: string }>("voice.duplex", { publicKey }, 30000);
+    const endpoint = base.replace(/^https:/i, "wss:") + "/realtime/v1/websocket?apikey=" + encodeURIComponent(key) + "&vsn=1.0.0";
+    return { ...answer, endpoint };
   }
 
   duplexEndpoint() {

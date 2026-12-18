@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Image,
   Linking,
   Platform,
@@ -21,7 +22,7 @@ import { TaskmasterClient } from "../transport/client";
 interface PairScreenProps {
   theme: ThemePalette;
   initialLink?: string | null;
-  onPaired: (machine: MachineProfile) => void;
+  onPaired: (machine: MachineProfile, extra?: MachineProfile) => void;
   onCancel?: () => void;
 }
 
@@ -101,7 +102,20 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       } else {
         await client.pairWithCode(offer.code);
       }
-      onPaired(await client.refreshTier());
+      const paired = await client.refreshTier();
+      if (offer.alternate) {
+        const { url, code } = offer.alternate;
+        const direct = new TaskmasterClient({ id: paired.id + "-direct", name: paired.name,
+          role: paired.role, directUrl: url, tier: "offline", online: false });
+        try {
+          await direct.pairWithCode(code);
+          onPaired(paired, await direct.refreshTier());
+          return;
+        } catch {
+          Alert.alert("Cloud connected", "The HTTPS route was unavailable. You can still use PersonaPlex over Cloud relay.");
+        }
+      }
+      onPaired(paired);
     } catch {
       setError("Couldn’t pair. Check the computer is online and scan a new QR code.");
     } finally {
@@ -198,7 +212,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
     >
       {assistant && <Assistant persona={assistant === "persona"} theme={theme} context={() => ""} close={() => setAssistant(undefined)} />}
       {!scanning && <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 18 }}>
-        <Image source={require("../../assets/bots/icon.png")} style={{ width: 46, height: 46, borderRadius: 14 }} />
+        <Image source={require("../../assets/t-bot.png")} style={{ width: 46, height: 46, borderRadius: 14 }} />
         <Text style={{ color: theme.ink, fontSize: 21, fontWeight: "600" }}>Taskmaster</Text>
       </View>}
       <View style={styles.headerRow}>
@@ -239,7 +253,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         <View style={{ gap: 12 }}>
         <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant("persona")}>
           <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>PersonaPlex</Text>
-          <Text style={{ color: theme.muted }}>Pair directly for live voice conversations</Text>
+          <Text style={{ color: theme.muted }}>Pair with Cloud relay or a direct computer for voice calls</Text>
         </Pressable>
         <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant("assistant")}>
           <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>Use Assistant on this phone</Text>

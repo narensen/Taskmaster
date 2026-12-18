@@ -804,6 +804,7 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
   const [phoneLabel, setPhoneLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [pairing, setPairing] = useState<SupabasePairResult | null>(null);
+  const [phoneHttps, setPhoneHttps] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
   useEffect(() => {
     if (!pairing) return;
@@ -900,7 +901,14 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
     setBusy(true);
     setError(null);
     try {
-      const made = await api.pairSupabase({ label: phoneLabel.trim() || "Phone" });
+      const label = phoneLabel.trim() || "Phone";
+      const route = phoneHttps.trim().replace(/\/+$/, "");
+      if (route && !/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(route)) throw Error("Use a direct HTTPS origin.");
+      const made = await api.pairSupabase({ label });
+      if (route) {
+        const direct = await api.createPairing({ label, kind: "phone" });
+        made.pair_fragment += "&" + new URLSearchParams({ https: route, device: direct.code });
+      }
       setPairing(made);
       void status.reload();
     } catch (err) {
@@ -1074,6 +1082,10 @@ function SupabaseCard({ routes }: { routes: ConnectRoute[] | undefined }) {
                 placeholder="iPhone / Pixel"
                 maxLength={60}
               />
+            </label>
+            <label className="connect-field">
+              <span>Also pair direct HTTPS on Android (optional)</span>
+              <input type="url" value={phoneHttps} placeholder="https://computer.example.com" onChange={e => { setPhoneHttps(e.target.value); setPairing(null); }} />
             </label>
             <button type="button" className="primary small" disabled={busy || changedProject} onClick={() => void makePhone()} data-testid="supabase-pair-btn">
               Create pairing QR

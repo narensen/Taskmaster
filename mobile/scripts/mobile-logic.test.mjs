@@ -476,7 +476,7 @@ test("TaskmasterClient supports direct bot job routes and Supabase relay catch-u
   const relayUrls = [];
   const relayClient = new TaskmasterClient(
     {
-      id: "m2",
+      id: "m2", activeProject: "/old",
       name: "Laptop",
       role: "laptop",
       supabaseUrl: "https://demo.supabase.co",
@@ -500,7 +500,7 @@ test("TaskmasterClient supports direct bot job routes and Supabase relay catch-u
       }
       if (s.includes("/rest/v1/tm_commands?id=eq.cmd-99")) {
         return new Response(
-          JSON.stringify([{ status: "done", result_json: { ok: true, wav_base64: "UklGRg==", cloud_fallback: true } }]),
+          JSON.stringify([{ status: "done", result_json: { topic: "call", publicKey: "peer", ok: true, wav_base64: "UklGRg==", cloud_fallback: true } }]),
           { status: 200 }
         );
       }
@@ -517,6 +517,12 @@ test("TaskmasterClient supports direct bot job routes and Supabase relay catch-u
   assert.equal(tts.wavBase64, "UklGRg==");
   assert.equal(tts.cloudFallback, true);
   assert.match(String(relayUrls[1].body), /voice\.speak/);
+  const offer = await relayClient.cloudVoiceOffer("ephemeral");
+  const command = JSON.parse(relayUrls.find(r => r.body?.includes("voice.duplex")).body);
+  assert.deepEqual(command.payload_json, { publicKey: "ephemeral" });
+  assert.equal(offer.topic, "call");
+  assert.equal(offer.publicKey, "peer");
+  assert.equal(offer.endpoint, "wss://demo.supabase.co/realtime/v1/websocket?apikey=anon-key&vsn=1.0.0");
 });
 
 test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, and relay catch-up", async () => {
@@ -1164,4 +1170,15 @@ test("directory matches web activity priority and orders finished runs by time",
   ]);
   assert.equal(activity.get("a").status, "needs_human");
   assert.equal(activity.get("taskmaster-pa").created_at, 3);
+});
+
+test("one QR keeps direct HTTPS and relay authorizations separate", () => {
+  const payload = { v: 1, url: "https://abc.supabase.co", anonKey: "key", machineId: "desk",
+    email: "phone@example.com", password: "test", code: "cloud-claim" };
+  const qr = "taskmaster://pair#pair=" + Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const both = scanOffer(qr + "&https=https%3A%2F%2Flaptop.example&device=direct-claim");
+  assert.deepEqual(both.alternate, { url: "https://laptop.example", code: "direct-claim" });
+  assert.equal(both.code, "cloud-claim");
+  assert.equal(scanOffer(qr + "&https=http://desk&device=direct-claim").alternate, undefined);
+  assert.equal(scanOffer(qr + "&https=https://desk&device=cloud-claim").alternate, undefined);
 });

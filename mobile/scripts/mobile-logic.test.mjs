@@ -1391,3 +1391,17 @@ test("an unsupported desktop stream stops without trying the relay", async () =>
   await new Promise(resolve => client.subscribeDesktop(assert.fail, resolve));
   assert.equal(requests, 1);
 });
+
+test("phone typing stays direct and never retries through the relay", async () => {
+  const client = new TaskmasterClient({...connection, tier:"relay"}, assert.fail);
+  await assert.rejects(client.typeDuringHandoff("job","ho","id","hello"), /direct connection/);
+  const direct = new TaskmasterClient(connection, async (url, init) => {
+    assert.equal(new URL(url).pathname, "/api/computer/act");
+    const body = JSON.parse(init.body);
+    assert.equal(body.control, "type");
+    assert.equal(body.handoff_id, "ho");
+    assert.equal(body.text, "hello");
+    return Response.json({ok:true});
+  });
+  await direct.typeDuringHandoff("job","ho","id","hello");
+});

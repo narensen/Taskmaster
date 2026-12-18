@@ -25,6 +25,8 @@ const methods = new Set([
   "captureComputerScreen",
   "getDexterStatus",
   "clickDuringHandoff",
+  "requestDesktopControl",
+  "typeDuringHandoff",
   "getT3CodeStatus",
   "prepareVoice",
   "converseBot",

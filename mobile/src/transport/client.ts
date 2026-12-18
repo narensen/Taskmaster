@@ -920,8 +920,22 @@ export class TaskmasterClient {
     );
   }
 
-  async clickDuringHandoff(session_id: string, handoff_id: string, click_id: string, x: number, y: number): Promise<void> {
-    const body = { action: "phone_click", session_id, handoff_id, click_id, x, y, sent_ms: Date.now() };
+  async typeDuringHandoff(session_id: string, handoff_id: string, click_id: string, text: string): Promise<void> {
+    if (!this.canDirect()) throw Error("Typing requires a direct connection.");
+    const body = { action: "phone_control", control: "type", text, session_id, handoff_id, click_id,
+      x: 0, y: 0, sent_ms: Date.now() };
+    await this.directJson("/api/computer/act", { method: "POST", body });
+  }
+
+  async requestDesktopControl(session_id: string, pending: boolean): Promise<void> {
+    return this.phoneInput({ action: "phone_takeover", session_id, pending, sent_ms: Date.now() });
+  }
+
+  async clickDuringHandoff(session_id: string, handoff_id: string, click_id: string, x: number, y: number, control?: string): Promise<void> {
+    return this.phoneInput({ action: control ? "phone_control" : "phone_click", control, session_id, handoff_id, click_id, x, y, sent_ms: Date.now() });
+  }
+
+  private async phoneInput(body: Record<string, unknown>): Promise<void> {
     // Never retry a click over another transport after an ambiguous response.
     if (this.canDirect()) {
       await this.directJson("/api/computer/act", { method: "POST", body });

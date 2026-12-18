@@ -185,11 +185,19 @@ function Turn({
   );
 }
 
-function DesktopWatch({ client, close, handoff, session, canReturn, act, busy }: {
-  client: TaskmasterClient; close: () => void; handoff?: string; session?: string; canReturn: boolean; act: Act; busy: boolean;
+function DesktopWatch({ client, close, handoff, session, running, canReturn, act, busy }: {
+  client: TaskmasterClient; close: () => void; handoff?: string; session?: string; running: boolean; canReturn: boolean; act: Act; busy: boolean;
 }) {
   const [dexter, setDexter] = useState("Checking Dexter…");
   const [armed, setArmed] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [typed, setTyped] = useState("");
+  useEffect(() => {
+    if (!running) setPending(false);
+    if (!pending) return;
+    const timer = window.setTimeout(() => setPending(false), 60000);
+    return () => clearTimeout(timer);
+  }, [pending, running]);
   const received = useRef(0);
   const [direct, setDirect] = useState(false);
   const [fast, setFast] = useState(false);
@@ -202,7 +210,7 @@ function DesktopWatch({ client, close, handoff, session, canReturn, act, busy }:
     });
     return () => { active = false; };
   }, [client]);
-  useEffect(() => setArmed(false), [handoff]);
+  useEffect(() => { setArmed(false); setTyped(""); }, [handoff]);
   const [frame, setFrame] = useState("");
   const [error, setError] = useState("");
   useEffect(() => {
@@ -264,6 +272,20 @@ function DesktopWatch({ client, close, handoff, session, canReturn, act, busy }:
       window.removeEventListener("pagehide", stop);
     };
   }, [client, close, streaming, handoff]);
+  function input(x: number, y: number, control?: string) {
+    if (!session || !handoff || busy) return;
+    setArmed(false);
+    void act(async () => {
+      if (Date.now() - received.current > 6000) throw Error("Wait for a fresh desktop image.");
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+      if (control === "type") {
+        await client.typeDuringHandoff(session, handoff, id, typed);
+        setTyped("");
+      } else {
+        await client.clickDuringHandoff(session, handoff, id, x, y, control);
+      }
+    }, control ? "Control sent" : "Desktop clicked");
+  }
   return <aside className="cloud-screen">
     <div><span>{error ? "Viewing stopped" : streaming ? "Desktop · Streaming" : frame ? "Desktop · Auto-refresh" : "Connecting to desktop…"}</span>
       <button className="cloud-ghost" onClick={close}>Close screen</button>
@@ -281,17 +303,32 @@ function DesktopWatch({ client, close, handoff, session, canReturn, act, busy }:
         const x = (event.clientX - rect.left - rect.width / 2) / (img.naturalWidth * scale) + .5;
         const y = (event.clientY - rect.top - rect.height / 2) / (img.naturalHeight * scale) + .5;
         if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return;
-        setArmed(false);
-        void act(async () => {
-          if (Date.now() - received.current > 6000) throw Error("Wait for a fresh desktop image.");
-          const clickId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
-          await client.clickDuringHandoff(session, handoff, clickId, Math.round(x * 999), Math.round(y * 999));
-        }, "Desktop clicked");
+        input(Math.round(x * 999), Math.round(y * 999));
       }} />}
     <div><small>{dexter}</small>
       {handoff && frame && <button className="cloud-ghost" disabled={busy} aria-pressed={armed}
         onClick={() => setArmed(!armed)}>{armed ? "Tap desktop once · Cancel" : "Send one click"}</button>}
     </div>
+    {running && session && frame && <>
+      <button className="cloud-chip" disabled={busy} onClick={() =>
+        void act(() => client.requestDesktopControl(session, !pending), pending ? "Request cancelled" : "Control requested")
+          .then(ok => { if (ok) setPending(!pending); })}>
+        {pending ? "Cancel request" : "Request control"}
+      </button>
+      {pending && <small> Waiting up to 60 seconds for the next desktop action.</small>}
+    </>}
+    {canReturn && handoff && frame && <div className="cloud-actions" role="group" aria-label="Desktop keys">
+      {(["up", "down", "Tab", "Escape", "BackSpace", "Return"] as const).map(key =>
+        <button className="cloud-chip" key={key} disabled={busy} onClick={() => input(0, 0, key)}>
+          {key === "up" ? "Scroll up" : key === "down" ? "Scroll down" : key}
+        </button>)}
+    </div>}
+    {direct && canReturn && handoff && frame && <form className="cloud-inline-reply"
+      onSubmit={e => { e.preventDefault(); if (typed) input(0, 0, "type"); }}>
+      <input aria-label="Type on computer" placeholder="Text only · no passwords" value={typed}
+        disabled={busy} autoComplete="off" maxLength={256} onChange={e => setTyped(e.target.value)} />
+      <button className="cloud-chip" disabled={busy || !typed}>Type</button>
+    </form>}
     {canReturn && handoff && session && <button className="cloud-chip" disabled={busy}
       onClick={() => void act(() => client.resumeComputerSession(session, undefined, handoff), "Control returned")}>
       Return control to bot
@@ -412,7 +449,7 @@ export function Chat({
           <Monitor size={18} />
         </button>
       </header>
-      {watching && online && !secret && <DesktopWatch key={last?.id} session={last?.id} canReturn={last?.handoff?.category === "blocked" && !last.handoff.options?.length} client={client} close={closeWatch} handoff={handoff} act={act} busy={busy} />}
+      {watching && online && !secret && <DesktopWatch key={last?.id} session={last?.id} running={running} canReturn={last?.handoff?.category === "blocked" && !last.handoff.options?.length} client={client} close={closeWatch} handoff={handoff} act={act} busy={busy} />}
       </div>
       <details className="cloud-provider" onToggle={e => {
         if (e.currentTarget.open && !catalog) void loadProviders();

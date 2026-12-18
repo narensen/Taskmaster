@@ -126,6 +126,10 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
         finishes++;
         return json([{ id: "finish" }]);
       }
+      if (kind === "computer.act" && payload_json.action === "phone_takeover") {
+        expect(payload_json.session_id).toBe("job");
+        return json([{id:"click"}]);
+      }
       if (kind === "computer.act") {
         expect(payload_json).toMatchObject({ action: "phone_click", session_id: "wait-1", handoff_id: "h1", click_id: expect.stringMatching(/^[a-f0-9]{32}$/) });
         expect(Math.abs(payload_json.x - 500)).toBeLessThan(10);
@@ -277,6 +281,9 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await expect(page.getByText("Check fixture").first()).toBeVisible();
   await page.getByLabel("Watch desktop").click();
   await expect(page.getByAltText("Computer desktop")).toBeVisible();
+  await page.getByText("Request control", {exact:true}).click();
+  await expect(page.getByText("Cancel request", {exact:true})).toBeVisible();
+  await page.getByText("Cancel request", {exact:true}).click();
   await page.getByLabel("Guidance", { exact: true }).fill("Keep this draft");
   await expect(page.getByText("Dexter installed · idle")).toBeVisible();
   await expect(page.getByText("Send one click")).toHaveCount(0);
@@ -580,6 +587,7 @@ test("embedded direct watch pauses streaming during help and sends a scoped inte
         captureComputerScreen: {direct:true, mime:"image/png", hash:"one",
           data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
       };
+      if (action === "typeDuringHandoff") document.body.dataset.typed = args[3];
       if (action === "clickDuringHandoff") document.body.dataset.click = JSON.stringify(args);
       queueMicrotask(() => window.tmReceive?.({id, value:values[action]}));
     }};
@@ -595,6 +603,11 @@ test("embedded direct watch pauses streaming during help and sends a scoped inte
   await page.getByAltText("Computer desktop").click();
   const args = JSON.parse(await page.locator("body").getAttribute("data-click") || "[]");
   expect(args.slice(0,3)).toEqual(["s1","step1",expect.stringMatching(/^[a-f0-9]{32}$/)]);
+  await page.getByRole("button", {name:"Scroll down"}).click();
+  await expect(page.locator("body")).toHaveAttribute("data-click", /"down"/);
+  await page.getByLabel("Type on computer").fill("test note");
+  await page.getByRole("button", {name:"Type",exact:true}).click();
+  await expect(page.locator("body")).toHaveAttribute("data-typed", "test note");
   await page.getByRole("complementary").getByText("Return control to bot").click();
   await expect(page.locator("body")).toHaveAttribute("data-resume", JSON.stringify(["s1",null,"step1"]));
   await page.getByLabel("All bots").click();

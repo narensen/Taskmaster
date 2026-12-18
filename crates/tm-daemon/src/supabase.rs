@@ -2505,6 +2505,9 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
             Ok(json!({ "stopped": stopped, "dexter": dexter }))
         }
         "computer.act" => {
+            if payload["action"] == "phone_control" && payload["control"] == "type" {
+                return Err("Phone typing requires a direct connection.".into());
+            }
             body_of(crate::api::ops::computer_act(State(app.clone()), Json(payload.clone())).await).await
         }
         "card.answer" => {

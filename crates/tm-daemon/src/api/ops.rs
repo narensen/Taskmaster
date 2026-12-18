@@ -1090,7 +1090,18 @@ pub(crate) async fn computer_act(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "`action` is required"))?
         .to_string();
-    let (action, body) = if action == "phone_click" {
+    if action == "phone_takeover" {
+        let id = body["session_id"].as_str().unwrap_or_default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        if !body["sent_ms"].as_u64().is_some_and(|sent| now.abs_diff(sent) <= PHONE_CLICK_WINDOW_MS) {
+            return Err(fail(StatusCode::CONFLICT, "Takeover request expired."));
+        }
+        if !app.computer_team.request_takeover(id, body["pending"] == true) {
+            return Err(fail(StatusCode::CONFLICT, "This bot is no longer running."));
+        }
+        return ok(json!({"ok": true}));
+    }
+    let (action, body) = if matches!(action.as_str(), "phone_click" | "phone_control") {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let click = parse_phone_click(&body, now).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
         let session = body["session_id"].as_str().and_then(|id| app.computer_team.get(id));
@@ -1100,6 +1111,11 @@ pub(crate) async fn computer_act(
             &click.handoff_id,
         )
         .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+        if action == "phone_control" && !session.as_ref().and_then(|s| s.handoff.as_ref())
+            .is_some_and(|h| h.category == "blocked" && h.options.is_empty())
+        {
+            return Err(fail(StatusCode::CONFLICT, "Desktop controls require an active intervention."));
+        }
         let accepted = phone_click_dedup()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1110,10 +1126,22 @@ pub(crate) async fn computer_act(
                 "Duplicate click or too many recent clicks. Check the desktop before trying again.",
             ));
         }
-        (
-            "click".to_string(),
-            json!({"x": click.x, "y": click.y, "coord_space": "normalized"}),
-        )
+        if action == "phone_control" {
+            match body["control"].as_str() {
+                Some("type") => {
+                    let text = body["text"].as_str()
+                        .filter(|text| !text.is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control))
+                        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Enter a short single line of text."))?;
+                    ("type".into(), json!({"text": text, "press_enter": false}))
+                }
+                Some("up") => ("scroll".into(), json!({"delta_y":-3})),
+                Some("down") => ("scroll".into(), json!({"delta_y":3})),
+                Some(key @ ("Tab" | "Escape" | "Return" | "BackSpace")) => ("press".into(), json!({"key":key})),
+                _ => return Err(fail(StatusCode::BAD_REQUEST, "Unsupported desktop control.")),
+            }
+        } else {
+            ("click".to_string(), json!({"x":click.x, "y":click.y, "coord_space":"normalized"}))
+        }
     } else {
         (action, body)
     };

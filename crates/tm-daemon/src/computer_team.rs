@@ -783,6 +783,7 @@ pub struct ComputerTeamManager {
     paused_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
     /// Steers waiting to ride along with the worker's next Taskmaster tool result.
     steer_inbox: Mutex<HashMap<String, Vec<String>>>,
+    takeover: Mutex<HashMap<String, Instant>>,
     pub(crate) bot_alerts: broadcast::Sender<crate::push::Note>,
     pub(crate) local_chats: broadcast::Sender<String>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
@@ -834,6 +835,7 @@ impl ComputerTeamManager {
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             steer_inbox: Mutex::new(HashMap::new()),
+            takeover: Mutex::new(HashMap::new()),
             bot_alerts: broadcast::channel(64).0,
             local_chats: broadcast::channel(32).0,
             stream_tx,
@@ -852,6 +854,7 @@ impl ComputerTeamManager {
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             steer_inbox: Mutex::new(HashMap::new()),
+            takeover: Mutex::new(HashMap::new()),
             bot_alerts: broadcast::channel(64).0,
             local_chats: broadcast::channel(32).0,
             stream_tx,
@@ -1085,11 +1088,26 @@ impl ComputerTeamManager {
             .any(|s| s.status == "running" || s.status == "needs_human")
     }
 
+    pub(crate) fn request_takeover(&self, id: &str, pending: bool) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        if !sessions.get(id).is_some_and(|s| s.status == "running") {
+            return false;
+        }
+        let mut requests = self.takeover.lock().unwrap();
+        if pending {
+            requests.insert(id.to_owned(), Instant::now());
+        } else {
+            requests.remove(id);
+        }
+        true
+    }
+
     pub fn cancel(&self, id: &str) -> bool {
         self.cancel_inner(id, true)
     }
 
     fn cancel_inner(&self, id: &str, stop_overlay: bool) -> bool {
+        self.takeover.lock().unwrap().remove(id);
         if stop_overlay {
             crate::desktop_overlay::stop();
         }
@@ -2127,6 +2145,7 @@ impl ComputerTeamManager {
                 mgr.emit_stream(done);
             }
             mgr.persist_history();
+            mgr.takeover.lock().unwrap().remove(&run_id);
             mgr.handles.lock().unwrap().remove(&run_id);
             if let Some(ctx) = mgr.steer_ctx.lock().unwrap().remove(&run_id)
                 && mgr.sessions.lock().unwrap().get(&run_id).is_some_and(|s| s.status == "paused")
@@ -3712,6 +3731,32 @@ impl Extension for SteerAware {
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        // One lookup per desktop tool call, independent of session history.
+        let tool = normalize_tool_name(name);
+        if is_host_desktop_tool(tool, args) || tool == "dexter_act" || tool.starts_with("browser_") {
+            let pause = {
+                let sessions = self.manager.sessions.lock().unwrap();
+                let session = sessions.get(&self.session_id);
+                if session.is_some_and(|s| s.status == "needs_human") {
+                    return Some(mcp_err("Desktop paused for human input. Wait for the user."));
+                }
+                self.manager.takeover.lock().unwrap().remove(&self.session_id)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+                    && session.is_some_and(|s| s.status == "running")
+            };
+            if pause {
+                let decision = self.manager.wait_for_human(&self.session_id, &grant.page, HumanHandoffPrompt {
+                    agent_name: grant.page.clone(), category: "blocked".into(),
+                    reason: "You have desktop control".into(),
+                    instructions: "Make your changes, then return control to the bot.".into(),
+                    options: vec![],
+                }).await;
+                if !decision.resume {
+                    return Some(mcp_err("Desktop control was not returned. Stop this task."));
+                }
+                return Some(mcp_err(&format!("The user took control and returned it. The pending action was skipped. Inspect the new screen before continuing. User note: {}", decision.note.unwrap_or_default())));
+            }
+        }
         if tm_dictionary::strip_dict_prefix(name) == "t3_code_prompt" {
             if grant.page != "main" {
                 return Some(mcp_err("Only the coordinating bot can send a T3 Code prompt."));
@@ -6910,6 +6955,35 @@ for line in sys.stdin:
         assert!(mgr.handles.lock().unwrap().contains_key("s-steer"));
 
         assert_eq!(mgr.steer("missing", "x".into()), SteerOutcome::Rejected);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn phone_takeover_skips_pending_desktop_action() {
+        struct Never;
+        #[async_trait::async_trait]
+        impl Extension for Never {
+            fn tools(&self, _: &Grant) -> Vec<Value> { vec![] }
+            async fn call(&self, _: &Grant, _: &str, _: &Value) -> Option<Value> {
+                panic!("stale action executed")
+            }
+        }
+        let manager = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&manager, "takeover");
+        let wrapped = SteerAware { inner: Arc::new(Never), manager: manager.clone(), session_id: "takeover".into() };
+        let grant = Grant { run: "takeover".into(), page: "main".into(), unit: String::new() };
+        assert!(!manager.request_takeover("missing", true));
+        assert!(manager.request_takeover("takeover", true));
+        let args = json!({"action":"click"});
+        let (result, ()) = tokio::join!(biased;
+            wrapped.call(&grant, "computer_act", &args),
+            async {
+                assert_eq!(manager.get("takeover").unwrap().status, "needs_human");
+                assert!(!manager.request_takeover("takeover", true));
+                assert!(manager.resume_handoff("takeover", None));
+            }
+        );
+        assert!(result.unwrap().to_string().contains("skipped"));
         worker.abort();
     }
 

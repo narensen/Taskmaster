@@ -2,6 +2,7 @@ import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useR
 import {
   Archive,
   ArchiveRestore,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Circle,
@@ -84,6 +85,7 @@ type NavItem = { to: string; label: string; icon: ComponentType<{ size: number; 
 const BOT_DESTINATIONS: NavItem[] = [
   { to: "/", label: "Bots", icon: TaskmasterMark, active: (p) => p === "/" || p === "/bots" || p.startsWith("/bots/") },
   { to: "/routines", label: "Routines", icon: Clock },
+  { to: "/research", label: "Research", icon: BookOpen },
   { to: "/inbox", label: "Inbox", icon: Inbox },
   { to: "/connectors", label: "Connectors", icon: Plug },
   { to: "/providers", label: "Models", icon: Cpu },
@@ -208,6 +210,7 @@ function useSignedIn(): boolean {
 // Every screen but the gallery loads when first opened, so the first load carries only what
 // the home screen draws. Once the app is idle the rest is fetched, so later switches do not wait.
 const loaders = {
+  research: () => import("./pages/Research"),
   knowledge: () => import("./pages/Knowledge"),
   inbox: () => import("./pages/Inbox"),
   bots: () => import("./pages/Bots"),
@@ -222,6 +225,7 @@ const loaders = {
   files: () => import("./pages/Files"),
   race: () => import("./pages/Race"),
 };
+const Research = lazy(() => loaders.research().then((m) => ({ default: m.Research })));
 const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
 const InboxPage = lazy(loaders.inbox);
 const BotsPage = lazy(() => loaders.bots().then((m) => ({ default: m.Bots })));
@@ -336,6 +340,7 @@ function Screen({ path }: { path: string }) {
   if (path === "/bots") return <BotsPage />;
   if (path === "/routines") return <RoutinesPage />;
   if (path === "/files") return <Files />;
+  if (path === "/research") return <Research />;
   if (path === "/knowledge") return <Knowledge />;
   if ((params = match(path, "/runs/:id/subagents/:subId"))) return <RunSubagentView key={`${params.id}:${params.subId}`} runId={params.id!} subId={params.subId!} />;
   if ((params = match(path, "/bots/subagents/:sessionId/:agentId"))) return <BotSubagentView key={`${params.sessionId}:${params.agentId}`} sessionId={params.sessionId!} agentId={params.agentId!} />;
@@ -371,6 +376,7 @@ const PAGE_NAMES: Record<string, string> = {
   "/bots": "Bots",
   "/routines": "Routines",
   "/files": "Files",
+  "/research": "Research",
   "/knowledge": "Knowledge",
   "/dictionary": "Dictionary",
   "/errorography": "Mistakes",

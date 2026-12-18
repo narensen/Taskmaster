@@ -2,7 +2,7 @@
 // walls), click-to-inspect activity & accessed files for Master and every Worker, and a clean
 // Overall Plan card under Master showing worker delegation and phases.
 
-import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Brain,
@@ -29,6 +29,7 @@ import { GlobFiles } from "./GlobFiles";
 import { ReadAloudButton } from "../components/ReadAloudButton";
 import { SemanticLink } from "../components/SemanticLink";
 import { InteractionCard } from "./InteractionCard";
+import { RunMarkdown } from "./RunMarkdown";
 import { isAgentUnit, unitPrefix, type Call, type Item, type SubagentRef, type Surface, type ToolItem } from "./model";
 
 export function subagentRoute(runId: string, agentId: string): string {
@@ -388,11 +389,13 @@ const Step = memo(function Step({
   const [loaded, setLoaded] = useState<{ text?: string | null; diff?: string | null } | null>(null);
   const [loadingBody, setLoadingBody] = useState(false);
   const [liveOutput, setLiveOutput] = useState<string>("");
+  const bodyId = useId();
   const shown = force || open;
   const { label, kind } = verbOf(item.name);
   const target = item.target ?? "";
   const head = target.split(/\s+/)[0] ?? "";
   const hasBody = item.input !== undefined || !!item.output || !!item.diff || !!item.bodyOmitted || (!!running && !!item.id);
+  const stepLabel = target.trim() ? `${label}: ${target.trim()}` : label;
 
   // P5: fetch oversized (>2 KiB) output body only when this step is expanded.
   useEffect(() => {
@@ -448,6 +451,9 @@ const Step = memo(function Step({
         type="button"
         className="step-line"
         aria-expanded={shown}
+        aria-controls={hasBody ? bodyId : undefined}
+        aria-label={stepLabel}
+        title={target || label}
         disabled={!hasBody}
         onClick={() => hasBody && setOpen((v) => !v)}
       >
@@ -460,16 +466,16 @@ const Step = memo(function Step({
       <span className="step-dur">
         {item.allowed === false ? "refused" : sizeHint ? `${sizeHint}${seconds ? ` · ${seconds}` : ""}` : (seconds ?? "")}
       </span>
-      {shown && (input || outputText || diffText || loadingBody) && (
-        <div className="step-body">
-          {input && <pre className="step-io">{input}</pre>}
-          {loadingBody && <p className="flow-life">Loading output…</p>}
-          {outputText && (
+      {hasBody && (
+        <div className="step-body" id={bodyId} hidden={!shown}>
+          {shown && input && <pre className="step-io">{input}</pre>}
+          {shown && loadingBody && <p className="flow-life">Loading output…</p>}
+          {shown && outputText && (
             <pre className="step-io">
               <Rich text={outputText} />
             </pre>
           )}
-          {diffText && <pre className="step-io">{diffText}</pre>}
+          {shown && diffText && <pre className="step-io">{diffText}</pre>}
         </div>
       )}
     </div>
@@ -494,6 +500,7 @@ const ThoughtNote = memo(function ThoughtNote({
   const [open, setOpen] = useState(false);
   const [loaded, setLoaded] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const bodyId = useId();
 
   useEffect(() => {
     if (!open || !bodyOmitted || bodyIndex === undefined || loaded !== null) return;
@@ -520,19 +527,24 @@ const ThoughtNote = memo(function ThoughtNote({
 
   return (
     <div className={`agent-thought-row ${open ? "open" : ""} ${live ? "live" : ""}`}>
-      <button type="button" className="agent-thought-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+      <button
+        type="button"
+        className="agent-thought-toggle"
+        aria-expanded={open}
+        aria-controls={bodyId}
+        onClick={() => setOpen((v) => !v)}
+      >
         <Brain size={13} strokeWidth={1.75} className="agent-thought-ico" aria-hidden />
         <span className="clip">{thinkTitle(text)}</span>
         {sizeHint && <span className="muted small mono">{sizeHint}</span>}
         <ChevronRight size={12} className={`agent-chev agent-thought-chev ${open ? "open" : ""}`} aria-hidden />
       </button>
-      {open && (
-        <div className="agent-thought-body">
-          {loading ? <p className="flow-life">Loading reasoning…</p> : <Rich text={fullText} />}
-          {live && <span className="caret" aria-hidden />}
-          {!live && !loading && fullText.trim().length > 40 && <ReadAloudButton text={fullText} />}
-        </div>
-      )}
+      <div className="agent-thought-body" id={bodyId} hidden={!open}>
+        {open &&
+          (loading ? <p className="flow-life">Loading reasoning…</p> : <RunMarkdown text={fullText} />)}
+        {open && live && <span className="caret" aria-hidden />}
+        {open && !live && !loading && fullText.trim().length > 40 && <ReadAloudButton text={fullText} />}
+      </div>
     </div>
   );
 });
@@ -656,6 +668,7 @@ const OverallPlan = memo(function OverallPlan({
   }, [plan, detail.pages, surfaceById]);
 
   const [expandedWorker, setExpandedWorker] = useState<string | null>(null);
+  const workerDetailId = useId();
 
   return (
     <div className="plan-card" data-testid="locked-plan" data-agent-text="master">
@@ -691,6 +704,7 @@ const OverallPlan = memo(function OverallPlan({
                   type="button"
                   className="plan-worker-btn"
                   aria-expanded={open}
+                  aria-controls={open ? `${workerDetailId}-${w.agentId}` : undefined}
                   onClick={() => setExpandedWorker(open ? null : w.agentId)}
                 >
                   <StatusGlyph state={w.state} />
@@ -716,7 +730,7 @@ const OverallPlan = memo(function OverallPlan({
               </div>
               {briefLine && !open && <p className="plan-worker-brief clip">{briefLine}</p>}
               {open && (
-                <div className="plan-worker-detail">
+                <div className="plan-worker-detail" id={`${workerDetailId}-${w.agentId}`}>
                   <GlobFiles glob={w.glob} edited={surfaceById.get(w.agentId)?.summary.editedFiles} />
                   {w.brief && (
                     <p className="plan-worker-full">
@@ -939,6 +953,7 @@ const WorkBurstRow = memo(function WorkBurstRow({
   }, [force, burst.hasComputerUse]);
 
   const [showAll, setShowAll] = useState(false);
+  const bodyId = useId();
   const stepsScrollRef = useRef<HTMLDivElement>(null);
   const hidden = showAll ? 0 : Math.max(0, burst.entries.length - ROWS_SHOWN);
   const visible = hidden ? burst.entries.slice(hidden) : burst.entries;
@@ -959,6 +974,7 @@ const WorkBurstRow = memo(function WorkBurstRow({
         type="button"
         className="work-group-head"
         aria-expanded={open}
+        aria-controls={bodyId}
         onClick={() => setOpen((v) => !v)}
       >
         {burst.icon === "command" ? (
@@ -969,14 +985,14 @@ const WorkBurstRow = memo(function WorkBurstRow({
         <span className="work-group-summary">{burst.summary}</span>
         <ChevronRight size={12} className={`agent-chev work-group-chev ${open ? "open" : ""}`} aria-hidden />
       </button>
-      {open && (
-        <div className="work-group-body">
-          {hidden > 0 && (
-            <button type="button" className="link small flow-earlier" onClick={() => setShowAll(true)}>
-              Show {hidden} earlier step{hidden === 1 ? "" : "s"}
-            </button>
-          )}
-          {virtualize ? (
+      <div className="work-group-body" id={bodyId} role="group" aria-label={burst.summary} hidden={!open}>
+        {open && hidden > 0 && (
+          <button type="button" className="link small flow-earlier" onClick={() => setShowAll(true)}>
+            Show {hidden} earlier step{hidden === 1 ? "" : "s"}
+          </button>
+        )}
+        {open &&
+          (virtualize ? (
             <div className="agent-steps-vscroll" ref={stepsScrollRef}>
               <div style={{ height: stepVirtualizer.getTotalSize(), position: "relative" }}>
                 {stepVirtualizer.getVirtualItems().map((v) => {
@@ -996,9 +1012,8 @@ const WorkBurstRow = memo(function WorkBurstRow({
             </div>
           ) : (
             visible.map((row) => renderRow(row))
-          )}
-        </div>
-      )}
+          ))}
+      </div>
     </div>
   );
 });
@@ -1217,7 +1232,7 @@ export const AgentActivity = memo(function AgentActivity({
             }
             return (
               <div key={block.key} className="stream-prose" data-agent-text={surface.id}>
-                <Rich text={block.text} />
+                <RunMarkdown text={block.text} />
               </div>
             );
           })}
@@ -1734,7 +1749,7 @@ export function Flow({
             )}
           </div>
           <div className="user-prompt-body" data-agent-text="you">
-            <Rich text={prompt} />
+            <RunMarkdown text={prompt} />
           </div>
         </section>
       )}

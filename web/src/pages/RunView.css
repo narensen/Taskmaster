@@ -693,3 +693,170 @@
 .flow-note.is-delivered {
   opacity: 0.92;
 }
+
+/* Desktop stack: keep the split inside the viewport when the bottom terminal is open. */
+.run-desktop-stack { overflow: hidden; }
+.run-desktop-stack > .run-split { height: auto; }
+
+/* Streaming run readability: never let a long path, URL, token or code line widen a pane. */
+.run-scroll { overscroll-behavior: contain; }
+.run-thread,
+.run-thread > *,
+.flow,
+.flow > *,
+.agent-card,
+.agent-activity,
+.agent-timeline,
+.work-group,
+.work-group-body,
+.step,
+.step-body,
+.agent-raw-body,
+.agent-thought-body,
+.flow-summary-body,
+.flow-said,
+.flow-fail,
+.flow-note,
+.limit-note,
+.limit-note p,
+.agent-error-line {
+  min-width: 0;
+  max-width: 100%;
+}
+.run-thread :is(.stream-prose, .agent-thought-body, .flow-said, .flow-fail, .flow-summary-body, .agent-error-line, .limit-note p, .step-io) {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.step-body[hidden],
+.agent-thought-body[hidden],
+.work-group-body[hidden],
+.limit-note [hidden] { display: none; }
+.step-io { max-width: 100%; line-height: 1.5; }
+.step-line:focus-visible,
+.work-group-head:focus-visible,
+.agent-thought-toggle:focus-visible,
+.plan-worker-btn:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+/* Run Markdown: headings, lists, quotes, tables, fenced code and inline emphasis while
+   Rich keeps paths linked and secrets masked. */
+.run-md {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.62;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.agent-thought-body .run-md { white-space: normal; font-size: inherit; line-height: 1.55; }
+.user-prompt-body .run-md { white-space: normal; font-size: inherit; font-weight: inherit; line-height: inherit; }
+.flow-summary-body .run-md { font-size: inherit; line-height: inherit; }
+.run-md-p { margin: 0; }
+.run-md-heading {
+  color: var(--ink);
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 2px;
+}
+.run-md-h1 { font-size: 1.2em; }
+.run-md-h2 { font-size: 1.12em; }
+.run-md-h3 { font-size: 1.04em; }
+.run-md-h4 { font-size: 1em; }
+.run-md-list {
+  margin: 0;
+  padding-left: 1.35em;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.55;
+}
+.run-md-code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.run-md-codeblock {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.run-md-codehead {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-elev);
+}
+.run-md-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  background: transparent;
+}
+.run-md .run-md-pre code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: inherit;
+  white-space: inherit;
+}
+.run-md .run-md-pre :is(.known-path, .path) {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.run-md-quote {
+  margin: 0;
+  padding: 6px 12px;
+  border-left: 2px solid var(--line-strong);
+  color: var(--ink-2);
+  background: var(--bg-sunken);
+}
+.run-md-hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid var(--line); }
+.run-md-table-wrap {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.run-md-table { width: 100%; border-collapse: collapse; font-size: 0.92em; }
+.run-md-table th,
+.run-md-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.run-md-table th { color: var(--ink); background: var(--bg-elev); font-weight: 600; }
+.run-md-table tr:last-child td { border-bottom: 0; }
+.run-md :is(a, .path, .known-path, strong, em, del) { overflow-wrap: anywhere; }
+.stream-prose { min-width: 0; max-width: 100%; }
+
+@media (max-width: 600px) {
+  .run-md { font-size: 13px; }
+  .run-md-pre { padding: 8px 10px; font-size: 12px; }
+}

@@ -1,6 +1,6 @@
 // A provider stopped the turn. The sentence is the error. The raw reply stays folded.
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { api, type BudgetGuard, type RoleName, type RunLimit } from "../api";
 import { ProviderPicker } from "../components/ProviderPicker";
 import { toast } from "../overlay";
@@ -22,6 +22,8 @@ export function LimitNotice({ id, limit, message, onDone }: { id: string; limit:
   const [switching, setSwitching] = useState(false);
   const [busy, setBusy] = useState(false);
   const [switchedLabel, setSwitchedLabel] = useState<string | null>(null);
+  const rawId = useId();
+  const switchId = useId();
   const providers = useProviders();
   const settings = useSettings();
   const role = ROLES[limit.role.toLowerCase()] ?? "master";
@@ -30,7 +32,10 @@ export function LimitNotice({ id, limit, message, onDone }: { id: string; limit:
   const retry = () => {
     setBusy(true);
     api.resume(id).then(
-      () => onDone(),
+      () => {
+        setBusy(false);
+        onDone();
+      },
       (err) => {
         setBusy(false);
         toast("Could not retry", err instanceof Error ? err.message : String(err));
@@ -65,28 +70,44 @@ export function LimitNotice({ id, limit, message, onDone }: { id: string; limit:
             Set up / Sign in
           </Link>
         )}
-        <button type="button" className="small" onClick={() => setSwitching((open) => !open)}>
+        <button
+          type="button"
+          className="small"
+          aria-expanded={switching}
+          aria-controls={switchId}
+          onClick={() => setSwitching((open) => !open)}
+        >
           Switch provider for this role
         </button>
         <button type="button" className="small" onClick={retry} disabled={busy}>
-          Retry
+          {busy ? "Retrying…" : "Retry"}
         </button>
         {limit.raw && (
-          <button type="button" className="small" onClick={() => setRaw((open) => !open)}>
+          <button
+            type="button"
+            className="small"
+            aria-expanded={raw}
+            aria-controls={rawId}
+            onClick={() => setRaw((open) => !open)}
+          >
             {raw ? "Hide the reply" : "Show the reply"}
           </button>
         )}
-        {switching && (
-          <ProviderPicker
-            label={`${limit.role} provider`}
-            providers={providers.data ?? []}
-            loading={providers.isLoading && !providers.data}
-            value={saved[role] ?? null}
-            onChange={(p) => void save(p)}
-          />
-        )}
+        <div id={switchId} className="limit-switch" hidden={!switching}>
+          {switching && (
+            <ProviderPicker
+              label={`${limit.role} provider`}
+              providers={providers.data ?? []}
+              loading={providers.isLoading && !providers.data}
+              value={saved[role] ?? null}
+              onChange={(p) => void save(p)}
+            />
+          )}
+        </div>
       </div>
-      {raw && <pre className="step-io">{limit.raw}</pre>}
+      <div id={rawId} hidden={!raw}>
+        {raw && <pre className="step-io">{limit.raw}</pre>}
+      </div>
     </div>
   );
 }
@@ -104,6 +125,7 @@ export function BudgetGuardNotice({
   const [switching, setSwitching] = useState(false);
   const [busy, setBusy] = useState(false);
   const [switchedLabel, setSwitchedLabel] = useState<string | null>(null);
+  const switchId = useId();
   const providers = useProviders();
   const settings = useSettings();
   const saved = savedChoice(settings.data);
@@ -111,7 +133,10 @@ export function BudgetGuardNotice({
   const cont = () => {
     setBusy(true);
     api.resume(id, { override_budget: true }).then(
-      () => onDone(),
+      () => {
+        setBusy(false);
+        onDone();
+      },
       (err) => {
         setBusy(false);
         toast("Could not continue", err instanceof Error ? err.message : String(err));
@@ -122,7 +147,10 @@ export function BudgetGuardNotice({
   const stop = () => {
     setBusy(true);
     api.cancel(id).then(
-      () => onDone(),
+      () => {
+        setBusy(false);
+        onDone();
+      },
       (err) => {
         setBusy(false);
         toast("Could not stop", err instanceof Error ? err.message : String(err));
@@ -155,21 +183,30 @@ export function BudgetGuardNotice({
         <button type="button" className="small" onClick={cont} disabled={busy}>
           Continue
         </button>
-        <button type="button" className="small" onClick={() => setSwitching((open) => !open)} disabled={busy}>
+        <button
+          type="button"
+          className="small"
+          aria-expanded={switching}
+          aria-controls={switchId}
+          onClick={() => setSwitching((open) => !open)}
+          disabled={busy}
+        >
           Switch provider
         </button>
         <button type="button" className="small" onClick={stop} disabled={busy}>
           Stop
         </button>
-        {switching && (
-          <ProviderPicker
-            label="worker provider"
-            providers={providers.data ?? []}
-            loading={providers.isLoading && !providers.data}
-            value={saved.worker ?? null}
-            onChange={(p) => void switchWorker(p)}
-          />
-        )}
+        <div id={switchId} className="limit-switch" hidden={!switching}>
+          {switching && (
+            <ProviderPicker
+              label="worker provider"
+              providers={providers.data ?? []}
+              loading={providers.isLoading && !providers.data}
+              value={saved.worker ?? null}
+              onChange={(p) => void switchWorker(p)}
+            />
+          )}
+        </div>
       </div>
     </div>
   );

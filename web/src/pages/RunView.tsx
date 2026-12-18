@@ -4,7 +4,7 @@ import { useNarrow } from "../shell/useNarrow";
 // Master with its Overall Plan, and each parallel Worker with click-to-inspect activity
 // and accessed files. A toggleable side panel holds files, attempts, preview, and terminal.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, ChevronDown, Code2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, SquareTerminal, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import {
@@ -36,6 +36,7 @@ import { Problem } from "../ui";
 import { ApprovalDock } from "../run/ApprovalDock";
 import { AttemptsTab } from "../run/Diff";
 import { Flow, FlowSkeleton, SubagentInspectContext, fileTarget } from "../run/Flow";
+import { RunMarkdown } from "../run/RunMarkdown";
 import { useRunInteractions } from "../run/InteractionCard";
 import { BudgetGuardNotice, LimitNotice } from "../run/LimitNotice";
 import { ElicitationPanel } from "../run/McpAppFrame";
@@ -361,7 +362,7 @@ function EndLine({
       {takeaway && (
         <div className="flow-summary-body" data-testid="done-takeaway">
           <h3 className="flow-tldr-label">Summary</h3>
-          <Rich text={takeaway} />
+          <RunMarkdown text={takeaway} />
         </div>
       )}
 
@@ -442,6 +443,17 @@ function EndLine({
       )}
 
       <div className="flow-actions">
+        {detail.phase === "failed" && !detail.cancelled && !detail.limit && (
+          <button
+            type="button"
+            className="small"
+            data-testid="failed-continue"
+            title="Write a follow-up note to start the next turn with the fix"
+            onClick={onFocusComposer}
+          >
+            Ask for a fix
+          </button>
+        )}
         <button type="button" className="primary small" data-testid="done-preview" onClick={onPreview}>
           <MonitorPlay size={13} aria-hidden /> Preview app
         </button>
@@ -465,6 +477,36 @@ export function RunView({ id }: { id: string }) {
   const runRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [pinned, setPinned] = useState(true);
+  const pinnedRef = useRef(true);
+  const followArmedRef = useRef(false);
+  const lastScrollHeightRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
+  const scrollRafRef = useRef(0);
+  const scrollTouchYRef = useRef<number | null>(null);
+  const restoringLensRef = useRef(false);
+  const lensScrollRef = useRef<Map<string, number>>(new Map());
+  const setFollow = useCallback((next: boolean) => {
+    pinnedRef.current = next;
+    setPinned((prev) => (prev === next ? prev : next));
+  }, []);
+  const cancelFollowFrame = useCallback(() => {
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+    scrollRafRef.current = 0;
+  }, []);
+  const leaveFollow = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || el.scrollHeight <= el.clientHeight + 1) return;
+    cancelFollowFrame();
+    setFollow(false);
+  }, [cancelFollowFrame, setFollow]);
+  const scrollToLatest = useCallback(() => {
+    cancelFollowFrame();
+    const el = scrollRef.current;
+    if (!el) return;
+    lastScrollHeightRef.current = el.scrollHeight;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+  }, [cancelFollowFrame]);
   const settings = useSettings();
   const toolApprovals = useToolApprovals(id, detail?.pending_approvals, data.entries, () => void data.reload());
   const interactions = useRunInteractions(id, entries, !!detail?.active, () => void data.reload(), data.entriesVersion);
@@ -477,6 +519,7 @@ export function RunView({ id }: { id: string }) {
     return "stream";
   });
   const [streamFilter, setStreamFilter] = useState<StreamFilter>("all");
+  const prevLensRef = useRef<Lens>(lens);
   const [focus, setFocus] = useState<string | null>(null);
   const [blown, setBlown] = useState<Set<string>>(() => new Set());
   const autoExpandedSoloRef = useRef<Set<string>>(new Set());
@@ -897,33 +940,40 @@ export function RunView({ id }: { id: string }) {
 
   useEffect(() => {
     rememberRun(id);
-    setPinned(true);
-  }, [id]);
+    cancelFollowFrame();
+    followArmedRef.current = false;
+    lastScrollHeightRef.current = 0;
+    lastScrollTopRef.current = 0;
+    lensScrollRef.current.clear();
+    setFollow(true);
+  }, [id, cancelFollowFrame, setFollow]);
 
-  // Smart auto-scroll: coalesce into one rAF and only touch scrollTop when scrollHeight grew (P7).
-  const lastScrollHeightRef = useRef(0);
-  const scrollRafRef = useRef(0);
+  // Smart auto-scroll: coalesce into one rAF, only while the stream is pinned and either
+  // active or just settled, and re-check intent inside the frame so an explicit scroll up
+  // is never overridden by a queued frame.
   useEffect(() => {
-    if (lens !== "stream" || !detail?.active || !pinned) return;
+    if (detail?.active) followArmedRef.current = true;
+    if (lens !== "stream" || !pinnedRef.current || !followArmedRef.current) return;
     if (scrollRafRef.current) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = 0;
+      if (lens !== "stream" || !pinnedRef.current) return;
       const el = scrollRef.current;
       if (!el) return;
       const h = el.scrollHeight;
       if (h !== lastScrollHeightRef.current) {
         lastScrollHeightRef.current = h;
         el.scrollTop = h;
+        lastScrollTopRef.current = el.scrollTop;
       }
     });
   }, [lens, detail?.active, pinned, data.entriesVersion, list.length]);
   useEffect(
     () => () => {
-      if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
-      scrollRafRef.current = 0;
+      cancelFollowFrame();
       lastScrollHeightRef.current = 0;
     },
-    [id, lens],
+    [id, lens, cancelFollowFrame],
   );
 
   useEffect(() => {
@@ -1027,7 +1077,7 @@ export function RunView({ id }: { id: string }) {
   const [jump, setJump] = useState<string | null>(null);
   const showActivity = (agent: string) => {
     setStreamFilter("all");
-    setPinned(false);
+    setFollow(false);
     setLens("stream");
     setJump(agent);
   };
@@ -1462,7 +1512,7 @@ export function RunView({ id }: { id: string }) {
       composer.current?.clear();
       data.reloadNotes();
       if (finished) {
-        setPinned(true);
+        setFollow(true);
         await data.reload();
         data.refollow();
       }
@@ -1513,9 +1563,7 @@ export function RunView({ id }: { id: string }) {
   );
   const panelBodyRef = useRef<HTMLDivElement>(null);
   const panelScrollRef = useRef<Map<string, number>>(new Map());
-  const lensScrollRef = useRef<Map<string, number>>(new Map());
   const prevTabRef = useRef<PanelTab>(tab);
-  const prevLensRef = useRef<Lens>(lens);
 
   useEffect(() => {
     const body = panelBodyRef.current;
@@ -1531,17 +1579,18 @@ export function RunView({ id }: { id: string }) {
     }
   }, [tab]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const scroller = scrollRef.current;
     if (scroller && prevLensRef.current !== lens) {
       lensScrollRef.current.set(prevLensRef.current, scroller.scrollTop);
       prevLensRef.current = lens;
-      const saved = lensScrollRef.current.get(lens);
-      if (saved !== undefined) {
-        requestAnimationFrame(() => {
-          if (scrollRef.current) scrollRef.current.scrollTop = saved;
-        });
-      }
+      const saved = lensScrollRef.current.get(lens) ?? 0;
+      restoringLensRef.current = true;
+      scroller.scrollTop = saved;
+      lastScrollTopRef.current = scroller.scrollTop;
+      window.setTimeout(() => {
+        restoringLensRef.current = false;
+      }, 0);
     } else {
       prevLensRef.current = lens;
     }
@@ -1973,10 +2022,40 @@ export function RunView({ id }: { id: string }) {
       <div
         ref={scrollRef}
         className={`run-scroll ${lens !== "stream" ? "run-scroll-wide" : ""}`}
+        onWheel={(e) => {
+          if (lens === "stream" && e.deltaY < 0) leaveFollow();
+        }}
+        onTouchStart={(e) => {
+          scrollTouchYRef.current = e.touches[0]?.clientY ?? null;
+        }}
+        onTouchMove={(e) => {
+          const y = e.touches[0]?.clientY;
+          if (lens === "stream" && scrollTouchYRef.current !== null && y !== undefined && y > scrollTouchYRef.current) leaveFollow();
+        }}
+        onTouchEnd={() => {
+          scrollTouchYRef.current = null;
+        }}
         onScroll={(e) => {
           const el = e.currentTarget;
-          const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
-          setPinned((prev) => (prev === nearBottom ? prev : nearBottom));
+          const top = el.scrollTop;
+          const delta = top - lastScrollTopRef.current;
+          lastScrollTopRef.current = top;
+          lensScrollRef.current.set(lens, top);
+          if (lens !== "stream") return;
+          const nearBottom = el.scrollHeight - top - el.clientHeight <= 64;
+          if (restoringLensRef.current) {
+            if (nearBottom) setFollow(true);
+            return;
+          }
+          if (!nearBottom) {
+            cancelFollowFrame();
+            setFollow(false);
+          } else if (delta >= -1) {
+            setFollow(true);
+          } else {
+            cancelFollowFrame();
+            setFollow(false);
+          }
         }}
       >
         {lens === "stream" && <RunMilestones id={id} detail={detail} onReload={() => void data.reload()} />}
@@ -2051,7 +2130,7 @@ export function RunView({ id }: { id: string }) {
                 {data.olderError && <span role="alert">{data.olderError}</span>}
                 <button type="button" className="ghost small" data-testid="load-older" disabled={data.loadingOlder}
                   onClick={() => {
-                    setPinned(false);
+                    setFollow(false);
                     if (hiddenTurns && !data.olderError) setHistoryLimit(n => n + HISTORY_BATCH);
                     else {
                       if (!hit) setHistoryLimit(n => n + HISTORY_BATCH);
@@ -2104,9 +2183,9 @@ export function RunView({ id }: { id: string }) {
             <ElicitationPanel elicitations={elicitations} onResolved={loadElicitations} />
 
             {detail.budget_guard?.active ? (
-              <BudgetGuardNotice id={id} guard={detail.budget_guard} onDone={() => { void data.reload(); data.refollow(); }} />
+              <BudgetGuardNotice id={id} guard={detail.budget_guard} onDone={() => { setFollow(true); void data.reload(); data.refollow(); }} />
             ) : detail.limit && detail.error && phase !== "done" && phase !== "failed" ? (
-              <LimitNotice id={id} limit={detail.limit} message={detail.error} onDone={() => { void data.reload(); data.refollow(); }} />
+              <LimitNotice id={id} limit={detail.limit} message={detail.error} onDone={() => { setFollow(true); void data.reload(); data.refollow(); }} />
             ) : (
               detail.error && phase !== "done" && phase !== "failed" && (
                 <p className="flow-fail">
@@ -2121,6 +2200,7 @@ export function RunView({ id }: { id: string }) {
                 onDiff={() => openTurnDiff(current.n)}
                 onPreview={() => openLivePreview()}
                 onRetry={() => {
+                  setFollow(true);
                   void data.reload();
                   data.refollow();
                 }}
@@ -2311,9 +2391,8 @@ export function RunView({ id }: { id: string }) {
           className="jump-live"
           data-testid="jump-live"
           onClick={() => {
-            setPinned(true);
-            const el = scrollRef.current;
-            if (el) el.scrollTop = el.scrollHeight;
+            setFollow(true);
+            scrollToLatest();
           }}
         >
           <ChevronDown size={13} aria-hidden />

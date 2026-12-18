@@ -16,6 +16,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await serveBuild(page, origin);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 360, height: 780 });
+  let frames = 0;
   let voiceStarts = 0;
   let emit: ((text: string, via: string) => void) | undefined;
   await page.routeWebSocket("wss://fixture.supabase.co/**", socket => {
@@ -122,6 +123,10 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
         finishes++;
         return json([{ id: "finish" }]);
       }
+      if (kind === "computer.screen") {
+        expect(payload_json.source).toBe("desktop");
+        return json([{ id: "frame-" + ++frames }]);
+      }
       if (kind === "computer.providers") return json([{ id: "providers" }]);
       if (kind === "computer.ask") {
         expect(payload_json).toMatchObject({ session_id: "job", allow_model: false });
@@ -135,6 +140,8 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       });
       return json([{ id: "one" }]);
     }
+    if (path === "tm_commands" && req.url().includes("id=eq.frame-"))
+      return json([{ status: "done", result_json: { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.voice-job"))
       return json([{status:"done",result_json:{id:"voice-run",status:"running",bot_id:"tester",task:"review the README"}}]);
     if (path === "tm_computer_state") return json([{sessions_json:[{id:"voice-run",status:"done",final_reply:"The setup command is outdated.",task:"review the README"}]}]);
@@ -236,7 +243,12 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await expect(page.getByText("Task started")).toBeVisible();
   expect(posts).toBe(1);
   await expect(page.getByText("Check fixture").first()).toBeVisible();
+  await page.getByLabel("Watch desktop").click();
+  await expect(page.getByAltText("Computer desktop")).toBeVisible();
   await page.getByLabel("Guidance", { exact: true }).fill("Keep this draft");
+  await expect.poll(() => frames).toBe(2);
+  await page.getByText("Close screen").click();
+  await expect(page.getByAltText("Computer desktop")).toHaveCount(0);
   await page.getByRole("button", { name: "Check progress" }).click();
   await expect(page.getByText("Reading the fixture.")).toBeVisible();
   await expect.poll(() => Boolean(emit)).toBe(true);

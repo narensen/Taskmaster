@@ -1,6 +1,6 @@
 import { host, native } from "./embedded";
 import { Activity, ChevronDown, ArrowLeft, ArrowUp, Monitor, Square, SquarePen } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { BotAside, BotMessageRow, BotProvider, ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { Avatar, type Portrait } from "./Directory";
@@ -179,6 +179,57 @@ function Turn({
   );
 }
 
+function DesktopWatch({ client, close }: { client: TaskmasterClient; close: () => void }) {
+  const [frame, setFrame] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let stopped = false;
+    let timer: number;
+    function stop() {
+      stopped = true;
+      clearTimeout(timer);
+      close();
+    }
+    function visibility() {
+      if (document.hidden) stop();
+    }
+    // One request per visible viewer per two seconds plus transport latency.
+    async function refresh() {
+      try {
+        const shot = await client.captureComputerScreen();
+        if (stopped) return;
+        if (shot.data && /^image\/(jpeg|png|webp)$/.test(shot.mime)) {
+          setFrame("data:" + shot.mime + ";base64," + shot.data);
+        } else if (!shot.unchanged) {
+          throw Error("No desktop image. Check screen capture permissions on the computer.");
+        }
+        timer = window.setTimeout(refresh, 2000);
+      } catch (e) {
+        if (!stopped) {
+          setFrame("");
+          setError(e instanceof Error ? e.message : "Desktop unavailable.");
+        }
+      }
+    }
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("pagehide", stop);
+    void refresh();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("pagehide", stop);
+    };
+  }, [client, close]);
+  return <aside className="cloud-screen">
+    <div><span>{error ? "Viewing stopped" : frame ? "Desktop · Auto-refresh" : "Connecting to desktop…"}</span>
+      <button className="cloud-ghost" onClick={close}>Close screen</button>
+    </div>
+    {error && <p role="alert">{error}</p>}
+    {frame && <img alt="Computer desktop" src={frame} />}
+  </aside>;
+}
+
 export function Chat({
   bot,
   thread,
@@ -206,7 +257,9 @@ export function Chat({
     return () => sub.close();
   }, [bot.id, client, replies]);
   const [draft, setDraft] = useState("");
-  const [screen, setScreen] = useState("");
+  const [watching, setWatching] = useState(false);
+  const closeWatch = useCallback(() => setWatching(false), []);
+  useEffect(() => closeWatch(), [client, bot.id, online, closeWatch]);
   const [catalog, setCatalog] = useState<BotProvider[]>();
   const [providerError, setProviderError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -262,6 +315,7 @@ export function Chat({
 
   return (
     <section className="cloud-chat" aria-label={"Chat with " + bot.name}>
+      <div className="cloud-watch-head">
       <header className="cloud-chat-head">
         <button className="cloud-icon" aria-label="All bots" onClick={back}>
           <ArrowLeft size={20} />
@@ -274,19 +328,16 @@ export function Chat({
         </button>
         <button
           className="cloud-icon"
-          aria-label="Capture screen"
-          disabled={disabled}
-          onClick={() =>
-            void act(async () => {
-              const shot = await client.captureComputerScreen();
-              if (!shot.data || !/^image\/(jpeg|png|webp)$/.test(shot.mime)) throw Error("No screen available.");
-              setScreen("data:" + shot.mime + ";base64," + shot.data);
-            }, "Screen captured")
-          }
+          aria-label="Watch desktop"
+          aria-pressed={watching}
+          disabled={!online}
+          onClick={() => setWatching(value => !value)}
         >
           <Monitor size={18} />
         </button>
       </header>
+      {watching && online && <DesktopWatch client={client} close={closeWatch} />}
+      </div>
       <details className="cloud-provider" onToggle={e => {
         if (e.currentTarget.open && !catalog) void loadProviders();
       }}>
@@ -311,11 +362,6 @@ export function Chat({
           </>}
         </div>
       </details>
-      {screen && (
-        <button className="cloud-screen" onClick={() => setScreen("")}>
-          <img alt="Computer screen. Tap to close." src={screen} />
-        </button>
-      )}
       <div className="cloud-thread">
         {thread.length ? (
           thread.map((s) => <Turn key={s.id} replies={replies} s={s} act={act} client={client} disabled={disabled} />)

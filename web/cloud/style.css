@@ -1082,3 +1082,15 @@ body {
     transform: none !important;
   }
 }
+
+.cloud-watch-head {
+  position: sticky;
+  top: calc(max(10px, env(safe-area-inset-top)) + 50px);
+  z-index: 4;
+  background: var(--bg);
+}
+.cloud-watch-head .cloud-chat-head { position: static; }
+.cloud-watch-head .cloud-screen { margin: 0; font-size: 13px; }
+.cloud-screen > div { display: flex; align-items: center; justify-content: space-between; }
+.cloud-screen img { display: block; max-height: 32dvh; object-fit: contain; }
+.cloud-screen p { max-height: 20dvh; overflow: auto; overflow-wrap: anywhere; }

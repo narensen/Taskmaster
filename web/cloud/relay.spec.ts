@@ -16,6 +16,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await serveBuild(page, origin);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 360, height: 780 });
+  let clicks = 0;
   let frames = 0;
   let voiceStarts = 0;
   let emit: ((text: string, via: string) => void) | undefined;
@@ -123,6 +124,13 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
         finishes++;
         return json([{ id: "finish" }]);
       }
+      if (kind === "computer.act") {
+        expect(payload_json).toMatchObject({ action: "phone_click", session_id: "wait-1" });
+        expect(Math.abs(payload_json.x - 500)).toBeLessThan(10);
+        clicks++;
+        return json([{ id: "click" }]);
+      }
+      if (kind === "dexter.status") return json([{ id: "dexter" }]);
       if (kind === "computer.screen") {
         expect(payload_json.source).toBe("desktop");
         return json([{ id: "frame-" + ++frames }]);
@@ -140,6 +148,10 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       });
       return json([{ id: "one" }]);
     }
+    if (path === "tm_commands" && req.url().includes("id=eq.click"))
+      return json([{ status: "done", result_json: { ok: true } }]);
+    if (path === "tm_commands" && req.url().includes("id=eq.dexter"))
+      return json([{ status: "done", result_json: { dexter: { installed: true, running: false } } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.frame-"))
       return json([{ status: "done", result_json: { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.voice-job"))
@@ -235,6 +247,14 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await page.getByRole("button", { name: /Bots$/ }).click();
   await page.getByRole("button", { name: "Chat with Scout" }).click();
   await page.getByText("Provider settings").click();
+  await page.getByLabel(/Show desktop when/).check();
+  await page.getByText("Send one click").click();
+  await page.getByAltText("Computer desktop").click();
+  await expect(page.getByText("Desktop clicked")).toBeVisible();
+  await page.getByAltText("Computer desktop").click();
+  expect(clicks).toBe(1);
+  await page.getByText("Close screen").click();
+  frames = 0;
   await page.getByRole("combobox", { name: "Provider" }).selectOption("codex");
   await page.getByRole("combobox", { name: "Model" }).selectOption("example");
   await page.getByText("Provider settings").click();
@@ -246,6 +266,8 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await page.getByLabel("Watch desktop").click();
   await expect(page.getByAltText("Computer desktop")).toBeVisible();
   await page.getByLabel("Guidance", { exact: true }).fill("Keep this draft");
+  await expect(page.getByText("Dexter installed · idle")).toBeVisible();
+  await expect(page.getByText("Send one click")).toHaveCount(0);
   await expect.poll(() => frames).toBe(2);
   await page.getByText("Close screen").click();
   await expect(page.getByAltText("Computer desktop")).toHaveCount(0);

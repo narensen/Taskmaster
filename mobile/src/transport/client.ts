@@ -920,6 +920,16 @@ export class TaskmasterClient {
     );
   }
 
+  async clickDuringHandoff(session_id: string, x: number, y: number): Promise<void> {
+    const body = { action: "phone_click", session_id, x, y, sent_ms: Date.now() };
+    // Never retry a click over another transport after an ambiguous response.
+    if (this.canDirect()) {
+      await this.directJson("/api/computer/act", { method: "POST", body });
+    } else {
+      await this.sendRelayCommand("computer.act", body, 10000);
+    }
+  }
+
   async runDexterAction(instruction: string): Promise<{ ok?: boolean; result?: string }> {
     const payload = { action: "dexter", instruction };
     return this.withAutoFallback(

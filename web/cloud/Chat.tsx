@@ -179,7 +179,21 @@ function Turn({
   );
 }
 
-function DesktopWatch({ client, close }: { client: TaskmasterClient; close: () => void }) {
+function DesktopWatch({ client, close, handoff, act, busy }: {
+  client: TaskmasterClient; close: () => void; handoff?: string; act: Act; busy: boolean;
+}) {
+  const [dexter, setDexter] = useState("Checking Dexter…");
+  const [armed, setArmed] = useState(false);
+  const received = useRef(0);
+  useEffect(() => {
+    let active = true;
+    void client.getDexterStatus().then(status => {
+      if (active) setDexter(!status ? "Dexter unavailable" : status.running ? "Dexter running" :
+        status.installed ? "Dexter installed · idle" : "Dexter not installed");
+    });
+    return () => { active = false; };
+  }, [client]);
+  useEffect(() => setArmed(false), [handoff]);
   const [frame, setFrame] = useState("");
   const [error, setError] = useState("");
   useEffect(() => {
@@ -199,6 +213,7 @@ function DesktopWatch({ client, close }: { client: TaskmasterClient; close: () =
         const shot = await client.captureComputerScreen();
         if (stopped) return;
         if (shot.data && /^image\/(jpeg|png|webp)$/.test(shot.mime)) {
+          received.current = Date.now();
           setFrame("data:" + shot.mime + ";base64," + shot.data);
         } else if (!shot.unchanged) {
           throw Error("No desktop image. Check screen capture permissions on the computer.");
@@ -226,7 +241,25 @@ function DesktopWatch({ client, close }: { client: TaskmasterClient; close: () =
       <button className="cloud-ghost" onClick={close}>Close screen</button>
     </div>
     {error && <p role="alert">{error}</p>}
-    {frame && <img alt="Computer desktop" src={frame} />}
+    {frame && <img alt="Computer desktop" src={frame} style={{cursor: armed ? "crosshair" : "default"}}
+      onClick={event => {
+        if (!armed || !handoff || busy) return;
+        const img = event.currentTarget;
+        const rect = img.getBoundingClientRect();
+        const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
+        const x = (event.clientX - rect.left - rect.width / 2) / (img.naturalWidth * scale) + .5;
+        const y = (event.clientY - rect.top - rect.height / 2) / (img.naturalHeight * scale) + .5;
+        if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return;
+        setArmed(false);
+        void act(async () => {
+          if (Date.now() - received.current > 6000) throw Error("Wait for a fresh desktop image.");
+          await client.clickDuringHandoff(handoff, Math.round(x * 999), Math.round(y * 999));
+        }, "Desktop clicked");
+      }} />}
+    <div><small>{dexter}</small>
+      {handoff && frame && <button className="cloud-ghost" disabled={busy} aria-pressed={armed}
+        onClick={() => setArmed(!armed)}>{armed ? "Tap desktop once · Cancel" : "Send one click"}</button>}
+    </div>
   </aside>;
 }
 
@@ -281,6 +314,11 @@ export function Chat({
   const end = useRef<HTMLDivElement>(null);
   const last = thread[thread.length - 1];
   const running = last?.status === "running";
+  const handoff = last?.status === "needs_human" && last.handoff && last.handoff.category !== "secret" ? last.id : undefined;
+  const [autoWatch, setAutoWatch] = useState(false);
+  useEffect(() => {
+    if (autoWatch && handoff && online && !document.hidden) setWatching(true);
+  }, [autoWatch, handoff, online]);
   const disabled = !online || busy;
   // Follow the conversation only when a turn is added or changes state.
   const tail = last ? last.id + last.status : "";
@@ -336,7 +374,7 @@ export function Chat({
           <Monitor size={18} />
         </button>
       </header>
-      {watching && online && <DesktopWatch client={client} close={closeWatch} />}
+      {watching && online && <DesktopWatch client={client} close={closeWatch} handoff={handoff} act={act} busy={busy} />}
       </div>
       <details className="cloud-provider" onToggle={e => {
         if (e.currentTarget.open && !catalog) void loadProviders();
@@ -346,6 +384,8 @@ export function Chat({
           <ChevronDown size={15} aria-hidden />
         </summary>
         <div className="cloud-provider-fields">
+          <label><input type="checkbox" checked={autoWatch} onChange={e => setAutoWatch(e.target.checked)} />
+            Show desktop when this bot needs help in this chat</label>
           <small>For new tasks. Everyday chat can use Ollama on your computer.</small>
           {loading ? <p role="status">Loading providers…</p> : !catalog?.length ? <>
             <p>{!online ? "Computer offline" : providerError || "No installed providers found."}</p>

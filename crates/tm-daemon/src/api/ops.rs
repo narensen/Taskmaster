@@ -839,7 +839,27 @@ pub(crate) async fn computer_screen(
     ok(json!(preview))
 }
 
-pub(super) async fn computer_act(
+fn validate_phone_click(body: &serde_json::Value, now: u64) -> Result<(), &'static str> {
+    let sent = body["sent_ms"].as_u64().ok_or("Missing click time.")?;
+    if now.abs_diff(sent) > 8000 {
+        return Err("Click expired. Check the desktop and try again.");
+    }
+    if !["x", "y"].iter().all(|k| body[*k].as_u64().is_some_and(|n| n <= 1000)) {
+        return Err("Click is outside the desktop.");
+    }
+    Ok(())
+}
+
+#[test]
+fn phone_click_rejects_late_and_invalid_input() {
+    let mut click = json!({"sent_ms": 10000, "x": 500, "y": 0});
+    assert!(validate_phone_click(&click, 10100).is_ok());
+    assert_eq!(validate_phone_click(&click, 19000), Err("Click expired. Check the desktop and try again."));
+    click["y"] = json!(1001);
+    assert_eq!(validate_phone_click(&click, 10100), Err("Click is outside the desktop."));
+}
+
+pub(crate) async fn computer_act(
     State(app): State<Arc<App>>,
     Json(body): Json<serde_json::Value>,
 ) -> Reply {
@@ -851,6 +871,17 @@ pub(super) async fn computer_act(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "`action` is required"))?
         .to_string();
+    let (action, body) = if action == "phone_click" {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        validate_phone_click(&body, now).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+        let session = body["session_id"].as_str().and_then(|id| app.computer_team.get(id));
+        if !session.is_some_and(|s| s.status == "needs_human" && s.handoff.is_some_and(|h| h.category != "secret")) {
+            return Err(fail(StatusCode::CONFLICT, "The bot is no longer waiting for help."));
+        }
+        ("click".to_string(), json!({"x": body["x"], "y": body["y"], "coord_space": "normalized"}))
+    } else {
+        (action, body)
+    };
     let (result, screen) =
         tokio::task::spawn_blocking(move || crate::computer_use::execute_action_with_capture(&action, &body))
             .await

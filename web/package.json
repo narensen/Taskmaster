@@ -12,7 +12,7 @@
     "e2e": "npm run build && cargo build -p tm-daemon --example ui_fixture --manifest-path ../Cargo.toml && playwright test",
     "e2e:only": "playwright test",
     "build:cloud": "tsc -p cloud && vite build cloud",
-    "test:cloud": "playwright test --config cloud/playwright.config.ts"
+    "test:cloud": "node cloud/embed.mjs && playwright test --config cloud/playwright.config.ts"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
@@ -29,6 +29,7 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "cmdk": "^1.1.1",
+    "libopus-wasm": "0.5.1",
     "lucide-react": "^1.73.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

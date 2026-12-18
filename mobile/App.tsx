@@ -24,7 +24,10 @@ import { RunsScreen } from "./src/screens/RunsScreen";
 import { RunDetailScreen } from "./src/screens/RunDetailScreen";
 import { FilesScreen } from "./src/screens/FilesScreen";
 import { IssuesScreen } from "./src/screens/IssuesScreen";
-import { BotsScreen } from "./src/screens/BotDirectory";
+import { PhoneShell } from "./src/screens/PhoneShell";
+import { Assistant } from "./src/screens/Assistant";
+import { BotChat } from "./src/screens/BotsScreen";
+import type { BotSummary } from "./src/types";
 import { ComputerScreen } from "./src/screens/ComputerScreen";
 import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
@@ -142,8 +145,11 @@ function Devices({ theme }: { theme: ThemePalette }) {
   if (!loaded) return <View style={ui.list}><Notice theme={theme} title="Opening Taskmaster…" loading /></View>;
   if (!active || pairingOpen) {
     return <PairScreen theme={theme} initialLink={incomingLink} onCancel={active ? closePairing : undefined}
-      onPaired={(machine) => {
-        select([...machines.filter((m) => m.id !== machine.id), machine], machine.id);
+      onPaired={(machine, extra) => {
+        const added = extra ? [machine, extra] : [machine];
+        select([...machines.filter(m => !added.some(p => p.id === m.id ||
+          (p.supabaseMachineId && p.supabaseMachineId === m.supabaseMachineId && p.supabaseUrl === m.supabaseUrl) ||
+          (p.directUrl && p.directUrl === m.directUrl) || (p.tailscaleUrl && p.tailscaleUrl === m.tailscaleUrl))), ...added], machine.id);
         closePairing();
       }} />;
   }
@@ -174,6 +180,8 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   onSession: (machine: MachineProfile) => void;
 }) {
   const [screen, setScreen] = useState<Destination>("Bots");
+  const [assistant, setAssistant] = useState<"assistant" | "persona">();
+  const [advanced, setAdvanced] = useState<BotSummary>();
   const [showCoding, setShowCoding] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
@@ -265,39 +273,51 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const navigate = (next: Destination) => {
     setMenu(false);
     setRunId(null);
+    setAdvanced(undefined);
     setScreen(next);
   };
-  useBack(!!runId || screen !== "Bots", () => runId ? setRunId(null) : navigate("Bots"));
+  useBack(!!runId || !!advanced || screen !== "Bots", () => runId ? setRunId(null) : navigate("Bots"));
 
   const project = projects.data.find((p) => active.activeProject ? p.path === active.activeProject : p.current);
-  const context = [project?.name || active.activeProject, active.name, connection[client.transportMeta.tier]]
+  const context = [screen !== "Bots" && (project?.name || active.activeProject), active.name, connection[client.transportMeta.tier]]
     .filter(Boolean).join(" · ");
+  const runContext = () => [context, approvals.data.length + " pending approvals",
+    ...runs.data.slice(0, 4).map(r => r.state + " " + (r.prompt_head || r.id).slice(0, 100))].join("\n");
+  function phoneAction(action: string, id?: string) {
+    if (action === "pair") add();
+    if (action === "switch" && id && machines.some(m => m.id === id)) switchMachine(id);
+    if (action === "menu") setMenu(true);
+    if (action === "devices") navigate("Devices");
+    if (action === "persona" || action === "assistant") setAssistant(action);
+    if (action === "advanced" && id) void client.listBots().then(bots => {
+      const bot = bots.find(b => b.id === id);
+      if (bot) setAdvanced(bot);
+    }).catch(() => Alert.alert("Couldn’t open bot tools"));
+    if (action === "alerts") Alert.alert("Bot notifications", "Receive approvals and run updates from " + active.name + " through Expo, including thread titles.", [
+      { text: "Cancel", style: "cancel" },
+      { text: "Turn off", onPress: () => void setBotAlerts(false) },
+      { text: "Turn on", onPress: () => void setBotAlerts(true) },
+    ]);
+  }
 
   return (
     <View style={styles.frame}>
-      {!runId && <View style={[styles.bar, { borderColor: theme.line }]}>
+      {assistant && <Assistant theme={theme} client={client} persona={assistant === "persona"} context={runContext} close={() => setAssistant(undefined)} />}
+      {!runId && screen !== "Bots" && <View style={[styles.bar, { borderColor: theme.line }]}>
         <Action theme={theme} label="Open navigation" glyph="☰" onPress={() => setMenu(true)} />
-        {screen === "Bots" && <Image source={require("./assets/bots/icon.png")} style={{ width: 36, height: 36, borderRadius: 11 }} />}
         <Pressable style={ui.flex} accessibilityLabel={`${screen}. ${context}. Choose device or project`}
           onPress={() => navigate("Devices")}>
-          <Text numberOfLines={1} style={[ui.title, { color: theme.ink }]}>{screen === "Bots" ? "Taskmaster" : screen}</Text>
+          <Text numberOfLines={1} style={[ui.title, { color: theme.ink }]}>{screen}</Text>
           <Text numberOfLines={1} style={[ui.meta, { color: theme.muted }]}>{context}</Text>
         </Pressable>
-        {screen === "Bots" && <Action theme={theme} label="Alerts" onPress={() =>
-          Alert.alert("Bot notifications", "Receive approvals and run updates from " + active.name + " through Expo, including thread titles.", [
-            { text: "Cancel", style: "cancel" },
-            { text: "Turn off", onPress: () => void setBotAlerts(false) },
-            { text: "Turn on", onPress: () => void setBotAlerts(true) },
-          ])} />}
-        {decisions.length > 0 && screen !== "Inbox" && screen !== "Bots" &&
+        {decisions.length > 0 && screen !== "Inbox" &&
           <Action theme={theme} label="Inbox" onPress={() => navigate("Inbox")} />}
       </View>}
       {runId ? <RunDetailScreen key={runId} theme={theme} client={client} runId={runId}
         repoFiles={files.data} approvals={approvals.data} approvalError={approvals.error} onBack={() => setRunId(null)} onRefreshParent={refresh} />
-      : screen === "Bots" ? <BotsScreen key={hostKey} theme={theme} client={client} repoFiles={files.data} runContext={() => [
-          context, approvals.data.length + " pending approvals",
-          ...runs.data.slice(0, 4).map(r => r.state + " " + (r.prompt_head || r.id).slice(0, 100)),
-        ].join("\n")} />
+      : advanced ? <BotChat theme={theme} client={client} initialBot={advanced} back={() => setAdvanced(undefined)}
+          repoFiles={files.data} runContext={runContext} />
+      : screen === "Bots" ? <PhoneShell client={client} theme={theme} machines={machines} action={phoneAction} />
       : screen === "Computer" ? <ComputerScreen theme={theme} client={client} onOpenBots={() => navigate("Bots")} />
       : screen === "Issues" ? <IssuesScreen theme={theme} client={client} onStartFixRun={async (issue) => {
           const created = await client.createRun({ prompt: `Fix issue ${issue.key}: ${issue.title}\n${issue.url}`, mode: "auto" });
@@ -318,7 +338,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
           <SafeAreaView style={[ui.flex, { backgroundColor: theme.bg }]} onAccessibilityEscape={() => setMenu(false)}>
             <ScrollView contentContainerStyle={[styles.frame, ui.list, { flex: 0 }]}>
               <View style={[ui.row, { justifyContent: "space-between" }]}>
-                <Image source={require("./assets/bots/icon.png")} style={{ width: 42, height: 42, borderRadius: 12 }} />
+                <Image source={require("./assets/t-bot.png")} style={{ width: 42, height: 42, borderRadius: 12 }} />
                 <Text accessibilityRole="header" style={[ui.heading, ui.flex, { color: theme.ink }]}>Taskmaster</Text>
                 <Action theme={theme} label="Close navigation" glyph="×" onPress={() => setMenu(false)} />
               </View>

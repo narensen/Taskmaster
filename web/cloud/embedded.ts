@@ -1,0 +1,69 @@
+import type { TaskmasterClient } from "../../mobile/src/transport/client";
+import type { BotMessageRow } from "../../mobile/src/types";
+
+export interface Host {
+  id: string;
+  name: string;
+  direct: boolean;
+  cloud: boolean;
+}
+declare global {
+  interface Window {
+    ReactNativeWebView?: { postMessage(message: string): void };
+    tmHost?: { active: string; hosts: Host[] };
+    tmReceive?: (message: {
+      id: number;
+      value?: unknown;
+      error?: string;
+    }) => void;
+  }
+}
+export const host = window.tmHost;
+let serial = 0;
+const pending = new Map<number, (value: unknown, error?: string) => void>();
+window.tmReceive = ({ id, value, error }) => pending.get(id)?.(value, error);
+export function native(action: string, ...args: unknown[]) {
+  window.ReactNativeWebView?.postMessage(JSON.stringify({ action, args }));
+}
+function rpc(action: string, ...args: unknown[]) {
+  const id = ++serial;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(Error("Computer timed out."));
+    }, 75000);
+    pending.set(id, (value, error) => {
+      clearTimeout(timer);
+      pending.delete(id);
+      if (error) reject(Error(error));
+      else resolve(value);
+    });
+    window.ReactNativeWebView?.postMessage(
+      JSON.stringify({ action, args, id }),
+    );
+  });
+}
+export function embeddedClient() {
+  return new Proxy({} as TaskmasterClient, {
+    get(_, name) {
+      if (name === "subscribeBotMessages")
+        return (
+          bot: string,
+          handlers: { onMessage(row: BotMessageRow): void },
+        ) => {
+          const id = ++serial;
+          pending.set(id, (value) =>
+            handlers.onMessage(value as BotMessageRow),
+          );
+          native("subscribe", bot, id);
+          return {
+            close() {
+              pending.delete(id);
+              native("unsubscribe", id);
+            },
+          };
+        };
+      return (...args: unknown[]) => rpc(String(name), ...args);
+    },
+  });
+}

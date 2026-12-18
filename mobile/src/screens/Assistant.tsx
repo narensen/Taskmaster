@@ -207,8 +207,8 @@ export function Assistant({ theme, client, context, close, persona = false }: {
           <Text style={{ color: theme.muted, fontSize: 16, lineHeight: 24, textAlign: "center" }}>
             {duplex || client?.transportMeta.tier === "direct"
               ? "Audio streams to your computer. Speak anytime, even during a reply. Headphones help reduce echo."
-              : client ? "Open Devices and pair with your computer’s direct HTTPS link. Cloud relay supports Assistant chat."
-              : "Close this screen and scan your computer’s direct HTTPS pairing QR code."}
+              : client ? "Open Bots and tap PersonaPlex to call through Cloud relay."
+              : "Close this screen and scan your computer’s Cloud relay or direct pairing QR code."}
           </Text>
           {error && <Text accessibilityRole="alert" style={{ color: theme.ink }}>{error}</Text>}
           {duplex ? button("End call", end, true) : client?.transportMeta.tier === "direct" && button("Start voice call", () => void start(true), true)}

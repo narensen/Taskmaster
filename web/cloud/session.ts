@@ -4,8 +4,27 @@ import type { MachineProfile } from "../../mobile/src/types";
 
 const key = "taskmaster.cloud.v1";
 const origin = /^https:\/\/[a-z0-9-]+\.supabase\.co$/;
+const savedKey = key + ".connections";
+export function profiles(): MachineProfile[] {
+  const current = restore();
+  let saved: MachineProfile[] = [];
+  try { saved = JSON.parse(localStorage.getItem(savedKey) || "[]"); } catch { /* ignore invalid storage */ }
+  return [...(current ? [current] : []), ...(Array.isArray(saved) ? saved : []).filter(
+    p => p?.id !== current?.id && p?.supabasePhoneToken && origin.test(p.supabaseUrl || ""))];
+}
+function save(next: MachineProfile) {
+  localStorage.setItem(savedKey, JSON.stringify(profiles().filter(p => p.id !== next.id)));
+  localStorage.setItem(key, JSON.stringify(next));
+}
+export function select(id: string) {
+  const next = profiles().find(p => p.id === id);
+  if (next) { save(next); location.replace("/"); }
+}
 export function forget() {
-  localStorage.removeItem(key);
+  const [, next, ...others] = profiles();
+  localStorage.setItem(savedKey, JSON.stringify(others));
+  if (next) localStorage.setItem(key, JSON.stringify(next));
+  else localStorage.removeItem(key);
   location.replace("/");
 }
 export function restore(): MachineProfile | null {
@@ -25,7 +44,7 @@ export function clientFor(profile: MachineProfile) {
     return fetch(input, { ...init, redirect: "error", cache: "no-store", credentials: "omit" });
   };
   return new TaskmasterClient(profile, request, request, (next) => {
-    localStorage.setItem(key, JSON.stringify(next));
+    save(next);
   });
 }
 

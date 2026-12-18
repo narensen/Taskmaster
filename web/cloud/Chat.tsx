@@ -1,3 +1,4 @@
+import { host, native } from "./embedded";
 import { Activity, ChevronDown, ArrowLeft, ArrowUp, Monitor, Square, SquarePen } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { BotAside, BotMessageRow, BotProvider, ComputerSessionSummary } from "../../mobile/src/types";
@@ -267,6 +268,7 @@ export function Chat({
         </button>
         <Avatar bot={bot} size={34} live={running} flat />
         <h2>{bot.name}</h2>
+        {host && <button className="cloud-icon" aria-label="Native bot tools" onClick={() => native("advanced", bot.id)}>•••</button>}
         <button className="cloud-icon" aria-label="New chat" onClick={fresh} disabled={!thread.length}>
           <SquarePen size={18} />
         </button>

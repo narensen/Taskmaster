@@ -788,3 +788,36 @@ body {
   vertical-align: text-bottom; border-radius: 2px; background: var(--brand-mark);
 }
 .cloud-stop-reply { align-self: flex-start; min-height: 44px; }
+
+/* Phone shell and the hosted companion share this navigation. */
+.cloud-top { flex-wrap: wrap; }
+.cloud .cloud-switch, .phone-actions button, .phone-create, .phone-call button {
+  display:flex; gap:7px; align-items:center; justify-content:center;
+  background:var(--bg-elev-2); border-radius:14px; padding:0 12px; min-height:44px;
+  font-size:14px; font-weight:550;
+}
+.cloud-switch span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; max-width:108px }
+.cloud-switch { min-width:0; max-width:38%; }
+.cloud-top .cloud-status { order: 4; width:100%; padding-left:6px; }
+.phone-actions { display:flex; gap:8px; flex-wrap:wrap; padding:10px 0 16px; }
+.phone-actions button { flex:1 0 auto; }
+.phone-actions button:first-child, .phone-call button { background:var(--ink); color:var(--bg); }
+.phone-actions button:last-child { flex:0 0 auto; }
+.phone-create { margin-bottom:12px; padding:8px 14px; }
+.phone-create input { flex:1; min-width:0; border:0; background:transparent; }
+.cloud-veil { position:fixed; inset:0; background:#0008; z-index:20; display:grid; align-items:end; }
+.cloud-top:has(.cloud-veil) { z-index:30; backdrop-filter:none; }
+.cloud-sheet, .phone-call { width:min(100%,560px); margin:auto auto 0; padding:22px 20px max(22px,env(safe-area-inset-bottom)); background:var(--bg); border-radius:24px 24px 0 0; max-height:90dvh; overflow:auto; }
+.cloud-sheet header, .cloud-sheet>button { display:flex; align-items:center; gap:12px; text-align:left; width:100%; padding:12px 0; min-height:52px; border-bottom:1px solid var(--line); }
+.cloud-sheet header, .cloud-sheet>button:has(span) {justify-content:space-between}
+.cloud-sheet small { display:block; overflow-wrap:anywhere; }
+.phone-call { min-height:70dvh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px; text-align:center; }
+.phone-call button { margin-top:32px; min-width:180px; }
+.cloud-app:has(.phone-call) .cloud-nav { visibility:hidden; }
+@media(max-width:420px) {
+  .cloud-top { gap:2px; padding-inline:12px; }
+  .cloud-top .cloud-brand { gap:5px }
+  .cloud-top h1 { font-size:17px; }
+  .cloud .cloud-switch { padding-inline:8px; max-width:30%; }
+  .cloud-switch span { max-width:65px; }
+}

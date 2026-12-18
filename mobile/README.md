@@ -6,7 +6,9 @@ Expo / React Native (TypeScript) companion app for steering Taskmaster runs from
 
 On a computer with the relay connected, open **Connect → Pair a cloud phone → Create pairing QR**. In Taskmaster Mobile, tap **Scan QR code**, allow the camera and point it at your own computer. The app signs in and claims the one-time code automatically. Keep the QR private. If the offer expires, create a new one.
 
-For direct access, scan a reachable HTTPS device link from **Pair a device**. Android blocks plain HTTP except on loopback, where a USB tunnel is needed to reach a computer. Cloud pairing supports assistant chat. PersonaPlex requires direct access.
+For direct access, scan a reachable HTTPS device link from **Pair a device**. Android blocks plain HTTP except on loopback, where a USB tunnel is needed to reach a computer. To save both routes in one scan, enter the computer’s reachable HTTPS origin when creating the Cloud relay QR. Tap the computer name at the top of Bots to switch routes or pair another computer. Projects are under Projects & devices. Finished conversations remain in History.
+
+Android bundles the phone web UI from `web/cloud` during Metro startup. Install dependencies with `npm ci --prefix web` and `npm ci --prefix mobile` before building.
 
 ## Architecture
 
@@ -69,7 +71,7 @@ Live uses Android's on-device recognizer while offline speech plays. A recognize
 
 ## PersonaPlex on a Pixel
 
-In Android 2.5.1, open **Bots → PersonaPlex → Start voice call**. The directory uses the same cloud workspace snapshot as the web companion and shows a warning when the last sync is stale. Open a bot to see its latest conversation. This separate voice-only mode sends live microphone audio to a directly paired Linux computer. It uses the NATF0 stock voice, cannot call tools and does not receive your calendar or Taskmaster history. Use **Go live** for context, reminders and commands. Closing the screen or backgrounding the app ends the call. Use headphones to limit echo.
+In Android 2.6.0, tap **Bots → PersonaPlex**. On direct connections, tap **Start voice call**. The directory uses the same cloud workspace snapshot as the web companion and shows a warning when the last sync is stale. Open a bot to resume active work or start a new conversation. This separate voice-only mode sends live microphone audio to a paired Linux computer. It uses the NATF0 stock voice, cannot call tools and does not receive your calendar or Taskmaster history. Use **Go live** for context, reminders and commands. Closing the screen or backgrounding the app ends the call. Use headphones to limit echo.
 
 Android 2.5.0 requires a new APK and an updated daemon and worker. Calls use 32 kbps constant-rate Opus in each direction. Four 20 ms packets share one 80 ms WebSocket message (320 bytes). Audio payload totals 28.8 MB per hour before network overhead. Older clients can still request raw PCM by omitting the codec header. The new app waits for explicit Opus acknowledgement before opening the microphone.
 
@@ -86,7 +88,7 @@ scripts/personaplex/install.sh
 cargo build --locked -p tm-daemon --bin tm-daemon
 ```
 
-For a directly paired HTTPS daemon, forward WebSocket upgrades at `/api/voice/duplex` and preserve the bearer authorization and `X-Taskmaster-Audio: opus-v1` headers. The relay does not carry live audio. For the USB preview, install the ARM64 preview APK, connect one authorized USB debugging device and run `scripts/personaplex/pixel-preview.sh`. This starts a separate loopback daemon with an empty project and forwards port 18737. Pair with `http://127.0.0.1:18737` and the code from the terminal. Keep the terminal open during calls. Ctrl+C stops the preview and removes the port forward.
+For a directly paired HTTPS daemon, forward WebSocket upgrades at `/api/voice/duplex` and preserve the bearer authorization and `X-Taskmaster-Audio: opus-v1` headers. For Cloud relay, enable Supabase Realtime Broadcast and keep the paired computer awake. See the [phone web guide](../web/cloud/README.md). For the USB preview, install the ARM64 preview APK, connect one authorized USB debugging device and run `scripts/personaplex/pixel-preview.sh`. This starts a separate loopback daemon with an empty project and forwards port 18737. Pair with `http://127.0.0.1:18737` and the code from the terminal. Keep the terminal open during calls. Ctrl+C stops the preview and removes the port forward.
 
 ### Verify the audio path
 

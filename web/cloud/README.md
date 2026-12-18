@@ -31,3 +31,12 @@ The computer keeps the PKCE verifier and MCP token. The paired relay carries a o
 Deploy the cloud build over HTTPS with /phone-sw.js at the origin root. Pair with an updated daemon and tap the bell to allow notifications. On iPhone, first add the site to the Home Screen and open it there. Tap the bell again to unsubscribe before forgetting the computer. Push subscriptions are independent of pairing.
 
 Keep the computer online. The daemon sends approval requests, background bot results, Taskmaster run outcomes and T3 completion or failure alerts. Connect T3 as described above and allow one 15-second check before starting a test run. Close the phone app and confirm the notification arrives. Tapping it opens the cloud app.
+
+
+## PersonaPlex
+
+Select the paired computer at the top of Bots and tap **PersonaPlex**. Allow microphone access and keep the page visible. The [local worker](../../mobile/README.md#personaplex-on-a-pixel) runs on your computer. Cloud voice requires HTTPS, an updated daemon and Supabase Realtime with public Broadcast channels enabled.
+
+The paired command queue carries ephemeral public keys and a random channel name. Both peers derive an AES-GCM key using P-256 ECDH and SHA-256. Broadcast carries encrypted Opus packets in both directions. Audio stays out of the command table. The peers trust the paired Supabase project for key exchange. Each call generates about 25 outgoing Broadcast events per second across both peers, plus deliveries. Check your project's Realtime allowance before long calls.
+
+For an opt-in integration check from the repository root, run `node web/cloud/embed.mjs` then `node scripts/personaplex/cloud-check.cjs`. This uses the configured Supabase project, local GPU and synthetic microphone input in Chrome. It substitutes the offer exchange and checks the live audio path. Mobile logic tests cover the command request separately.

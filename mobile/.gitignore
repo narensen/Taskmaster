@@ -9,3 +9,4 @@ google-services.json
 
 /modules/*/android/build/
 /modules/*/android/.cxx/
+/phone-shell.json

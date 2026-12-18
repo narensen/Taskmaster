@@ -367,6 +367,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: npm ci --prefix ../web
       - run: npm ci --legacy-peer-deps
       - run: npm run typecheck && npm run test:logic
       - run: npx --yes eas-cli@16.28.0 update --channel production --platform all --message "$GITHUB_REF_NAME" --non-interactive

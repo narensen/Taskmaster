@@ -314,3 +314,39 @@ test("lite phones skip loading the 3D avatar bundle", async ({ page }) => {
   await page.waitForTimeout(400);
   expect(scripts.filter((url) => /BotScene3D/.test(url))).toEqual([]);
 });
+
+test("embedded phone uses shared portraits, handles two routes and keeps projects in Devices", async ({page}) => {
+  const { readFileSync } = await import("node:fs");
+  const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
+  const hosts = [{id:"cloud",name:"Laptop",cloud:true},{id:"direct",name:"Laptop",direct:true}];
+  const actions: string[] = [];
+  await page.setViewportSize({width:360,height:780});
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await page.exposeFunction("fromPhone", async (raw:string) => {
+    const {id,action,args} = JSON.parse(raw);
+    actions.push(action+":"+args.join());
+    if (action === "cloudWorkspace") await page.evaluate(id => window.tmReceive?.({id, value:{
+      name:"Laptop", online:true,current:true,project:"old-project",
+      sessions:[{bot_id:"retired",id:"1",task:"Retired task",status:"done",created_at:1}],
+      bots:[{id:"taskmaster-pa",name:"Taskmaster",avatar:"/icon.png"},{id:"helper",name:"Helper",model_3d:"nova"}]
+    }}), id);
+  });
+  await page.addInitScript(() => {
+    window.ReactNativeWebView = {postMessage: (window as unknown as {fromPhone:(m:string)=>void}).fromPhone};
+  });
+  const errors: string[] = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.route("https://taskmaster.invalid/", r => r.fulfill({contentType:"text/html",body:html.replace("__TM_HOST__", JSON.stringify({active:"cloud",hosts}))}));
+  await page.goto("https://taskmaster.invalid/");
+  await expect(page.getByRole("button",{name:"Chat with Helper"})).toBeVisible();
+  await expect(page.locator('[data-model="nova"]')).toBeVisible();
+  await expect(page.locator(".taskmaster-mark").first()).toBeVisible();
+  await expect(page.getByText("Retired task")).toHaveCount(0);
+  await expect(page.getByText("old-project")).toHaveCount(0);
+  await expect(page.getByRole("button", {name:"PersonaPlex"})).toBeVisible();
+  expect(await page.evaluate(() => document.body.scrollWidth <= innerWidth)).toBeTruthy();
+  await page.getByRole("button",{name:"Connections · Laptop"}).click();
+  await page.getByRole("button",{name:/Direct HTTPS/}).click();
+  await expect.poll(() => actions.includes("switch:direct")).toBeTruthy();
+  expect(errors).toEqual([]);
+});

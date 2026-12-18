@@ -1,3 +1,6 @@
+import { host, native, embeddedClient } from "./embedded";
+import { Connections } from "./Connections";
+import { Voice } from "./Voice";
 import { togglePush } from "./push";
 import { readLogin, startLogin } from "./t3";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -5,7 +8,7 @@ import { createRoot } from "react-dom/client";
 import { Bell, ChevronRight, Clock3, History as HistoryIcon, Inbox, LogOut, RefreshCw, Search } from "lucide-react";
 import type { ApprovalItem, ComputerSessionSummary, MachineProfile, MobileRoutineSummary, RunSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
-import { BotAvatar, TaskmasterMark } from "../src/components/BotAvatar";
+import { TaskmasterMark } from "../src/components/BotAvatar";
 import { clientFor, forget, parseLink, restore } from "./session";
 import { Avatar, Directory, type Portrait } from "./Directory";
 import { Chat } from "./Chat";
@@ -17,7 +20,7 @@ const tabs = { Bots: TaskmasterMark, Inbox, History: HistoryIcon, Routines: Cloc
 type Tab = keyof typeof tabs;
 type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>>;
 const message = (e: unknown) => (e instanceof Error ? e.message : "Connection failed.");
-const Mark = ({ size = 28 }: { size?: number }) => <BotAvatar name="Taskmaster" isMainPa flat size={size} interactive={false} />;
+const Mark = ({ size = 28 }: { size?: number }) => <TaskmasterMark size={size} />;
 
 /** Follow the phone's light or dark setting, like the main app's two themes. */
 function useScheme() {
@@ -206,7 +209,7 @@ function History({
 }
 
 function Workspace({ profile }: { profile: MachineProfile }) {
-  const [client] = useState(() => clientFor(profile));
+  const [client] = useState(() => host ? embeddedClient() : clientFor(profile));
   const [tab, setTab] = useState<Tab>(callback ? "Inbox" : "Bots");
   const [verified, setVerified] = useState(false);
   const [loginMessage, setLoginMessage] = useState(callback?.error || "");
@@ -225,6 +228,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     setSigningIn(true);
     setLoginMessage("");
     try {
+      if (host) { native("devices"); return; }
       await startLogin(client, profile.supabaseMachineId!);
     } catch (e) {
       setLoginMessage(message(e));
@@ -237,7 +241,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [routines, setRoutines] = useState<MobileRoutineSummary[]>([]);
   // Chat: the open bot and which conversation. null = its latest, "" = a new one.
-  const [chat, setChat] = useState<{ bot: string; focus: string | null }>();
+  const [chat, setChat] = useState<{ bot: string; focus: string }>();
   const [started, setStarted] = useState<ComputerSessionSummary[]>([]);
   const [error, setError] = useState("");
   const [revoked, setRevoked] = useState(false);
@@ -382,18 +386,8 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     setStarted((list) => (list.some((s) => ids.has(s.id)) ? list.filter((s) => !ids.has(s.id)) : list));
   }, [snap]);
 
-  // The synced roster is authoritative. If an older host has not synced it yet,
-  // keep every conversation reachable from the bots recently seen in sessions.
-  const bots = useMemo(() => {
-    const synced = (snap?.bots ?? []) as Portrait[];
-    if (synced.length) return synced;
-    const seen = new Map<string, Portrait>();
-    for (const s of sessions) {
-      const id = botOf(s);
-      if (!seen.has(id)) seen.set(id, { id, name: s.bot_name || (id === MAIN_BOT ? "Taskmaster" : "Bot") });
-    }
-    return [...seen.values()];
-  }, [snap, sessions]);
+  // History owns retired bots. Never repopulate the directory from old sessions.
+  const bots = (snap?.bots ?? []) as Portrait[];
   const portrait = useCallback(
     (id: string): Portrait => bots.find((b) => b.id === id) ?? { id, name: id === MAIN_BOT ? "Taskmaster" : "Bot" },
     [bots],
@@ -403,15 +397,13 @@ function Workspace({ profile }: { profile: MachineProfile }) {
 
   const openBot = (bot: string, focus: string | null = null) => {
     setTab("Bots");
-    setChat({ bot, focus });
+    // Pin the chosen thread so finishing a run doesn't clear the open chat.
+    const current = focus ?? sessions.find(s => botOf(s) === bot && (waiting(s) || s.status === "running"))?.id ?? "";
+    setChat({ bot, focus: current });
     setNotice("");
     window.scrollTo(0, 0);
   };
-  let thread: ComputerSessionSummary[] = [];
-  if (chat && chat.focus !== "") {
-    const id = chat.focus ?? sessions.find((s) => botOf(s) === chat.bot)?.id;
-    if (id) thread = threadOf(sessions, id);
-  }
+  const thread = chat?.focus ? threadOf(sessions, chat.focus) : [];
 
   const name = snap?.name || profile.name;
   let status = "Connecting…";
@@ -438,18 +430,19 @@ function Workspace({ profile }: { profile: MachineProfile }) {
           <Mark />
           <h1>{tab}</h1>
         </div>
+        <Connections profile={profile} name={name} project={snap?.project}/>
         <span className="cloud-status" data-state={revoked || error ? "error" : snap?.online ? (snap.current ? "live" : "stale") : "off"}>
           <i aria-hidden />
           {status}
         </span>
         <button className="cloud-icon" aria-label="Bot notifications" disabled={!online}
-          onClick={() => void togglePush(client).then(setNotice, (error) => setNotice(message(error)))}>
+          onClick={() => host ? native("alerts") : void togglePush(client).then(setNotice, (error) => setNotice(message(error)))}>
           <Bell size={17} />
         </button>
         <button className="cloud-icon" aria-label="Refresh" onClick={() => refresh((n) => n + 1)}>
           <RefreshCw size={17} />
         </button>
-        <button
+        {!host && <button
           className="cloud-icon"
           aria-label="Forget computer"
           onClick={() => {
@@ -457,7 +450,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
           }}
         >
           <LogOut size={17} />
-        </button>
+        </button>}
       </header>
 
       {error && (
@@ -492,7 +485,11 @@ function Workspace({ profile }: { profile: MachineProfile }) {
             }}
           />
         ) : (
-          <Directory bots={bots} sessions={sessions} open={(id) => openBot(id)} />
+          <>
+            <Voice client={client} online={online} created={id => { refresh(n => n+1); openBot(id, ""); }} />
+            {!bots.length && <p className="cloud-empty">No bots synced yet. Earlier tasks are in History.</p>}
+            <Directory bots={bots} sessions={sessions} open={(id) => openBot(id)} />
+          </>
         ))}
 
       {snap && tab === "History" && (
@@ -611,9 +608,10 @@ function Workspace({ profile }: { profile: MachineProfile }) {
 
 let initial = location.hash.startsWith("#pair=") ? location.href : "";
 if (location.hash) history.replaceState(null, "", location.pathname);
-const saved = restore();
+const active = host?.hosts.find(h => h.id === host?.active);
+const saved: MachineProfile | null = active ? { id: active.id, name: active.name, role: "laptop", tier: active.cloud ? "relay" : "direct", online: true } : restore();
 let callback = readLogin(saved?.supabaseMachineId);
 createRoot(document.getElementById("root")!).render(
-  <Shell>{saved && !initial ? <Workspace profile={saved} /> : <Pair initial={initial} />}</Shell>,
+  <Shell>{saved && !initial && !location.search.includes("pair=1") ? <Workspace profile={saved} /> : <Pair initial={initial} />}</Shell>,
 );
 initial = "";

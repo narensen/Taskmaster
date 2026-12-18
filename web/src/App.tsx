@@ -138,7 +138,15 @@ function Navigation({
         if (!showBots && (to === "/" || to === "/bots" || to === "/routines")) return null;
         const on = active ? active(path) : path === to || path.startsWith(to + "/");
         return (
-          <Link key={to} to={to} className={on ? "on" : ""} aria-current={on ? "page" : undefined} onClick={onPick}>
+          <Link
+            key={to}
+            to={to}
+            className={on ? "on" : ""}
+            aria-current={on ? "page" : undefined}
+            onMouseEnter={() => preloadPath(to)}
+            onFocus={() => preloadPath(to)}
+            onClick={onPick}
+          >
             <Icon size={16} strokeWidth={1.7} aria-hidden />
             {label}
           </Link>
@@ -161,7 +169,15 @@ function Navigation({
             {ADE_DESTINATIONS.map(({ to, label, active, icon: Icon }) => {
               const on = active ? active(path) : path === to || path.startsWith(to + "/");
               return (
-                <Link key={to} to={to} className={`nav-ade-link ${on ? "on" : ""}`} aria-current={on ? "page" : undefined} onClick={onPick}>
+                <Link
+                  key={to}
+                  to={to}
+                  className={`nav-ade-link ${on ? "on" : ""}`}
+                  aria-current={on ? "page" : undefined}
+                  onMouseEnter={() => preloadPath(to)}
+                  onFocus={() => preloadPath(to)}
+                  onClick={onPick}
+                >
                   <Icon size={15} strokeWidth={1.7} aria-hidden />
                   {label}
                 </Link>
@@ -211,7 +227,8 @@ function useSignedIn(): boolean {
 }
 
 // Every screen but the gallery loads when first opened, so the first load carries only what
-// the home screen draws. Once the app is idle the rest is fetched, so later switches do not wait.
+// the home screen draws. A small module cache avoids React's Suspense retry delay: once the
+// chunk is loaded the route renders on the very next commit.
 const loaders = {
   research: () => import("./pages/Research"),
   swarm: () => import("./pages/Swarm"),
@@ -229,51 +246,102 @@ const loaders = {
   files: () => import("./pages/Files"),
   race: () => import("./pages/Race"),
 };
-const Research = lazy(() => loaders.research().then((m) => ({ default: m.Research })));
-const Swarm = lazy(() => loaders.swarm().then((m) => ({ default: m.Swarm })));
-const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
-const InboxPage = lazy(loaders.inbox);
-const BotsPage = lazy(() => loaders.bots().then((m) => ({ default: m.Bots })));
-const RoutinesPage = lazy(() => loaders.routines().then((m) => ({ default: m.Routines })));
-const Reviews = lazy(() => loaders.reviews().then((m) => ({ default: m.Reviews })));
-const ReviewView = lazy(() => loaders.reviews().then((m) => ({ default: m.ReviewView })));
-const RunView = lazy(() => loaders.run().then((m) => ({ default: m.RunView })));
-const RunSubagentView = lazy(() => loaders.subagent().then((m) => ({ default: m.RunSubagentView })));
-const BotSubagentView = lazy(() => loaders.subagent().then((m) => ({ default: m.BotSubagentView })));
-const Providers = lazy(() => loaders.providers().then((m) => ({ default: m.Providers })));
-const SettingsPage = lazy(() => loaders.settings().then((m) => ({ default: m.Settings })));
-const ConnectorsPage = lazy(() => loaders.connectors().then(m => ({ default: m.Connectors })));
-const ConnectPage = lazy(() => loaders.connect().then((m) => ({ default: m.Connect })));
-const Files = lazy(() => loaders.files().then((m) => ({ default: m.Files })));
-const RacePage = lazy(() => loaders.race().then((m) => ({ default: m.Race })));
+type RouteComponent = ComponentType<Record<string, unknown>>;
+const pageLoads: Record<string, () => Promise<void>> = {};
+function lazyPage(key: string, loader: () => Promise<object>, pick: (module: Record<string, unknown>) => unknown): RouteComponent {
+  let component: RouteComponent | null = null;
+  let failure: unknown = null;
+  let pending: Promise<void> | null = null;
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of listeners) listener();
+    listeners.clear();
+  };
+  const load = () => {
+    if (component) return Promise.resolve();
+    if (pending) return pending;
+    pending = loader()
+      .then((module) => {
+        component = pick(module as Record<string, unknown>) as RouteComponent;
+        pending = null;
+        notify();
+      })
+      .catch((err) => {
+        pending = null;
+        failure = err;
+        notify();
+        throw err;
+      });
+    return pending;
+  };
+  pageLoads[key] = load;
+  return function LazyPage(props: Record<string, unknown>) {
+    const [, bump] = useState(0);
+    useEffect(() => {
+      if (component) {
+        bump((n) => n + 1);
+        return;
+      }
+      const listener = () => bump((n) => n + 1);
+      listeners.add(listener);
+      void load().catch(() => undefined);
+      return () => {
+        listeners.delete(listener);
+      };
+    }, []);
+    if (failure) throw failure;
+    if (!component) {
+      void load().catch(() => undefined);
+      return <RouteLoader />;
+    }
+    const PageComponent = component;
+    return <PageComponent {...props} />;
+  };
+}
+const Research = lazyPage("research", loaders.research, (m) => m.Research);
+const Swarm = lazyPage("swarm", loaders.swarm, (m) => m.Swarm);
+const Knowledge = lazyPage("knowledge", loaders.knowledge, (m) => m.Knowledge);
+const InboxPage = lazyPage("inbox", loaders.inbox, (m) => m.default);
+const BotsPage = lazyPage("bots", loaders.bots, (m) => m.Bots);
+const RoutinesPage = lazyPage("routines", loaders.routines, (m) => m.Routines);
+const Reviews = lazyPage("reviews", loaders.reviews, (m) => m.Reviews);
+const ReviewView = lazyPage("reviews", loaders.reviews, (m) => m.ReviewView);
+const RunView = lazyPage("run", loaders.run, (m) => m.RunView);
+const RunSubagentView = lazyPage("subagent", loaders.subagent, (m) => m.RunSubagentView);
+const BotSubagentView = lazyPage("subagent", loaders.subagent, (m) => m.BotSubagentView);
+const Providers = lazyPage("providers", loaders.providers, (m) => m.Providers);
+const SettingsPage = lazyPage("settings", loaders.settings, (m) => m.Settings);
+const ConnectorsPage = lazyPage("connectors", loaders.connectors, (m) => m.Connectors);
+const ConnectPage = lazyPage("connect", loaders.connect, (m) => m.Connect);
+const Files = lazyPage("files", loaders.files, (m) => m.Files);
+const RacePage = lazyPage("race", loaders.race, (m) => m.Race);
 
 function preloadSettingsPage() {
-  void loaders.settings().catch(() => undefined);
+  void pageLoads.settings?.().catch(() => undefined);
   prefetchSettings();
 }
 
-function usePrefetchScreens() {
-  useEffect(() => {
-    let idle: number | undefined;
-    const go = () => {
-      void loaders.run().catch(() => undefined);
-      void loaders.settings().catch(() => undefined);
-    };
-    // Wait until initial launch settles so home paint and API requests finish uncontended.
-    const delay = globalThis.setTimeout(() => {
-      if ("requestIdleCallback" in window) {
-        idle = window.requestIdleCallback(go, { timeout: 2500 });
-      } else {
-        go();
-      }
-    }, 1500);
-    return () => {
-      globalThis.clearTimeout(delay);
-      if (idle !== undefined && "cancelIdleCallback" in window) {
-        window.cancelIdleCallback(idle);
-      }
-    };
-  }, []);
+const ROUTE_PRELOADS: Record<string, string> = {
+  "/": "bots",
+  "/bots": "bots",
+  "/routines": "routines",
+  "/research": "research",
+  "/inbox": "inbox",
+  "/connectors": "connectors",
+  "/providers": "providers",
+  "/connect": "connect",
+  "/swarm": "swarm",
+  "/reviews": "reviews",
+  "/files": "files",
+  "/knowledge": "knowledge",
+  "/settings": "settings",
+};
+
+/** Warm a screen only when the pointer or keyboard focus shows intent to open it. */
+function preloadPath(to: string) {
+  const page = to.split("?")[0] ?? to;
+  const key = ROUTE_PRELOADS[page];
+  if (key) void pageLoads[key]?.().catch(() => undefined);
 }
 
 function Page({ path }: { path: string }) {
@@ -911,11 +979,14 @@ function SideBots({
   search,
   signedIn,
   onPick,
+  flat,
 }: {
   path: string;
   search: string;
   signedIn: boolean;
   onPick: () => void;
+  /** Small roster avatars stay flat outside the Bots screen so other screens skip Three.js. */
+  flat?: boolean;
 }) {
   const [bots, setBots] = useState<BotRecord[]>(() => cachedSideBots);
   const [liveByBot, setLiveByBot] = useState<Map<string, string>>(() => cachedLiveByBot);
@@ -1052,7 +1123,8 @@ function SideBots({
                 name={b.name}
                 size={28}
                 isMainPa={b.id === "taskmaster-pa"}
-                interactive
+                flat={flat}
+                interactive={!flat}
                 mood={st === "needs_human" ? "listening" : st === "running" ? "thinking" : "idle"}
               />
               <span className="side-bot-row-name clip">{b.name}</span>
@@ -1396,9 +1468,8 @@ export function App() {
   const settings = useSettings();
   const { waiting: waitingComputer, clearWaiting: clearWaitingComputer } = useWaitingComputerSession(signedIn);
   const [dismissedHandoffId, setDismissedHandoffId] = useState<string | null>(null);
-  const { interactions: waitingInteractions, refreshInteractions } = useWaitingRunInteractions(signedIn, runs.data, path);
+  const { interactions: waitingInteractions, refreshInteractions } = useWaitingRunInteractions(signedIn, runs.data);
   const [dismissedInteractionIds, setDismissedInteractionIds] = useState<Set<string>>(() => new Set());
-  usePrefetchScreens();
 
   useEffect(() => {
     const dark = signedIn && p.theme === "dark";
@@ -1667,7 +1738,7 @@ export function App() {
                 onToggleAde={toggleAdeStudio}
                 onPick={closeDrawer}
               />
-              {showBots && !inAdeStudio && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
+              {showBots && !inAdeStudio && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} flat={path !== "/" && path !== "/bots" && !path.startsWith("/bots/")} />}
               {inAdeStudio && <RunList runs={runs.data} path={path} onPick={closeDrawer} />}
               <SideFooter path={path} onPick={closeDrawer} showBots={showBots} />
             </aside>

@@ -213,6 +213,16 @@ function DesktopWatch({ client, close, handoff, session, running, canReturn, act
   useEffect(() => { setArmed(false); setTyped(""); }, [handoff]);
   const [frame, setFrame] = useState("");
   const [error, setError] = useState("");
+  const frameRef = useRef("");
+  const frameRaf = useRef(0);
+  const showFrame = useCallback((uri: string) => {
+    frameRef.current = uri;
+    if (frameRaf.current) return;
+    frameRaf.current = requestAnimationFrame(() => {
+      frameRaf.current = 0;
+      setFrame(frameRef.current);
+    });
+  }, []);
   useEffect(() => {
     let stopped = false;
     let timer: number;
@@ -224,6 +234,10 @@ function DesktopWatch({ client, close, handoff, session, running, canReturn, act
       stopped = true;
       stream?.close();
       clearTimeout(timer);
+      if (frameRaf.current) {
+        cancelAnimationFrame(frameRaf.current);
+        frameRaf.current = 0;
+      }
       close();
     }
     function visibility() {
@@ -243,7 +257,7 @@ function DesktopWatch({ client, close, handoff, session, running, canReturn, act
         } else if (shot.data && /^image\/(jpeg|png|webp)$/.test(shot.mime)) {
           received.current = requested;
           screenHash = shot.hash || undefined;
-          setFrame("data:" + shot.mime + ";base64," + shot.data);
+          showFrame("data:" + shot.mime + ";base64," + shot.data);
         } else {
           throw Error("No desktop image. Check screen capture permissions on the computer.");
         }
@@ -251,7 +265,9 @@ function DesktopWatch({ client, close, handoff, session, running, canReturn, act
       } catch (e) {
         if (!stopped) {
           setFrame("");
+          frameRef.current = "";
           setError(e instanceof Error ? e.message : "Desktop unavailable.");
+          timer = window.setTimeout(refresh, 5000);
         }
       }
     }
@@ -259,7 +275,7 @@ function DesktopWatch({ client, close, handoff, session, running, canReturn, act
     window.addEventListener("pagehide", stop);
     if (streaming) {
       stream = client.subscribeDesktop(shot => {
-        if (!stopped) setFrame("data:" + shot.mime + ";base64," + shot.data);
+        if (!stopped) showFrame("data:" + shot.mime + ";base64," + shot.data);
       }, () => { if (!stopped) setFast(false); });
     } else {
       void refresh();
@@ -268,10 +284,14 @@ function DesktopWatch({ client, close, handoff, session, running, canReturn, act
       stopped = true;
       stream?.close();
       clearTimeout(timer);
+      if (frameRaf.current) {
+        cancelAnimationFrame(frameRaf.current);
+        frameRaf.current = 0;
+      }
       document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("pagehide", stop);
     };
-  }, [client, close, streaming, handoff]);
+  }, [client, close, streaming, handoff, showFrame]);
   function input(x: number, y: number, control?: string) {
     if (!session || !handoff || busy) return;
     setArmed(false);
@@ -294,7 +314,7 @@ function DesktopWatch({ client, close, handoff, session, running, canReturn, act
       onChange={e => setFast(e.target.checked)} />
       Live stream · direct only</label>}
     {error && <p role="alert">{error}</p>}
-    {frame && <img alt="Computer desktop" src={frame} style={{cursor: armed ? "crosshair" : "default"}}
+    {frame && <img alt="Computer desktop" src={frame} decoding="async" style={{cursor: armed ? "crosshair" : "default"}}
       onClick={event => {
         if (!armed || !handoff || !session || busy) return;
         const img = event.currentTarget;

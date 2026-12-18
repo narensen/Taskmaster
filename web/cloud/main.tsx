@@ -263,11 +263,12 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     let live = true;
     let loading = false;
     let failures = 0;
+    let paused = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     function schedule() {
       clearTimeout(timer);
-      if (!live) return;
+      if (!live || paused) return;
       // One visible page × at most two requests per poll: 5 s while a bot is
       // working or waiting, 12 s idle, backing off to 30 s on failures.
       const base = fastPoll.current ? 5000 : 12000;
@@ -277,7 +278,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
 
     async function load() {
       clearTimeout(timer);
-      if (!live) return;
+      if (!live || paused) return;
       // No timer while backgrounded: visibilitychange starts the next poll.
       if (document.hidden) return;
       if (loading) return;
@@ -326,7 +327,16 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     }
 
     function onVisible() {
-      if (!document.hidden) void load();
+      if (!document.hidden && !paused) void load();
+    }
+    function onPageHide() {
+      paused = true;
+      clearTimeout(timer);
+    }
+    function onPageShow() {
+      paused = false;
+      failures = 0;
+      void load();
     }
     function onOnline() {
       failures = 0;
@@ -334,15 +344,21 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     }
     void load();
     // Relative times ("2 min ago") stay honest between polls.
-    const clock = setInterval(() => tick((n) => n + 1), 30000);
+    const clock = setInterval(() => {
+      if (!paused && !document.hidden) tick((n) => n + 1);
+    }, 30000);
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("online", onOnline);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
     return () => {
       live = false;
       clearTimeout(timer);
       clearInterval(clock);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("online", onOnline);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
     };
   }, [client, tab, revision]);
 

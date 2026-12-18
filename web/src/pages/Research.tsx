@@ -155,6 +155,7 @@ function PaperCard({
 
 export function Research() {
   const [library, setLibrary] = useState<Paper[]>([]);
+  const [libraryLimit, setLibraryLimit] = useState(100);
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [libraryLoaded, setLibraryLoaded] = useState(false);
   const [libraryError, setLibraryError] = useState<string | null>(null);
@@ -173,6 +174,7 @@ export function Research() {
       const res = await workspaceCall<LibraryResponse>("/api/research/library", body);
       const papers = Array.isArray(res.papers) ? res.papers : [];
       setLibrary(papers);
+      setLibraryLimit(100);
       setLibraryActiveQuery(trimmed);
       setLibraryLoaded(true);
       const ids = new Set(papers.map((paper) => paper.arxiv_id));
@@ -556,7 +558,7 @@ export function Research() {
               Exports selected papers, or all matching saved papers when none are selected. Nothing is sent automatically.
             </p>
             <ul className="research-paper-list">
-              {library.map((paper) => (
+              {library.slice(0, libraryLimit).map((paper) => (
                 <PaperCard
                   key={paper.arxiv_id}
                   paper={paper}
@@ -566,6 +568,13 @@ export function Research() {
                 />
               ))}
             </ul>
+            {library.length > libraryLimit && (
+              <div className="row gap" style={{ justifyContent: "center", marginTop: 8 }}>
+                <button type="button" className="small" onClick={() => setLibraryLimit((n) => n + 100)}>
+                  Show more papers ({library.length - libraryLimit} remaining)
+                </button>
+              </div>
+            )}
           </>
         )}
 

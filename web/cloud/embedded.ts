@@ -49,7 +49,13 @@ export function embeddedClient() {
       if (name === "subscribeDesktop") {
         return (frame: (value: ComputerScreenSnapshot) => void, stop: () => void) => {
           const id = ++serial;
-          pending.set(id, value => value ? frame(value as ComputerScreenSnapshot) : stop());
+          pending.set(id, value => {
+            if (value) frame(value as ComputerScreenSnapshot);
+            else {
+              pending.delete(id);
+              stop();
+            }
+          });
           native("watchDesktop", id);
           return { close() { pending.delete(id); native("stopDesktop", id); } };
         };

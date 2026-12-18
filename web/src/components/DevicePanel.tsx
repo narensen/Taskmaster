@@ -13,6 +13,7 @@ export function DevicePanel() {
   const [typeText, setTypeText] = useState("");
   const [openUrl, setOpenUrl] = useState("");
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const snapInFlight = useRef(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -33,6 +34,8 @@ export function DevicePanel() {
   }, [refresh]);
 
   const snap = useCallback(async () => {
+    if (snapInFlight.current) return;
+    snapInFlight.current = true;
     setBusy(true);
     try {
       const res = await api.simulatorScreenshot({ platform, device_id: selectedId || undefined });
@@ -40,6 +43,7 @@ export function DevicePanel() {
     } catch (e) {
       toast("Screenshot failed", e instanceof Error ? e.message : String(e));
     } finally {
+      snapInFlight.current = false;
       setBusy(false);
     }
   }, [platform, selectedId]);

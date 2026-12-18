@@ -25,7 +25,7 @@ import { DictateButton } from "../components/DictateButton";
 import { SemanticLink } from "../components/SemanticLink";
 import { Composer, messageText, type ComposerHandle } from "../composer";
 import { phaseLabel, usd } from "../format";
-import { FilesPanel } from "../lazy";
+import { FilesPanel, LivePreview, MissionLens, ReviewLens, RunActionsPanel, RunComputerPanel, RunTerminalPane, TelemetryLens } from "../lazy";
 import { emit, Sheet, toast, undoable, useOn, type Chip } from "../overlay";
 import { Rich, looksLikePath, openRunInEditor, resolvedPath } from "../paths";
 import { markRunSeen, prefs, rememberRun, setPrefs, usePrefs } from "../prefs";
@@ -38,14 +38,11 @@ import { AttemptsTab } from "../run/Diff";
 import { Flow, FlowSkeleton, SubagentInspectContext, fileTarget } from "../run/Flow";
 import { useRunInteractions } from "../run/InteractionCard";
 import { BudgetGuardNotice, LimitNotice } from "../run/LimitNotice";
-import { LivePreview } from "../run/LivePreview";
 import { ElicitationPanel } from "../run/McpAppFrame";
-import { MissionLens } from "../run/MissionLens";
-import { ReviewLens, type ReviewDiffMode } from "../run/ReviewLens";
+import type { ReviewDiffMode } from "../run/ReviewLens";
 import { RunMilestones } from "../run/RunMilestones";
 import { SubagentInspector } from "../run/SubagentInspector";
 import { SwarmLens, useWorkerBoard } from "../run/SwarmLens";
-import { TelemetryLens } from "../run/TelemetryLens";
 import { isAgentUnit, isComputerOrBrowserTool, turnSurfaces, useRun, useSurfaces, useTurns, type Surface } from "../run/model";
 import {
   clearRunDraft,
@@ -63,9 +60,7 @@ import { RsiPrompt } from "../components/RsiPrompt";
 import { BrowserTab, TerminalTab } from "../run/Tabs";
 import { useToolApprovals } from "../run/ToolApprovals";
 import { WebSources } from "../run/WebSources";
-import { RunComputerPanel } from "../run/RunComputerPanel";
-import { RunTerminalPane } from "../terminal/RunTerminalPane";
-import { RunActionsPanel } from "../run/RunActionsPanel";
+
 import { morphName } from "./Gallery";
 
 // Preserve existing links, including links in saved reports.
@@ -472,7 +467,7 @@ export function RunView({ id }: { id: string }) {
   const [pinned, setPinned] = useState(true);
   const settings = useSettings();
   const toolApprovals = useToolApprovals(id, detail?.pending_approvals, data.entries, () => void data.reload());
-  const interactions = useRunInteractions(id, entries, !!detail?.active, () => void data.reload());
+  const interactions = useRunInteractions(id, entries, !!detail?.active, () => void data.reload(), data.entriesVersion);
   const gh = useLoadGh();
   const [lens, setLens] = useState<Lens>(() => {
     const req = new URLSearchParams(window.location.search).get("lens");

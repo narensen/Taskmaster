@@ -1,7 +1,7 @@
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { Fragment, memo, useDeferredValue, useEffect, useState, type ReactNode } from "react";
 import { Check, Copy, Eye } from "lucide-react";
 import { openLinkedFile as openLocalFile } from "../fileLinks";
-import { languageOf, tokenize, type ThemedToken } from "../files/highlight";
+import type { ThemedToken } from "../files/highlight";
 
 function decodeFileLabel(href: string): string {
   try {
@@ -75,17 +75,24 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   useEffect(() => {
     let alive = true;
     const fakePath = LANG_EXT[normLang];
-    if (!fakePath || !languageOf(fakePath)) {
+    if (!fakePath) {
       setTokens(null);
       return;
     }
-    void tokenize(code, fakePath)
-      .then((res) => {
-        if (alive && res) setTokens(res);
-      })
-      .catch(() => {});
+    // Wait for a streamed fence to settle, and load Shiki only when code actually renders.
+    const timer = window.setTimeout(() => {
+      void import("../files/highlight")
+        .then(({ languageOf, tokenize }) => (languageOf(fakePath) ? tokenize(code, fakePath) : null))
+        .then((res) => {
+          if (!alive) return;
+          if (res) setTokens(res);
+          else setTokens(null);
+        })
+        .catch(() => {});
+    }, 100);
     return () => {
       alive = false;
+      window.clearTimeout(timer);
     };
   }, [code, normLang]);
 
@@ -306,8 +313,11 @@ function isTableSeparator(line: string): boolean {
   return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
 }
 
-export function BotMarkdown({ text }: { text: string }) {
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
+export const BotMarkdown = memo(function BotMarkdown({ text }: { text: string }) {
+  // Streamed replies update on every frame; let the browser finish urgent input and
+  // scroll work before re-parsing the turn's Markdown.
+  const deferred = useDeferredValue(text);
+  const lines = deferred.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
   let key = 0;
@@ -475,4 +485,4 @@ export function BotMarkdown({ text }: { text: string }) {
   }
 
   return <div className="comp-md">{blocks}</div>;
-}
+});

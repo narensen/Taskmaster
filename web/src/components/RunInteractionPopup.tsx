@@ -11,19 +11,17 @@ import { navigate } from "../router";
 export function useWaitingRunInteractions(
   signedIn: boolean,
   runs: RunSummary[] | undefined,
-  currentPath: string,
 ) {
   const [list, setList] = useState<PendingInteraction[]>([]);
   const shouldWatch = Boolean(
     signedIn &&
-      (currentPath.startsWith("/runs/") ||
-        runs?.some(
-          (r) =>
-            r.active ||
-            r.needs_you ||
-            (r.pending_interactions ?? 0) > 0 ||
-            (r.pending_elicitations ?? 0) > 0,
-        )),
+      runs?.some(
+        (r) =>
+          r.active ||
+          r.needs_you ||
+          (r.pending_interactions ?? 0) > 0 ||
+          (r.pending_elicitations ?? 0) > 0,
+      ),
   );
 
   const refresh = useCallback(() => {

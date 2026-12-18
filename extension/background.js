@@ -126,7 +126,7 @@ function scheduleTabSync() {
   tabSyncTimer = setTimeout(() => {
     tabSyncTimer = null;
     sendHello();
-  }, 250);
+  }, 1000);
 }
 
 async function resolveTargetTab(tabId) {

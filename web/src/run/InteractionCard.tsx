@@ -7,13 +7,33 @@ import { Check, HelpCircle, KeyRound, Send, X } from "lucide-react";
 import { api, type AgentEntry, type PendingInteraction } from "../api";
 import { toast } from "../overlay";
 
-export function useRunInteractions(run: string, entries: AgentEntry[], active: boolean, onAnswered: () => void) {
+export function useRunInteractions(run: string, entries: AgentEntry[], active: boolean, onAnswered: () => void, version = 0) {
   const [list, setList] = useState<PendingInteraction[]>([]);
   const seq = useRef(0);
-  const signal = entries.reduce(
-    (n, e) => n + (e.kind === "interaction_requested" || e.kind === "interaction_resolved" ? 1 : 0),
-    0,
-  );
+  // Entries are appended in place each frame; scan only what was added since the last render.
+  const scan = useRef({ version: -1, len: 0, first: undefined as AgentEntry | undefined, last: undefined as AgentEntry | undefined, signal: 0 });
+  const seen = scan.current;
+  let rescan = seen.version !== version || seen.len !== entries.length;
+  if (!rescan && seen.len > 0 && (seen.first !== entries[0] || seen.last !== entries[seen.len - 1])) rescan = true;
+  if (rescan) {
+    const appended =
+      seen.len > 0 &&
+      seen.first === entries[0] &&
+      seen.last !== undefined &&
+      entries.length > seen.len &&
+      entries[seen.len - 1] === seen.last;
+    let signal = appended ? seen.signal : 0;
+    for (let i = appended ? seen.len : 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e && (e.kind === "interaction_requested" || e.kind === "interaction_resolved")) signal++;
+    }
+    seen.version = version;
+    seen.len = entries.length;
+    seen.first = entries[0];
+    seen.last = entries[entries.length - 1];
+    seen.signal = signal;
+  }
+  const signal = seen.signal;
 
   const load = useCallback(() => {
     const mine = ++seq.current;

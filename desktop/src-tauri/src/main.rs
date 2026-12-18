@@ -89,49 +89,57 @@ fn restore_main_window(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn snapshot_windows() -> Result<Vec<String>, String> {
-    if let Ok(out) = std::process::Command::new("wmctrl").arg("-lp").output()
-        && out.status.success()
-    {
-        let wins = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
-        return Ok(wins);
-    }
-    Ok(Vec::new())
+async fn snapshot_windows() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        if let Ok(out) = std::process::Command::new("wmctrl").arg("-lp").output()
+            && out.status.success()
+        {
+            let wins = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect();
+            return Ok(wins);
+        }
+        Ok(Vec::new())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn capture_os_snapshot(target_path: String) -> Result<String, String> {
-    let out_path = PathBuf::from(&target_path);
-    if let Some(parent) = out_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if cfg!(target_os = "macos") {
-        let st = std::process::Command::new("screencapture")
-            .args(["-x", &target_path])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if st.success() {
-            return Ok(target_path);
+async fn capture_os_snapshot(target_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let out_path = PathBuf::from(&target_path);
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
-    } else {
-        for (bin, args) in [
-            ("import", vec!["-window", "root", target_path.as_str()]),
-            ("scrot", vec![target_path.as_str()]),
-            ("gnome-screenshot", vec!["-f", target_path.as_str()]),
-        ] {
-            if let Ok(st) = std::process::Command::new(bin).args(&args).status()
-                && st.success()
-            {
-                return Ok(out_path.display().to_string());
+        if cfg!(target_os = "macos") {
+            let st = std::process::Command::new("screencapture")
+                .args(["-x", &target_path])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if st.success() {
+                return Ok(target_path);
+            }
+        } else {
+            for (bin, args) in [
+                ("import", vec!["-window", "root", target_path.as_str()]),
+                ("scrot", vec![target_path.as_str()]),
+                ("gnome-screenshot", vec!["-f", target_path.as_str()]),
+            ] {
+                if let Ok(st) = std::process::Command::new(bin).args(&args).status()
+                    && st.success()
+                {
+                    return Ok(out_path.display().to_string());
+                }
             }
         }
-    }
-    Err("No OS screenshot command succeeded in this environment".into())
+        Err("No OS screenshot command succeeded in this environment".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {

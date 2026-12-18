@@ -36,6 +36,7 @@ case $cmd in
     prompt=$1; shift
     mkdir -p "$dir"
     p=$(fresh)
+    trap 'rm -rf "$p"' EXIT
     "$daemon" "$p" --offline --prompt-file "$prompt" --commons "$p/.commons" "$@" >/dev/null 2>"$dir/plan.log" || true
     cp "$p/.taskmaster/runs/current/plan.json" "$dir/plan.json"
     cp "$prompt" "$dir/prompt.txt"
@@ -54,6 +55,7 @@ case $cmd in
     done
     mapfile -t roles < "$dir/roles"
     p=$(fresh)
+    trap 'rm -rf "$p"' EXIT
     mkdir -p "$p/.taskmaster"
     printf '{"checker":{"enabled":%s},"code_mode":{"enabled":%s}}\n' "$checker" "$code" > "$p/.taskmaster/config.json"
     start=$(date +%s.%N)

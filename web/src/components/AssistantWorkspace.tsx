@@ -1123,7 +1123,7 @@ export function AssistantWorkspace({
           loadSessions();
         }
       }, () => {});
-    }, closeStream ? 6000 : 3000);
+    }, closeStream ? 15000 : 3000);
     return () => {
       closeStream?.();
       if (streamRaf !== null) window.cancelAnimationFrame(streamRaf);

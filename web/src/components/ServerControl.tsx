@@ -92,7 +92,9 @@ export function ServerButton({ startOpen = false }: { startOpen?: boolean }) {
 
   useEffect(() => {
     if (!open || view?.state !== "starting") return;
-    const poll = window.setInterval(() => void load(), 900);
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, 1500);
     return () => window.clearInterval(poll);
   }, [open, view?.state, load]);
 

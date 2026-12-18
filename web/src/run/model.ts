@@ -1068,8 +1068,15 @@ export interface RunData {
 export function useRun(id: string): RunData {
   // A run prefetched on hover opens with what was fetched, then catches up.
   const [detail, setDetailState] = useState<RunDetail | null>(() => queryClient.getQueryData<RunDetail>(keys.run(id)) ?? null);
+  const detailRef = useRef<RunDetail | null>(detail);
+  useEffect(() => {
+    detailRef.current = detail;
+  }, [detail]);
   const setDetail = useCallback(
     (d: RunDetail) => {
+      const prev = detailRef.current;
+      if (prev && prev !== d && JSON.stringify(prev) === JSON.stringify(d)) return;
+      detailRef.current = d;
       queryClient.setQueryData(keys.run(id), d);
       setDetailState(d);
     },
@@ -1337,12 +1344,19 @@ export function useRun(id: string): RunData {
   }, [id, reload, refollow, historyAttempt]);
 
   // A run that was started again elsewhere (or by a button here) gets followed again.
+  // A settled run only needs a slow liveness check; active runs keep the fast cadence.
   useEffect(() => {
-    const timer = window.setInterval(async () => {
+    let cancelled = false;
+    const tick = async () => {
       if (document.visibilityState !== "visible" || stop.current || !loaded.current) return;
       try {
         const d = await api.run(id);
-        setDetail(d);
+        if (cancelled) return;
+        const prev = detailRef.current;
+        const changed = !prev || JSON.stringify(prev) !== JSON.stringify(d);
+        if (changed) setDetail(d);
+        // Settled and unchanged: one cheap status request, no events/agents/ledger work.
+        if (!d.active && !changed) return;
         const [ev, ag] = await Promise.all([
           api.events(id, counts.current.events),
           api.agents(id, counts.current.entries, { stub: true }),
@@ -1363,11 +1377,22 @@ export function useRun(id: string): RunData {
       } catch {
         // The next tick tries again.
       }
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [id, refollow, reload, setDetail]);
+    };
+    const timer = window.setInterval(() => void tick(), detail?.active ? 2500 : 10000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [id, detail?.active, refollow, reload, setDetail]);
 
-  const patch = useCallback((change: Partial<RunDetail>) => setDetailState((d) => (d ? { ...d, ...change } : d)), []);
+  const patch = useCallback((change: Partial<RunDetail>) => {
+    setDetailState((d) => {
+      if (!d) return d;
+      const next = { ...d, ...change };
+      detailRef.current = next;
+      return next;
+    });
+  }, []);
 
   return {
     detail,

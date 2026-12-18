@@ -51,7 +51,7 @@ export function RunActionsPanel({
         repo_id: repoId ?? undefined,
         fallback_project_root: fallbackRoot,
       });
-      setData(next);
+      setData((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       setError(null);
       setSelectedProcId((cur) => {
         if (cur && next.processes.some((p) => p.id === cur)) return cur;
@@ -88,8 +88,8 @@ export function RunActionsPanel({
   useEffect(() => {
     if (!hasLive) return;
     const timer = window.setInterval(() => {
-      void load();
-    }, 600);
+      if (document.visibilityState === "visible") void load();
+    }, 2000);
     return () => window.clearInterval(timer);
   }, [hasLive, load]);
 

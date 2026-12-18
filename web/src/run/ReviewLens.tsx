@@ -210,9 +210,10 @@ export function ReviewLens({
   useEffect(() => {
     if (reviewJob?.status !== "running") return;
     const t = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
       void api
         .review(reviewJob.id)
-        .then(setReviewJob)
+        .then((next) => setReviewJob((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next)))
         .catch(() => undefined);
     }, 1500);
     return () => window.clearInterval(t);

@@ -333,6 +333,8 @@ export function Swarm() {
   const [modelFilter, setModelFilter] = useState("all");
   const [groupBy, setGroupBy] = useState<GroupBy>("model");
   const [sort, setSort] = useState<SortKey>("calls");
+  const [groupLimit, setGroupLimit] = useState(100);
+  const [rowLimit, setRowLimit] = useState(100);
 
   const data = report.data;
   const rows = useMemo(() => {
@@ -785,7 +787,7 @@ export function Swarm() {
                           </tr>
                         </thead>
                         <tbody>
-                          {sortedGroups.map((group) => (
+                          {sortedGroups.slice(0, groupLimit).map((group) => (
                             <tr key={group.id}>
                               <th scope="row">
                                 {group.unknown ? (
@@ -837,6 +839,13 @@ export function Swarm() {
                         </tbody>
                       </table>
                     </div>
+                    {sortedGroups.length > groupLimit && (
+                      <div className="row gap" style={{ justifyContent: "center", marginTop: 8 }}>
+                        <button type="button" className="small" onClick={() => setGroupLimit((n) => n + 100)}>
+                          Show more groups ({sortedGroups.length - groupLimit} remaining)
+                        </button>
+                      </div>
+                    )}
                   </section>
 
                   <section className="swarm-section" aria-labelledby="swarm-rows-heading">
@@ -874,7 +883,7 @@ export function Swarm() {
                           </tr>
                         </thead>
                         <tbody>
-                          {sortedRows.map((row, index) => (
+                          {sortedRows.slice(0, rowLimit).map((row, index) => (
                             <tr key={`${row.agent ?? ""}|${row.harness ?? ""}|${row.model ?? ""}|${index}`}>
                               <th scope="row">
                                 <LabelValue value={row.agent} />
@@ -941,6 +950,13 @@ export function Swarm() {
                         </tfoot>
                       </table>
                     </div>
+                    {sortedRows.length > rowLimit && (
+                      <div className="row gap" style={{ justifyContent: "center", marginTop: 8 }}>
+                        <button type="button" className="small" onClick={() => setRowLimit((n) => n + 100)}>
+                          Show more rows ({sortedRows.length - rowLimit} remaining)
+                        </button>
+                      </div>
+                    )}
                   </section>
                 </>
               )}

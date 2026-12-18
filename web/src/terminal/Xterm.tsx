@@ -174,7 +174,9 @@ export function TerminalSession({
     let offset = 0;
     let stop: (() => void) | null = null;
     let closed = false;
+    let reconnect = 0;
     const connect = () => {
+      if (closed) return;
       stop = followTerminal(id, offset, {
         data: (bytes, end) => {
           offset = end;
@@ -185,13 +187,17 @@ export function TerminalSession({
           exitRef.current(code);
         },
         lost: () => {
-          if (!closed) window.setTimeout(connect, 800);
+          if (!closed) {
+            if (reconnect) window.clearTimeout(reconnect);
+            reconnect = window.setTimeout(connect, 800);
+          }
         },
       });
     };
     connect();
     return () => {
       closed = true;
+      if (reconnect) window.clearTimeout(reconnect);
       stop?.();
       typed.dispose();
       alt.dispose();

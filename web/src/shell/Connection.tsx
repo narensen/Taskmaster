@@ -21,17 +21,25 @@ export function ConnectionBanner() {
   const [dismissed, setDismissed] = useState<string | null>(null);
   const delay = useRef(FIRST);
   const timer = useRef(0);
+  const checking = useRef(false);
 
   const probe = useCallback(async () => {
+    if (checking.current) return;
+    checking.current = true;
     window.clearTimeout(timer.current);
     setNext(null);
     try {
       await api.health();
     } catch {
+      if (daemonReachable()) return;
       const wait = Math.min(MOST, delay.current) * (0.75 + Math.random() * 0.5);
       delay.current = Math.min(MOST, delay.current * 2);
-      setNext(Date.now() + wait);
+      const start = Date.now();
+      setNow(start);
+      setNext(start + wait);
       timer.current = window.setTimeout(() => void probe(), wait);
+    } finally {
+      checking.current = false;
     }
   }, []);
 
@@ -58,6 +66,7 @@ export function ConnectionBanner() {
       }
     };
     window.addEventListener("taskmaster-connection", onChange);
+    soon();
     window.addEventListener("online", soon);
     document.addEventListener("visibilitychange", soon);
     return () => {
@@ -116,11 +125,12 @@ export function ConnectionBanner() {
   const where = server() || window.location.origin;
   const left = next ? Math.max(0, Math.ceil((next - now) / 1000)) : 0;
   return (
-    <div className="connection-banner" role="status" aria-live="polite" data-testid="connection-banner">
+    <div className="connection-banner" data-testid="connection-banner">
       <WifiOff size={14} aria-hidden />
       <span>
-        Cannot reach Taskmaster at <span className="mono">{where.replace(/^https?:\/\//, "")}</span>.{" "}
-        {next ? `Trying again in ${left}s.` : "Trying now…"} Runs keep going on the daemon; this page catches up when it answers.
+        <span role="status">Cannot reach Taskmaster at <span className="mono">{where.replace(/^https?:\/\//, "")}</span>.{" "}
+        This page will refresh when it reconnects.</span>{" "}
+        <span aria-hidden="true">{next ? `Retrying in ${left}s.` : "Reconnecting…"}</span>
       </span>
       <button
         type="button"

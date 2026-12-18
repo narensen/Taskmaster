@@ -28644,3 +28644,6 @@ a,
 @media (pointer: coarse) {
   .select-pop .select-item { min-height: 44px; }
 }
+.connection-banner > span { overflow-wrap: anywhere; }
+.connection-banner > button { flex: none; }
+.connection-banner [aria-hidden="true"]:is(span) { font-variant-numeric: tabular-nums; }

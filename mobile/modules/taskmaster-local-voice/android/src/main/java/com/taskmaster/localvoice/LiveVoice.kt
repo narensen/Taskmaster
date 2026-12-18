@@ -21,6 +21,15 @@ class LiveVoice(private val context: Context, private val emit: (String, String)
   private var utterance = 0
   private var speaking = ""
   private var failures = 0
+  private var accepting = false
+  // TTS may be audible to the microphone. While it plays, recognition can
+  // only silence playback. Drop that entire recognition turn before resuming.
+  private fun resumeAfterSpeech() {
+    accepting = false
+    recognizer?.cancel()
+    speaking = ""
+    listen(250)
+  }
   private val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
@@ -32,7 +41,12 @@ class LiveVoice(private val context: Context, private val emit: (String, String)
     check(Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
       "On-device speech recognition is unavailable. Install your offline speech language."
     }
-    recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context).also { it.setRecognitionListener(this) }
+    VoiceService.assistant = this
+    try {
+      context.startForegroundService(Intent(context, VoiceService::class.java))
+      main.postDelayed({ finish() }, 3600000L)
+      recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context).also { it.setRecognitionListener(this) }
+    } catch (e: Exception) { close(); throw e }
     engine = TextToSpeech(context) { status ->
       main.post {
         val tts = engine ?: return@post
@@ -55,26 +69,35 @@ class LiveVoice(private val context: Context, private val emit: (String, String)
   private fun finished(id: String) {
     main.post {
       if (engine != null && id == utterance.toString()) {
-        speaking = ""
-        emit("listening", "")
+        resumeAfterSpeech()
       }
     }
   }
 
   fun speak(text: String) {
-    speaking = normalize(text)
+    speaking = normalize(text).ifEmpty { "speaking" }
     if (engine?.speak(text.take(3000), TextToSpeech.QUEUE_FLUSH, null, (++utterance).toString()) != TextToSpeech.SUCCESS) {
       fail("Could not play the reply.")
     } else emit("speaking", "")
   }
 
   fun interrupt() {
+    val resume = speaking.isNotEmpty()
     utterance++
     engine?.stop()
-    speaking = ""
+    if (resume && recognizer != null) resumeAfterSpeech() else speaking = ""
+  }
+
+  fun finish() {
+    close()
+    emit("ended", "")
   }
 
   fun close() {
+    if (VoiceService.assistant === this) {
+      VoiceService.assistant = null
+      context.stopService(Intent(context, VoiceService::class.java))
+    }
     main.removeCallbacksAndMessages(null)
     recognizer?.destroy()
     recognizer = null
@@ -88,19 +111,25 @@ class LiveVoice(private val context: Context, private val emit: (String, String)
     emit("error", message)
   }
 
+  private val restart = Runnable { recognizer?.startListening(request) }
   private fun listen(delay: Long = 120) {
-    main.postDelayed({ recognizer?.startListening(request) }, delay)
+    main.removeCallbacks(restart)
+    main.postDelayed(restart, delay)
   }
 
   private fun normalize(text: String) = text.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
 
   private fun receive(bundle: Bundle?, final: Boolean) {
-    if (recognizer == null) return
+    if (recognizer == null || !accepting) return
     val text = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
     val words = normalize(text)
-    // Compare only recognition results, never individual audio frames.
-    if (words.isNotEmpty() && !speaking.contains(words)) {
-      if (speaking.isNotEmpty()) interrupt()
+    // One recognition result × three fixed phrases, never per audio frame.
+    if (speaking.isNotEmpty()) {
+      if (words in setOf("interrupt", "stop talking", "hold on") && !speaking.contains(words)) interrupt()
+      else if (final) listen()
+      return
+    }
+    if (words.isNotEmpty()) {
       emit(if (final) "turn" else "partial", text)
     }
     if (final) listen()
@@ -108,6 +137,8 @@ class LiveVoice(private val context: Context, private val emit: (String, String)
 
   override fun onError(error: Int) {
     if (recognizer == null) return
+    if (speaking.isNotEmpty()) { listen(400); return }
+    if (!accepting && error == SpeechRecognizer.ERROR_CLIENT) return
     when (error) {
       SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> listen()
       SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> if (++failures <= 3) listen(500) else fail("Microphone busy. Try again.")
@@ -116,6 +147,7 @@ class LiveVoice(private val context: Context, private val emit: (String, String)
   }
   override fun onReadyForSpeech(params: Bundle?) {
     failures = 0
+    accepting = true
     if (speaking.isEmpty()) emit("listening", "")
   }
   override fun onResults(results: Bundle?) = receive(results, true)

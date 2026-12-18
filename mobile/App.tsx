@@ -180,7 +180,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   onSession: (machine: MachineProfile) => void;
 }) {
   const [screen, setScreen] = useState<Destination>("Bots");
-  const [assistant, setAssistant] = useState<"assistant" | "persona">();
+  const [assistant, setAssistant] = useState<"assistant" | "persona" | "voice">();
   const [advanced, setAdvanced] = useState<BotSummary>();
   const [showCoding, setShowCoding] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
@@ -288,7 +288,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     if (action === "switch" && id && machines.some(m => m.id === id)) switchMachine(id);
     if (action === "menu") setMenu(true);
     if (action === "devices") navigate("Devices");
-    if (action === "persona" || action === "assistant") setAssistant(action);
+    if (action === "persona" || action === "assistant" || action === "voice") setAssistant(action);
     if (action === "advanced" && id) void client.listBots().then(bots => {
       const bot = bots.find(b => b.id === id);
       if (bot) setAdvanced(bot);
@@ -302,7 +302,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
 
   return (
     <View style={styles.frame}>
-      {assistant && <Assistant theme={theme} client={client} persona={assistant === "persona"} tasks={() => setAssistant("assistant")} context={runContext} close={() => setAssistant(undefined)} />}
+      {assistant && <Assistant theme={theme} client={client} autoListen={assistant === "voice"} persona={assistant === "persona"} tasks={() => setAssistant("assistant")} context={runContext} close={() => setAssistant(undefined)} />}
       {!runId && screen !== "Bots" && <View style={[styles.bar, { borderColor: theme.line }]}>
         <Action theme={theme} label="Open navigation" glyph="☰" onPress={() => setMenu(true)} />
         <Pressable style={ui.flex} accessibilityLabel={`${screen}. ${context}. Choose device or project`}

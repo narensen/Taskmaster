@@ -101,10 +101,7 @@ class TaskmasterLocalVoiceModule : Module() {
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("interruptLive") { live?.interrupt() }.runOnQueue(Queues.MAIN)
     AsyncFunction("sayLive") { text: String -> live?.speak(text) }.runOnQueue(Queues.MAIN)
-    OnActivityEntersBackground {
-      live?.close()
-      live = null
-    }
+
     OnDestroy {
       duplex?.close()
       val current = live

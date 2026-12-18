@@ -356,13 +356,14 @@ export class TaskmasterClient {
 
   private async withAutoFallback<T>(
     directFn: () => Promise<T>,
-    relayFn: () => Promise<T>
+    relayFn: () => Promise<T>,
+    singleAttempt = false
   ): Promise<T> {
     if (this.canDirect()) {
       try {
         return await directFn();
       } catch (err) {
-        if (err instanceof DaemonError || !this.canSupabase()) throw err;
+        if (singleAttempt || err instanceof DaemonError || !this.canSupabase()) throw err;
         // Demote to cloud relay seamlessly if direct link dropped (e.g., stepped off Wi-Fi).
         this.machine = { ...this.machine, tier: "relay" };
         return relayFn();
@@ -1317,14 +1318,16 @@ export class TaskmasterClient {
     task: string;
     bot_id?: string;
     parent_session_id?: string;
-  }): Promise<ComputerSessionSummary> {
+  }, options?: {singleAttempt?: boolean}): Promise<ComputerSessionSummary> {
+    // Do not replay a confirmed action if the first transport loses its response.
     return this.withAutoFallback(
       () =>
         this.directJson<ComputerSessionSummary>("/api/computer/sessions", {
           method: "POST",
           body: input,
         }),
-      () => this.sendRelayCommand<ComputerSessionSummary>("computer.start", input)
+      () => this.sendRelayCommand<ComputerSessionSummary>("computer.start", input),
+      options?.singleAttempt
     );
   }
 
@@ -1349,7 +1352,8 @@ export class TaskmasterClient {
 
   async steerComputerSession(
     sessionId: string,
-    text: string
+    text: string,
+    options?: {singleAttempt?: boolean}
   ): Promise<{ outcome: string }> {
     return this.withAutoFallback(
       () =>
@@ -1361,18 +1365,20 @@ export class TaskmasterClient {
         this.sendRelayCommand<{ outcome: string }>("computer.steer", {
           session_id: sessionId,
           text,
-        })
+        }),
+      options?.singleAttempt
     );
   }
 
-  async cancelComputerSession(sessionId: string): Promise<{ ok: boolean }> {
+  async cancelComputerSession(sessionId: string, options?: {singleAttempt?: boolean}): Promise<{ ok: boolean }> {
     return this.withAutoFallback(
       () =>
         this.directJson<{ ok: boolean }>(
           `/api/computer/sessions/${encodeURIComponent(sessionId)}/cancel`,
           { method: "POST", body: {} }
         ),
-      () => this.sendRelayCommand<{ ok: boolean }>("computer.cancel", { session_id: sessionId })
+      () => this.sendRelayCommand<{ ok: boolean }>("computer.cancel", { session_id: sessionId }),
+      options?.singleAttempt
     );
   }
 

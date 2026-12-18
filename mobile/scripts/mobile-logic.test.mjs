@@ -1200,3 +1200,72 @@ test("overlapping T3 checks share tool discovery and later checks see disconnect
   assert.equal((await client.getT3CodeStatus()).mcp_reachable,false);
   assert.equal(probes,2);
 });
+
+import { VoiceTasks, taskReport } from "../src/voice/tasks.ts";
+
+test("spoken requests need a fresh confirmation and dispatch exactly once", async () => {
+  const work = new VoiceTasks();
+  const sent = [];
+  const client = {
+    listBots: async () => [{id:"scout", name:"Scout"}, {id:"taskmaster-pa",name:"Taskmaster"}],
+    startComputerSession: async input => {
+      sent.push(input);
+      return {id:"voice-1",status:"running",...input};
+    },
+  };
+  assert.match(await work.turn(client,"Ask Scout to check the docs"),/Send to Scout/);
+  await work.turn(client,"discard");
+  await work.turn(client,"yes");
+  await work.turn(client,"review my changes");
+  work.pending.expires = 0;
+  await work.turn(client,"confirm");
+  assert.equal(sent.length,0);
+  await work.turn(client,"Please ask Scout to check the docs.");
+  const [first, duplicate] = await Promise.all([work.turn(client,"confirm"),work.turn(client,"yes")]);
+  assert.match(first,/started/);
+  assert.match(duplicate,/haven't sent/);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].bot_id,"scout");
+  assert.equal(sent[0].task,"check the docs");
+  assert.match(await work.turn(client,"cancel the task"),/Cancel/);
+  await work.turn(client,"discard");
+  assert.equal(sent.length,1);
+});
+
+test("voice tracks actual results, handoffs, failures and contextual follow-ups", async () => {
+  const work = new VoiceTasks();
+  const session = {id:"a",task:"review changes",status:"running",bot_id:"dev",bot_name:"Dev"};
+  work.session = session;
+  let sent;
+  const client = {
+    getComputerSession: async () => ({...session,status:"needs_human",handoff:{id:"review",reason:"Review access"}}),
+    startComputerSession: async input => {sent=input; return {...session,id:"b",status:"running"};},
+  };
+  assert.match(await work.poll(client),/Needs your input. Review access/);
+  assert.match(await work.turn(client,"follow up with run tests"),/Needs your input/);
+  assert.equal(work.pending,undefined);
+  client.getComputerSession=async()=>({...session,status:"done",final_reply:"Found a typo."});
+  assert.match(await work.turn(client,"is it done?"),/Found a typo/);
+  await work.turn(client,"Follow up with run tests");
+  await work.turn(client,"confirm");
+  assert.deepEqual(sent,{task:"run tests",bot_id:"dev",parent_session_id:"a"});
+  assert.match(taskReport({...session,status:"failed",error:"No network"}),/Task failed. No network/);
+});
+
+test("an ambiguous direct voice start never replays via the cloud", async () => {
+  let count = 0;
+  const client = new TaskmasterClient({
+    id:"m",name:"Laptop",role:"laptop",tier:"direct",online:true,directUrl:"https://laptop.test",token:"test",
+    supabaseUrl:"https://test.supabase.co",supabaseAnonKey:"key",supabaseMachineId:"m",supabasePhoneToken:"token"
+  }, async () => {count++; throw Error("Response dropped");});
+  const work = new VoiceTasks();
+  work.pending={kind:"start",name:"Scout",task:"review docs",bot:"scout",expires:Date.now()+5000};
+  assert.match(await work.turn(client,"confirm"),/Check History/);
+  assert.match(await work.turn(client,"confirm"),/No pending/);
+  assert.equal(count,1);
+});
+
+test("spoken numbers work for common phone commands", () => {
+  assert.deepEqual(phoneCommand("Can you start a five minute timer?"),{kind:"timer",seconds:300});
+  assert.deepEqual(phoneCommand("Please set an alarm for seven AM"),{kind:"alarm",hour:7,minute:0});
+});

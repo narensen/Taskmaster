@@ -4,7 +4,16 @@ export type PhoneCommand =
   | { kind: "reminder"; at: number; label: string }
   | { kind: "agenda" | "reminders" | "nextAlarm" | "stop" | "clarify" };
 
+const numberWords = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split(" ");
+function timeWords(raw: string) {
+  return raw.replace(/^[a-z]+/i, word => {
+    const value = numberWords.indexOf(word.toLowerCase());
+    if (word.toLowerCase() === "thirty") return "30";
+    return value < 0 ? word : String(value);
+  });
+}
 function duration(raw: string) {
+  raw = timeWords(raw);
   const match = /^(\d+)\s*(seconds?|minutes?|hours?|days?)$/i.exec(raw);
   if (!match) return 0;
   const factor = { s: 1, m: 60, h: 3600, d: 86400 }[match[2]![0]!.toLowerCase()]!;
@@ -13,6 +22,7 @@ function duration(raw: string) {
 }
 
 function clock(raw: string) {
+  raw = timeWords(raw);
   const m = /^(\d{1,2})(?::(\d{2}))?\s*(?:([ap])\.?m\.?)?$/i.exec(raw);
   if (!m) return;
   let hour = Number(m[1]);
@@ -24,7 +34,7 @@ function clock(raw: string) {
 }
 
 export function phoneCommand(input: string, now = new Date()): PhoneCommand | undefined {
-  const text = input.trim().replace(/[.!?]+$/, "").replace(/^please\s+/i, "");
+  const text = input.trim().replace(/[.!?]+$/, "").replace(/^(?:(?:can|could|would) you |please )+/i, "");
   if (/^(stop|quiet|pause|stop talking)$/i.test(text)) return { kind: "stop" };
   if (/^(what('s| is) (on )?my (agenda|calendar|schedule)( today)?|my day|brief me)$/i.test(text)) return { kind: "agenda" };
   if (/^(show |list |read )?(my )?reminders$/i.test(text)) return { kind: "reminders" };

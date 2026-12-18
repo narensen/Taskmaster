@@ -4,6 +4,7 @@ import { Text, TextInput } from "../components/UI";
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as Notifications from "expo-notifications";
 import { getLocalVoiceNative } from "../../modules/taskmaster-local-voice";
+import { VoiceTasks, taskReport } from "../voice/tasks";
 import { phoneCommand } from "../voice/assistant";
 import type { ThemePalette } from "../theme";
 import type { TaskmasterClient } from "../transport/client";
@@ -17,11 +18,12 @@ async function reminders(): Promise<Reminder[]> {
   }).sort((a, b) => a.at - b.at);
 }
 
-export function Assistant({ theme, client, context, close, tasks, persona = false }: {
-  persona?: boolean; tasks?: () => void;
+export function Assistant({ theme, client, context, close, tasks, autoListen = false, persona = false }: {
+  autoListen?: boolean; persona?: boolean; tasks?: () => void;
   theme: ThemePalette; client?: TaskmasterClient; context: () => string; close: () => void;
 }) {
-  const native = getLocalVoiceNative();
+  const [native] = useState(getLocalVoiceNative);
+  const [work] = useState(() => new VoiceTasks());
   const [draft, setDraft] = useState("");
   const [phase, setPhase] = useState("Ready");
   const [duplex, setDuplex] = useState(false);
@@ -36,7 +38,7 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
   const inCall = useRef(false);
   const pulse = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    if (!duplex) return;
+    if (!live) return;
     const animation = Animated.loop(Animated.sequence([1, 0].map(toValue =>
       Animated.timing(pulse, { toValue, duration: 850, useNativeDriver: true }))));
     let mounted = true;
@@ -47,7 +49,7 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
     void AccessibilityInfo.isReduceMotionEnabled().then(motion);
     const sub = AccessibilityInfo.addEventListener("reduceMotionChanged", motion);
     return () => { mounted = false; sub.remove(); animation.stop(); pulse.setValue(0); };
-  }, [duplex, pulse]);
+  }, [live, pulse]);
   const generation = useRef(0);
   const dialogue = useRef<string[]>([]);
   const handler = useRef<(text: string) => void>(() => {});
@@ -55,6 +57,7 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
 
   function end() {
     generation.current++;
+    work.discard();
     active.current = false;
     inCall.current = false;
     setDuplex(false);
@@ -67,21 +70,23 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
   useEffect(() => {
     void reminders().then(setScheduled, report);
     const app = AppState.addEventListener("change", state => {
-      if (state !== "active" && active.current && !inCall.current) end();
+
       if (state === "active") void reminders().then(setScheduled, report);
     });
     const sub = native?.addListener?.("onLiveVoice", ({ kind, text }) => {
       if (!active.current) return;
+      if (kind === "ended") { end(); return; }
       if (kind === "duplex") setPhase("PersonaPlex · microphone on");
       if (kind === "error") { end(); setError(text); }
       if (kind === "partial") { generation.current++; setPartial(text); setPhase("Listening"); }
       if (kind === "turn") { setPartial(""); handler.current(text); }
-      if (kind === "speaking") setPhase("Speaking · interrupt anytime");
+      if (kind === "speaking") setPhase("Speaking · say “hold on” or tap Interrupt");
       if (kind === "listening") setPhase(p => p === "Thinking" ? p : "Listening");
     });
     return () => {
       generation.current++;
       active.current = false;
+      work.discard();
       sub?.remove();
       app.remove();
       void native?.endLive().catch(() => {});
@@ -128,7 +133,34 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
   // Opening PersonaPlex from Bots is the explicit call gesture.
   useEffect(() => {
     if (persona && client) void start(true);
-  }, [persona]);
+    else if (autoListen) void start();
+  }, [persona, autoListen]);
+
+  const voiceState = useRef({phase, partial});
+  voiceState.current = {phase, partial};
+  const tracked = work.session?.id;
+  useEffect(() => {
+    if (!client || !tracked) return;
+    let alive = true;
+    const tick = async () => {
+      const update = await work.poll(client);
+      if (!alive || !update) return;
+      setHistory(prev => [...prev.slice(-31), update]);
+      if (active.current && !inCall.current && !voiceState.current.partial && voiceState.current.phase === "Listening") {
+        void native?.sayLive(update).catch(report);
+      }
+    };
+    const timer = setInterval(() => void tick(), 2000);
+    return () => { alive = false; clearInterval(timer); };
+  }, [client, tracked, work, native]);
+
+  function interrupt() {
+    generation.current++;
+    if (!work.pending) work.discard();
+    setPartial("");
+    setPhase("Listening");
+    void native?.interruptLive().catch(report);
+  }
 
   async function submit(input: string) {
     const text = input.trim();
@@ -143,9 +175,17 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
       if (active.current) await native?.interruptLive();
       if (ticket !== generation.current) return;
       const command = phoneCommand(text);
+      if (command && command.kind !== "stop") work.discard();
+      const response = client && !command ? await work.turn(client, text) : undefined;
+      if (ticket !== generation.current || response === "") {
+        if (response && active.current) setHistory(prev => [...prev.slice(-31), response]);
+        return;
+      }
       let answer: string;
       if (command?.kind === "stop") { setPhase(active.current ? "Listening" : "Ready"); return; }
-      if (command?.kind === "clarify") {
+      if (response !== undefined) {
+        answer = response;
+      } else if (command?.kind === "clarify") {
         answer = "Try “alarm at 7 AM”, “timer for 5 minutes” or “remind me in 20 minutes to call Sam”.";
       } else if (command?.kind === "reminder") {
         const permission = await Notifications.requestPermissionsAsync();
@@ -190,6 +230,8 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
         if (/\b(password|passcode|otp|api key|access token|secret key)\b/i.test(text)) throw new Error("Keep credentials out of Live.");
         // One bounded context snapshot per question, never per recognition partial.
         const facts = [new Date().toString(), context().slice(0, 1400)];
+        if (work.session) facts.push("Latest voice task: " + work.session.task + ". " + taskReport(work.session));
+        facts.push("Conversation only. Never claim you performed an action. To delegate work, suggest saying start a task.");
         if (shareDay && native) {
           const [agenda, alarm, list] = await Promise.all([native.agenda(), native.nextAlarm(), reminders()]);
           facts.push("Phone agenda: " + agenda.map(e => date(e.at) + " " + e.title).join(", ").slice(0, 500));
@@ -227,7 +269,7 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
     <SafeAreaView style={{ flex: 1, backgroundColor: theme.bg }}>
       <KeyboardAvoidingView style={{ flex: 1, padding: 16, gap: 12 }} behavior="height">
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ color: theme.ink, fontSize: 24, fontWeight: "600" }}>{persona ? "PersonaPlex" : "Assistant"}</Text>
+          <Text style={{ color: theme.ink, fontSize: 24, fontWeight: "600" }}>{persona ? "PersonaPlex" : live ? "Voice mode" : "Assistant"}</Text>
           {button("Close", close)}
         </View>
         {persona || duplex ? <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", gap: 22, paddingHorizontal: 8 }}>
@@ -252,7 +294,13 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
         {!history.length && <Text style={{ color: theme.muted, fontSize: 15, lineHeight: 22 }}>{client
           ? "Questions and recent work go to your computer. Your day stays private unless you share it."
           : "Alarms and reminders work on this phone. Pair your computer for chat."}</Text>}
-        {client && !live && !history.length && client.transportMeta.tier === "direct" && button("Call PersonaPlex", () => void start(true))}
+        {live && <Pressable accessibilityRole="button" accessibilityLabel="Interrupt reply" onPress={interrupt}
+          style={{flexDirection:"row", gap:6, height:88, alignItems:"center", justifyContent:"center"}}>
+          {[14,24,42,28,50,32,18].map((height,i) => <Animated.View key={i} style={{height,width:6,borderRadius:4,backgroundColor:theme.ink,
+            transform:[{scaleY:pulse.interpolate({inputRange:[0,1],outputRange:i%2 ? [0.6,1.5] : [1,0.5]})}]}}/>)}
+        </Pressable>}
+        {client && !history.length && <Text style={{color:theme.ink,fontSize:18,lineHeight:26}}>“Review my latest changes for bugs”{"\n"}“Ask Scout to research train routes”{"\n"}“How is it going?”</Text>}
+        {live && !history.length && <Text style={{color:theme.muted}}>Listening continues with the screen locked. End voice here or from the notification.</Text>}
         {client && button(shareDay ? "Stop sharing my day" : "Share my day with the model", () => {
           if (shareDay) {
             generation.current++;
@@ -280,12 +328,19 @@ export function Assistant({ theme, client, context, close, tasks, persona = fals
           </View>)}
         </ScrollView>
         {error && <Text accessibilityRole="alert" style={{ color: theme.ink }}>{error}</Text>}
+        {work.pending && <View style={{gap:8,padding:12,borderRadius:16,backgroundColor:theme.surfaceElevated}}>
+          <Text style={{color:theme.ink}}>{work.pending.kind === "cancel" ? "Cancel task" : work.pending.name} · {client?.profile.name}</Text>
+          <Text numberOfLines={4} style={{color:theme.ink}}>{work.pending.task}</Text>
+          <View style={{flexDirection:"row",gap:10}}>{button("Discard",()=>void submit("discard"))}{button("Confirm",()=>void submit("confirm"),true)}</View>
+        </View>}
+        {tracked && !work.pending && button("Task status", () => void submit("task status"))}
+        {live && (phase.startsWith("Speaking") || phase === "Thinking") && button("Interrupt", interrupt, true)}
         <Text accessibilityLiveRegion="polite" style={{ color: theme.muted }}>{partial || phase}</Text>
         <View style={{ flexDirection: "row", gap: 8 }}>
           <TextInput style={{ flex: 1, color: theme.ink, borderWidth: 1, borderColor: theme.line, paddingHorizontal: 12, borderRadius: 14 }}
             value={draft} onChangeText={setDraft} placeholder="Ask anything" placeholderTextColor={theme.muted} onSubmitEditing={() => void submit(draft)} />
           {draft.trim() ? button("Send", () => void submit(draft), true) : null}
-          {(live || !draft.trim()) && button(live ? "End live" : "Go live", live ? end : () => void start(), !live)}
+          {(live || !draft.trim()) && button(live ? "End voice" : "Start voice", live ? end : () => void start(), !live)}
         </View>
         </>}
       </KeyboardAvoidingView>

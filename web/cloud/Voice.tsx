@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AudioLines, MessageCircle, PhoneOff, Plus } from "lucide-react";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
+import { TaskVoice } from "./TaskVoice";
 import { host, native } from "./embedded";
 
 export function Voice({
@@ -12,6 +13,8 @@ export function Voice({
   online: boolean;
   created(id: string): void;
 }) {
+  const [voice, setVoice] = useState(false);
+  const [more, setMore] = useState(false);
   const [phase, setPhase] = useState("");
   const [error, setError] = useState("");
   const [setup, setSetup] = useState(false);
@@ -33,7 +36,11 @@ export function Voice({
     [],
   );
   async function start() {
-    if (host?.nativeVoice || host?.hosts.find((h) => h.id === host?.active)?.direct) {
+    setMore(false);
+    if (
+      host?.nativeVoice ||
+      host?.hosts.find((h) => h.id === host?.active)?.direct
+    ) {
       native("persona");
       return;
     }
@@ -55,16 +62,14 @@ export function Voice({
   return (
     <>
       <div className="phone-actions">
-        <button disabled={!online} onClick={() => void start()}>
+        <button onClick={() => (host ? native("voice") : setVoice(true))}>
           <AudioLines size={19} />
-          PersonaPlex
+          Voice mode
         </button>
-        {host && (
-          <button onClick={() => native("assistant")}>
-            <MessageCircle size={17} />
-            Assistant
-          </button>
-        )}
+        <button aria-expanded={more} onClick={() => setMore(!more)}>
+          <MessageCircle size={17} />
+          More
+        </button>
         <button
           aria-label="New bot"
           aria-expanded={setup}
@@ -74,6 +79,24 @@ export function Voice({
           {!host && "New bot"}
         </button>
       </div>
+      {voice && <TaskVoice client={client} close={() => setVoice(false)} />}
+      {more && (
+        <div className="voice-options">
+          {host && (
+            <button
+              onClick={() => {
+                setMore(false);
+                native("assistant");
+              }}
+            >
+              Type to Assistant
+            </button>
+          )}
+          <button disabled={!online} onClick={() => void start()}>
+            PersonaPlex <small>Conversation only</small>
+          </button>
+        </div>
+      )}
       {setup && (
         <form
           className="phone-create"

@@ -11,10 +11,12 @@ async function serveBuild(page: Page, origin: string) {
 }
 
 test("claim a phone, browse bots, send a task, reconnect, and handle revocation", async ({ page }) => {
+  test.setTimeout(35000);
   const origin = process.env.CLOUD_TEST_ORIGIN || "https://phone.test";
   await serveBuild(page, origin);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 360, height: 780 });
+  let voiceStarts = 0;
   let emit: ((text: string, via: string) => void) | undefined;
   await page.routeWebSocket("wss://fixture.supabase.co/**", socket => {
     socket.onMessage(raw => {
@@ -100,6 +102,11 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
     }
     if (path === "tm_commands" && req.method() === "POST") {
       const { kind, payload_json } = req.postDataJSON();
+      if (kind === "computer.start" && payload_json.task === "review the README") {
+        expect(payload_json.bot_id).toBe("tester");
+        voiceStarts++;
+        return json([{ id: "voice-job" }]);
+      }
       if (kind === "t3_code.status") return json([{ id: "t3-status" }]);
       if (kind === "push.phone") {
         if (payload_json.action === "key") return json([{ id: "vapid" }]);
@@ -128,6 +135,9 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       });
       return json([{ id: "one" }]);
     }
+    if (path === "tm_commands" && req.url().includes("id=eq.voice-job"))
+      return json([{status:"done",result_json:{id:"voice-run",status:"running",bot_id:"tester",task:"review the README"}}]);
+    if (path === "tm_computer_state") return json([{sessions_json:[{id:"voice-run",status:"done",final_reply:"The setup command is outdated.",task:"review the README"}]}]);
     if (path === "tm_commands" && req.url().includes("id=eq.t3-status"))
       return json([{ status: "done", result_json: { t3_code: { mcp_reachable: !!finishes, discovered_tools: finishes ? ["threads"] : [] } } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.vapid"))
@@ -148,7 +158,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       return json([{ status: "done", result_json: { id: "job", task: "Check fixture", status: "running", created_at: Date.now() / 1000 } }]);
     if (path === "tm_runs") return json([]);
     if (path === "tm_interactions") return json([]);
-    if (path === "tm_cloud_state") return json([]);
+    if (path === "tm_cloud_state") return json([{state_json:{bots:[{id:"tester",name:"Scout"}]}}]);
     return json([]);
   });
   const fragment = Buffer.from(
@@ -169,6 +179,26 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   // The directory reuses the main app's bots screen: main assistant first, then bots.
   await expect(page.getByRole("button", { name: "Chat with Taskmaster" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Chat with Scout" })).toContainText("Waiting for you");
+  // Feed final speech transcripts through the real review and relay client.
+  await page.evaluate(() => {
+    const turns = ["Ask Scout to review the README", "confirm"];
+    Object.defineProperty(window, "SpeechRecognition", {value:class {
+      onresult?: (event:unknown)=>void;
+      start(){ this.onresult?.({results:[[{transcript:turns.shift()}]]}); }
+      abort(){}
+    }});
+    Object.defineProperty(window,"speechSynthesis",{value:{cancel(){},speak(u:SpeechSynthesisUtterance){u.onend?.(new Event("end") as SpeechSynthesisEvent);}}});
+  });
+  await page.getByRole("button",{name:"Voice mode"}).click();
+  const voice = page.getByRole("dialog",{name:"Voice mode"});
+  await voice.getByText("Tap to speak").click();
+  await expect(voice.getByText(/Send to Scout/)).toBeVisible();
+  expect(voiceStarts).toBe(0);
+  await voice.getByText("Tap to speak").click();
+  await expect(voice.getByText(/Scout started/)).toBeVisible();
+  await expect(voice.getByText(/The setup command is outdated/)).toBeVisible({timeout:8000});
+  expect(voiceStarts).toBe(1);
+  await voice.getByText("Close").click();
   await page.evaluate(() => {
     Object.defineProperty(Notification, "requestPermission", { value: async () => "granted" });
     Object.defineProperty(navigator, "serviceWorker", { value: {
@@ -350,7 +380,11 @@ test("embedded phone uses shared portraits, handles two routes and keeps project
   await expect(page.locator(".phone-t3")).toContainText("Connected");
   await page.getByRole("button", {name:"Next bot"}).click();
   await expect(page.getByText("2 / 2")).toBeVisible();
-  await expect(page.getByRole("button", {name:"PersonaPlex"})).toBeVisible();
+  await page.getByRole("button", {name:"Voice mode"}).click();
+  await expect.poll(() => actions.includes("voice:")).toBeTruthy();
+  await expect(page.getByRole("button", {name:/PersonaPlex/})).toHaveCount(0);
+  await page.getByRole("button", {name:"More", exact:true}).click();
+  await expect(page.getByRole("button", {name:/PersonaPlex/})).toBeVisible();
   expect(await page.evaluate(() => document.body.scrollWidth <= innerWidth)).toBeTruthy();
   await page.getByRole("button",{name:"Connections · Laptop"}).click();
   await page.getByRole("switch", {name:/PersonaPlex fast start/}).click();

@@ -115,6 +115,7 @@ export function PhoneShell({
         "devices",
         "menu",
         "assistant",
+        "voice",
         "persona",
         "alerts",
         "advanced",

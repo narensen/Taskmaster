@@ -850,3 +850,9 @@ body {
     .phone-rail li:not(:only-child) { animation:phone-focus linear both; animation-timeline:view(inline); }
   }
 }
+.voice-options { display:grid; gap:6px; margin:0 0 12px; }
+.voice-options button { display:flex; justify-content:space-between; align-items:center; min-height:48px; padding:0 12px; border-bottom:1px solid var(--line); }
+.task-voice { display:flex; flex-direction:column; gap:12px; }
+.task-log { overflow:auto; max-height:38dvh; min-height:20dvh; overflow-wrap:anywhere; line-height:1.5; }
+.task-voice .phone-actions { padding:0; }
+.cloud-app:has(.task-voice) .cloud-nav { visibility:hidden; }

@@ -116,8 +116,9 @@ if (!test) throw Error("Daemon test binary unavailable");
       }),
     );
     await page.goto("https://taskmaster.invalid/");
+    await page.getByRole("button", {name: "More", exact:true}).click();
     await page
-      .getByRole("button", { name: "PersonaPlex" })
+      .getByRole("button", { name: /PersonaPlex/ })
       .click({ timeout: 8000 });
     await page
       .getByText("Listening · Speak anytime")

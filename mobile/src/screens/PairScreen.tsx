@@ -31,7 +31,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
   const [scanning, setScanning] = useState(false);
   const [manual, setManual] = useState(Boolean(initialLink));
   const claimed = useRef(false);
-  const [assistant, setAssistant] = useState<"assistant" | "persona">();
+  const [assistant, setAssistant] = useState<"assistant">();
   const [pasteInput, setPasteInput] = useState(initialLink ?? "");
   const [name, setName] = useState("Oracle ARM64 VM");
   const [role, setRole] = useState<MachineRole>("oracle-vm");
@@ -210,7 +210,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       contentContainerStyle={styles.container}
       keyboardShouldPersistTaps="handled"
     >
-      {assistant && <Assistant persona={assistant === "persona"} theme={theme} context={() => ""} close={() => setAssistant(undefined)} />}
+      {assistant && <Assistant autoListen theme={theme} context={() => ""} close={() => setAssistant(undefined)} />}
       {!scanning && <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 18 }}>
         <Image source={require("../../assets/t-bot.png")} style={{ width: 46, height: 46, borderRadius: 14 }} />
         <Text style={{ color: theme.ink, fontSize: 21, fontWeight: "600" }}>Taskmaster</Text>
@@ -251,12 +251,8 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       </Pressable>}
       {!manual && !scanning && !busy && !onCancel && Platform.OS === "android" && (
         <View style={{ gap: 12 }}>
-        <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant("persona")}>
-          <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>PersonaPlex</Text>
-          <Text style={{ color: theme.muted }}>Pair with Cloud relay or a direct computer for voice calls</Text>
-        </Pressable>
         <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant("assistant")}>
-          <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>Use Assistant on this phone</Text>
+          <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>Start voice mode</Text>
           <Text style={{ color: theme.muted }}>Alarms, reminders and calendar without pairing</Text>
         </Pressable>
         </View>

@@ -283,6 +283,17 @@ function buildReasoningHints(turn: ComputerSession): string[] {
   return hints;
 }
 
+function handoffChoices(handoff: NonNullable<ComputerSession["handoff"]>): string[] {
+  if (handoff.options && handoff.options.length > 0) return handoff.options;
+  return handoff.category === "confirmation" || handoff.category === "confirm_target" ? ["Yes", "No"] : [];
+}
+
+function handoffSubmitLabel(turn: ComputerSession, submitting: boolean): string {
+  if (submitting) return "Sending…";
+  if (turn.handoff?.category === "secret") return "Save Secret";
+  return turn.verification?.verified === false ? "Check again" : "Done";
+}
+
 export function AssistantWorkspace({
   initialBotId,
   initialPageId,
@@ -321,10 +332,12 @@ export function AssistantWorkspace({
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [handoffNotes, setHandoffNotes] = useState<Record<string, string>>({});
+  const [handoffError, setHandoffError] = useState<{ key: string; message: string } | null>(null);
   const [resuming, setResuming] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const narrow = useNarrow();
   const restoreToolsFocus = useRef(false);
+  const openedByPreview = useRef(false);
   const toolsButton = useRef<HTMLButtonElement>(null);
   const toolPicker = useRef<HTMLSelectElement>(null);
   const closeTools = () => {
@@ -332,8 +345,10 @@ export function AssistantWorkspace({
     setDrawerOpen(false);
   };
   useEffect(() => {
-    if (drawerOpen) toolPicker.current?.focus();
-    else if (restoreToolsFocus.current) {
+    if (drawerOpen) {
+      if (!openedByPreview.current) toolPicker.current?.focus();
+      openedByPreview.current = false;
+    } else if (restoreToolsFocus.current) {
       restoreToolsFocus.current = false;
       toolsButton.current?.focus();
     }
@@ -368,9 +383,12 @@ export function AssistantWorkspace({
   const [tapControl, setTapControl] = useState(false);
   const [screenError, setScreenError] = useState("");
   const exitPreview = useRef<HTMLButtonElement>(null);
+  const fullscreenRef = useRef<HTMLDivElement>(null);
   const [attachedDocs, setAttachedDocs] = useState<DocArtifact[]>([]);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [bots, setBots] = useState<Bot[]>([]);
+  const [botsState, setBotsState] = useState<"loading" | "ready" | "error">("loading");
+  const [botsReloading, setBotsReloading] = useState(false);
   const [botAvatars, setBotAvatars] = useState<AvatarPreset[]>([]);
   const [botColorPresets, setBotColorPresets] = useState<ColorThemePreset[]>([]);
   const [botCaps, setBotCaps] = useState<BotCapabilityMeta[]>([]);
@@ -392,6 +410,7 @@ export function AssistantWorkspace({
   voiceModeOnRef.current = voiceModeOn;
   voicePhaseRef.current = voicePhase;
   const [acIdx, setAcIdx] = useState(0);
+  const [acDismissed, setAcDismissed] = useState(false);
   const historyCursorRef = useRef<number | null>(null);
   const voiceRef = useRef<VoiceController | null>(null);
   const lastSpokenSessionRef = useRef<string | null>(null);
@@ -411,11 +430,18 @@ export function AssistantWorkspace({
   useEffect(() => {
     if (initialBotId !== selectedBotId) {
       setSelectedBotId(initialBotId);
+      setMissingSession(false);
+      setHandoffError(null);
+      setError(null);
       const nextBot = bots.find((b) => b.id === initialBotId);
       if (nextBot) {
         if (!nextBot.capabilities.includes("computer") && drawerOpen && drawerTab === "screen") {
           setDrawerOpen(false);
           setDrawerTab("canvas");
+        }
+        if (drawerTab === "subagent") {
+          setInspectedAgent(null);
+          setDrawerTab(nextBot.capabilities.includes("computer") ? "screen" : "canvas");
         }
         if (nextBot.harness && installedProviders.some((p) => p.id === nextBot.harness)) {
           userPicked.current = true;
@@ -455,6 +481,8 @@ export function AssistantWorkspace({
   const currentBotId = selectedBotId || "taskmaster-pa";
   const currentBotIdRef = useRef(currentBotId);
   currentBotIdRef.current = currentBotId;
+  const drawerOpenRef = useRef(drawerOpen);
+  drawerOpenRef.current = drawerOpen;
   const botWorkSeqRef = useRef(0);
   const activeOpenDraft = useMemo(
     () => botCards.find((c) => c.kind === "draft" && c.status === "open") ?? null,
@@ -508,7 +536,9 @@ export function AssistantWorkspace({
         (res) => {
           if (currentBotIdRef.current === currentBotId) setOpenPage(res.page);
         },
-        () => {},
+        () => {
+          if (currentBotIdRef.current === currentBotId) setError("Couldn’t open the linked page.");
+        },
       );
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -605,13 +635,19 @@ export function AssistantWorkspace({
     activeBot.capabilities.includes("meet");
   const showDesktopChrome = (desktopOn && activeBotHasComputer);
 
-  const loadBots = () => {
+  const loadBots = (retry = false) => {
+    if (retry) setBotsReloading(true);
     void api.bots().then((res) => {
       setBots(res.bots);
       setBotAvatars(res.avatars);
       setBotColorPresets(res.color_presets ?? []);
       setBotCaps(res.capabilities);
-    }, () => {});
+      setBotsState("ready");
+      setBotsReloading(false);
+    }, () => {
+      setBotsState((cur) => (cur === "ready" ? "ready" : "error"));
+      setBotsReloading(false);
+    });
   };
 
   const openBotChat = async (botId: string, list: ComputerSessionSummary[]) => {
@@ -621,6 +657,7 @@ export function AssistantWorkspace({
     } else {
       setTurns([]);
       setScreen(null);
+      setMissingSession(false);
       setError(null);
     }
   };
@@ -685,6 +722,7 @@ export function AssistantWorkspace({
       setMissingSession(true);
       return;
     }
+    setMissingSession(false);
     const botId = found?.botId || single?.bot_id || "taskmaster-pa";
     if (params.get("bot") !== botId) {
       setSelectedBotId(botId);
@@ -696,6 +734,14 @@ export function AssistantWorkspace({
       setMissingSession(false);
       setTurns([single]);
     }
+  };
+
+  const openLatestChat = () => {
+    setMissingSession(false);
+    const params = new URLSearchParams(window.location.search);
+    params.delete("session");
+    params.set("bot", params.get("bot") || currentBotId);
+    navigate(`/bots?${params}`, true);
   };
 
   useEffect(() => {
@@ -919,9 +965,13 @@ export function AssistantWorkspace({
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Escape" || fullscreen) return;
       const now = Date.now();
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const editable = Boolean(target && (
+        target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
+      ));
       const isDoubleEsc = now - lastEscAt <= 450;
       lastEscAt = isDoubleEsc ? 0 : now;
-      if (isDoubleEsc && activeSession && isLiveJob(activeSession)) {
+      if (isDoubleEsc && !editable && activeSession && isLiveJob(activeSession)) {
         e.preventDefault();
         setVoiceModeOn(false);
         setInterimSpeech("");
@@ -1073,6 +1123,7 @@ export function AssistantWorkspace({
             }
           }
           if (hasPreview) {
+            if (!drawerOpenRef.current) openedByPreview.current = true;
             setDrawerOpen(true);
             setDrawerTab("canvas");
           }
@@ -1140,6 +1191,24 @@ export function AssistantWorkspace({
     exitPreview.current?.focus();
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") setFullscreen(false);
+      if (e.key === "Tab") {
+        const root = fullscreenRef.current;
+        if (!root) return;
+        const focusables = Array.from(root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+        )).filter((el) => el.getClientRects().length > 0 && !el.hasAttribute("hidden"));
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (e.shiftKey && (active === first || !root.contains(active))) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (active === last || !root.contains(active))) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => {
@@ -1216,6 +1285,7 @@ export function AssistantWorkspace({
     await api.clearComputerSessions(currentBotId);
     setTurns((prev) => prev.filter((t) => (t.bot_id || "taskmaster-pa") !== currentBotId));
     setScreen(null);
+    setOpenPage(null);
     setError(null);
     loadSessions();
     toast(`Cleared ${activeBot?.name || "bot"} chat`);
@@ -1614,6 +1684,7 @@ export function AssistantWorkspace({
   type AutocompleteItem = { id: string; label: string; desc: string; insert: string; kind: "slash" | "mention" | "skill" };
 
   const autocompleteItems = useMemo<AutocompleteItem[]>(() => {
+    if (acDismissed) return [];
     const raw = draft;
     if (raw.startsWith("/") && !raw.includes("\n") && !raw.slice(1).includes(" ")) {
       const q = raw.slice(1).toLowerCase();
@@ -1661,17 +1732,19 @@ export function AssistantWorkspace({
         }));
     }
     return [];
-  }, [draft, bots, attachedDocs, skillsList]);
+  }, [draft, bots, attachedDocs, skillsList, acDismissed]);
 
   useEffect(() => {
     setAcIdx(0);
   }, [autocompleteItems.length]);
 
   const applyAutocomplete = (item: AutocompleteItem) => {
+    setAcDismissed(false);
     if (item.kind === "slash") {
       if (!executeSlashIfExact(item.insert)) {
         setDraft(item.insert);
       }
+      textareaRef.current?.focus();
       return;
     }
     if (item.kind === "mention") {
@@ -1707,7 +1780,8 @@ export function AssistantWorkspace({
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        setDraft((prev) => prev.trimEnd());
+        e.stopPropagation();
+        setAcDismissed(true);
         return;
       }
     }
@@ -1781,8 +1855,10 @@ export function AssistantWorkspace({
     e?.preventDefault();
     const request = turn.handoff;
     if (!request || resuming) return;
+    const key = `${turn.id}:${request.id}`;
     const noteText = replyOverride ?? handoffNotes[request.id]?.trim();
     setResuming(true);
+    setHandoffError(null);
     setError(null);
     try {
       const next = await api.resumeComputerSession(
@@ -1796,9 +1872,10 @@ export function AssistantWorkspace({
         delete notes[request.id];
         return notes;
       });
+      setHandoffError((cur) => (cur?.key === key ? null : cur));
       toast(`Reply sent to ${activeBot?.name || "bot"}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setHandoffError({ key, message: err instanceof Error ? err.message : String(err) });
     } finally {
       setResuming(false);
     }
@@ -1832,25 +1909,37 @@ export function AssistantWorkspace({
   };
 
   /** Steer the running job: the instruction reaches the worker with its next step. */
-  const steerJob = async (text: string, target = activeSession) => {
-    if (!target) return;
+  const steerJob = async (text: string, target = activeSession): Promise<boolean> => {
+    if (!target) return false;
     try {
       const res = await api.steerComputerSession(target.id, text);
       toast(res.outcome === "resumed" ? "Sent, and it picked back up" : "Steer sent", text);
       const updated = await api.getComputerSession(target.id);
       setTurns((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      return false;
     }
   };
 
   const stopSession = async (target = activeSession) => {
     if (!target) return;
-    await api.cancelComputerSession(target.id);
-    const updated = await api.getComputerSession(target.id);
-    setTurns((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
-    invalidateComputerSessions();
-    loadSessions();
+    try {
+      await api.cancelComputerSession(target.id);
+      const updated = await api.getComputerSession(target.id);
+      setTurns((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      invalidateComputerSessions();
+      loadSessions();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const focusHandoff = (turnId: string) => {
+    const form = document.getElementById(`handoff-${turnId}`);
+    form?.scrollIntoView({ block: "center" });
+    form?.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
   };
 
   const cards = useMemo(() => activeBot ? welcomeCards(activeBot) : [], [activeBot]);
@@ -1972,6 +2061,7 @@ export function AssistantWorkspace({
       {autocompleteItems.length > 0 && (
         <div
           className="comp-ac-menu"
+          id="comp-ac-menu"
           role="listbox"
           aria-label="Suggestions"
           data-testid="comp-ac-menu"
@@ -1979,8 +2069,10 @@ export function AssistantWorkspace({
           {autocompleteItems.map((item, idx) => (
             <button
               key={item.id}
+              id={`comp-ac-option-${idx}`}
               type="button"
               role="option"
+              tabIndex={-1}
               aria-selected={idx === acIdx}
               className={`comp-ac-item ${idx === acIdx ? "is-picked" : ""}`}
               onClick={() => applyAutocomplete(item)}
@@ -1998,9 +2090,13 @@ export function AssistantWorkspace({
         value={draft}
         onChange={(e) => {
           historyCursorRef.current = null;
+          setAcDismissed(false);
           setDraft(e.target.value);
         }}
         onKeyDown={onComposerKeyDown}
+        aria-expanded={autocompleteItems.length > 0}
+        aria-controls={autocompleteItems.length > 0 ? "comp-ac-menu" : undefined}
+        aria-activedescendant={autocompleteItems.length > 0 ? `comp-ac-option-${acIdx}` : undefined}
         placeholder={
           attachedDocs.length > 0
             ? "Describe how to edit or reformat the attached file(s)…"
@@ -2241,6 +2337,66 @@ export function AssistantWorkspace({
     </button>
   ) : null;
 
+  const botsLoadFailed = botsState === "error" && bots.length === 0;
+  const requestedBotMissing = botsState === "ready" && !bots.some((b) => b.id === selectedBotId);
+  const activeHandoffKey = activeSession?.handoff ? `${activeSession.id}:${activeSession.handoff.id}` : null;
+
+  if (botsLoadFailed || requestedBotMissing) {
+    const taskmaster = bots.find((b) => b.id === "taskmaster-pa");
+    return (
+      <div className="comp-bot-page mode-bots" data-testid="bots-chat-page">
+        <header className="comp-chat-head mode-bots">
+          <div className="comp-head-left row gap">
+            {onBackToBots && (
+              <button
+                type="button"
+                className="comp-icon-btn"
+                title="All Bots"
+                aria-label="Back to bots"
+                onClick={onBackToBots}
+              >
+                <ArrowLeft size={15} />
+              </button>
+            )}
+            <span className="strong bot-chat-name clip">Bots</span>
+          </div>
+        </header>
+        <div className="comp-hero-wrap">
+          <div className="comp-hero bot-recovery" role="alert" data-testid="bot-recovery">
+            <AlertCircle size={28} aria-hidden />
+            <h1 className="comp-hero-title">
+              {botsLoadFailed ? "Couldn’t load this bot" : "That bot isn’t here"}
+            </h1>
+            <p className="comp-hero-tagline">
+              {botsLoadFailed
+                ? "Taskmaster couldn’t read your bot list. Try again, then reopen the conversation."
+                : "It may have been renamed or deleted. Open the directory to choose another bot."}
+            </p>
+            <div className="bot-recovery-actions">
+              {botsLoadFailed && (
+                <button type="button" className="primary" disabled={botsReloading} onClick={() => loadBots(true)}>
+                  {botsReloading ? "Trying…" : "Try again"}
+                </button>
+              )}
+              {onBackToBots && (
+                <button type="button" className="ghost" onClick={onBackToBots}>Back to all bots</button>
+              )}
+              {requestedBotMissing && taskmaster && (
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => navigate("/bots?bot=taskmaster-pa", true)}
+                >
+                  Open Taskmaster
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className={`comp-bot-page mode-bots ${inSandbox ? "comp-bot-live" : ""}`}
@@ -2299,7 +2455,7 @@ export function AssistantWorkspace({
                       : 0
                 }
               />
-              <span className="strong bot-chat-name clip" data-testid="active-bot-name">
+              <span className="strong bot-chat-name clip" data-testid="active-bot-name" title={activeBot?.name || "Taskmaster"}>
                 {activeBot?.name || "Taskmaster"}
               </span>
             </div>
@@ -2358,12 +2514,13 @@ export function AssistantWorkspace({
 
         {missingSession && sessionId && (
           <div role="alert" className="comp-inline-error small">
-            <span>Couldn’t open this conversation.</span>
+            <span className="grow">Couldn’t open this conversation.</span>
             <button type="button" onClick={() => void openSessionById(sessionId)}>Try again</button>
+            <button type="button" onClick={openLatestChat}>Open latest chat</button>
           </div>
         )}
         {error && (
-          <div className="comp-inline-error small">
+          <div className="comp-inline-error small" role="alert">
             <AlertCircle size={13} aria-hidden />
             <span className="grow">{error}</span>
             {caps?.virtual_desktop && !caps.virtual_desktop.xvfb_installed && (
@@ -2381,6 +2538,15 @@ export function AssistantWorkspace({
                 </button>
               </div>
             )}
+            <button
+              type="button"
+              className="comp-icon-btn"
+              aria-label="Dismiss error"
+              title="Dismiss"
+              onClick={() => setError(null)}
+            >
+              <X size={13} aria-hidden />
+            </button>
           </div>
         )}
 
@@ -2510,6 +2676,7 @@ export function AssistantWorkspace({
                   const asides = turn.job?.asides ?? [];
                   const isFailed = turn.status === "failed";
                   const isLimit = Boolean(turn.limit);
+                  const handoffKey = turn.handoff ? `${turn.id}:${turn.handoff.id}` : null;
                   const t3Failure = isFailed && !isLimit && turn.error?.includes("T3 Code");
                   const goalFailed = isFailed && !isLimit && turn.verification?.verified === false &&
                     turn.error?.startsWith("Goal unverified.");
@@ -2558,7 +2725,9 @@ export function AssistantWorkspace({
                                     : 0
                               }
                             />
-                            <span className="comp-bot-author">{turn.bot_name || "Taskmaster"}</span>
+                            <span className="comp-bot-author" title={turn.bot_name || activeBot?.name || "Taskmaster"}>
+                              {turn.bot_name || "Taskmaster"}
+                            </span>
                             {isWorking && turn.verification?.verified === false ? (
                               <span className="muted small">Verifying…</span>
                             ) : isTalking ? (
@@ -2586,14 +2755,19 @@ export function AssistantWorkspace({
                             <BotJobCard
                               turn={turn}
                               onProgress={isWorking ? () => void askJob("How is it going?", true) : undefined}
+                              onAnswer={turn.handoff ? () => focusHandoff(turn.id) : undefined}
                               checking={!!pendingAside}
                               onInspect={narrow ? inspectFrame : undefined}
                               onSteer={text => steerJob(text, turn)}
                               onStop={() => stopSession(turn)}
                               voiceStateLine={formatVoiceStateLine(voicePhase, voiceCloudFallback)}
                               onResume={async () => {
-                                const next = await api.resumeComputerSession(turn.id);
-                                setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
+                                try {
+                                  const next = await api.resumeComputerSession(turn.id);
+                                  setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : String(err));
+                                }
                               }}
                               onSwitchProvider={() => navigate("/providers")}
                             />
@@ -2732,6 +2906,7 @@ export function AssistantWorkspace({
 
                           {turn.handoff && (
                             <form
+                              id={`handoff-${turn.id}`}
                               className="comp-handoff-card"
                               onSubmit={(e) => void resumeHandoff(turn, e)}
                             >
@@ -2748,12 +2923,7 @@ export function AssistantWorkspace({
                               <div className="strong small">{turn.handoff.reason}</div>
                               <p className="small muted">{turn.handoff.instructions}</p>
                               {(() => {
-                                const opts =
-                                  turn.handoff.options && turn.handoff.options.length > 0
-                                    ? turn.handoff.options
-                                    : turn.handoff.category === "confirmation" || turn.handoff.category === "confirm_target"
-                                      ? ["Yes", "No"]
-                                      : [];
+                                const opts = handoffChoices(turn.handoff);
                                 if (opts.length === 0) return null;
                                 return (
                                   <div className="comp-handoff-options">
@@ -2776,8 +2946,12 @@ export function AssistantWorkspace({
                                   className="grow"
                                   type={turn.handoff.category === "secret" ? "password" : "text"}
                                   autoComplete="off"
+                                  aria-label={turn.handoff.category === "secret" ? "Secret value" : "Reply or note"}
                                   value={handoffNotes[turn.handoff.id] ?? ""}
-                                  onChange={e => setHandoffNotes({ ...handoffNotes, [turn.handoff!.id]: e.target.value })}
+                                  onChange={e => {
+                                    const value = e.target.value;
+                                    setHandoffNotes(prev => ({ ...prev, [turn.handoff!.id]: value }));
+                                  }}
                                   placeholder={
                                     turn.handoff.category === "secret"
                                       ? "Enter secret value (stored encrypted in OS Keychain)…"
@@ -2785,9 +2959,12 @@ export function AssistantWorkspace({
                                   }
                                 />
                                 <button type="submit" className="primary small" disabled={resuming}>
-                                  <Play size={11} /> {resuming ? "Sending…" : turn.handoff.category === "secret" ? "Save Secret" : turn.verification?.verified === false ? "Check again" : "Done"}
+                                  <Play size={11} aria-hidden /> {handoffSubmitLabel(turn, resuming)}
                                 </button>
                               </div>
+                              {handoffError?.key === handoffKey && (
+                                <p className="comp-handoff-error" role="alert">{handoffError.message}</p>
+                              )}
                             </form>
                           )}
 
@@ -2871,12 +3048,16 @@ export function AssistantWorkspace({
                                   aria-label="Copy response"
                                   title={copiedTurnId === turn.id ? "Copied" : "Copy response"}
                                   onClick={() => {
-                                    void navigator.clipboard?.writeText(turn.final_reply).then(() => {
+                                    if (!navigator.clipboard?.writeText) {
+                                      toast("Couldn’t copy response", "Clipboard is unavailable.");
+                                      return;
+                                    }
+                                    void navigator.clipboard.writeText(turn.final_reply).then(() => {
                                       setCopiedTurnId(turn.id);
                                       window.setTimeout(() => {
                                         setCopiedTurnId((cur) => (cur === turn.id ? null : cur));
                                       }, 1600);
-                                    });
+                                    }).catch(() => toast("Couldn’t copy response", "Clipboard is unavailable."));
                                   }}
                                 >
                                   {copiedTurnId === turn.id ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
@@ -2901,10 +3082,16 @@ export function AssistantWorkspace({
                                   className="comp-info-btn"
                                   data-testid="reply-info-btn"
                                   aria-label="Response details"
+                                  aria-describedby={`reply-info-${turn.id}`}
                                 >
                                   <Info size={13} aria-hidden />
                                 </button>
-                                <div className="comp-info-pop" role="tooltip" data-testid="reply-info-pop">
+                                <div
+                                  className="comp-info-pop"
+                                  id={`reply-info-${turn.id}`}
+                                  role="tooltip"
+                                  data-testid="reply-info-pop"
+                                >
                                   <div className="comp-info-row">
                                     <span className="comp-info-key">Received</span>
                                     <span className="comp-info-val mono">
@@ -3204,9 +3391,12 @@ export function AssistantWorkspace({
                           <button
                             type="button"
                             className="ghost small"
-                            onClick={() =>
-                              void api.botPage(currentBotId, tk.result_ref!).then((r) => setOpenPage(r.page))
-                            }
+                            onClick={() => {
+                              void api.botPage(currentBotId, tk.result_ref!).then(
+                                (r) => setOpenPage(r.page),
+                                () => setError("Couldn’t open that saved page. Try again."),
+                              );
+                            }}
                           >
                             Open Page
                           </button>
@@ -3633,6 +3823,7 @@ export function AssistantWorkspace({
 
       {fullscreen && (
         <div
+          ref={fullscreenRef}
           className="comp-fullscreen-backdrop"
           role="dialog"
           aria-modal="true"
@@ -3715,11 +3906,11 @@ export function AssistantWorkspace({
                     <span className="muted">— {activeSession.handoff.instructions}</span>
                   </div>
                   <div className="row gap wrap">
-                    {activeSession.handoff.options?.map((opt) => (
+                    {handoffChoices(activeSession.handoff).map((opt) => (
                       <button
                         key={opt}
                         type="button"
-                        className="small comp-handoff-opt"
+                        className={`small comp-handoff-opt ${opt.toLowerCase() === "yes" ? "primary" : ""}`}
                         disabled={resuming}
                         onClick={() => void resumeHandoff(activeSession, undefined, opt)}
                       >
@@ -3729,15 +3920,26 @@ export function AssistantWorkspace({
                     <input
                       className="grow"
                       value={handoffNotes[activeSession.handoff.id] ?? ""}
-                      onChange={e => setHandoffNotes({ ...handoffNotes, [activeSession.handoff!.id]: e.target.value })}
+                      onChange={e => {
+                        const value = e.target.value;
+                        setHandoffNotes(prev => ({ ...prev, [activeSession.handoff!.id]: value }));
+                      }}
                       type={activeSession.handoff.category === "secret" ? "password" : "text"}
                       autoComplete="off"
-                      placeholder="Reply or add note…"
+                      aria-label={activeSession.handoff.category === "secret" ? "Secret value" : "Reply or note"}
+                      placeholder={
+                        activeSession.handoff.category === "secret"
+                          ? "Enter secret value (stored encrypted in OS Keychain)…"
+                          : "Reply or add note…"
+                      }
                     />
                     <button type="submit" className="primary small" disabled={resuming}>
-                      <Play size={11} /> {resuming ? "Sending…" : "Done"}
+                      <Play size={11} aria-hidden /> {handoffSubmitLabel(activeSession, resuming)}
                     </button>
                   </div>
+                  {handoffError?.key === activeHandoffKey && (
+                    <p className="comp-handoff-error" role="alert">{handoffError.message}</p>
+                  )}
                 </form>
               )}
               {isVirtual && showDesktopChrome && (!narrow || tapControl) && (

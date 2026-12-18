@@ -1,4 +1,4 @@
-import { Fragment, memo, useDeferredValue, useEffect, useState, type ReactNode } from "react";
+import { Fragment, memo, useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Copy, Eye } from "lucide-react";
 import { openLinkedFile as openLocalFile } from "../fileLinks";
 import type { ThemedToken } from "../files/highlight";
@@ -17,6 +17,19 @@ function isWebUrl(raw: string): boolean {
 
 function normalizeWebUrl(raw: string): string {
   return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+}
+
+/** Reject active schemes in Markdown links; only web and local file targets become links. */
+function isLocalLinkTarget(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || /\s/.test(s) || s.length > 2048) return false;
+  const match = /^([a-z][a-z0-9+.-]*):(.*)$/i.exec(s);
+  if (!match) return true;
+  const scheme = match[1]!.toLowerCase();
+  const rest = match[2]!;
+  if (scheme === "file") return true;
+  // A workspace filename with a line suffix (README.md:1) is a path, not a URI scheme.
+  return !s.includes("/") && /^\d+(?::\d+)?$/.test(rest);
 }
 
 /** True when a backticked or markdown-linked target looks like a reachable local or indexed file path. */
@@ -67,10 +80,20 @@ const LANG_EXT: Record<string, string> = {
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [tokens, setTokens] = useState<ThemedToken[][] | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const normLang = lang.trim().toLowerCase();
   const canPreview = normLang === "svg" || normLang === "html";
   const [showPreview, setShowPreview] = useState(normLang === "svg");
+  const previewPicked = useRef(false);
+  const copyTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!previewPicked.current) setShowPreview(normLang === "svg");
+  }, [normLang]);
+
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -97,9 +120,20 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   }, [code, normLang]);
 
   const copyCode = () => {
-    void navigator.clipboard?.writeText(code).catch(() => {});
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    const fail = () => {
+      setCopyState("failed");
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopyState("idle"), 1600);
+    };
+    if (!navigator.clipboard?.writeText) {
+      fail();
+      return;
+    }
+    void navigator.clipboard.writeText(code).then(() => {
+      setCopyState("copied");
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopyState("idle"), 1600);
+    }).catch(fail);
   };
 
   const previewHtml =
@@ -116,10 +150,14 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
             <button
               type="button"
               className="comp-md-codebtn"
-              onClick={() => setShowPreview((v) => !v)}
+              aria-pressed={showPreview}
+              onClick={() => {
+                previewPicked.current = true;
+                setShowPreview((v) => !v);
+              }}
               title={showPreview ? "Hide live preview" : "Preview inline"}
             >
-              <Eye size={11} /> {showPreview ? "Hide preview" : "Preview"}
+              <Eye size={11} aria-hidden /> {showPreview ? "Hide preview" : "Preview"}
             </button>
           )}
           <button
@@ -128,7 +166,8 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
             onClick={copyCode}
             title="Copy snippet"
           >
-            {copied ? <Check size={11} /> : <Copy size={11} />} {copied ? "Copied" : "Copy"}
+            {copyState === "copied" ? <Check size={11} aria-hidden /> : <Copy size={11} aria-hidden />}{" "}
+            {copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed" : "Copy"}
           </button>
         </div>
       </div>
@@ -138,6 +177,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           <iframe
             title={`${normLang} preview`}
             sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
             srcDoc={previewHtml}
             className="comp-md-svg-frame"
           />
@@ -233,7 +273,7 @@ function renderInline(text: string): ReactNode[] {
             {match[8]}
           </a>,
         );
-      } else {
+      } else if (isLocalLinkTarget(href)) {
         nodes.push(
           <a
             key={key++}
@@ -248,6 +288,8 @@ function renderInline(text: string): ReactNode[] {
             {match[8]}
           </a>,
         );
+      } else {
+        nodes.push(match[8]);
       }
     } else if (match[10] !== undefined) {
       const cleaned = match[10].replace(/[.,;:!?)]+$/, "");
@@ -443,12 +485,13 @@ export const BotMarkdown = memo(function BotMarkdown({ text }: { text: string })
     // Ordered list (1. / 2.)
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
+      const start = Math.max(1, Number.parseInt(line.trim(), 10) || 1);
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? "")) {
         items.push((lines[i] ?? "").replace(/^\s*\d+\.\s+/, ""));
         i++;
       }
       blocks.push(
-        <ol key={key++} className="comp-md-list">
+        <ol key={key++} className="comp-md-list" start={start === 1 ? undefined : start}>
           {items.map((item, idx) => (
             <li key={idx}>{renderInline(item)}</li>
           ))}

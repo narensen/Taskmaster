@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Activity, ChevronDown, CornerDownRight, Play, Square, ArrowLeftRight } from "lucide-react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { Activity, ChevronDown, CornerDownRight, Hand, Play, Square, ArrowLeftRight } from "lucide-react";
 import type { ComputerSession } from "../api";
 import { jobStatusLine, latestMilestone } from "../botJob";
 
@@ -14,6 +14,7 @@ export function BotJobCard({
   onSteer,
   onInspect,
   onProgress,
+  onAnswer,
   checking,
   onStop,
   onResume,
@@ -22,9 +23,10 @@ export function BotJobCard({
 }: {
   turn: ComputerSession;
   onProgress?: () => void;
+  onAnswer?: () => void;
   checking?: boolean;
   onInspect?: (screen: NonNullable<ComputerSession["latest_screen"]>) => void;
-  onSteer: (text: string) => Promise<void>;
+  onSteer: (text: string) => Promise<boolean>;
   onStop: () => Promise<void>;
   onResume?: () => Promise<void>;
   onSwitchProvider?: () => void;
@@ -37,12 +39,21 @@ export function BotJobCard({
   const [steering, setSteering] = useState(false);
   const [steerText, setSteerText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const detailsId = useId();
+  const steerButtonRef = useRef<HTMLButtonElement>(null);
+  const wasSteering = useRef(false);
 
   useEffect(() => {
     if (turn.status !== "running") return;
     const t = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => window.clearInterval(t);
   }, [turn.status]);
+
+  useEffect(() => {
+    if (wasSteering.current && !steering) steerButtonRef.current?.focus();
+    wasSteering.current = steering;
+  }, [steering]);
 
   const waiting = turn.status === "needs_human";
   const paused = turn.status === "paused";
@@ -57,9 +68,37 @@ export function BotJobCard({
     if (!text || busy) return;
     setBusy(true);
     try {
-      await onSteer(text);
-      setSteerText("");
-      setSteering(false);
+      const ok = await onSteer(text);
+      if (ok) {
+        setSteerText("");
+        setSteering(false);
+      }
+    } catch {
+      // The parent reports the failure; keep the instruction so it can be retried.
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stop = async () => {
+    if (stopping) return;
+    setStopping(true);
+    try {
+      await onStop();
+    } catch {
+      // The parent reports the failure and keeps the job visible.
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const resume = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await onResume?.();
+    } catch {
+      // The parent reports the failure so the card can be retried.
     } finally {
       setBusy(false);
     }
@@ -70,6 +109,7 @@ export function BotJobCard({
       className={`job-card ${paused ? "is-paused" : waiting ? "is-waiting" : "is-working"} ${open ? "is-open" : ""}`}
       data-testid="bot-job-card"
       aria-label="Background job"
+      aria-busy={busy || stopping || undefined}
     >
       <div className="job-card-main">
         <button
@@ -77,6 +117,7 @@ export function BotJobCard({
           className="job-card-toggle"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
+          aria-controls={detailsId}
           data-testid="bot-job-toggle"
         >
           <span className={`job-card-glyph ${waiting || paused ? "" : "is-live"}`} aria-hidden />
@@ -102,6 +143,7 @@ export function BotJobCard({
             onClick={() => onInspect && screen ? onInspect(screen) : setScreenOpen((v) => !v)}
             title={screenOpen ? "Hide screen" : "Show screen"}
             aria-label={screenOpen ? "Hide screen" : "Show screen"}
+            aria-pressed={!onInspect ? screenOpen : undefined}
             data-testid="bot-job-thumb"
           >
             <img src={screenSrc} alt="Latest screen capture" />
@@ -117,8 +159,8 @@ export function BotJobCard({
       )}
 
       {open && (
-        <div className="job-details-body">
-          <div className="job-goal"><strong>Goal</strong><p>{turn.task}</p></div>
+        <div className="job-details-body" id={detailsId}>
+          <div className="job-goal"><strong>Goal</strong><p>{turn.task || "No goal recorded"}</p></div>
           {turn.stream_thought?.trim() && (
             <div className="comp-thought-body small" data-testid="bot-job-thought">
               {turn.stream_thought.trim()}
@@ -144,6 +186,9 @@ export function BotJobCard({
                 </li>
               ))}
           </ol>
+          {milestones.length === 0 && turn.steps.length > 8 && (
+            <div className="job-more muted small">Showing the latest 8 of {turn.steps.length} steps</div>
+          )}
         </div>
       )}
 
@@ -159,6 +204,11 @@ export function BotJobCard({
             <Activity size={15} aria-hidden /> {checking ? "Checking…" : "Check progress"}
           </button>
         )}
+        {onAnswer && waiting && !steering && (
+          <button type="button" className="job-action" onClick={onAnswer}>
+            <Hand size={13} aria-hidden /> Answer below
+          </button>
+        )}
         {paused ? (
           <>
             {onResume && (
@@ -166,14 +216,7 @@ export function BotJobCard({
                 type="button"
                 className="job-action"
                 disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await onResume();
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
+                onClick={() => void resume()}
                 data-testid="bot-job-resume"
               >
                 <Play size={12} aria-hidden /> Resume
@@ -197,21 +240,28 @@ export function BotJobCard({
               value={steerText}
               onChange={(e) => setSteerText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Escape") setSteering(false);
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSteering(false);
+                }
               }}
               placeholder="What should it change?"
               aria-label="Steer instruction"
+              disabled={busy}
               data-testid="bot-job-steer-input"
             />
             <button type="submit" className="job-action" disabled={busy || !steerText.trim()}>
-              Send
+              {busy ? "Sending…" : "Send"}
             </button>
           </form>
         ) : (
           <button
             type="button"
+            ref={steerButtonRef}
             className="job-action"
             onClick={() => setSteering(true)}
+            disabled={stopping}
             data-testid="bot-job-steer"
           >
             <CornerDownRight size={13} aria-hidden /> Steer
@@ -220,10 +270,11 @@ export function BotJobCard({
         <button
           type="button"
           className="job-action"
-          onClick={() => void onStop()}
+          onClick={() => void stop()}
+          disabled={stopping}
           data-testid="bot-job-stop"
         >
-          <Square size={11} aria-hidden /> Stop
+          <Square size={11} aria-hidden /> {stopping ? "Stopping…" : "Stop"}
         </button>
       </div>
     </section>

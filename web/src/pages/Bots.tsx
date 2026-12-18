@@ -122,7 +122,10 @@ function BotPortrait({ bot, session, status, onEdit }: {
   const StatusIcon = session?.status === "needs_human" ? MessageCircleQuestion
     : session?.status === "paused" ? CirclePause
     : session?.status === "running" ? Activity : null;
-  const detail = (live && (session?.latest_milestone || session?.task)) ||
+  const sessionDetail = session?.status === "needs_human" || session?.status === "paused"
+    ? (session.status_line || session.latest_milestone)
+    : (session?.latest_milestone || session?.status_line);
+  const detail = (live && (sessionDetail || session?.task)) ||
     bot.tagline || bot.description || session?.task;
   const isPa = bot.id === "taskmaster-pa";
   const model3d = (bot.model_3d || (isPa ? "chad" : "lumi")) as BotModel3D;
@@ -151,7 +154,7 @@ function BotPortrait({ bot, session, status, onEdit }: {
         </div>
         <div className="bot-directory-copy">
           <div className="bot-card-title-row">
-            <strong>{bot.name}</strong>
+            <strong title={bot.name}>{bot.name}</strong>
           </div>
           <span className="bot-directory-activity" id={`bot-activity-${bot.id}`} data-live={live}>
             {StatusIcon && <StatusIcon size={16} aria-hidden />}
@@ -189,6 +192,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
   const [editor, setEditor] = useState<Bot | null>();
   const [expanded, setExpanded] = useState(focusPrompt);
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [prompt, setPrompt] = useState("");
   const [creating, setCreating] = useState(false);
   const [creationError, setCreationError] = useState("");
@@ -204,7 +208,10 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
   const sessions = useMemo(() => byBot(activity.data?.sessions ?? []), [activity.data]);
   const matches = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return data?.bots.filter((bot) => bot.name.toLowerCase().includes(needle)) ?? [];
+    if (!needle) return data?.bots ?? [];
+    return data?.bots.filter((bot) =>
+      [bot.name, bot.id, bot.tagline, bot.description].filter(Boolean).join(" ").toLowerCase().includes(needle)
+    ) ?? [];
   }, [data, query]);
 
   useEffect(() => {
@@ -338,7 +345,13 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
         {(totalBots > 1 || query) && <div className="bot-directory-roster-head">
           <label className="bot-directory-search">
             <Search size={16} aria-hidden />
-            <input type="search" value={query} onChange={event => setQuery(event.target.value)}
+            <input ref={searchRef} type="search" value={query} onChange={event => setQuery(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === "Escape" && query) {
+                  event.preventDefault();
+                  setQuery("");
+                }
+              }}
               placeholder="Search bots" aria-label="Search bots" />
           </label>
           {data && <span className="bot-roster-count" role="status">
@@ -365,7 +378,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
           {query.trim() ? (
             <>
               <span>No bots match your search.</span>
-              <button type="button" className="ghost" onClick={() => setQuery("")}>Clear search</button>
+              <button type="button" className="ghost" onClick={() => { setQuery(""); searchRef.current?.focus(); }}>Clear search</button>
             </>
           ) : (
             <>
@@ -379,7 +392,7 @@ function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
         <ul className="bot-directory-list" aria-label="Bots">
           {matches.map((bot) => {
             const session = activity.error ? undefined : sessions.get(bot.id);
-            const status = activity.error ? "" : activity.isPending ? "Checking activity…" : activityLabel(bot, session);
+            const status = activity.error ? "Activity unavailable" : activity.isPending ? "Checking activity…" : activityLabel(bot, session);
             return (
               <BotPortrait
                 key={bot.id}

@@ -823,3 +823,54 @@
   box-shadow: none;
 }
 .shell .chat-welcome .edit-welcome:hover { color: var(--ink); }
+
+/* Polish: recovery states, long names, handoff feedback and history layouts. */
+.bot-directory-hero,
+.bot-directory-controls { flex-wrap: wrap; }
+.bot-directory-notice { overflow-wrap: anywhere; }
+.bot-card-title-row strong { text-wrap: balance; }
+.bot-recovery { max-width: 520px; }
+.bot-recovery > svg { color: var(--muted); flex: none; }
+.bot-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.history-list { display: flex; flex-direction: column; }
+.history-meta strong { min-width: 0; overflow-wrap: anywhere; }
+.history-status { color: var(--muted); }
+.history-meta time { white-space: nowrap; }
+.history-goal, .history-note { overflow-wrap: anywhere; }
+.bot-history > button.ghost { margin-top: 12px; }
+
+.shell .bots-chat-shell .comp-handoff-card,
+.shell .bots-chat-shell .comp-fullscreen-handoff { overflow-wrap: anywhere; min-width: 0; }
+.shell .bots-chat-shell .comp-handoff-card .row.between { flex-wrap: wrap; }
+.shell .bots-chat-shell .comp-handoff-row { flex-wrap: wrap; }
+.shell .bots-chat-shell .comp-handoff-row input { min-width: min(180px, 100%); }
+.shell .bots-chat-shell .comp-handoff-row button { flex: none; }
+.comp-handoff-error {
+  margin: 2px 0 0;
+  color: var(--bad);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.shell .comp-fullscreen-handoff .comp-handoff-error { flex-basis: 100%; }
+
+.shell .bots-chat-shell .comp-inline-error { flex-wrap: wrap; overflow-wrap: anywhere; }
+.shell .bots-chat-shell .comp-inline-error .grow { min-width: 0; }
+.shell .bots-chat-shell .comp-bot-author { min-width: 0; overflow-wrap: anywhere; }
+.shell .bots-chat-shell .job-status-line { overflow-wrap: anywhere; text-align: left; }
+.shell .bots-chat-shell .job-queued,
+.shell .bots-chat-shell .job-voice-line,
+.shell .bots-chat-shell .job-goal p { overflow-wrap: anywhere; }
+.job-more { padding: 0 0 8px 20px; }
+
+@container (max-width: 440px) {
+  .shell .bots-chat-shell .comp-inline-error { gap: 6px; padding: 8px 12px; }
+  .bot-history > button.ghost { width: 100%; }
+}

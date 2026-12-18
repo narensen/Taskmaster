@@ -20,7 +20,12 @@ import type {
 import type { TaskmasterClient } from "../transport/client";
 import { Action, Pressable, Text, ui } from "../components/UI";
 
-import { desktopPoint, freshDesktopFrame, PREVIEW_FRESH_MS } from "../desktopPreview";
+import { desktopPoint } from "../desktopPreview";
+import {
+  HANDOFF_FRAME_MAX_AGE_MS, SECRET_HANDOFF_NOTICE, freshDesktopFrame, freshFrameEligible,
+  handoffOptionAction, handoffReplyAction, handoffReturnAction, handoffScope, handoffView,
+  type HandoffAction,
+} from "../handoff";
 
 type PreviewSource = "desktop" | "chrome";
 
@@ -57,10 +62,6 @@ function newClickId(): string {
     for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
   }
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-function handoffKey(session: ComputerSessionSummary) {
-  return JSON.stringify([session.id, session.handoff?.id]);
 }
 
 function sessionStatusLine(session: ComputerSessionSummary): string {
@@ -140,7 +141,7 @@ export function ComputerScreen({
         client.getDexterStatus().catch(() => null),
       ]);
       if (version !== statusVersion.current) return;
-      if (sess.some(s => s.status === "needs_human" && !s.handoff?.id)) {
+      if (sess.some(s => s.status === "needs_human" && !handoffView(s))) {
         throw new Error("A waiting request is missing details. Refresh or update Taskmaster on your computer.");
       }
       previewBlocked.current = sess.some(s => s.status === "needs_human" && s.handoff?.category === "secret");
@@ -174,17 +175,17 @@ export function ComputerScreen({
     [sessions],
   );
   const activeWait = waitingSessions[0] ?? null;
-  const activeHandoff = activeWait?.handoff ?? null;
-  const activeHandoffKey = activeWait ? handoffKey(activeWait) : "";
+  const activeHandoff = useMemo(() => handoffView(activeWait), [activeWait]);
+  const activeHandoffKey = activeHandoff?.scope ?? "";
   const hasSecretWaiting = useMemo(() => waitingSessions.some(s => s.handoff?.category === "secret"), [waitingSessions]);
-  const canReturn = activeHandoff?.category === "blocked"
-    && !(activeHandoff.options && activeHandoff.options.length > 0);
+  const canReturn = activeHandoff?.canReturn;
 
   const preview = useRef<{ busy: boolean; hash?: string; source: PreviewSource }>({
     busy: false,
     source: "desktop",
   });
   const frameAtRef = useRef(0);
+  const frameScope = useRef("");
   const hidePreview = !status || hasSecretWaiting;
   const busyRef = useRef<string | null>(null);
   const lastHandoffKey = useRef("");
@@ -208,12 +209,15 @@ export function ComputerScreen({
       current.busy = true;
       setCapturing(true);
       const requested = Date.now();
+      const scope = lastHandoffKey.current;
       try {
         const frame = await client.captureComputerScreen(targetSource, current.hash);
         if (preview.current !== current || previewBlocked.current || AppState.currentState !== "active") return;
         if (frame.source !== targetSource || (frame.stale && targetSource === "desktop")) {
           throw new Error("The requested preview is unavailable. Refresh the view.");
         }
+        if (scope !== lastHandoffKey.current) return;
+        frameScope.current = scope;
         if (!IMAGE_MIME.test(frame.mime)) throw new Error("Unsupported desktop image format.");
         if (frame.unchanged && current.hash && (!frame.hash || frame.hash === current.hash)) {
           // The same image can now be coming through a different route.
@@ -319,7 +323,7 @@ export function ComputerScreen({
       frameAtRef.current = 0;
       setFrameAt(0);
       setArmed(false);
-    }, Math.max(0, frameAt + PREVIEW_FRESH_MS - Date.now()));
+    }, Math.max(0, frameAt + HANDOFF_FRAME_MAX_AGE_MS - Date.now()));
     return () => clearTimeout(timer);
   }, [frameAt]);
 
@@ -365,7 +369,7 @@ export function ComputerScreen({
   }, [runningSessions, takeoverPendingFor]);
 
   useEffect(() => {
-    const ids = new Set(waitingSessions.map(handoffKey));
+    const ids = new Set(waitingSessions.map(handoffScope));
     setReplyNotes((prev) => {
       const keys = Object.keys(prev);
       if (keys.every((key) => ids.has(key))) return prev;
@@ -444,7 +448,9 @@ export function ComputerScreen({
     text?: string,
   ): Promise<boolean> => {
     if (busyRef.current) return false;
-    if (!freshDesktopFrame(frameAtRef.current, Date.now())) {
+    if (!freshFrameEligible({
+      session, handoffId, frameScope: frameScope.current, receivedAt: frameAtRef.current,
+    })) {
       setArmed(false);
       setControlError("Wait for a fresh desktop image. Refresh the view and check the screen before trying again.");
       return false;
@@ -627,13 +633,20 @@ export function ComputerScreen({
     }
   };
 
+  const replyTo = (sess: ComputerSessionSummary, key: string, action: HandoffAction | null) => {
+    if (!action) return;
+    runHandoffAction(sess, key, async () => {
+      await client.resumeComputerSession(action.sessionId, action.note, action.handoffId);
+    }, true);
+  };
+
   const runHandoffAction = (
     sess: ComputerSessionSummary,
     key: string,
     fn: () => Promise<void>,
     refreshPreview: boolean,
   ) => {
-    const requestKey = handoffKey(sess);
+    const requestKey = handoffScope(sess);
     setHandoffErrors((prev) => {
       if (!(requestKey in prev)) return prev;
       const next = { ...prev };
@@ -713,12 +726,10 @@ export function ComputerScreen({
         <View style={[styles.section, { borderColor: theme.line }]}>
           <Text accessibilityRole="header" style={[ui.title, { color: theme.ink }]}>Waiting for you</Text>
           {waitingSessions.map((sess) => {
-            const h = sess.handoff!;
-            const requestKey = handoffKey(sess);
+            const h = handoffView(sess);
+            if (!h) return null;
+            const requestKey = h.scope;
             const note = replyNotes[requestKey] ?? "";
-            const hasOptions = Boolean(h.options && h.options.length > 0);
-            const secret = h.category === "secret";
-            const needsReturn = h.category === "blocked" && !hasOptions;
             const sessError = handoffErrors[requestKey];
             return (
               <View key={requestKey} style={[styles.handoffBlock, { borderColor: theme.line }]}>
@@ -729,30 +740,23 @@ export function ComputerScreen({
                 {h.instructions ? (
                   <Text style={[ui.meta, { color: theme.muted }]}>{h.instructions}</Text>
                 ) : null}
-                {secret ? (
+                {h.secret ? (
                   <Text style={[ui.meta, { color: theme.muted }]}>
-                    Enter secrets on your computer. They never pass through the relay.
+                    {SECRET_HANDOFF_NOTICE}
                   </Text>
-                ) : hasOptions ? (
+                ) : h.options.length ? (
                   <View style={styles.actionsRow}>
-                    {h.options!.map((option, optionIndex) => (
+                    {h.options.map((option, optionIndex) => (
                       <Action
                         key={`${sess.id}-${optionIndex}-${option}`}
                         theme={theme}
                         label={option}
                         disabled={busyAction !== null}
-                        onPress={() => runHandoffAction(
-                          sess,
-                          `option-${optionIndex}`,
-                          async () => {
-                            await client.resumeComputerSession(sess.id, option, h.id);
-                          },
-                          true,
-                        )}
+                        onPress={() => replyTo(sess, `option-${optionIndex}`, handoffOptionAction(sess, option))}
                       />
                     ))}
                   </View>
-                ) : needsReturn ? (
+                ) : h.canReturn ? (
                   <>
                     <Text style={[ui.meta, { color: theme.muted }]}>
                       Complete the step on the desktop, then return control so the bot can continue.
@@ -762,14 +766,7 @@ export function ComputerScreen({
                         theme={theme}
                         label="Return control to bot"
                         disabled={busyAction !== null}
-                        onPress={() => runHandoffAction(
-                          sess,
-                          "return",
-                          async () => {
-                            await client.resumeComputerSession(sess.id, undefined, h.id);
-                          },
-                          true,
-                        )}
+                        onPress={() => replyTo(sess, "return", handoffReturnAction(sess))}
                       />
                     </View>
                   </>
@@ -788,16 +785,7 @@ export function ComputerScreen({
                         theme={theme}
                         label={busyAction === `handoff-${sess.id}-reply` ? "Sending…" : "Send reply"}
                         disabled={busyAction !== null || !note.trim()}
-                        onPress={() => runHandoffAction(
-                          sess,
-                          "reply",
-                          async () => {
-                            const text = note.trim();
-                            if (!text) return;
-                            await client.resumeComputerSession(sess.id, text, h.id);
-                          },
-                          true,
-                        )}
+                        onPress={() => replyTo(sess, "reply", handoffReplyAction(sess, note))}
                       />
                     </View>
                   </>

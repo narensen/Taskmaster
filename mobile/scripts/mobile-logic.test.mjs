@@ -45,6 +45,7 @@ import {
 } from "../../web/src/voiceRouting.ts";
 import {
   HANDOFF_FRAME_MAX_AGE_MS,
+  freshDesktopFrame,
   SECRET_HANDOFF_NOTICE,
   freshFrameEligible,
   handoffComposerAction,
@@ -1574,7 +1575,7 @@ test("phone typing stays direct and never retries through the relay", async () =
   await direct.typeDuringHandoff("job","ho","id","hello");
 });
 
-import { desktopPoint, freshDesktopFrame } from "../src/desktopPreview.ts";
+import { desktopPoint } from "../src/desktopPreview.ts";
 
 test("desktop clicks respect wide and tall image bounds and ignore letterboxing", () => {
   const view = { width: 320, height: 200 };
@@ -1707,12 +1708,14 @@ test("shared handoff rules scope options, secrets, blocked return and fresh fram
     session: blocked,
     handoffId: "h3",
     frameScope: "s1:h3",
-    receivedAt: now - HANDOFF_FRAME_MAX_AGE_MS,
+    receivedAt: now - HANDOFF_FRAME_MAX_AGE_MS + 1,
     now,
     online: true,
     busy: false,
   };
   assert.equal(freshFrameEligible(fresh), true);
+  assert.equal(freshFrameEligible({ ...fresh, frameScope: null }), false);
+  assert.equal(freshFrameEligible({ ...fresh, session: { ...blocked, status: "running" } }), false);
   assert.equal(freshFrameEligible({ ...fresh, receivedAt: now - HANDOFF_FRAME_MAX_AGE_MS - 1 }), false);
   assert.equal(freshFrameEligible({ ...fresh, frameScope: "s1:old" }), false);
   assert.equal(freshFrameEligible({ ...fresh, handoffId: "old" }), false);

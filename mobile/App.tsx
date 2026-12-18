@@ -37,14 +37,6 @@ const primaryDestinations = ["Bots", "Computer", "Inbox", "Devices"] as const;
 const codingDestinations = ["Home", "Runs", "Issues", "Files"] as const;
 type Destination = (typeof primaryDestinations)[number] | (typeof codingDestinations)[number];
 const connection = { direct: "Direct", realtime: "Realtime", relay: "Cloud queue", offline: "Offline" };
-// ComputerScreen's onOpenSession prop lands with the Computer screen changes;
-// keep the bridge typed here so both checkouts compile independently.
-const ComputerScreenWithOpen: React.ComponentType<
-  React.ComponentProps<typeof ComputerScreen> & {
-    onOpenSession?: (session: ComputerSessionSummary) => void;
-  }
-> = ComputerScreen;
-
 export default function App() {
   const theme = themeForScheme(useColorScheme());
   return (
@@ -344,7 +336,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
           repoFiles={files.data} runContext={runContext} />
       : screen === "Bots" ? <PhoneShell client={client} theme={theme} machines={machines} action={phoneAction}
           open={pendingOpen} onOpenConsumed={clearPendingOpen} />
-      : screen === "Computer" ? <ComputerScreenWithOpen theme={theme} client={client} onOpenBots={() => navigate("Bots")}
+      : screen === "Computer" ? <ComputerScreen theme={theme} client={client} onOpenBots={() => navigate("Bots")}
           onOpenSession={openComputerSession} />
       : screen === "Issues" ? <IssuesScreen theme={theme} client={client} onStartFixRun={async (issue) => {
           const created = await client.createRun({ prompt: `Fix issue ${issue.key}: ${issue.title}\n${issue.url}`, mode: "auto" });

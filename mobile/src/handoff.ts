@@ -48,7 +48,7 @@ export function isTerminalSession(session: Pick<ComputerSessionSummary, "status"
 export function isWaitingSession(
   session: Pick<ComputerSessionSummary, "status" | "handoff"> | null | undefined
 ): boolean {
-  return Boolean(session?.handoff) && !isTerminalSession(session!);
+  return session?.status === "needs_human" && Boolean(session.handoff);
 }
 
 function cleanOptions(options: readonly string[] | undefined): string[] {
@@ -192,7 +192,7 @@ export interface FreshFrameInput {
   session: Pick<ComputerSessionSummary, "id" | "status" | "handoff"> | null | undefined;
   handoffId?: string | null;
   /** Scope recorded when the frame arrived; must match the current handoff. */
-  frameScope?: string | null;
+  frameScope: string | null;
   receivedAt?: number | null;
   now?: number;
   online?: boolean;
@@ -210,14 +210,15 @@ export function freshFrameEligible(input: FreshFrameInput): boolean {
   const view = handoffView(input.session);
   if (!view || view.secret) return false;
   if (input.handoffId != null && view.id !== input.handoffId) return false;
-  if (input.frameScope != null && input.frameScope !== view.scope) return false;
-  const receivedAt = input.receivedAt ?? 0;
+  if (input.frameScope !== view.scope) return false;
+  return freshDesktopFrame(input.receivedAt ?? 0, input.now ?? Date.now(), input.maxAgeMs);
+}
+
+export function freshDesktopFrame(receivedAt: number, now: number, limit = HANDOFF_FRAME_MAX_AGE_MS) {
   if (!Number.isFinite(receivedAt) || receivedAt <= 0) return false;
-  const now = input.now ?? Date.now();
   if (!Number.isFinite(now)) return false;
   const age = now - receivedAt;
-  const limit = input.maxAgeMs ?? HANDOFF_FRAME_MAX_AGE_MS;
-  return age >= 0 && age <= limit;
+  return age >= 0 && age < limit;
 }
 
 /** The bot that owns a computer session. */

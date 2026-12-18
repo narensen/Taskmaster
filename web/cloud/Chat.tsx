@@ -1,3 +1,4 @@
+import { desktopPoint } from "../../mobile/src/desktopPreview";
 import { host, native } from "./embedded";
 import { Activity, ChevronDown, ArrowLeft, ArrowUp, Monitor, Square, SquarePen } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -330,6 +331,7 @@ function DesktopWatch({ client, close, session, running, online, act, busy }: {
         const requested = Date.now();
         const shot = await client.captureComputerScreen("desktop", screenHash);
         if (stopped) return;
+        if (shot.stale || shot.source === "chrome") throw Error(STALE_FRAME_NOTICE);
         setDirect(shot.direct === true);
         if (shot.unchanged && screenHash && (!shot.hash || shot.hash === screenHash)) {
           // The host confirmed the displayed frame is still current; keep it.
@@ -347,6 +349,8 @@ function DesktopWatch({ client, close, session, running, online, act, busy }: {
         timer = window.setTimeout(refresh, 2000);
       } catch (e) {
         if (!stopped) {
+          screenHash = undefined;
+          setArmed(false);
           setFrame("");
           frameRef.current = "";
           received.current = 0;
@@ -419,11 +423,10 @@ function DesktopWatch({ client, close, session, running, online, act, busy }: {
         if (!armed || !active || !session || busy) return;
         const img = event.currentTarget;
         const rect = img.getBoundingClientRect();
-        const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
-        const x = (event.clientX - rect.left - rect.width / 2) / (img.naturalWidth * scale) + .5;
-        const y = (event.clientY - rect.top - rect.height / 2) / (img.naturalHeight * scale) + .5;
-        if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) return;
-        input(Math.round(x * 999), Math.round(y * 999));
+        if (!img.complete || img.currentSrc !== frameRef.current) return;
+        const point = desktopPoint(rect, { width: img.naturalWidth, height: img.naturalHeight },
+          event.clientX - rect.left, event.clientY - rect.top);
+        if (point) input(point.x, point.y);
       }} />}
     <div><small>{dexter}</small>
       {active && frame && <button type="button" className="cloud-ghost" disabled={busy} aria-pressed={armed}
@@ -515,7 +518,7 @@ export function Chat({
   const last = thread[thread.length - 1];
   const lastHandoff = handoffView(last);
   const running = last?.status === "running";
-  const secret = Boolean(lastHandoff?.secret);
+  const secret = last?.status === "needs_human" && last.handoff?.category === "secret";
   const handoff = lastHandoff && !lastHandoff.secret ? lastHandoff : undefined;
   useEffect(() => { if (secret) closeWatch(); }, [secret, closeWatch]);
   const [autoWatch, setAutoWatch] = useState(false);
@@ -524,6 +527,7 @@ export function Chat({
   }, [autoWatch, handoff?.scope, online]);
   const disabled = !online || busy;
   const interactionDisabled = disabled || opening;
+  const composerBlocked = secret || (last?.status === "needs_human" && !lastHandoff);
   // Follow the conversation only when a turn is added or changes state.
   const tail = last ? last.id + last.status + (last.handoff?.id ?? "") : "";
   useEffect(() => {
@@ -532,7 +536,7 @@ export function Chat({
 
   async function send() {
     const text = draft.trim();
-    if (!text || interactionDisabled) return;
+    if (!text || interactionDisabled || composerBlocked) return;
     setSendError("");
     const ok = await act(async () => {
       if (running) return client.steerComputerSession(last.id, text);
@@ -556,7 +560,7 @@ export function Chat({
         });
       }
     }, running ? "Guidance sent" : "Task started");
-    if (ok) setDraft("");
+    if (ok) setDraft(current => current === draft ? "" : current);
     else setSendError("Message kept in the composer. Check the conversation before retrying so nothing is sent twice.");
   }
 
@@ -640,9 +644,9 @@ export function Chat({
         <textarea
           rows={1}
           aria-label={opening ? "Opening conversation" : running ? "Guidance" : "Task"}
-          placeholder={opening ? "Opening conversation…" : running ? "Steer " + bot.name + "…" : "Ask " + bot.name}
+          placeholder={composerBlocked ? (secret ? "Enter secrets on your computer" : "Waiting for handoff details…") : opening ? "Opening conversation…" : running ? "Steer " + bot.name + "…" : "Ask " + bot.name}
           value={draft}
-          disabled={opening}
+          disabled={opening || composerBlocked}
           onChange={(e) => { setDraft(e.target.value); setSendError(""); }}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && matchMedia("(pointer: fine)").matches) {
@@ -651,7 +655,7 @@ export function Chat({
             }
           }}
         />
-        <button type="submit" className="cloud-send" disabled={interactionDisabled || !draft.trim()} aria-label={running ? "Send guidance" : "Send task"}>
+        <button type="submit" className="cloud-send" disabled={interactionDisabled || composerBlocked || !draft.trim()} aria-label={running ? "Send guidance" : "Send task"}>
           <ArrowUp size={20} />
         </button>
       </form>

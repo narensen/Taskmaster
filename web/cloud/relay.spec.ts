@@ -816,6 +816,8 @@ test("cloud chat shares handoff options, secret notice, blocked return and reset
   await expect(page.getByLabel("Reply", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Return control to bot" })).toHaveCount(0);
   await expect(page.getByLabel("Watch desktop")).toBeDisabled();
+  await expect(page.getByLabel("Task", { exact: true })).toBeDisabled();
+  await expect(page.getByLabel("Send task")).toBeDisabled();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
   // Blocked steps without options return control with the matching handoff id.

@@ -298,6 +298,17 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
     if (!clean || submitting) return;
     setError(null);
 
+    if (activeSession?.status === "needs_human") {
+      if (activeSession.handoff?.category === "secret") {
+        setError(SECRET_HANDOFF_NOTICE);
+        return;
+      }
+      if (!handoffView(activeSession)) {
+        setError("Refresh this conversation to answer the waiting step.");
+        return;
+      }
+    }
+
     const openDraft = cards.find((c) => c.kind === "draft" && c.status === "open") ?? null;
     const route = classifySpokenTurn({
       text: clean,
@@ -400,8 +411,8 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
             else if (view.canReturn) setError("Return control to the bot when you finish on the computer.");
             return;
           }
-          setDraft("");
           await client.resumeComputerSession(action.sessionId, action.note, action.handoffId);
+          if (!fromVoice) setDraft(current => current === rawText ? "" : current);
           await loadData();
           if (fromVoice || autoSpeak) await speakLine("Sent, resuming.");
           return;

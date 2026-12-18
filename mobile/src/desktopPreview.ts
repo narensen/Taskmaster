@@ -11,9 +11,3 @@ export function desktopPoint(view: Size, image: Size, x: number, y: number) {
   if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1)) return null;
   return { x: Math.round(u * 999), y: Math.round(v * 999) };
 }
-
-export const PREVIEW_FRESH_MS = 6000;
-
-export function freshDesktopFrame(requestedAt: number, now: number) {
-  return requestedAt > 0 && now >= requestedAt && now - requestedAt < PREVIEW_FRESH_MS;
-}

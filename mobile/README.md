@@ -10,6 +10,14 @@ For direct access, scan a reachable HTTPS device link from **Pair a device**. An
 
 Android bundles the phone web UI from `web/cloud` during Metro startup. Install dependencies with `npm ci --prefix web` and `npm ci --prefix mobile` before building.
 
+## Watch and guide a bot
+
+Open a bot chat and tap the monitor icon. The viewer requests a desktop image, then checks for changes two seconds after each response. On a direct connection, **Fast refresh** reduces that delay to half a second. Closing the viewer or hiding the chat page stops the checks. The viewer shows the desktop, so private windows may be visible. Use the chat composer to guide a running bot.
+
+When the bot asks for help, select **Send one click** and tap the target on the image. Check the result before sending another click. The bot stays paused until you answer its request. Enter secrets on the computer. Secret prompts do not offer remote clicks.
+
+Update the phone and daemon together. Older phones omit the intervention and click IDs required by the new daemon. Older daemons ignore those IDs. The updated daemon checks the current intervention, rejects requests more than eight seconds from its clock, and remembers recent click IDs in memory. If a click expires, check both device clocks and wait for a fresh image.
+
 ## Architecture
 
 - **3-Tier Smart Auto-Connect (`src/transport/client.ts`):**

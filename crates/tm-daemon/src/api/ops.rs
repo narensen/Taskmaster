@@ -883,8 +883,8 @@ fn parse_phone_click(body: &serde_json::Value, now: u64) -> Result<PhoneClick, &
         .ok_or("Missing click handoff.")?;
     let click_id = body["click_id"]
         .as_str()
-        .filter(|id| !id.trim().is_empty())
-        .ok_or("Missing click id.")?;
+        .filter(|id| id.len() <= 128 && !id.trim().is_empty())
+        .ok_or("Missing or invalid click id.")?;
     Ok(PhoneClick {
         handoff_id: handoff_id.to_string(),
         click_id: click_id.to_string(),
@@ -937,16 +937,15 @@ impl PhoneClickDedup {
     /// Returns `true` the first time `click_id` is used within `handoff_id`.
     fn accept(&mut self, handoff_id: &str, click_id: &str, now: u64) -> bool {
         self.prune(now);
+        // Never evict a still-valid click to make room for another.
+        if self.seen.len() >= PHONE_CLICK_DEDUP_LIMIT {
+            return false;
+        }
         let key = (handoff_id.to_string(), click_id.to_string());
         if !self.seen.insert(key.clone()) {
             return false;
         }
         self.order.push_back((now, key.0, key.1));
-        while self.order.len() > PHONE_CLICK_DEDUP_LIMIT {
-            if let Some((_, handoff_id, click_id)) = self.order.pop_front() {
-                self.seen.remove(&(handoff_id, click_id));
-            }
-        }
         true
     }
 }
@@ -1024,16 +1023,15 @@ fn phone_click_dedup_is_per_handoff_single_use_and_bounded() {
     assert!(dedup.accept("ho-1", "click-2", 10_200));
     assert_eq!(dedup.seen.len(), 3);
 
-    for i in 0..PHONE_CLICK_DEDUP_LIMIT {
+    for i in 0..PHONE_CLICK_DEDUP_LIMIT - 3 {
         assert!(dedup.accept("ho-flood", &format!("flood-{i}"), 10_300));
     }
+    assert!(!dedup.accept("ho-flood", "overflow", 10_301));
+    assert!(!dedup.accept("ho-1", "click-1", 10_302));
     assert_eq!(dedup.seen.len(), PHONE_CLICK_DEDUP_LIMIT);
     assert_eq!(dedup.order.len(), PHONE_CLICK_DEDUP_LIMIT);
-    assert!(!dedup.accept(
-        "ho-flood",
-        &format!("flood-{}", PHONE_CLICK_DEDUP_LIMIT - 1),
-        10_300
-    ));
+    assert!(dedup.accept("ho-flood", "overflow", 10_001 + PHONE_CLICK_DEDUP_TTL_MS));
+    assert!(!dedup.accept("ho-2", "click-1", 10_002 + PHONE_CLICK_DEDUP_TTL_MS));
 
     let mut ttl = PhoneClickDedup::default();
     assert!(ttl.accept("ho-old", "c-old", 10_000));
@@ -1070,7 +1068,7 @@ pub(crate) async fn computer_act(
         if !accepted {
             return Err(fail(
                 StatusCode::CONFLICT,
-                "Click already used. Check the desktop and try again.",
+                "Duplicate click or too many recent clicks. Check the desktop before trying again.",
             ));
         }
         (

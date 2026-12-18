@@ -79,13 +79,14 @@ export function RunInteractionPopup({
   const onOtherRoute = currentRunId !== item.run;
 
   const submit = async (chosen: string) => {
+    if (busy) return;
     setBusy(true);
     try {
       await api.respondInteraction(item.id, chosen);
       setValue("");
       onResolved(item.id);
       toast(
-        isSudo ? "Password delivered via secure 0600 file" : isSecret ? "Secret stored in vault" : "Reply sent to agent",
+        isSecret ? (chosen ? "Secret submitted" : "Request cancelled") : "Reply sent to agent",
         undefined,
         2200,
       );
@@ -101,6 +102,12 @@ export function RunInteractionPopup({
       className="comp-global-popup run-interact-popup"
       role="dialog"
       aria-label={isSudo ? "Sudo password required" : isSecret ? "Secret required" : "Agent needs your input"}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing && !busy) {
+          event.stopPropagation();
+          onDismiss(item.id);
+        }
+      }}
       data-testid="run-interaction-popup"
     >
       <div className="comp-global-popup-head">
@@ -163,14 +170,14 @@ export function RunInteractionPopup({
         className="comp-global-popup-form"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!value.trim() && !isSecret) return;
+          if (!value.trim()) return;
           void submit(value);
         }}
       >
         <input
           type={isSecret ? "password" : "text"}
           autoComplete="off"
-          autoFocus={isSecret}
+          aria-label={isSudo ? "Sudo password" : isSecret ? "Secret value" : "Reply to agent"}
           value={value}
           onChange={(e) => setValue(e.target.value)}
           placeholder={

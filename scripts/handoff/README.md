@@ -120,6 +120,8 @@ The manifest intentionally records no source path, remote URL, or credentials.
   remote URLs, configured credentials, hooks, reflogs, or other `.git` metadata.
 - No remotes or credentials are added to the manifest, and import creates a fresh
   repository with no remotes.
+- The runner ignores inherited Git repository overrides, global and system Git
+  configuration, and Git hooks. Git transport is restricted to local files.
 - Dirty exports are refused by default. `--allow-dirty` is an explicit opt-in
   that still exports committed `HEAD` only.
 - The SHA-256 in the manifest is an integrity checksum, not a cryptographic

@@ -72,11 +72,19 @@ def _git_executable() -> str:
 
 
 def run_git(args: list[str], *, timeout: int = GIT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    # A caller such as a Git hook may have selected a different repository.
+    # Keep verification and checkout independent of that repository and its config.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_TERMINAL_PROMPT="0",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_ALLOW_PROTOCOL="file",
+        GIT_NO_LAZY_FETCH="1",
+    )
     try:
         return subprocess.run(
-            [_git_executable(), *args],
+            [_git_executable(), "-c", f"core.hooksPath={os.devnull}", *args],
             env=env,
             capture_output=True,
             text=True,

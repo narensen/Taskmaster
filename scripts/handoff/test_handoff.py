@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("handoff.py")
@@ -93,6 +95,22 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
         return package, head, manifest
+
+    def test_inherited_git_settings_cannot_redirect_import(self) -> None:
+        package, head, _ = self.export_simple_package()
+        dest = self.tmp / "restored"
+        with patch.dict(os.environ, {
+            "GIT_DIR": str(self.tmp / "other.git"),
+            "GIT_WORK_TREE": str(self.tmp / "elsewhere"),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "remote.unwanted.url",
+            "GIT_CONFIG_VALUE_0": "https://example.invalid/other",
+        }):
+            result = self.run_cli("import", "--package", package, "--dest", dest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_git(dest, "rev-parse", "HEAD").stdout.strip(), head)
+        self.assertFalse((self.tmp / "other.git").exists())
+        self.assertFalse((self.tmp / "elsewhere").exists())
 
     def test_round_trip_preserves_committed_head_branch_history_and_excludes_remotes(self) -> None:
         repo = self.init_repo(self.tmp / "source")

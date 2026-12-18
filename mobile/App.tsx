@@ -9,7 +9,7 @@ import { fetch as streamFetch } from "expo/fetch";
 import * as Linking from "expo-linking";
 import { themeForScheme, type ThemePalette } from "./src/theme";
 import { Action, Notice, Pressable, Text, Typography, ui, useBack } from "./src/components/UI";
-import type { MachineProfile } from "./src/types";
+import type { ComputerSessionSummary, MachineProfile } from "./src/types";
 import {
   type LidCloseFailover, detectLidCloseFailover, ensureSupabaseSession, loadMachines, probeMachineTier, saveMachines,
 } from "./src/store/machines";
@@ -29,6 +29,7 @@ import { Assistant } from "./src/screens/Assistant";
 import { BotChat } from "./src/screens/BotsScreen";
 import type { BotSummary } from "./src/types";
 import { ComputerScreen } from "./src/screens/ComputerScreen";
+import { sessionOpenRequest, type SessionOpenRequest } from "./src/handoff";
 import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
 
@@ -36,6 +37,13 @@ const primaryDestinations = ["Bots", "Computer", "Inbox", "Devices"] as const;
 const codingDestinations = ["Home", "Runs", "Issues", "Files"] as const;
 type Destination = (typeof primaryDestinations)[number] | (typeof codingDestinations)[number];
 const connection = { direct: "Direct", realtime: "Realtime", relay: "Cloud queue", offline: "Offline" };
+// ComputerScreen's onOpenSession prop lands with the Computer screen changes;
+// keep the bridge typed here so both checkouts compile independently.
+const ComputerScreenWithOpen: React.ComponentType<
+  React.ComponentProps<typeof ComputerScreen> & {
+    onOpenSession?: (session: ComputerSessionSummary) => void;
+  }
+> = ComputerScreen;
 
 export default function App() {
   const theme = themeForScheme(useColorScheme());
@@ -182,6 +190,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const [screen, setScreen] = useState<Destination>("Bots");
   const [assistant, setAssistant] = useState<"assistant" | "persona" | "voice">();
   const [advanced, setAdvanced] = useState<BotSummary>();
+  const [pendingOpen, setPendingOpen] = useState<SessionOpenRequest | null>(null);
   const [showCoding, setShowCoding] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
@@ -280,8 +289,18 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     setMenu(false);
     setRunId(null);
     setAdvanced(undefined);
+    setPendingOpen(null);
     setScreen(next);
   };
+  const clearPendingOpen = useCallback(() => setPendingOpen(null), []);
+  function openComputerSession(session: ComputerSessionSummary) {
+    if (!session?.id) return;
+    setMenu(false);
+    setRunId(null);
+    setAdvanced(undefined);
+    setPendingOpen(sessionOpenRequest(session));
+    setScreen("Bots");
+  }
   useBack(!!runId || !!advanced || screen !== "Bots", () => runId ? setRunId(null) : navigate("Bots"));
 
   const project = projects.data.find((p) => active.activeProject ? p.path === active.activeProject : p.current);
@@ -323,8 +342,10 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
         repoFiles={files.data} approvals={approvals.data} approvalError={approvals.error} onBack={() => setRunId(null)} onRefreshParent={refresh} />
       : advanced ? <BotChat theme={theme} client={client} initialBot={advanced} back={() => setAdvanced(undefined)}
           repoFiles={files.data} runContext={runContext} />
-      : screen === "Bots" ? <PhoneShell client={client} theme={theme} machines={machines} action={phoneAction} />
-      : screen === "Computer" ? <ComputerScreen theme={theme} client={client} onOpenBots={() => navigate("Bots")} />
+      : screen === "Bots" ? <PhoneShell client={client} theme={theme} machines={machines} action={phoneAction}
+          open={pendingOpen} onOpenConsumed={clearPendingOpen} />
+      : screen === "Computer" ? <ComputerScreenWithOpen theme={theme} client={client} onOpenBots={() => navigate("Bots")}
+          onOpenSession={openComputerSession} />
       : screen === "Issues" ? <IssuesScreen theme={theme} client={client} onStartFixRun={async (issue) => {
           const created = await client.createRun({ prompt: `Fix issue ${issue.key}: ${issue.title}\n${issue.url}`, mode: "auto" });
           setRunId(created.id);

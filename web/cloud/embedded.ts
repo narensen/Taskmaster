@@ -7,10 +7,22 @@ export interface Host {
   direct: boolean;
   cloud: boolean;
 }
+export interface OpenSessionRequest {
+  bot: string;
+  session: string;
+  nonce?: number;
+}
 declare global {
   interface Window {
     ReactNativeWebView?: { postMessage(message: string): void };
-    tmHost?: { nativeVoice?: boolean; active: string; hosts: Host[] };
+    tmHost?: {
+      nativeVoice?: boolean;
+      active: string;
+      hosts: Host[];
+      /** Optional conversation to open at boot, exact session id preserved. */
+      open?: OpenSessionRequest;
+    };
+    tmOpenSession?: (request: OpenSessionRequest) => void;
     tmReceive?: (message: {
       id: number;
       value?: unknown;

@@ -211,7 +211,8 @@ function History({
 
 function Workspace({ profile }: { profile: MachineProfile }) {
   const [client] = useState(() => host ? embeddedClient() : clientFor(profile));
-  const [tab, setTab] = useState<Tab>(callback ? "Inbox" : "Bots");
+  const bootOpen = host?.open && typeof host.open.bot === "string" && host.open.bot ? host.open : undefined;
+  const [tab, setTab] = useState<Tab>(() => bootOpen ? "Bots" : callback ? "Inbox" : "Bots");
 
   const [loginMessage, setLoginMessage] = useState(callback?.error || "");
   const [signingIn, setSigningIn] = useState(Boolean(callback?.reply));
@@ -242,7 +243,9 @@ function Workspace({ profile }: { profile: MachineProfile }) {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [routines, setRoutines] = useState<MobileRoutineSummary[]>([]);
   // Chat: the open bot and which conversation. null = its latest, "" = a new one.
-  const [chat, setChat] = useState<{ bot: string; focus: string }>();
+  const [chat, setChat] = useState<{ bot: string; focus: string } | undefined>(() =>
+    bootOpen ? { bot: bootOpen.bot, focus: typeof bootOpen.session === "string" ? bootOpen.session : "" } : undefined
+  );
   const [started, setStarted] = useState<ComputerSessionSummary[]>([]);
   const [error, setError] = useState("");
   const [revoked, setRevoked] = useState(false);
@@ -403,14 +406,21 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     (tab === "History" && runs.some((r) => r.active));
   useEffect(() => {
     const ids = new Set((snap?.sessions ?? []).map((s) => s.id));
-    setStarted((list) => (list.some((s) => ids.has(s.id)) ? list.filter((s) => !ids.has(s.id)) : list));
+    setStarted((list) => {
+      const keep = (s: ComputerSessionSummary) => !ids.has(s.id) && !s.id.startsWith("pending-");
+      return list.some((s) => !keep(s)) ? list.filter(keep) : list;
+    });
   }, [snap]);
 
   // History owns retired bots. Never repopulate the directory from old sessions.
   const bots = (snap?.bots ?? []) as Portrait[];
   const portrait = useCallback(
-    (id: string): Portrait => bots.find((b) => b.id === id) ?? { id, name: id === MAIN_BOT ? "Taskmaster" : "Bot" },
-    [bots],
+    (id: string): Portrait =>
+      bots.find((b) => b.id === id) ?? {
+        id,
+        name: sessions.find((s) => botOf(s) === id)?.bot_name || (id === MAIN_BOT ? "Taskmaster" : "Bot"),
+      },
+    [bots, sessions],
   );
   const needsYou = sessions.filter(waiting);
   const inboxCount = needsYou.length + approvals.length;
@@ -423,7 +433,28 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     setNotice("");
     window.scrollTo(0, 0);
   };
+
+  // Native screens (Computer, notifications) can open the owning bot at an
+  // exact session without falling back to whichever task is newest.
+  useEffect(() => {
+    const open = (request: { bot?: unknown; session?: unknown } | null | undefined) => {
+      if (!request || typeof request.bot !== "string" || !request.bot.trim()) return;
+      setTab("Bots");
+      setChat({
+        bot: request.bot,
+        focus: typeof request.session === "string" ? request.session : "",
+      });
+      setNotice("");
+      window.scrollTo(0, 0);
+    };
+    window.tmOpenSession = open;
+    return () => {
+      if (window.tmOpenSession === open) delete window.tmOpenSession;
+    };
+  }, []);
+
   const thread = chat?.focus ? threadOf(sessions, chat.focus) : [];
+  const opening = Boolean(chat?.focus && !thread.length);
 
   const name = snap?.name || profile.name;
   let status = "Connecting…";
@@ -474,9 +505,12 @@ function Workspace({ profile }: { profile: MachineProfile }) {
       </header>
 
       {error && (
-        <p className="cloud-banner" role="alert" data-tone="error">
-          {error}
-        </p>
+        <div className="cloud-banner cloud-banner-row" role="alert" data-tone="error">
+          <span>{error}</span>
+          <button type="button" className="cloud-chip" onClick={() => refresh((n) => n + 1)}>
+            Try again
+          </button>
+        </div>
       )}
       {banner && <p className="cloud-banner">{banner}</p>}
       {notice && (
@@ -499,6 +533,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
             busy={busy}
             back={() => setChat(undefined)}
             fresh={() => setChat({ bot: chat.bot, focus: "" })}
+            opening={opening}
             started={(s) => {
               setStarted((list) => [s, ...list]);
               setChat({ bot: chat.bot, focus: s.id });

@@ -618,3 +618,215 @@ test("embedded direct watch pauses streaming during help and sends a scoped inte
   await page.getByText("Close screen").click();
   await expect(page.locator("body")).toHaveAttribute("data-stream","stopDesktop");
 });
+
+test("embedded phone opens the exact owning conversation from a computer session", async ({ page }) => {
+  const { readFileSync } = await import("node:fs");
+  const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
+  const hosts = [{ id: "direct", name: "Laptop", direct: true }];
+  let sessions: Array<Record<string, unknown>> = [
+    { id: "newer-1", bot_id: "helper", bot_name: "Helper", task: "Newer active task", status: "running", created_at: 30 },
+  ];
+  const bots = [
+    { id: "taskmaster-pa", name: "Taskmaster" },
+    { id: "helper", name: "Helper" },
+  ];
+  await page.exposeFunction("fromPhone", async (raw: string) => {
+    const { id, action } = JSON.parse(raw);
+    if (action === "cloudWorkspace") {
+      await page.evaluate(({ id, sessions, bots }) => window.tmReceive?.({ id, value: {
+        name: "Laptop", online: true, current: true, synced: Date.now(), seen: Date.now(),
+        sessions, bots,
+      } }), { id, sessions, bots });
+    } else if (action === "getT3CodeStatus") {
+      await page.evaluate(id => window.tmReceive?.({ id, value: { mcp_reachable: false, discovered_tools: [] } }), id);
+    }
+  });
+  await page.addInitScript(() => {
+    window.ReactNativeWebView = {
+      postMessage: (window as unknown as { fromPhone: (m: string) => void }).fromPhone,
+    };
+  });
+  const host = JSON.stringify({
+    active: "direct",
+    hosts,
+    open: { bot: "helper", session: "older-2", nonce: 1 },
+  });
+  await page.route("https://taskmaster.invalid/", r =>
+    r.fulfill({ contentType: "text/html", body: html.replace("__TM_HOST__", host) }));
+  await page.goto("https://taskmaster.invalid/");
+  // The exact session isn't synced yet: keep it pinned instead of falling back
+  // to the bot's newer running task.
+  await expect(page.getByText("Opening conversation…")).toBeVisible();
+  await expect(page.getByText("Newer active task")).toHaveCount(0);
+  sessions = [
+    ...sessions,
+    {
+      id: "older-2", bot_id: "helper", bot_name: "Helper", task: "Exact older task",
+      status: "done", final_reply: "Exact reply for the older session.", created_at: 20,
+    },
+  ];
+  await page.getByLabel("Refresh").click();
+  await expect(page.getByText("Exact older task")).toBeVisible();
+  await expect(page.getByText("Exact reply for the older session.")).toBeVisible();
+  await expect(page.getByText("Newer active task")).toHaveCount(0);
+  await page.evaluate(() => window.tmOpenSession?.({ bot: "helper", session: "newer-1", nonce: 2 }));
+  await expect(page.getByText("Newer active task")).toBeVisible();
+  await expect(page.getByText("Exact older task")).toHaveCount(0);
+});
+
+test("embedded chat preserves a failed draft and recovers on retry", async ({ page }) => {
+  const { readFileSync } = await import("node:fs");
+  const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
+  const hosts = [{ id: "cloud", name: "Laptop", cloud: true }];
+  let starts = 0;
+  await page.exposeFunction("fromPhone", async (raw: string) => {
+    const { id, action, args } = JSON.parse(raw);
+    if (action === "cloudWorkspace") {
+      await page.evaluate(id => window.tmReceive?.({ id, value: {
+        name: "Laptop", online: true, current: true, synced: Date.now(), seen: Date.now(),
+        sessions: [], bots: [{ id: "taskmaster-pa", name: "Taskmaster" }, { id: "tester", name: "Scout" }],
+      } }), id);
+    } else if (action === "startComputerSession") {
+      starts++;
+      if (starts === 1) {
+        await page.evaluate(id => window.tmReceive?.({ id, error: "Machine went offline." }), id);
+      } else {
+        await page.evaluate(({ id, task }) => window.tmReceive?.({ id, value: {
+          id: "retry-1", bot_id: "tester", bot_name: "Scout", task,
+          status: "running", created_at: Date.now() / 1000,
+        } }), { id, task: args[0].task });
+      }
+    } else if (action === "getT3CodeStatus") {
+      await page.evaluate(id => window.tmReceive?.({ id, value: { mcp_reachable: false, discovered_tools: [] } }), id);
+    }
+  });
+  await page.addInitScript(() => {
+    window.ReactNativeWebView = {
+      postMessage: (window as unknown as { fromPhone: (m: string) => void }).fromPhone,
+    };
+  });
+  await page.route("https://taskmaster.invalid/", r => r.fulfill({
+    contentType: "text/html",
+    body: html.replace("__TM_HOST__", JSON.stringify({ active: "cloud", hosts })),
+  }));
+  await page.goto("https://taskmaster.invalid/");
+  await page.getByRole("button", { name: "Chat with Scout" }).click();
+  await page.getByLabel("Task", { exact: true }).fill("Retry me");
+  await page.getByLabel("Send task").click();
+  await expect(page.getByText(/Message kept in the composer/)).toBeVisible();
+  await expect(page.getByLabel("Task", { exact: true })).toHaveValue("Retry me");
+  await page.getByLabel("Send task").click();
+  await expect(page.getByLabel("Task", { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("Guidance", { exact: true })).toHaveValue("");
+  await expect(page.getByText("Retry me").first()).toBeVisible();
+  expect(starts).toBe(2);
+});
+
+test("cloud chat shares handoff options, secret notice, blocked return and resets stale input", async ({ page }) => {
+  test.setTimeout(35000);
+  const origin = process.env.CLOUD_TEST_ORIGIN || "https://handoff.test";
+  await serveBuild(page, origin);
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.setViewportSize({ width: 360, height: 780 });
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem("taskmaster.cloud.v1", JSON.stringify({
+        id: "tm-fixture", name: "Laptop", role: "laptop",
+        supabaseUrl: "https://fixture.supabase.co", supabaseAnonKey: "sb_publishable_test",
+        supabaseMachineId: "tm-fixture", supabasePhoneToken: "phone-session",
+        tier: "relay", online: false,
+      }));
+    } catch { /* the app frame has the origin storage */ }
+  });
+  const now = new Date().toISOString();
+  const wait = (handoff: Record<string, unknown>) => ({
+    id: "wait-1", bot_id: "tester", bot_name: "Scout", task: "Renew the domain",
+    status: "needs_human", created_at: Date.now() / 1000 - 60, handoff,
+  });
+  let sessions = [
+    wait({ id: "ho-a", category: "clarification", reason: "Question A", instructions: "Reply below" }),
+    { id: "done-1", bot_id: "tester", bot_name: "Scout", task: "Old task", status: "done", created_at: 1, final_reply: "Done." },
+  ];
+  let serial = 0;
+  const commands = new Map<string, Record<string, unknown>>();
+  const captured: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+  await page.route("https://fixture.supabase.co/**", (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname.split("/").pop();
+    const json = (body: unknown) => route.fulfill({
+      json: body, headers: { "access-control-allow-origin": "*" },
+    });
+    if (path === "token")
+      return json({ access_token: "phone-session", refresh_token: "refresh", expires_in: 3600 });
+    if (path === "tm_commands" && req.method() === "POST") {
+      const body = req.postDataJSON() as { kind: string; payload_json: Record<string, unknown> };
+      captured.push({ kind: body.kind, payload: body.payload_json });
+      const id = `cmd-${++serial}`;
+      commands.set(id, { status: "done", result_json: { id: "done-update" } });
+      return json([{ id }]);
+    }
+    if (path === "tm_commands") {
+      const id = new URL(req.url()).searchParams.get("id")?.replace(/^eq\./, "") || "";
+      return json([commands.get(id) ?? { status: "done", result_json: {} }]);
+    }
+    if (path === "tm_machines") {
+      return json([{
+        name: "Laptop", project: "/work", online: true, current: true, last_seen_at: now,
+        tm_computer_state: [{ updated_at: now, sessions_json: sessions }],
+        tm_cloud_state: [{ namespace: "bots", updated_at: now,
+          bots: [{ id: "taskmaster-pa", name: "Taskmaster" }, { id: "tester", name: "Scout" }] }],
+      }]);
+    }
+    return json([]);
+  });
+  await page.goto(origin + "/");
+  await page.getByRole("button", { name: "Chat with Scout" }).click();
+  const reply = page.getByLabel("Reply", { exact: true });
+  await expect(reply).toBeVisible();
+  await reply.fill("stale draft");
+  // A new handoff replaces the old one: the stale reply clears.
+  sessions = [
+    wait({ id: "ho-b", category: "clarification", reason: "Question B", instructions: "Reply below" }),
+    sessions[1]!,
+  ];
+  await page.getByLabel("Refresh").click();
+  await expect(page.getByText("Question B")).toBeVisible();
+  await expect(page.getByLabel("Reply", { exact: true })).toHaveValue("");
+
+  // Options are scoped to the current handoff id; no free-text reply is shown.
+  sessions = [
+    wait({ id: "ho-c", category: "confirmation", reason: "Pick one", instructions: "Choose below", options: ["Alpha", "Beta"] }),
+    sessions[1]!,
+  ];
+  await page.getByLabel("Refresh").click();
+  await expect(page.getByRole("button", { name: "Alpha" })).toBeVisible();
+  await expect(page.getByLabel("Reply", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Alpha" }).click();
+  await expect.poll(() => captured.some(c => c.kind === "computer.resume")).toBe(true);
+  const optionCall = captured.find(c => c.kind === "computer.resume");
+  expect(optionCall?.payload).toMatchObject({ session_id: "wait-1", handoff_id: "ho-c", note: "Alpha" });
+
+  // Secret prompts never offer relay replies or desktop control.
+  sessions = [
+    wait({ id: "ho-secret", category: "secret", reason: "Account password", instructions: "Enter it on the computer." }),
+    sessions[1]!,
+  ];
+  await page.getByLabel("Refresh").click();
+  await expect(page.getByText("Enter secrets on your computer. They never pass through the relay.")).toBeVisible();
+  await expect(page.getByLabel("Reply", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Return control to bot" })).toHaveCount(0);
+  await expect(page.getByLabel("Watch desktop")).toBeDisabled();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  // Blocked steps without options return control with the matching handoff id.
+  sessions = [
+    wait({ id: "ho-block", category: "blocked", reason: "You have desktop control", instructions: "Make changes, then return control." }),
+    sessions[1]!,
+  ];
+  await page.getByLabel("Refresh").click();
+  await page.getByRole("button", { name: "Return control to bot" }).click();
+  await expect.poll(() => captured.filter(c => c.kind === "computer.resume").length).toBe(2);
+  const returnCall = captured.filter(c => c.kind === "computer.resume").at(-1);
+  expect(returnCall?.payload).toMatchObject({ session_id: "wait-1", handoff_id: "ho-block" });
+  expect(returnCall?.payload.note).toBeUndefined();
+});

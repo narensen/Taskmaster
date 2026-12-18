@@ -3,6 +3,7 @@ import { AppState } from "react-native";
 import { WebView } from "react-native-webview";
 import type { ComputerScreenSnapshot, MachineProfile } from "../types";
 import type { TaskmasterClient, StreamSubscription } from "../transport/client";
+import type { SessionOpenRequest } from "../handoff";
 import type { ThemePalette } from "../theme";
 
 const bundle: { html: string } = require("../../phone-shell.json");
@@ -37,17 +38,51 @@ export function PhoneShell({
   machines,
   theme,
   action,
+  open,
+  onOpenConsumed,
 }: {
   client: TaskmasterClient;
   machines: MachineProfile[];
   theme: ThemePalette;
   action: (name: string, id?: string) => void;
+  /** Native Computer screen request to open a bot at an exact session. */
+  open?: SessionOpenRequest | null;
+  onOpenConsumed?: () => void;
 }) {
   const ref = useRef<WebView>(null);
   const sub = useRef<{ id: number; stream: StreamSubscription } | null>(null);
   const desktop = useRef<{ id: number; stream: StreamSubscription } | null>(null);
   const pendingFrame = useRef<{ id: number; frame: ComputerScreenSnapshot } | null>(null);
   const frameTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The first open request travels in the embedded host payload so the web
+  // workspace can boot directly into that exact conversation.
+  const bootOpen = useRef<SessionOpenRequest | null>(open ?? null).current;
+  const bootAcknowledged = useRef(false);
+  const pageReady = useRef(false);
+  const pendingOpen = useRef<SessionOpenRequest | null>(null);
+  const injectedNonce = useRef<number | null>(bootOpen?.nonce ?? null);
+  function injectOpen(request: SessionOpenRequest) {
+    ref.current?.injectJavaScript(
+      "window.tmOpenSession?.(" +
+        JSON.stringify(request).replaceAll("<", "\\u003c") +
+        ");true;",
+    );
+  }
+  useEffect(() => {
+    if (!bootOpen || bootAcknowledged.current) return;
+    bootAcknowledged.current = true;
+    onOpenConsumed?.();
+  }, [bootOpen, onOpenConsumed]);
+  useEffect(() => {
+    if (!open || open === bootOpen || open.nonce === injectedNonce.current) return;
+    if (pageReady.current) {
+      injectedNonce.current = open.nonce;
+      injectOpen(open);
+      onOpenConsumed?.();
+    } else {
+      pendingOpen.current = open;
+    }
+  }, [open, bootOpen, onOpenConsumed]);
   function clearPendingFrame() {
     pendingFrame.current = null;
     if (frameTimer.current) {
@@ -84,6 +119,7 @@ export function PhoneShell({
       direct: !!m.token,
       cloud: !!m.supabaseMachineId,
     })),
+    ...(bootOpen ? { open: bootOpen } : {}),
   }).replaceAll("<", "\\u003c");
   const source = useMemo(
     () => ({
@@ -139,7 +175,11 @@ export function PhoneShell({
         }),
       };
     } else if (name === "unsubscribe") {
-      if (sub.current?.id === args[0]) sub.current?.stream.close();
+      const current = sub.current;
+      if (current && current.id === args[0]) {
+        current.stream.close();
+        sub.current = null;
+      }
     } else if (methods.has(name) && Number.isSafeInteger(id)) {
       try {
         if (name === "cloudWorkspace" && !api.profile.supabaseMachineId) {
@@ -198,6 +238,17 @@ export function PhoneShell({
       onMessage={(e) => {
         if (isApp(e.nativeEvent.url))
           void receive(e.nativeEvent.data).catch(() => {});
+      }}
+      onLoadEnd={() => {
+        pageReady.current = true;
+        const pending = pendingOpen.current;
+        if (!pending) return;
+        pendingOpen.current = null;
+        if (pending.nonce !== injectedNonce.current) {
+          injectedNonce.current = pending.nonce;
+          injectOpen(pending);
+        }
+        onOpenConsumed?.();
       }}
       mediaPlaybackRequiresUserAction={false}
       setSupportMultipleWindows={false}

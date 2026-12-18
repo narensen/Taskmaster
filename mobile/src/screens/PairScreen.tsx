@@ -170,7 +170,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
     try {
       const draft: MachineProfile = {
         id: `m-${Date.now().toString(36)}`,
-        name: name.trim() || (role === "oracle-vm" ? "Oracle ARM64 VM" : "Laptop"),
+        name: name.trim() || (role === "oracle-vm" ? "Oracle VM" : role === "vmware" ? "VMware guest" : role === "workstation" ? "Workstation" : "Laptop"),
         role,
         directUrl: cleanDirect,
         tailscaleUrl: cleanTailscale,
@@ -284,7 +284,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
           style={[styles.input, { color: theme.ink, borderColor: theme.line }]}
         />
         <View style={styles.roleRow}>
-          {(["oracle-vm", "laptop", "workstation"] as MachineRole[]).map((r) => {
+          {(["oracle-vm", "vmware", "laptop", "workstation"] as MachineRole[]).map((r) => {
             const selected = role === r;
             return (
               <Pressable
@@ -305,7 +305,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
                     fontWeight: "600",
                   }}
                 >
-                  {r === "oracle-vm" ? "Oracle VM" : r === "laptop" ? "Laptop" : "Workstation"}
+                  {r === "oracle-vm" ? "Oracle VM" : r === "vmware" ? "VMware" : r === "laptop" ? "Laptop" : "Workstation"}
                 </Text>
               </Pressable>
             );
@@ -441,7 +441,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   multiline: { minHeight: 62, textAlignVertical: "top" },
-  roleRow: { flexDirection: "row", gap: 8 },
+  roleRow: { flexWrap: "wrap", flexDirection: "row", gap: 8 },
   roleChip: { flex: 1, borderWidth: 1, borderRadius: 8, paddingVertical: 8, alignItems: "center" },
   errorBox: { borderWidth: 1, borderRadius: 10, padding: 10 },
   primaryBtn: { borderRadius: 14, minHeight: 50, justifyContent: "center", paddingVertical: 13, alignItems: "center" },

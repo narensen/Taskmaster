@@ -1,4 +1,4 @@
-export type MachineRole = "laptop" | "oracle-vm" | "workstation";
+export type MachineRole = "laptop" | "oracle-vm" | "vmware" | "workstation";
 
 export type TransportTier = "direct" | "realtime" | "relay" | "offline";
 

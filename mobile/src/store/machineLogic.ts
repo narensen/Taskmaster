@@ -71,7 +71,7 @@ function payloadFromRecord(obj: Record<string, unknown>): ParsedPairingPayload {
   const tailscaleRaw = strField(obj, "tailscaleUrl") ?? strField(obj, "tailscale_url");
   const roleRaw = strField(obj, "role");
   const role: MachineRole | undefined =
-    roleRaw === "oracle-vm" || roleRaw === "laptop" || roleRaw === "workstation"
+    roleRaw === "oracle-vm" || roleRaw === "vmware" || roleRaw === "laptop" || roleRaw === "workstation"
       ? roleRaw
       : relay
         ? "laptop"
@@ -191,7 +191,7 @@ export function parsePairingUri(raw: string): ParsedPairingPayload | null {
     const name = params.get("name") ?? embedded?.name ?? undefined;
     const roleParam = params.get("role");
     const role: MachineRole | undefined =
-      roleParam === "oracle-vm" || roleParam === "laptop" || roleParam === "workstation"
+      roleParam === "oracle-vm" || roleParam === "vmware" || roleParam === "laptop" || roleParam === "workstation"
         ? roleParam
         : embedded?.role;
 
@@ -532,14 +532,13 @@ export function detectLidCloseFailover(
 ): LidCloseFailover | null {
   if (!activeMachine || activeMachine.role !== "laptop") return null;
   if (!previousOnline || activeMachine.online) return null;
-  const oracleVm = machines.find(
-    (m) => m.id !== activeMachine.id && m.role === "oracle-vm" && m.online
-  );
-  if (!oracleVm) return null;
+  const targetVm = machines.find(m => m.online && m.role === "oracle-vm")
+    ?? machines.find(m => m.online && m.role === "vmware");
+  if (!targetVm) return null;
   return {
     fromMachine: activeMachine,
-    targetVm: oracleVm,
-    message: `${activeMachine.name} went offline (lid closed?). Switch to ${oracleVm.name}?`,
+    targetVm,
+    message: `${activeMachine.name} went offline. Switch to ${targetVm.name}? Running tasks stay on ${activeMachine.name}.`,
   };
 }
 

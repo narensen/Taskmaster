@@ -309,6 +309,10 @@ test("detectLidCloseFailover triggers handoff prompt when laptop drops while Ora
   const failover = detectLidCloseFailover(laptop, true, [laptop, oracleVm]);
   assert.ok(failover);
   assert.equal(failover.targetVm.id, "oci");
+  const guest = { ...oracleVm, role: "vmware", name: "Lab", id: "lab" };
+  assert.equal(detectLidCloseFailover(laptop, true, [guest, oracleVm]).targetVm.id, "oci");
+  assert.equal(detectLidCloseFailover(laptop, true, [guest]).targetVm.id, "lab");
+  assert.equal(detectLidCloseFailover(laptop, true, [{ ...guest, online: false }]), null);
   assert.match(failover.message, /Oracle ARM64 VM/);
   assert.equal(detectLidCloseFailover(laptop, false, [laptop, oracleVm]), null);
 });

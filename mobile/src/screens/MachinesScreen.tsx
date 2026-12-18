@@ -111,7 +111,7 @@ export function MachinesScreen({
                 <View style={[styles.dot, { backgroundColor: dotColor }]} />
                 <Text style={[styles.cardTitle, { color: theme.ink }]}>{m.name}</Text>
                 <Text style={[styles.rolePill, { color: theme.muted, borderColor: theme.line }]}>
-                  {m.role === "oracle-vm" ? "Oracle ARM64" : m.role}
+                  {m.role === "oracle-vm" ? "Oracle VM" : m.role === "vmware" ? "VMware guest" : m.role}
                 </Text>
               </View>
               <Text style={[styles.monoMuted, { color: theme.muted }]}>{tierBadge(m)}</Text>

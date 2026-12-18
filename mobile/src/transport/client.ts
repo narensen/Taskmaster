@@ -1808,12 +1808,8 @@ export class TaskmasterClient {
 
   async captureComputerScreen(
     source: "desktop" | "chrome" = "desktop",
-    sinceHash?: string | null | { sinceHash?: string | null; since_hash?: string | null }
+    since?: string
   ): Promise<ComputerScreenSnapshot> {
-    const since =
-      typeof sinceHash === "string"
-        ? sinceHash
-        : sinceHash?.sinceHash ?? sinceHash?.since_hash ?? undefined;
     return this.withAutoFallback<ComputerScreenSnapshot>(
       async () => {
         if (source === "chrome") {

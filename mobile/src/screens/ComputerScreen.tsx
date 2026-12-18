@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   AppState,
@@ -82,17 +82,38 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
     }
   }, [client]);
 
+  // One visible viewer × one capture per four seconds, skipping slow requests.
+  const preview = useRef<{ busy: boolean; hash?: string }>({ busy: false });
+  useEffect(() => {
+    preview.current = { busy: false };
+    setScreenShot(null);
+    setCapturing(false);
+    return () => { preview.current = { busy: false }; };
+  }, [client]);
+
   const captureFrame = useCallback(
     async (targetSource: "desktop" | "chrome" = source) => {
+      const current = preview.current;
+      if (current.busy || AppState.currentState !== "active") return;
+      current.busy = true;
+      if (targetSource !== source) {
+        current.hash = undefined;
+        setScreenShot(null);
+      }
       setCapturing(true);
       try {
-        const frame = await client.captureComputerScreen(targetSource);
-        setScreenShot(frame);
+        const frame = await client.captureComputerScreen(targetSource, current.hash);
+        if (preview.current !== current) return;
+        if (!frame.unchanged) {
+          current.hash = targetSource === "desktop" && frame.data ? frame.hash || undefined : undefined;
+          setScreenShot(frame);
+        }
         setError(null);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not capture screen.");
+        if (preview.current === current) setError(err instanceof Error ? err.message : "Could not capture screen.");
       } finally {
-        setCapturing(false);
+        current.busy = false;
+        if (preview.current === current) setCapturing(false);
       }
     },
     [client, source]
@@ -106,7 +127,7 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
     if (!autoRefresh) return;
     let active = true;
     const tick = async () => {
-      if (!active) return;
+      if (!active || preview.current.busy || AppState.currentState !== "active") return;
       await Promise.all([loadStatus(), captureFrame(source)]);
     };
     const id = setInterval(() => void tick(), 4000);
@@ -327,6 +348,7 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
           <Text style={[ui.title, { color: theme.ink }]}>Live view</Text>
           <View style={styles.actionsRow}>
             <Pressable
+              disabled={capturing}
               onPress={() => {
                 setSource("desktop");
                 void captureFrame("desktop");
@@ -336,6 +358,7 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
               <Text style={[ui.meta, { color: source === "desktop" ? theme.ink : theme.muted }]}>Desktop</Text>
             </Pressable>
             <Pressable
+              disabled={capturing}
               onPress={() => {
                 setSource("chrome");
                 void captureFrame("chrome");

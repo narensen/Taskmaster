@@ -196,11 +196,10 @@ function DesktopWatch({ client, close, handoff, act, busy }: {
   useEffect(() => setArmed(false), [handoff]);
   const [frame, setFrame] = useState("");
   const [error, setError] = useState("");
-  const screenHash = useRef<string | undefined>(undefined);
   useEffect(() => {
     let stopped = false;
     let timer: number;
-    screenHash.current = undefined;
+    let screenHash: string | undefined;
     function stop() {
       stopped = true;
       clearTimeout(timer);
@@ -212,14 +211,14 @@ function DesktopWatch({ client, close, handoff, act, busy }: {
     // One request per visible viewer per two seconds plus transport latency.
     async function refresh() {
       try {
-        const shot = await client.captureComputerScreen("desktop", screenHash.current);
+        const shot = await client.captureComputerScreen("desktop", screenHash);
         if (stopped) return;
-        if (shot.hash) screenHash.current = shot.hash;
-        if (shot.unchanged) {
+        if (shot.unchanged && screenHash && (!shot.hash || shot.hash === screenHash)) {
           // The host confirmed the displayed frame is still current; keep it.
           received.current = Date.now();
         } else if (shot.data && /^image\/(jpeg|png|webp)$/.test(shot.mime)) {
           received.current = Date.now();
+          screenHash = shot.hash || undefined;
           setFrame("data:" + shot.mime + ";base64," + shot.data);
         } else {
           throw Error("No desktop image. Check screen capture permissions on the computer.");

@@ -22,7 +22,8 @@ const methods = new Set([
   "steerComputerSession",
   "startComputerSession",
   "captureComputerScreen",
-  "cloudVoiceOffer",
+  "getT3CodeStatus",
+  "prepareVoice",
   "converseBot",
 ]);
 
@@ -44,6 +45,7 @@ export function PhoneShell({
   useEffect(() => () => sub.current?.stream.close(), []);
   // Keep credentials in the native client. A token refresh must not remount chat.
   const hosts = JSON.stringify({
+    nativeVoice: true,
     active: client.profile.id,
     hosts: machines.map((m) => ({
       id: m.id,

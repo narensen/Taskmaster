@@ -1,5 +1,5 @@
-import { ArrowUpRight, Search } from "lucide-react";
-import { useMemo, useState } from "react";
+import { ArrowUpRight, Search, ChevronLeft, ChevronRight } from "lucide-react";
+import { useMemo, useState, useRef, useEffect } from "react";
 import { BotAvatar, preferLiteAvatars } from "../src/components/BotAvatar";
 import type { BotColors } from "../src/api";
 import type { BotSummary, ComputerSessionSummary } from "../../mobile/src/types";
@@ -46,6 +46,22 @@ export function Directory({
   open: (id: string) => void;
 }) {
   const [query, setQuery] = useState("");
+  const rail = useRef<HTMLUListElement>(null);
+  const [index, setIndex] = useState(0);
+  // One rail × one scroll stream. Read the uniform stride without scanning cards.
+  function sync() {
+    const el = rail.current;
+    if (el?.firstElementChild) setIndex(Math.round(el.scrollLeft / ((el.firstElementChild as HTMLElement).offsetWidth + 12)));
+  }
+  function move(i: number) {
+    const el = rail.current;
+    if (el?.firstElementChild) el.scrollTo({left: i * ((el.firstElementChild as HTMLElement).offsetWidth + 12)});
+  }
+  useEffect(() => {
+    const observer = new ResizeObserver(sync);
+    if (rail.current) observer.observe(rail.current);
+    return () => observer.disconnect();
+  }, []);
   // Bots × retained sessions (≤ 10) once per snapshot. Sessions arrive newest first.
   const latest = useMemo(() => {
     const map = new Map<string, ComputerSessionSummary>();
@@ -64,12 +80,13 @@ export function Directory({
             placeholder="Search bots"
             aria-label="Search bots"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => { setQuery(e.target.value); move(0); setIndex(0); }}
           />
         </label>
       )}
       {needle && !matches.length && <p className="cloud-empty">No bots match “{query.trim()}”.</p>}
-      <ul className="bot-directory-list">
+      <ul className="bot-directory-list phone-rail" ref={rail} onScroll={sync} aria-label="Bot carousel">
+
         {matches.map((b) => {
           const recent = latest.get(b.id);
           const live = recent?.status === "running";
@@ -97,6 +114,11 @@ export function Directory({
           );
         })}
       </ul>
+      {matches.length > 1 && <div className="rail-controls">
+        <button aria-label="Previous bot" disabled={!index} onClick={() => move(index-1)}><ChevronLeft size={18}/></button>
+        <span aria-live="polite">{index+1} / {matches.length}</span>
+        <button aria-label="Next bot" disabled={index >= matches.length-1} onClick={() => move(index+1)}><ChevronRight size={18}/></button>
+      </div>}
     </section>
   );
 }

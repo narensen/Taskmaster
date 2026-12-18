@@ -1182,3 +1182,21 @@ test("one QR keeps direct HTTPS and relay authorizations separate", () => {
   assert.equal(scanOffer(qr + "&https=http://desk&device=direct-claim").alternate, undefined);
   assert.equal(scanOffer(qr + "&https=https://desk&device=cloud-claim").alternate, undefined);
 });
+
+test("overlapping T3 checks share tool discovery and later checks see disconnection", async () => {
+  let probes = 0;
+  const client = new TaskmasterClient({
+    id: "laptop", name: "Laptop", role: "laptop", tier: "direct", online: true,
+    directUrl: "https://laptop.example", token: "test"
+  }, async url => {
+    assert.match(String(url), /\/api\/t3-code\/status$/);
+    const connected = ++probes === 1;
+    return Response.json({t3_code:{mcp_reachable:connected, discovered_tools:connected ? ["threads"] : []}});
+  });
+  const [a,b] = await Promise.all([client.getT3CodeStatus(), client.getT3CodeStatus()]);
+  assert.equal(probes,1);
+  assert.equal(a.mcp_reachable,true);
+  assert.deepEqual(a,b);
+  assert.equal((await client.getT3CodeStatus()).mcp_reachable,false);
+  assert.equal(probes,2);
+});

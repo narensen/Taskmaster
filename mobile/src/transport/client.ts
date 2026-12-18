@@ -299,7 +299,7 @@ export class TaskmasterClient {
       }
     );
     const scopedPayload =
-      this.machine.activeProject && !payload.project && kind !== "project.open" && kind !== "voice.duplex"
+      this.machine.activeProject && !payload.project && kind !== "project.open" && kind !== "voice.duplex" && kind !== "voice.prepare"
         ? { ...payload, project: this.machine.activeProject }
         : payload;
 
@@ -325,7 +325,7 @@ export class TaskmasterClient {
     const deadline = Date.now() + timeoutMs;
     // One outstanding sign-in × one GET per tick. Keep the first check
     // fast, then cap slow T3 requests at one check every two seconds.
-    const signIn = kind === "t3_code.auth.start" || kind === "t3_code.auth.finish";
+    const signIn = kind === "t3_code.status" || kind === "t3_code.auth.start" || kind === "t3_code.auth.finish";
     let interval = 450;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, signIn ? Math.min(interval, deadline - Date.now()) : 450));
@@ -388,6 +388,13 @@ export class TaskmasterClient {
     return this.withAutoFallback(
       () => this.directJson<{ project: string }>("/api/projects/open", { method: "POST", body: { path } }),
       () => this.sendRelayCommand<{ project: string }>("project.open", { path })
+    );
+  }
+
+  async prepareVoice() {
+    return this.withAutoFallback(
+      () => this.directJson("/api/voice/prepare", {method: "POST"}),
+      () => this.sendRelayCommand("voice.prepare", {at: Math.floor(Date.now() / 1000)})
     );
   }
 
@@ -794,7 +801,12 @@ export class TaskmasterClient {
     );
   }
 
-  async getT3CodeStatus(): Promise<T3CodeStatusSummary> {
+  private t3Probe?: Promise<T3CodeStatusSummary>;
+  getT3CodeStatus(): Promise<T3CodeStatusSummary> {
+    return this.t3Probe ??= this.probeT3().finally(() => { this.t3Probe = undefined; });
+  }
+
+  private async probeT3(): Promise<T3CodeStatusSummary> {
     return this.withAutoFallback(
       async () => {
         const res = await this.directJson<{ t3_code?: T3CodeStatusSummary }>("/api/t3-code/status");

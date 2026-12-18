@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
   Image,
   RefreshControl,
   ScrollView,
@@ -42,18 +43,37 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
   const [replyNotes, setReplyNotes] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
 
-  const loadStatus = useCallback(async (checkT3 = true) => {
+  // One foreground Computer screen × one T3 request. Never block the device
+  // preview on tool discovery or repeat discovery on each screen capture.
+  const [probe, refreshProbe] = useState(0);
+  useEffect(() => {
+    let alive = true, busy = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function check() {
+      clearTimeout(timer);
+      if (busy || AppState.currentState !== "active") return;
+      busy = true;
+      const result = await client.getT3CodeStatus().catch(() => null);
+      busy = false;
+      if (!alive || AppState.currentState !== "active") return;
+      setT3Code(result);
+      timer = setTimeout(check, !result ? 90000 : result.mcp_reachable ? 45000 : 20000);
+    }
+    const listener = AppState.addEventListener("change", () => void check());
+    void check();
+    return () => { alive = false; clearTimeout(timer); listener.remove(); };
+  }, [client, probe]);
+
+  const loadStatus = useCallback(async () => {
     try {
-      const [st, sess, dex, t3] = await Promise.all([
+      const [st, sess, dex] = await Promise.all([
         client.getComputerStatus(),
         client.listComputerSessions().catch(() => []),
         client.getDexterStatus().catch(() => null),
-        checkT3 ? client.getT3CodeStatus().catch(() => null) : null,
       ]);
       setStatus(st);
       setSessions(sess);
       setDexter(st.dexter ?? dex);
-      if (checkT3) setT3Code(t3);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not reach computer status.");
@@ -87,7 +107,7 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
     let active = true;
     const tick = async () => {
       if (!active) return;
-      await Promise.all([loadStatus(false), captureFrame(source)]);
+      await Promise.all([loadStatus(), captureFrame(source)]);
     };
     const id = setInterval(() => void tick(), 4000);
     return () => {
@@ -146,7 +166,7 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
       refreshControl={
         <RefreshControl
           refreshing={loading}
-          onRefresh={() => void Promise.all([loadStatus(), captureFrame(source)])}
+          onRefresh={() => { refreshProbe(n => n + 1); void Promise.all([loadStatus(), captureFrame(source)]); }}
           tintColor={theme.ink}
         />
       }
@@ -170,7 +190,7 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
         )}
         {t3Code && (
           <Text style={[ui.meta, { color: theme.muted }]}>
-            {`T3 Code: ${t3Code.connection_error || (t3Code.mcp_reachable && t3Code.discovered_tools?.length ? "MCP verified" : t3Code.installed ? "Installed" : "Not detected")}`}
+            {`T3 Code: ${t3Code.connection_error || (t3Code.mcp_reachable && t3Code.discovered_tools?.length ? "Connected · MCP verified" : t3Code.installed ? "Installed" : "Not detected")}`}
           </Text>
         )}
 

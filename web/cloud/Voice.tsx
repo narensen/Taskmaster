@@ -33,7 +33,7 @@ export function Voice({
     [],
   );
   async function start() {
-    if (host?.hosts.find((h) => h.id === host?.active)?.direct) {
+    if (host?.nativeVoice || host?.hosts.find((h) => h.id === host?.active)?.direct) {
       native("persona");
       return;
     }

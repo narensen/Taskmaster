@@ -1,20 +1,41 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronDown, Check, Plus, Settings2, FolderClock } from "lucide-react";
 import { host, native } from "./embedded";
 import { profiles, select } from "./session";
 import type { MachineProfile } from "../../mobile/src/types";
 
 export function Connections({
+  client,
   profile,
   name,
   project,
 }: {
+  client: import("../../mobile/src/transport/client").TaskmasterClient;
   profile: MachineProfile;
   name: string;
   project?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [projects, showProjects] = useState(false);
+  const key = "tm.voice.warm." + profile.id;
+  const [fast, setFast] = useState(() => {
+    try { return localStorage.getItem(key) === "1"; } catch { return false; }
+  });
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!fast) return;
+    let alive = true, last = 0;
+    // One preparation on open or foreground, never a periodic GPU reservation.
+    const prepare = () => {
+      if (document.hidden || Date.now() - last < 45000) return;
+      last = Date.now();
+      setFailed(false);
+      void client.prepareVoice().catch(() => { if (alive) setFailed(true); });
+    };
+    prepare();
+    document.addEventListener("visibilitychange", prepare);
+    return () => { alive = false; document.removeEventListener("visibilitychange", prepare); };
+  }, [fast, client]);
   const list =
     host?.hosts ??
     profiles().map((p) => ({
@@ -71,6 +92,13 @@ export function Connections({
             >
               <Plus size={18} />
               Pair another computer
+            </button>
+            <button role="switch" aria-checked={fast} onClick={() => {
+              try { localStorage.setItem(key, fast ? "0" : "1"); } catch { /* session only */ }
+              setFast(!fast);
+            }}>
+              <span>PersonaPlex fast start<small>{failed && fast ? "Preparation failed. Check your computer." : "Prepare for 45 seconds on open · Uses GPU memory"}</small></span>
+              {fast ? "On" : "Off"}
             </button>
             {host ? (
               <>

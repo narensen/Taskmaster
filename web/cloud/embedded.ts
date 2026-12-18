@@ -10,7 +10,7 @@ export interface Host {
 declare global {
   interface Window {
     ReactNativeWebView?: { postMessage(message: string): void };
-    tmHost?: { active: string; hosts: Host[] };
+    tmHost?: { nativeVoice?: boolean; active: string; hosts: Host[] };
     tmReceive?: (message: {
       id: number;
       value?: unknown;

@@ -100,6 +100,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
     }
     if (path === "tm_commands" && req.method() === "POST") {
       const { kind, payload_json } = req.postDataJSON();
+      if (kind === "t3_code.status") return json([{ id: "t3-status" }]);
       if (kind === "push.phone") {
         if (payload_json.action === "key") return json([{ id: "vapid" }]);
         expect(payload_json.subscription).toMatchObject({ endpoint: "https://fcm.googleapis.com/test", auth: "auth", p256dh: "public" });
@@ -127,6 +128,8 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       });
       return json([{ id: "one" }]);
     }
+    if (path === "tm_commands" && req.url().includes("id=eq.t3-status"))
+      return json([{ status: "done", result_json: { t3_code: { mcp_reachable: !!finishes, discovered_tools: finishes ? ["threads"] : [] } } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.vapid"))
       return json([{ status: "done", result_json: { key: "test-key" } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.providers"))
@@ -325,6 +328,7 @@ test("embedded phone uses shared portraits, handles two routes and keeps project
   await page.exposeFunction("fromPhone", async (raw:string) => {
     const {id,action,args} = JSON.parse(raw);
     actions.push(action+":"+args.join());
+    if (action === "getT3CodeStatus") await page.evaluate(id => window.tmReceive?.({id, value:{mcp_reachable:true,discovered_tools:["threads"]}}),id);
     if (action === "cloudWorkspace") await page.evaluate(id => window.tmReceive?.({id, value:{
       name:"Laptop", online:true,current:true,project:"old-project",
       sessions:[{bot_id:"retired",id:"1",task:"Retired task",status:"done",created_at:1}],
@@ -343,9 +347,14 @@ test("embedded phone uses shared portraits, handles two routes and keeps project
   await expect(page.locator(".taskmaster-mark").first()).toBeVisible();
   await expect(page.getByText("Retired task")).toHaveCount(0);
   await expect(page.getByText("old-project")).toHaveCount(0);
+  await expect(page.locator(".phone-t3")).toContainText("Connected");
+  await page.getByRole("button", {name:"Next bot"}).click();
+  await expect(page.getByText("2 / 2")).toBeVisible();
   await expect(page.getByRole("button", {name:"PersonaPlex"})).toBeVisible();
   expect(await page.evaluate(() => document.body.scrollWidth <= innerWidth)).toBeTruthy();
   await page.getByRole("button",{name:"Connections · Laptop"}).click();
+  await page.getByRole("switch", {name:/PersonaPlex fast start/}).click();
+  await expect.poll(() => actions.filter(a => a === "prepareVoice:").length).toBe(1);
   await page.getByRole("button",{name:/Direct HTTPS/}).click();
   await expect.poll(() => actions.includes("switch:direct")).toBeTruthy();
   expect(errors).toEqual([]);

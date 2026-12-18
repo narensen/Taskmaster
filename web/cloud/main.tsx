@@ -1,3 +1,4 @@
+import { useT3 } from "./useT3";
 import { host, native, embeddedClient } from "./embedded";
 import { Connections } from "./Connections";
 import { Voice } from "./Voice";
@@ -211,7 +212,7 @@ function History({
 function Workspace({ profile }: { profile: MachineProfile }) {
   const [client] = useState(() => host ? embeddedClient() : clientFor(profile));
   const [tab, setTab] = useState<Tab>(callback ? "Inbox" : "Bots");
-  const [verified, setVerified] = useState(false);
+
   const [loginMessage, setLoginMessage] = useState(callback?.error || "");
   const [signingIn, setSigningIn] = useState(Boolean(callback?.reply));
   useEffect(() => {
@@ -219,7 +220,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     callback = undefined;
     if (!reply) return;
     void client.finishT3Login(reply).then((result) => {
-      setVerified(result.connected);
+
       setLoginMessage(result.connected ? "T3 Code connected and tools verified." : "Could not verify T3 Code.");
     }).catch((e) => setLoginMessage(message(e))).finally(() => setSigningIn(false));
   }, [client]);
@@ -346,6 +347,9 @@ function Workspace({ profile }: { profile: MachineProfile }) {
   }, [client, tab, revision]);
 
   const online = Boolean(snap?.online) && !error;
+  const t3 = useT3(client, online, signingIn, revision);
+  const verified = t3 === "connected";
+  const t3Label = { connected: "Connected", checking: "Checking…", offline: "Offline", unknown: "Status unavailable", disconnected: "Not connected" }[t3];
   const act = useCallback(
     async (fn: () => Promise<unknown>, success: string) => {
       if (pending.current || !online) return false;
@@ -430,7 +434,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
           <Mark />
           <h1>{tab}</h1>
         </div>
-        <Connections profile={profile} name={name} project={snap?.project}/>
+        <Connections client={client} profile={profile} name={name} project={snap?.project}/>
         <span className="cloud-status" data-state={revoked || error ? "error" : snap?.online ? (snap.current ? "live" : "stale") : "off"}>
           <i aria-hidden />
           {status}
@@ -488,6 +492,9 @@ function Workspace({ profile }: { profile: MachineProfile }) {
           <>
             <Voice client={client} online={online} created={id => { refresh(n => n+1); openBot(id, ""); }} />
             {!bots.length && <p className="cloud-empty">No bots synced yet. Earlier tasks are in History.</p>}
+            <button className="phone-t3" onClick={() => setTab("Inbox")}>
+              <span>T3 Code</span><span role="status" data-connected={verified}>{t3Label}</span><ChevronRight size={15}/>
+            </button>
             <Directory bots={bots} sessions={sessions} open={(id) => openBot(id)} />
           </>
         ))}
@@ -509,10 +516,13 @@ function Workspace({ profile }: { profile: MachineProfile }) {
         <>
           <section className="cloud-card cloud-t3">
             <strong><span aria-hidden>T3</span> T3 Code MCP</strong>
-            <p role="status">{signingIn ? "Verifying access on your computer…" : loginMessage ||
+            <p role="status">{signingIn ? "Verifying access on your computer…" :
+              verified ? "T3 Code connected and tools verified." :
+              (loginMessage && !loginMessage.includes("tools verified") ? loginMessage : "") ||
+              (t3 === "checking" ? "Checking T3 Code…" : t3 === "unknown" ? "Status unavailable. Refresh to check again." : "") ||
               (online ? "Approve access in T3 Connect to work with coding threads from your phone." : "Bring your computer online to connect.")}</p>
             {verified ? <button className="cloud-primary" onClick={() => setTab("Bots")}>Open Bots <ChevronRight size={16} /></button>
-              : <button className="cloud-primary" disabled={!online || signingIn || busy} onClick={() => void connectT3()}>
+              : t3 === "checking" || t3 === "unknown" ? null : <button className="cloud-primary" disabled={!online || signingIn || busy} onClick={() => void connectT3()}>
                   Connect T3 Code <ChevronRight size={16} />
                 </button>}
           </section>

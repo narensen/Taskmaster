@@ -821,3 +821,32 @@ body {
   .cloud .cloud-switch { padding-inline:8px; max-width:30%; }
   .cloud-switch span { max-width:65px; }
 }
+
+.phone-t3,.rail-controls { display:flex; align-items:center; gap:10px; font-size:13px; font-weight:550; }
+.phone-t3 { width:100%; min-height:46px; padding:0 6px; border-bottom:1px solid var(--line); }
+.phone-t3 span+span { margin-left:auto; color:var(--muted); }
+.phone-t3 [data-connected=true]::before { content:""; display:inline-block; width:7px; height:7px; margin-right:7px; background:currentColor; border-radius:50%; }
+.cloud-directory .phone-rail { display:flex; gap:12px; overflow-x:auto; scroll-snap-type:x mandatory; scrollbar-width:none; overscroll-behavior-x:contain; padding:4px 0; }
+.cloud-directory .phone-rail::after { content:""; flex:0 0 max(0px, 12% - 12px); }
+.cloud-directory .phone-rail .bot-directory-row { flex:0 0 88%; scroll-snap-align:start; scroll-snap-stop:always; border:1px solid var(--line); border-radius:26px; background:var(--bg-elev); box-sizing:border-box; }
+.cloud-directory .phone-rail .bot-directory-row:only-child { flex-basis:100%; }
+.cloud-directory .phone-rail:has(li:only-child)::after { display:none; }
+.cloud-directory .phone-rail .bot-directory-row .bot-directory-chat { flex-direction:column; align-items:center; justify-content:center; padding:24px 14px; gap:12px; text-align:center; min-height:280px; }
+.cloud-directory .phone-rail .bot-directory-row .bot-directory-copy { align-items:center; align-self:center; gap:6px; }
+.cloud-directory .phone-rail .bot-directory-row .bot-card-avatar-stage { display:grid; place-items:center; width:132px; min-height:132px; }
+.cloud-directory .phone-rail .bot-directory-row .bot-card-title-row strong { font-size:23px; }
+.cloud-directory .phone-rail .bot-directory-row .bot-open-chat { display:inline-flex; align-items:center; gap:6px; min-height:40px; order:2; }
+.rail-controls { justify-content:center; font-variant-numeric:tabular-nums; color:var(--muted); }
+.rail-controls button { display:grid; place-items:center; min-width:46px; min-height:46px; }
+.rail-controls button:disabled { opacity:.3; }
+@keyframes phone-enter { from { opacity:0; transform:translateY(9px) } }
+@keyframes phone-focus { 0%,100% { opacity:.65; transform:scale(.94) } 45%,55% { opacity:1; transform:scale(1) } }
+@media (prefers-reduced-motion:no-preference) {
+  .phone-rail { scroll-behavior:smooth; }
+  .cloud-directory,.cloud-card,.cloud-chat-head,.cloud-sheet,.phone-call { animation:phone-enter .24s ease-out; }
+  .cloud-nav button,.phone-actions button,.bot-directory-chat { transition:transform .16s ease-out; }
+  .cloud-nav button:active,.phone-actions button:active,.bot-directory-chat:active { transform:scale(.96); }
+  @supports (animation-timeline:view(inline)) {
+    .phone-rail li:not(:only-child) { animation:phone-focus linear both; animation-timeline:view(inline); }
+  }
+}

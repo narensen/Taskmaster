@@ -31,7 +31,7 @@ axum = "0.8"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 sha2 = "0.10"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 url = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

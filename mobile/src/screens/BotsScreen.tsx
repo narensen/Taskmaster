@@ -159,19 +159,25 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
   );
 
   const loadVersion = useRef(0);
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (full = true) => {
     const version = ++loadVersion.current;
     try {
-      const [botsList, sessList, msgRows, caps, cardRows, pageRows, taskRows, routineRows, compSettings] = await Promise.all([
+      // The live subscription already carries new messages; the poll only needs the
+      // cheap core lists. Cards/pages/tasks/routines/settings refresh on mount, actions,
+      // foreground and every few polls instead of nine calls every six seconds.
+      const [botsList, sessList] = await Promise.all([
         client.listBots(),
         client.listComputerSessions(),
-        client.listBotMessages(activeBot.id, 0),
-        probeMobileSpeechCapabilities(),
-        client.listBotCards(activeBot.id).catch(() => []),
-        client.listBotPages(activeBot.id).catch(() => []),
-        client.listBotTasks(activeBot.id).catch(() => []),
-        client.listRoutines(activeBot.id).catch(() => []),
-        client.getComputerSettings().catch(() => ({ voice_wake_word: "", voice_send_enabled: false })),
+      ]);
+      if (version !== loadVersion.current) return;
+      const [msgRows, caps, cardRows, pageRows, taskRows, routineRows, compSettings] = await Promise.all([
+        client.listBotMessages(activeBot.id, 0, sessList),
+        full ? probeMobileSpeechCapabilities() : Promise.resolve(null),
+        full ? client.listBotCards(activeBot.id).catch(() => []) : Promise.resolve([]),
+        full ? client.listBotPages(activeBot.id).catch(() => []) : Promise.resolve([]),
+        full ? client.listBotTasks(activeBot.id).catch(() => []) : Promise.resolve([]),
+        full ? client.listRoutines(activeBot.id).catch(() => []) : Promise.resolve([]),
+        full ? client.getComputerSettings().catch(() => ({ voice_wake_word: "", voice_send_enabled: false })) : Promise.resolve(null),
       ]);
       if (version !== loadVersion.current) return;
       setBots(botsList);
@@ -184,18 +190,22 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
             && (!latest || latest.text.length < previous.text.length)) return previous;
         return latest ?? null;
       });
-      setCards(
-        cardRows.filter(
-          (c) => c.status === "open" || c.kind === "result" || c.kind === "team",
-        ),
-      );
-      setPages(pageRows);
-      setTasks(taskRows);
-      setRoutines(routineRows);
-      setWakeWord(compSettings.voice_wake_word?.trim() ?? "");
-      setVoiceSendEnabled(Boolean(compSettings.voice_send_enabled));
+      if (full) {
+        setCards(
+          cardRows.filter(
+            (c) => c.status === "open" || c.kind === "result" || c.kind === "team",
+          ),
+        );
+        setPages(pageRows);
+        setTasks(taskRows);
+        setRoutines(routineRows);
+        if (compSettings) {
+          setWakeWord(compSettings.voice_wake_word?.trim() ?? "");
+          setVoiceSendEnabled(Boolean(compSettings.voice_send_enabled));
+        }
+        if (caps) setCloudFallback(caps.cloudFallback);
+      }
       setError(old => old?.startsWith("Couldn’t refresh") ? null : old);
-      setCloudFallback(caps.cloudFallback);
     } catch (err) {
       if (version === loadVersion.current) setError("Couldn’t refresh this conversation. Pull down to try again.");
     }
@@ -212,13 +222,18 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
     lastDraftEditedRef.current = false;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let ticks = 0;
     async function poll() {
-      await loadData();
+      if (AppState.currentState === "active") {
+        const full = ticks % 5 === 0;
+        ticks += 1;
+        await loadData(full);
+      }
       if (!stopped) timer = setTimeout(poll, 6000);
     }
     void poll();
     const foreground = AppState.addEventListener("change", state => {
-      if (state === "active") void loadData();
+      if (state === "active") void loadData(true);
     });
     setLiveReply(null);
     const sub = client.subscribeBotMessages(activeBot.id, {

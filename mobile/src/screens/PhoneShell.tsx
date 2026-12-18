@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef } from "react";
 import { AppState } from "react-native";
 import { WebView } from "react-native-webview";
-import type { MachineProfile } from "../types";
+import type { ComputerScreenSnapshot, MachineProfile } from "../types";
 import type { TaskmasterClient, StreamSubscription } from "../transport/client";
 import type { ThemePalette } from "../theme";
 
@@ -46,22 +46,34 @@ export function PhoneShell({
   const ref = useRef<WebView>(null);
   const sub = useRef<{ id: number; stream: StreamSubscription } | null>(null);
   const desktop = useRef<{ id: number; stream: StreamSubscription } | null>(null);
+  const pendingFrame = useRef<{ id: number; frame: ComputerScreenSnapshot } | null>(null);
+  const frameTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  function clearPendingFrame() {
+    pendingFrame.current = null;
+    if (frameTimer.current) {
+      clearTimeout(frameTimer.current);
+      frameTimer.current = null;
+    }
+  }
   useEffect(() => () => {
     desktop.current?.stream.close();
     desktop.current = null;
+    sub.current?.stream.close();
+    sub.current = null;
+    clearPendingFrame();
   }, [client.profile.id]);
   useEffect(() => {
     const listener = AppState.addEventListener("change", state => {
       if (state === "active") return;
       desktop.current?.stream.close();
       desktop.current = null;
+      clearPendingFrame();
       ref.current?.injectJavaScript("window.dispatchEvent(new Event('pagehide'));true;");
     });
     return () => listener.remove();
   }, []);
   const current = useRef(client);
   current.current = client;
-  useEffect(() => () => sub.current?.stream.close(), []);
   // Keep credentials in the native client. A token refresh must not remount chat.
   const hosts = JSON.stringify({
     nativeVoice: true,
@@ -85,6 +97,23 @@ export function PhoneShell({
       "window.tmReceive?.(" + JSON.stringify({ id, value, error }) + ");true;",
     );
   }
+  // Coalesce frames to the latest one every 50 ms so a slow WebView never queues
+  // seconds of stale screenshots in memory.
+  function replyFrame(id: number, frame: ComputerScreenSnapshot | null) {
+    if (!frame) {
+      clearPendingFrame();
+      reply(id, null);
+      return;
+    }
+    pendingFrame.current = { id, frame };
+    if (frameTimer.current) return;
+    frameTimer.current = setTimeout(() => {
+      frameTimer.current = null;
+      const next = pendingFrame.current;
+      pendingFrame.current = null;
+      if (next) reply(next.id, next.frame);
+    }, 50);
+  }
   async function receive(raw: string) {
     const { action: name, args, id } = JSON.parse(raw);
     if (!Array.isArray(args) || typeof name !== "string") return;
@@ -94,10 +123,13 @@ export function PhoneShell({
       desktop.current?.stream.close();
       const watch = args[0];
       desktop.current = {id: watch, stream: api.subscribeDesktop(
-        frame => reply(watch, frame), () => reply(watch, null),
+        frame => replyFrame(watch, frame), () => replyFrame(watch, null),
       )};
     } else if (name === "stopDesktop") {
-      if (desktop.current?.id === args[0]) desktop.current?.stream.close();
+      if (desktop.current?.id === args[0]) {
+        desktop.current?.stream.close();
+        clearPendingFrame();
+      }
     } else if (name === "subscribe") {
       sub.current?.stream.close();
       sub.current = {

@@ -144,6 +144,7 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
     if (!client || !tracked) return;
     let alive = true;
     const tick = async () => {
+      if (AppState.currentState !== "active") return;
       const update = await work.poll(client);
       if (!alive || !update) return;
       setHistory(prev => [...prev.slice(-31), update]);

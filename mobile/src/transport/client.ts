@@ -1263,9 +1263,9 @@ export class TaskmasterClient {
     );
   }
 
-  async listBotMessages(botId: string, afterSeq = 0): Promise<BotMessageRow[]> {
+  async listBotMessages(botId: string, afterSeq = 0, knownSessions?: ComputerSessionSummary[]): Promise<BotMessageRow[]> {
     if (this.canDirect()) {
-      const summaries = await this.listComputerSessions();
+      const summaries = knownSessions ?? (await this.listComputerSessions());
       const matching = summaries.filter((x) => (x.bot_id || "taskmaster-pa") === botId).slice(0, 12);
       const detailed = await Promise.all(
         matching.map((s) => this.getComputerSession(s.id).catch(() => s))
@@ -1934,72 +1934,99 @@ export class TaskmasterClient {
     )}&vsn=1.0.0`;
     let ws: WebSocket | null = null;
     let heartbeat: ReturnType<typeof setInterval> | null = null;
+    let retry: ReturnType<typeof setTimeout> | null = null;
     let closed = false;
+    let attempts = 0;
+    const topic = `realtime:public:tm_runs:machine_id=eq.${this.machine.supabaseMachineId}`;
 
-    try {
-      ws = new WebSocket(wsUrl);
-      const topic = `realtime:public:tm_runs:machine_id=eq.${this.machine.supabaseMachineId}`;
-      ws.onopen = () => {
-        if (closed || !ws) return;
-        void this.refreshSupabaseIfNeeded().finally(() => {
-          if (closed || !ws || ws.readyState !== 1) return;
-          ws.send(
-            JSON.stringify({
-              topic,
-              event: "phx_join",
-              payload: {
-                access_token: this.machine.supabasePhoneToken,
-                config: {
-                  postgres_changes: [
-                    {
-                      event: "*",
-                      schema: "public",
-                      table: "tm_runs",
-                      filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
-                    },
-                  ],
+    const stopHeartbeat = () => {
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+    };
+
+    const connect = () => {
+      if (closed) return;
+      stopHeartbeat();
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.onopen = () => {
+          if (closed || !ws) return;
+          attempts = 0;
+          void this.refreshSupabaseIfNeeded().finally(() => {
+            if (closed || !ws || ws.readyState !== 1) return;
+            ws.send(
+              JSON.stringify({
+                topic,
+                event: "phx_join",
+                payload: {
+                  access_token: this.machine.supabasePhoneToken,
+                  config: {
+                    postgres_changes: [
+                      {
+                        event: "*",
+                        schema: "public",
+                        table: "tm_runs",
+                        filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
+                      },
+                    ],
+                  },
                 },
-              },
-              ref: "1",
-            })
-          );
-          heartbeat = setInterval(() => {
-            if (ws && ws.readyState === 1) {
-              ws.send(JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" }));
+                ref: "1",
+              })
+            );
+            stopHeartbeat();
+            heartbeat = setInterval(() => {
+              if (ws && ws.readyState === 1) {
+                ws.send(JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" }));
+              }
+            }, 25_000);
+          });
+        };
+        ws.onmessage = (msg) => {
+          try {
+            const parsed = JSON.parse(String(msg.data)) as {
+              event?: string;
+              payload?: { data?: { record?: { run_id?: string; summary_json?: RunSummary } } };
+            };
+            const rec = parsed.payload?.data?.record;
+            if (rec && rec.run_id === runId && rec.summary_json) {
+              handlers.onEvent?.(rec.summary_json);
+              if (!rec.summary_json.active) {
+                handlers.onIdle?.(rec.summary_json.phase);
+              }
             }
-          }, 25_000);
-        });
-      };
-      ws.onmessage = (msg) => {
-        try {
-          const parsed = JSON.parse(String(msg.data)) as {
-            event?: string;
-            payload?: { data?: { record?: { run_id?: string; summary_json?: RunSummary } } };
-          };
-          const rec = parsed.payload?.data?.record;
-          if (rec && rec.run_id === runId && rec.summary_json) {
-            handlers.onEvent?.(rec.summary_json);
-            if (!rec.summary_json.active) {
-              handlers.onIdle?.(rec.summary_json.phase);
-            }
+          } catch {
+            // Ignore malformed Phoenix frames.
           }
-        } catch {
-          // Ignore malformed Phoenix frames.
-        }
-      };
-      ws.onerror = () => {
+        };
+        ws.onerror = () => {
+          if (!closed) {
+            handlers.onError?.(new Error("Supabase Realtime WebSocket error"));
+          }
+        };
+        ws.onclose = () => {
+          stopHeartbeat();
+          if (closed) return;
+          attempts = Math.min(attempts + 1, 5);
+          retry = setTimeout(connect, Math.min(15_000, 500 * 2 ** attempts));
+        };
+      } catch (err) {
+        handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
         if (!closed) {
-          handlers.onError?.(new Error("Supabase Realtime WebSocket error"));
+          attempts = Math.min(attempts + 1, 5);
+          retry = setTimeout(connect, Math.min(15_000, 500 * 2 ** attempts));
         }
-      };
-    } catch (err) {
-      handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
-    }
+      }
+    };
+    connect();
 
     return {
       close: () => {
         closed = true;
-        if (heartbeat) clearInterval(heartbeat);
+        stopHeartbeat();
+        if (retry) clearTimeout(retry);
         try {
           ws?.close();
         } catch {

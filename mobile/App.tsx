@@ -235,6 +235,9 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
       progressKeys.current.set(id, fp);
       void syncRunProgressActivity(run).catch(() => {});
     }
+    if (progressKeys.current.size > 500) {
+      progressKeys.current = new Map([...progressKeys.current].slice(-250));
+    }
   }, [runs.data, hostKey]);
 
   useEffect(() => {
@@ -243,6 +246,9 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
       if (seen.current.has(key)) continue;
       seen.current.add(key);
       void notifyApprovalNeeded(item).catch(() => {});
+    }
+    if (seen.current.size > 500) {
+      seen.current = new Set([...seen.current].slice(-250));
     }
   }, [approvals.data, hostKey]);
 

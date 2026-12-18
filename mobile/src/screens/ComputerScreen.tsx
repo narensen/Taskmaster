@@ -126,14 +126,17 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
   useEffect(() => {
     if (!autoRefresh) return;
     let active = true;
-    const tick = async () => {
-      if (!active || preview.current.busy || AppState.currentState !== "active") return;
-      await Promise.all([loadStatus(), captureFrame(source)]);
-    };
-    const id = setInterval(() => void tick(), 4000);
+    // Capture at 4 s; status/sessions/dexter move much less often.
+    const capture = setInterval(() => {
+      if (active && AppState.currentState === "active") void captureFrame(source);
+    }, 4000);
+    const statusTimer = setInterval(() => {
+      if (active && AppState.currentState === "active") void loadStatus();
+    }, 12000);
     return () => {
       active = false;
-      clearInterval(id);
+      clearInterval(capture);
+      clearInterval(statusTimer);
     };
   }, [autoRefresh, loadStatus, captureFrame, source]);
 
@@ -176,6 +179,10 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
     }
   };
 
+  const screenUri = useMemo(
+    () => screenShot?.data ? `data:${screenShot.mime || "image/jpeg"};base64,${screenShot.data}` : null,
+    [screenShot],
+  );
   const extConnected = Boolean(status?.chrome_extension_connected || status?.chrome_extension?.connected);
   const extPaused = Boolean(status?.chrome_extension_paused || status?.chrome_extension?.paused);
   const extTabs = status?.chrome_extension_tabs ?? status?.chrome_extension?.tab_count ?? 0;
@@ -390,9 +397,9 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
           </Text>
         ) : null}
 
-        {screenShot?.data ? (
+        {screenUri ? (
           <Image
-            source={{ uri: `data:${screenShot.mime || "image/jpeg"};base64,${screenShot.data}` }}
+            source={{ uri: screenUri }}
             style={[styles.previewImg, { borderColor: theme.line }]}
             resizeMode="contain"
           />

@@ -1,6 +1,10 @@
 #cloud-config
 # Oracle Cloud Always-Free ARM64 (VM.Standard.A1.Flex — 4 OCPUs, 24 GB RAM) cloud-init
 # Paste into OCI Console -> Create Instance -> Show advanced options -> Management -> User data.
+#
+# This installs Taskmaster and its user service without blocking on an interactive
+# Tailscale login. After the instance boots, SSH in, run `sudo tailscale up --ssh`,
+# then `systemctl --user restart taskmaster` (see README.md).
 package_update: true
 package_upgrade: true
 packages:
@@ -14,9 +18,9 @@ packages:
   - build-essential
   - pkg-config
   - libssl-dev
+  - tar
   - unzip
-  - qrencode
 
 runcmd:
   - |
-    su - ubuntu -c 'curl -fsSL https://raw.githubusercontent.com/narensen/Taskmaster/main/deploy/oracle-arm/setup-oracle-vm.sh | bash'
+    su - ubuntu -c 'tmp=$(mktemp) || exit 1; if curl -fsSL https://raw.githubusercontent.com/narensen/Taskmaster/main/deploy/oracle-arm/setup-oracle-vm.sh -o "$tmp"; then TASKMASTER_DEFER_TAILSCALE=1 bash "$tmp"; rc=$?; else rc=1; fi; rm -f "$tmp"; exit "$rc"'

@@ -42,7 +42,7 @@ def handoff(req, project):
     entries = json.loads(config.read_text()) if config.exists() else []
     targets = {}
     for entry in entries:
-        if Path(entry["project"]).resolve() != project.resolve():
+        if not Path(entry["project"]).is_absolute() or Path(entry["project"]).resolve() != project.resolve():
             continue
         name = entry["name"]
         if not name or name in targets:
@@ -57,6 +57,9 @@ def handoff(req, project):
                             for name, t in targets.items()]}
     if req.get("action") != "transfer" or req.get("name") not in targets:
         raise ValueError
+    root = run_git(["-C", str(project), "rev-parse", "--show-toplevel"])
+    if root.returncode or Path(root.stdout.rstrip("\n")).resolve() != project.resolve():
+        raise ValueError("Select the repository root before transferring")
     target = targets[req["name"]]
     with tempfile.TemporaryDirectory() as stage:
         manifest, package = export_package(str(project), str(Path(stage) / "package"))

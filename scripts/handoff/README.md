@@ -240,3 +240,32 @@ python3 -m unittest discover -s scripts/handoff -p 'test_*.py'
 # or
 python3 scripts/handoff/test_handoff.py
 ```
+
+## Devices transfer targets
+
+On the computer running the daemon, create `~/.taskmaster/handoff-targets.json`
+with a JSON array. Each entry allows one project to be sent to one SSH alias
+and destination. Use absolute paths. The destination must be fresh.
+
+```json
+[
+  {
+    "name": "Oracle lab",
+    "project": "/home/example/my-project",
+    "host": "oracle-lab",
+    "script": "/home/ubuntu/Taskmaster/scripts/handoff/handoff.py",
+    "destination": "/home/ubuntu/projects/my-project"
+  }
+]
+```
+
+The source project must be the root of the Git repository. Configure the alias,
+SSH identity and trusted host key on the daemon machine. Install the handoff
+script, Python 3 and Git on the destination first. Keep credentials out of this
+file. Restrict access to your user. Devices shows only matching targets. The
+browser submits the target name and the daemon resolves all paths locally.
+
+A confirmed transfer includes the entire reachable Git history. Check that
+history for sensitive files before sharing it. Transfer leaves the original
+checkout and running agents in place. To transfer another checkpoint later,
+choose a fresh destination.

@@ -690,7 +690,28 @@ def paste_via_clipboard(text):
             _set_clipboard_bg([xclip, '-i', '-selection', 'clipboard'], prev)
     return ok
 
-def call_portal(fn, handle_token, *args, timeout_sec=60):
+def portal_dialog_visible():
+    try:
+        Atspi, desk = _atspi_desktop()
+    except Exception:
+        return None
+    try:
+        for i in range(desk.get_child_count()):
+            app = desk.get_child_at_index(i)
+            if not app or (app.get_name() or '').strip() != 'xdg-desktop-portal-gnome':
+                continue
+            for j in range(min(10, app.get_child_count())):
+                win = app.get_child_at_index(j)
+                if not win or (win.get_name() or '').strip() != 'Remote Desktop':
+                    continue
+                states = [s.value_nick for s in win.get_state_set().get_states()]
+                if 'showing' in states or 'visible' in states:
+                    return True
+        return False
+    except Exception:
+        return None
+
+def call_portal(fn, handle_token, *args, timeout_sec=60, watch_dialog=False):
     loop = GLib.MainLoop()
     holder = {'code': -1, 'results': {}}
     req_path = f'/org/freedesktop/portal/desktop/request/{sender_token}/{handle_token}'
@@ -713,11 +734,32 @@ def call_portal(fn, handle_token, *args, timeout_sec=60):
             pass
         raise
     tid = GLib.timeout_add_seconds(timeout_sec, loop.quit)
+    watch_tid = None
+    if watch_dialog:
+        state = {'seen': False, 'gone_since': None}
+        def check_dialog():
+            vis = portal_dialog_visible()
+            if vis is None:
+                return True
+            if vis:
+                state['seen'] = True
+                state['gone_since'] = None
+            elif state['seen']:
+                now = time.monotonic()
+                if state['gone_since'] is None:
+                    state['gone_since'] = now
+                elif now - state['gone_since'] >= 1.5:
+                    holder['code'] = -2
+                    loop.quit()
+            return True
+        watch_tid = GLib.timeout_add(250, check_dialog)
     loop.run()
-    try:
-        GLib.source_remove(tid)
-    except Exception:
-        pass
+    for source in (tid, watch_tid):
+        if source is not None:
+            try:
+                GLib.source_remove(source)
+            except Exception:
+                pass
     try:
         sig.remove()
     except Exception:
@@ -869,7 +911,7 @@ def connect():
     h_start = f'h_start_{tok_suffix}'
     code, res = call_portal(rd.Start, h_start, dbus.ObjectPath(sh), '', {
         'handle_token': dbus.String(h_start),
-    }, timeout_sec=90)
+    }, timeout_sec=90, watch_dialog=True)
     if code != 0:
         close_portal_session(sh)
         if saved and TOKEN_PATH:
@@ -877,8 +919,10 @@ def connect():
                 os.remove(TOKEN_PATH)
             except Exception:
                 pass
+        if code == -2:
+            return {'ok': False, 'error': 'The Remote Desktop dialog closed without a screen selected. Click Grant cursor again, click your display card, turn on "Allow Remote Interaction", then click Share.'}
         if code < 0:
-            return {'ok': False, 'error': 'Timed out waiting for the Remote Desktop dialog. Click Grant cursor and approve the dialog.'}
+            return {'ok': False, 'error': 'Timed out waiting for the Remote Desktop dialog. Click Grant cursor again, click your display card, turn on "Allow Remote Interaction", then click Share.'}
         return {'ok': False, 'error': 'Remote Desktop permission was cancelled or denied in the system dialog.'}
 
     restore = res.get('restore_data')
@@ -896,13 +940,13 @@ def connect():
     devices = int(res.get('devices', 0) or 0)
     if (devices & 3) != 3:
         close_portal_session(sh)
-        return {'ok': False, 'error': 'Screen sharing started without remote control. Click Grant cursor again, turn on "Allow Remote Interaction" in the Remote Desktop dialog, then click Share.'}
+        return {'ok': False, 'error': 'Screen sharing started without remote control. Click Grant cursor again, click your display card, turn on "Allow Remote Interaction", then click Share.'}
 
     _pw_grabber.stop()
     streams = res.get('streams', [])
     if not streams:
         close_portal_session(sh)
-        return {'ok': False, 'error': 'Remote Desktop started with no monitor stream. Select your screen in the dialog and click Share.'}
+        return {'ok': False, 'error': 'Remote Desktop started with no monitor stream. Click Grant cursor again, click your display card, then click Share.'}
     node_id, props = streams[0]
     size = props.get('size', (0, 0))
     session_handle = dbus.ObjectPath(sh)
@@ -1593,5 +1637,8 @@ mod tests {
         assert!(HELPER_SCRIPT.contains("'cursor_mode': dbus.UInt32(2)"));
         assert!(HELPER_SCRIPT.contains("Allow Remote Interaction"));
         assert!(HELPER_SCRIPT.contains("devices = int(res.get('devices', 0) or 0)"));
+        assert!(HELPER_SCRIPT.contains("portal_dialog_visible"));
+        assert!(HELPER_SCRIPT.contains("watch_dialog=True"));
+        assert!(HELPER_SCRIPT.contains("click your display card"));
     }
 }

@@ -1311,10 +1311,10 @@ export function AssistantWorkspace({
   const connectWayland = async () => {
     setConnectingWayland(true);
     setError(null);
-    // The portal dialog is a system window; explain the non-obvious switch before it opens.
+    // The portal dialog is a system window; explain the non-obvious display and switch before it opens.
     toast(
       "Approve the Remote Desktop dialog",
-      'Turn on "Allow Remote Interaction", choose your screen, then click Share.',
+      'Click your display card to select it, turn on "Allow Remote Interaction", then click Share.',
     );
     try {
       const res = await api.computerWaylandConnect();
@@ -2227,7 +2227,7 @@ export function AssistantWorkspace({
       title={
         caps.wayland_remote_connected
           ? "Native GNOME Wayland RemoteDesktop cursor & keyboard control"
-          : 'Grant Wayland cursor control. In the Remote Desktop dialog, turn on "Allow Remote Interaction" and click Share.'
+          : 'Grant Wayland cursor control. In the Remote Desktop dialog, click your display card, turn on "Allow Remote Interaction", and click Share.'
       }
     >
       <MousePointer2 size={12} aria-hidden />

@@ -1,15 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Image,
   Linking,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
-  Text,
-  TextInput,
   View,
 } from "react-native";
+import { Text, TextInput } from "../components/UI";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { scanOffer } from "../store/machineLogic";
 import type { ThemePalette } from "../theme";
@@ -197,6 +197,10 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       keyboardShouldPersistTaps="handled"
     >
       {assistant && <Assistant persona={assistant === "persona"} theme={theme} context={() => ""} close={() => setAssistant(undefined)} />}
+      {!scanning && <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 18 }}>
+        <Image source={require("../../assets/bots/icon.png")} style={{ width: 46, height: 46, borderRadius: 14 }} />
+        <Text style={{ color: theme.ink, fontSize: 21, fontWeight: "600" }}>Taskmaster</Text>
+      </View>}
       <View style={styles.headerRow}>
         <View style={{ flex: 1 }}>
           <Text style={[styles.title, { color: theme.ink }]}>Pair your computer</Text>
@@ -231,7 +235,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         onPress={() => { setManual(!manual); setError(null); }}>
         <Text style={{ color: theme.ink }}>{manual ? "Hide manual setup" : "Use a link or enter details"}</Text>
       </Pressable>}
-      {!scanning && !busy && !onCancel && Platform.OS === "android" && (
+      {!manual && !scanning && !busy && !onCancel && Platform.OS === "android" && (
         <View style={{ gap: 12 }}>
         <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant("persona")}>
           <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>PersonaPlex</Text>
@@ -246,7 +250,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       {manual && <>
       <View style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]}>
         <Text style={[styles.label, { color: theme.muted }]}>
-          Paste QR / Pairing Link (`taskmaster://pair#...` or `http://100.x.y.z:8737/pair#code=...`)
+          Pairing link
         </Text>
         <TextInput
           value={pasteInput}
@@ -412,9 +416,9 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
 }
 
 const styles = StyleSheet.create({
-  container: { padding: 16, gap: 14, paddingBottom: 36 },
+  container: { padding: 22, paddingTop: 32, gap: 14, paddingBottom: 36 },
   headerRow: { flexDirection: "row", alignItems: "flex-start", gap: 12 },
-  title: { fontSize: 22, fontWeight: "700" },
+  title: { fontSize: 28, fontWeight: "600", letterSpacing: -0.8 },
   subtitle: { fontSize: 13, lineHeight: 18, marginTop: 4 },
   cancelBtn: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 6 },
   section: { borderWidth: 1, borderRadius: 12, padding: 12, gap: 10 },
@@ -430,6 +434,6 @@ const styles = StyleSheet.create({
   roleRow: { flexDirection: "row", gap: 8 },
   roleChip: { flex: 1, borderWidth: 1, borderRadius: 8, paddingVertical: 8, alignItems: "center" },
   errorBox: { borderWidth: 1, borderRadius: 10, padding: 10 },
-  primaryBtn: { borderRadius: 10, paddingVertical: 13, alignItems: "center" },
-  primaryBtnText: { fontSize: 14, fontWeight: "700" },
+  primaryBtn: { borderRadius: 14, minHeight: 50, justifyContent: "center", paddingVertical: 13, alignItems: "center" },
+  primaryBtnText: { fontSize: 16, fontWeight: "700" },
 });

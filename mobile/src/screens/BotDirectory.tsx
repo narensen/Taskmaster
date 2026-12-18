@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { AppState, FlatList, Image, Platform, Pressable, Text, TextInput, View } from "react-native";
+import { AppState, FlatList, Image, Platform, View } from "react-native";
 import type { BotSummary, ComputerSessionSummary } from "../types";
 import { botActivity } from "../store/botActivity";
-import { useBack } from "../components/UI";
+import { Pressable, Text, TextInput, useBack } from "../components/UI";
 import { Assistant } from "./Assistant";
 import { BotChat, type BotsScreenProps } from "./BotsScreen";
 
@@ -108,23 +108,29 @@ export function BotsScreen(props: BotsScreenProps) {
   const query = search.trim().toLowerCase();
   const rows: (BotSummary | ComputerSessionSummary)[] = history ? snapshot?.sessions ?? [] :
     snapshot?.bots.filter(b => b.name.toLowerCase().includes(query)) ?? [];
-  return <View style={{ flex: 1, paddingHorizontal: 16, gap: 12, paddingTop: 12 }}>
-    {voice && <Assistant persona={voice === "persona"} theme={theme} client={client} context={runContext} close={() => setVoice(undefined)} />}
-    {Platform.OS === "android" && <Pressable accessibilityRole="button" accessibilityLabel="Talk to PersonaPlex"
-      onPress={() => setVoice("persona")} style={{ backgroundColor: theme.ink, borderRadius: 18, padding: 18, flexDirection: "row", alignItems: "center", gap: 14 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-        {[12, 24, 36, 18, 28, 12].map((height, i) => <View key={i} style={{ height, width: 3, borderRadius: 3, backgroundColor: theme.bg }} />)}
-      </View>
-      <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ color: theme.bg, fontSize: 19, fontWeight: "600" }}>PersonaPlex</Text>
-        <Text style={{ color: theme.bg }}>Live voice conversation</Text>
-      </View>
-      <Text style={{ color: theme.bg, fontSize: 22 }}>↗</Text>
-    </Pressable>}
-    <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-      {Platform.OS === "android" && button("Assistant", () => setVoice("assistant"))}
+  const header = <View style={{ gap: 14, paddingTop: 16, paddingBottom: 4 }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+      <Text accessibilityRole="header" style={{ color: theme.ink, fontSize: 30, letterSpacing: -1, fontWeight: "600" }}>Bots</Text>
       {button(setup ? "Close setup" : "+ New bot", () => setSetup(!setup), true)}
     </View>
+    {Platform.OS === "android" && !setup && !history &&
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+        {(["persona", "assistant"] as const).map(mode => {
+          const persona = mode === "persona";
+          const color = persona ? theme.bg : theme.ink;
+          return <Pressable key={mode} onPress={() => setVoice(mode)}
+            style={{ flexGrow: 1, flexBasis: 136, padding: 16, borderRadius: 18, gap: 4,
+              backgroundColor: persona ? theme.ink : theme.surfaceElevated }}>
+            <View style={{ height: 32, flexDirection: "row", alignItems: "center", gap: 3, marginBottom: 8 }}>
+              {persona ? [9, 18, 28, 14, 22, 10].map((height, i) =>
+                <View key={i} style={{ height, width: 3, borderRadius: 2, backgroundColor: color }} />)
+                : <Image source={portraits["/icon.png"]} style={{ width: 32, height: 32, borderRadius: 10 }} />}
+            </View>
+            <Text style={{ color, fontSize: 17, fontWeight: "600" }}>{persona ? "PersonaPlex" : "Assistant"}</Text>
+            <Text style={{ color, fontSize: 14 }}>{persona ? "Live voice" : "Chat & reminders"}</Text>
+          </Pressable>;
+        })}
+      </View>}
     {setup && <>
       <TextInput style={field} value={prompt} onChangeText={setPrompt} placeholder="Describe a new bot…" placeholderTextColor={theme.muted} />
       {button(creating ? "Creating…" : "Create bot", () => void create())}
@@ -141,8 +147,12 @@ export function BotsScreen(props: BotsScreenProps) {
     {!!(error || snapshot?.warning) && <Pressable onPress={refresh} style={{ paddingVertical: 8 }}>
       <Text style={{ color: theme.ink }}>{error || snapshot?.warning} · Retry</Text>
     </Pressable>}
-    <FlatList key={String(history)} data={rows} keyExtractor={item => item.id} refreshing={refreshing} onRefresh={refresh}
-      keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 10, paddingBottom: 24 }}
+  </View>;
+  return <View style={{ flex: 1 }}>
+    {voice && <Assistant persona={voice === "persona"} theme={theme} client={client} context={runContext} close={() => setVoice(undefined)} />}
+    <FlatList data={rows} keyExtractor={item => (history ? "run-" : "bot-") + item.id} refreshing={refreshing} onRefresh={refresh}
+      keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" ListHeaderComponent={header}
+      contentContainerStyle={{ paddingHorizontal: 18, paddingBottom: 32 }}
       ListEmptyComponent={<Text style={{ color: theme.muted }}>{!snapshot ? error ? "" : "Syncing…" : history ? "No runs yet." : query ? "No matching bots." : "No bots yet."}</Text>}
       renderItem={({ item }) => {
         const bot = "task" in item ? byId.get(item.bot_id || "taskmaster-pa") : item;
@@ -152,14 +162,14 @@ export function BotsScreen(props: BotsScreenProps) {
         const status = session?.status === "needs_human" ? "Waiting for you" :
           session?.status === "running" ? "Working" : session?.status.replaceAll("_", " ");
         return <Pressable accessibilityRole="button" disabled={!bot} onPress={() => open(bot)}
-          style={{ padding: 16, gap: 14, flexDirection: "row", alignItems: "center", backgroundColor: theme.surface, borderWidth: 1, borderColor: theme.line, borderRadius: 18 }}>
-          {!history && <Image source={portraits[bot?.avatar || ""] ?? portraits["/bots/spark-bot.png"]} resizeMode="contain" style={{ width: 76, height: 76 }} />}
+          style={{ paddingVertical: 18, gap: 14, flexDirection: "row", alignItems: "center", borderBottomWidth: 1, borderColor: theme.line }}>
+          {!history && <Image source={portraits[bot?.avatar || ""] ?? portraits["/bots/spark-bot.png"]} resizeMode="contain" style={{ width: 62, height: 62, borderRadius: 16 }} />}
           <View style={{ flex: 1, gap: 5 }}>
-            <Text style={{ color: theme.ink, fontSize: 18, fontWeight: "600" }}>{bot?.name || session?.bot_name || "Bot"}</Text>
-            {session && <Text style={{ color: theme.muted }}>{status} · {new Date(session.created_at * 1000).toLocaleString()}</Text>}
+            <Text style={{ color: theme.ink, fontSize: 17, fontWeight: "600" }}>{bot?.name || session?.bot_name || "Bot"}</Text>
+            {session && <Text style={{ color: theme.muted }}>{status} · {new Date(session.created_at * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</Text>}
             {!!detail && <Text numberOfLines={2} style={{ color: theme.muted, lineHeight: 19 }}>{detail}</Text>}
-            {bot && <Text style={{ color: theme.ink, fontWeight: "500", marginTop: 4 }}>Open chat ↗</Text>}
           </View>
+          {bot && <Text style={{ color: theme.muted, fontSize: 24 }}>›</Text>}
         </Pressable>;
       }} />
   </View>;

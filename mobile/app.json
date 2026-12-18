@@ -2,7 +2,13 @@
   "expo": {
     "name": "Taskmaster",
     "slug": "taskmaster-mobile",
-    "version": "2.5.1",
+    "version": "2.5.2",
+    "icon": "./assets/bots/icon.png",
+    "splash": {
+      "image": "./assets/bots/icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#000000"
+    },
     "orientation": "portrait",
     "scheme": "taskmaster",
     "userInterfaceStyle": "automatic",
@@ -19,6 +25,11 @@
     },
     "android": {
       "package": "dev.taskmaster.mobile",
+      "versionCode": 3,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/bots/icon.png",
+        "backgroundColor": "#000000"
+      },
       "permissions": [
         "android.permission.RECORD_AUDIO",
         "android.permission.CAMERA",
@@ -27,6 +38,7 @@
       ]
     },
     "plugins": [
+      "./scripts/withLauncherInset",
       [
         "expo-notifications",
         {

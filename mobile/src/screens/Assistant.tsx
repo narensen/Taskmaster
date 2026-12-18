@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AppState, KeyboardAvoidingView, Modal, PermissionsAndroid, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { AppState, KeyboardAvoidingView, Modal, PermissionsAndroid, Pressable, ScrollView, View } from "react-native";
+import { Text, TextInput } from "../components/UI";
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as Notifications from "expo-notifications";
 import { getLocalVoiceNative } from "../../modules/taskmaster-local-voice";
@@ -194,26 +195,30 @@ export function Assistant({ theme, client, context, close, persona = false }: {
           <Text style={{ color: theme.ink, fontSize: 24, fontWeight: "600" }}>{persona ? "PersonaPlex" : "Assistant"}</Text>
           {button("Close", close)}
         </View>
-        {persona && !duplex ? <View style={{ flex: 1, justifyContent: "center", gap: 20 }}>
-          <Text style={{ color: theme.ink, fontSize: 30, fontWeight: "600" }}>Talk to PersonaPlex</Text>
-          <Text style={{ color: theme.muted, fontSize: 16, lineHeight: 24 }}>A voice-only conversation with your computer. You can interrupt at any time. For text, tasks and reminders, use Assistant.</Text>
-          {client?.transportMeta.tier === "direct"
-            ? button("Start voice call", () => void start(true), true)
-            : <Text style={{ color: theme.ink, lineHeight: 22 }}>{client ? "Cloud relay supports Assistant chat. For PersonaPlex, open Devices and pair using your computer’s direct HTTPS link." : "Close this screen and scan your computer’s direct HTTPS pairing QR to enable calls."}</Text>}
+        {persona || duplex ? <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", gap: 22, paddingHorizontal: 8 }}>
+          <View accessible={false} style={{ alignSelf: "center", alignItems: "center", justifyContent: "center",
+            width: 132, height: 132, borderRadius: 66, backgroundColor: theme.ink, flexDirection: "row", gap: 5 }}>
+            {[14, 32, 54, 24, 44, 30, 12].map((height, index) =>
+              <View key={index} style={{ height, width: 5, backgroundColor: theme.bg, borderRadius: 3 }} />)}
+          </View>
+          <Text accessibilityLiveRegion="polite" style={{ color: theme.ink, textAlign: "center", fontSize: 26, letterSpacing: -0.6, fontWeight: "600" }}>
+            {duplex ? phase : client?.transportMeta.tier === "direct" ? "Ready to talk" : "Connect your computer"}
+          </Text>
+          <Text style={{ color: theme.muted, fontSize: 16, lineHeight: 24, textAlign: "center" }}>
+            {duplex || client?.transportMeta.tier === "direct"
+              ? "Audio streams to your computer. Speak anytime, even during a reply. Headphones help reduce echo."
+              : client ? "Open Devices and pair with your computer’s direct HTTPS link. Cloud relay supports Assistant chat."
+              : "Close this screen and scan your computer’s direct HTTPS pairing QR code."}
+          </Text>
           {error && <Text accessibilityRole="alert" style={{ color: theme.ink }}>{error}</Text>}
-        </View> : duplex ? <View style={{ flex: 1, justifyContent: "center", gap: 20 }}>
-          <Text style={{ color: theme.ink, fontSize: 26, fontWeight: "600" }}>PersonaPlex</Text>
-          <Text style={{ color: theme.muted, lineHeight: 22 }}>Audio goes directly to your computer. Speak anytime, even during a reply. Use headphones to reduce echo. Switch back to Assistant for reminders and actions.</Text>
-          <Text accessibilityLiveRegion="polite" style={{ color: theme.ink }}>{phase}</Text>
-          {button("End call", end, true)}
-        </View> : <>
-        {client && !live && <View style={{ gap: 6 }}>
-          {button("Call PersonaPlex", () => void start(true))}
-          <Text style={{ color: theme.muted }}>Streams microphone audio to your computer for voice-only conversation.</Text>
-        </View>}
-        <Text style={{ color: theme.muted, lineHeight: 19 }}>{client
-          ? "Questions and recent work go to your computer, via the relay when needed. Calendar, alarms and reminders stay here unless you share them."
-          : "Phone commands work without pairing. Connect your computer for general conversation."} Live listens while this screen is open.</Text>
+          {duplex ? button("End call", end, true) : client?.transportMeta.tier === "direct" && button("Start voice call", () => void start(true), true)}
+        </ScrollView> : <>
+        <ScrollView ref={scroll} style={{ flex: 1 }} contentContainerStyle={{ gap: 12, paddingBottom: 14 }}
+          keyboardShouldPersistTaps="handled" onContentSizeChange={() => { if (history.length) scroll.current?.scrollToEnd(); }}>
+        {!history.length && <Text style={{ color: theme.muted, fontSize: 15, lineHeight: 22 }}>{client
+          ? "Questions and recent work go to your computer. Your day stays private unless you share it."
+          : "Alarms and reminders work on this phone. Pair your computer for chat."}</Text>}
+        {client && !live && !history.length && client.transportMeta.tier === "direct" && button("Call PersonaPlex", () => void start(true))}
         {client && button(shareDay ? "Stop sharing my day" : "Share my day with the model", () => {
           if (shareDay) {
             generation.current++;
@@ -228,7 +233,7 @@ export function Assistant({ theme, client, context, close, persona = false }: {
             }, report);
           }
         })}
-        <ScrollView ref={scroll} keyboardShouldPersistTaps="handled" onContentSizeChange={() => scroll.current?.scrollToEnd()}>
+
           {!history.length && <View style={{ gap: 8 }}>
             {button("My day", () => void submit("My day"))}
             {button("Next alarm", () => void submit("Next alarm"))}
@@ -246,7 +251,7 @@ export function Assistant({ theme, client, context, close, persona = false }: {
           <TextInput style={{ flex: 1, color: theme.ink, borderWidth: 1, borderColor: theme.line, paddingHorizontal: 12, borderRadius: 14 }}
             value={draft} onChangeText={setDraft} placeholder="Ask anything" placeholderTextColor={theme.muted} onSubmitEditing={() => void submit(draft)} />
           {draft.trim() ? button("Send", () => void submit(draft), true) : null}
-          {button(live ? "End live" : "Go live", live ? end : () => void start(), !live)}
+          {(live || !draft.trim()) && button(live ? "End live" : "Go live", live ? end : () => void start(), !live)}
         </View>
         </>}
       </KeyboardAvoidingView>

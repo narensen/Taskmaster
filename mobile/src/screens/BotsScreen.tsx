@@ -9,10 +9,9 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
-  Text,
-  TextInput,
   View,
 } from "react-native";
+import { Text, TextInput } from "../components/UI";
 import * as Haptics from "expo-haptics";
 import type { ThemePalette } from "../theme";
 import type {
@@ -98,6 +97,7 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
   const [pages, setPages] = useState<BotPage[]>([]);
   const [tasks, setTasks] = useState<BotTask[]>([]);
   const [openPage, setOpenPage] = useState<BotPage | null>(null);
+  const [tools, setTools] = useState(false);
   const [t3Open, setT3Open] = useState(false);
   const [t3Error, setT3Error] = useState("");
   const [t3Status, setT3Status] = useState<T3CodeStatusSummary | null>(null);
@@ -523,11 +523,12 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
         <>
           <View style={styles.hero}>
             <Pressable accessibilityRole="button" onPress={back} style={{ minHeight: 44, justifyContent: "center" }}>
-              <Text style={{ color: theme.muted }}>‹ Directory</Text>
+              <Text style={{ color: theme.muted, fontSize: 16 }}>‹ Bots</Text>
             </Pressable>
             <Text numberOfLines={1} style={{ flex: 1, color: theme.ink, fontSize: 18, fontWeight: "600" }}>{activeBot.name}</Text>
-            <Pressable onPress={() => setT3Open(!t3Open)} style={{ paddingVertical: 14 }}>
-              <Text style={{ color: theme.ink }}>T3 Code</Text>
+            <Pressable accessibilityRole="button" accessibilityState={{ expanded: tools }}
+              onPress={() => setTools(!tools)} style={{ minHeight: 44, justifyContent: "center" }}>
+              <Text style={{ color: theme.ink, fontWeight: "600" }}>{tools ? "Done" : "Tools"}</Text>
             </Pressable>
             {Platform.OS === "android" && <Pressable onPress={() => {
               void stopMobileSpeech();
@@ -536,6 +537,8 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
               <Text style={{ color: theme.ink }}>Voice</Text>
             </Pressable>}
           </View>
+          {tools && <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled
+            style={{ maxHeight: "45%", flexGrow: 0, backgroundColor: theme.surface, borderColor: theme.line, borderBottomWidth: 1 }}>
           <Pressable accessibilityRole="button" onPress={() => void showProviders()}
             style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: 16, gap: 10, minHeight: 44 }}>
             <Text style={{ color: theme.ink, fontWeight: "600" }}>Provider settings</Text>
@@ -577,6 +580,10 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
               </View>
             </View>
           </Modal>
+          <Pressable accessibilityRole="button" accessibilityState={{ expanded: t3Open }}
+            onPress={() => setT3Open(!t3Open)} style={{ paddingHorizontal: 16, minHeight: 46, justifyContent: "center" }}>
+            <Text style={{ color: theme.ink }}>{t3Open ? "Hide T3 Code" : "T3 Code"}</Text>
+          </Pressable>
           {t3Open ? (
             <View style={{ paddingHorizontal: 16, paddingBottom: 10, gap: 8, borderBottomWidth: 1, borderBottomColor: theme.line }}>
               <Text style={{ color: theme.ink, fontSize: 13, fontWeight: "600" }}>
@@ -904,6 +911,9 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
             </ScrollView>
           ) : null}
 
+          </ScrollView>}
+      {(liveJob || voicePhase !== "idle" || error || cards.length > 0) && <ScrollView
+        style={{ flexGrow: 0, maxHeight: tools ? "15%" : "30%" }} keyboardShouldPersistTaps="handled">
       {liveJob ? (
         <View style={[styles.jobCard, { backgroundColor: theme.surface, borderColor: theme.line, borderLeftColor: accent, borderLeftWidth: 3 }]}>
           <Text style={[styles.jobStatus, { color: theme.ink }]}>
@@ -1016,7 +1026,9 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
         </View>
       ) : null}
 
+      </ScrollView>}
       <FlatList
+        style={{ flex: 1 }}
         ref={list}
         onScroll={({ nativeEvent: e }) => {
           follow.current = e.contentSize.height - e.layoutMeasurement.height - e.contentOffset.y < 80;
@@ -1079,13 +1091,21 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
         }
         ListEmptyComponent={
           <Text style={[styles.empty, { color: theme.muted }]}>
-            Ask {activeBot.name} by typing or holding Hold to Talk.
+            Message {activeBot.name} or hold to talk.
           </Text>
         }
       />
 
-      <View style={[styles.composer, { borderTopColor: accent, backgroundColor: theme.surface }]}>
+      <View style={[styles.composer, { borderColor: theme.line, backgroundColor: theme.surface }]}>
+        <TextInput
+          value={draft} onChangeText={setDraft} accessibilityLabel="Message" multiline
+          placeholder={liveJob ? "Ask about progress or steer…" : `Message ${activeBot.name}…`}
+          placeholderTextColor={theme.muted}
+          style={{ color: theme.ink, minHeight: 48, maxHeight: 112, fontSize: 16, paddingHorizontal: 6 }}
+        />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
         <Pressable
+          accessibilityRole="button" accessibilityLabel="Hold to talk"
           onPressIn={() => void handleVoiceStart()}
           onPressOut={() => void handleVoiceStop()}
           style={[
@@ -1112,22 +1132,16 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
                   : "Hold to Talk"}
           </Text>
         </Pressable>
-        <TextInput
-          value={draft}
-          onChangeText={setDraft}
-          placeholder={liveJob ? "Ask progress or /steer..." : `Message ${activeBot.name}...`}
-          placeholderTextColor={theme.muted}
-          style={[styles.input, { color: theme.ink, borderColor: theme.line, flex: 1 }]}
-          onSubmitEditing={() => void dispatchText(draft, false)}
-        />
         <Pressable
+          accessibilityRole="switch" accessibilityState={{ checked: autoSpeak }} accessibilityLabel="Read replies aloud"
           onPress={() => setAutoSpeak((v) => !v)}
           style={[styles.ghostBtn, { borderColor: theme.line }]}
         >
-          <Text style={{ color: autoSpeak ? theme.ink : theme.muted, fontSize: 11 }}>
-            {autoSpeak ? "Voice On" : "Muted"}
+          <Text style={{ color: autoSpeak ? theme.ink : theme.muted, fontSize: 13 }}>
+            {autoSpeak ? "Read aloud" : "Muted"}
           </Text>
         </Pressable>
+        <View style={{ flex: 1 }} />
         {liveJob && draft.trim() ? (
           <Pressable
             disabled={submitting}
@@ -1153,9 +1167,9 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
           </Pressable>
         ) : null}
         <Pressable
-          disabled={submitting || !draft.trim()}
+          accessibilityRole="button" disabled={submitting || !draft.trim()}
           onPress={() => void dispatchText(draft, false)}
-          style={[styles.sendBtn, { backgroundColor: theme.accentBg }]}
+          style={[styles.sendBtn, { backgroundColor: theme.accentBg, opacity: submitting || !draft.trim() ? 0.5 : 1 }]}
         >
           {submitting ? (
             <ActivityIndicator size="small" color={theme.accentInk} />
@@ -1165,6 +1179,7 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
             </Text>
           )}
         </Pressable>
+        </View>
       </View>
         </>
       ) : null}
@@ -1174,7 +1189,7 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  hero: { flexDirection: "row", alignItems: "center", paddingHorizontal: 14, paddingTop: 14, paddingBottom: 10, gap: 12 },
+  hero: { flexDirection: "row", alignItems: "center", paddingHorizontal: 14, paddingVertical: 4, gap: 14 },
   botTabs: { paddingHorizontal: 12, paddingVertical: 8, gap: 8, flexGrow: 0 },
   botTab: { borderWidth: 1, borderTopWidth: 3, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
   jobCard: { marginHorizontal: 12, marginBottom: 8, padding: 12, borderWidth: 1, borderRadius: 16, gap: 6 },
@@ -1188,11 +1203,11 @@ const styles = StyleSheet.create({
   listContent: { padding: 12, gap: 8, flexGrow: 1 },
   msgCard: { borderRadius: 16, padding: 12, gap: 6 },
   msgRole: { fontSize: 11, textTransform: "uppercase", fontFamily: "monospace" },
-  msgText: { fontSize: 15, lineHeight: 23 },
+  msgText: { fontSize: 16, lineHeight: 24 },
   empty: { padding: 20, textAlign: "center", fontSize: 13 },
-  composer: { flexDirection: "row", borderTopWidth: 1, padding: 10, gap: 6, alignItems: "center" },
-  voiceBtn: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8 },
-  ghostBtn: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 8 },
-  sendBtn: { borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 },
+  composer: { borderWidth: 1, marginHorizontal: 12, marginVertical: 8, padding: 8, borderRadius: 20 },
+  voiceBtn: { minHeight: 44, justifyContent: "center", borderWidth: 1, borderRadius: 14, paddingHorizontal: 10, paddingVertical: 8 },
+  ghostBtn: { minHeight: 44, justifyContent: "center", borderWidth: 1, borderRadius: 14, paddingHorizontal: 8, paddingVertical: 8 },
+  sendBtn: { minHeight: 44, justifyContent: "center", borderRadius: 14, paddingHorizontal: 12, paddingVertical: 8 },
   input: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 7, fontSize: 13 },
 });

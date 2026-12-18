@@ -1,7 +1,7 @@
 import * as Notifications from "expo-notifications";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Alert, AppState, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, View, useColorScheme,
+  Alert, AppState, Image, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, View, useColorScheme,
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
@@ -40,7 +40,7 @@ export default function App() {
     <SafeAreaProvider>
       <Typography>
         <SafeAreaView style={[ui.flex, { backgroundColor: theme.bg }]}>
-          <StatusBar style={theme.mode === "dark" ? "light" : "dark"} />
+          <StatusBar backgroundColor={theme.bg} style={theme.mode === "dark" ? "light" : "dark"} />
           <KeyboardAvoidingView style={ui.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
             <Devices theme={theme} />
           </KeyboardAvoidingView>
@@ -277,9 +277,10 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     <View style={styles.frame}>
       {!runId && <View style={[styles.bar, { borderColor: theme.line }]}>
         <Action theme={theme} label="Open navigation" glyph="☰" onPress={() => setMenu(true)} />
+        {screen === "Bots" && <Image source={require("./assets/bots/icon.png")} style={{ width: 36, height: 36, borderRadius: 11 }} />}
         <Pressable style={ui.flex} accessibilityLabel={`${screen}. ${context}. Choose device or project`}
           onPress={() => navigate("Devices")}>
-          <Text style={[ui.title, { color: theme.ink }]}>{screen}</Text>
+          <Text numberOfLines={1} style={[ui.title, { color: theme.ink }]}>{screen === "Bots" ? "Taskmaster" : screen}</Text>
           <Text numberOfLines={1} style={[ui.meta, { color: theme.muted }]}>{context}</Text>
         </Pressable>
         {screen === "Bots" && <Action theme={theme} label="Alerts" onPress={() =>
@@ -288,7 +289,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
             { text: "Turn off", onPress: () => void setBotAlerts(false) },
             { text: "Turn on", onPress: () => void setBotAlerts(true) },
           ])} />}
-        {decisions.length > 0 && screen !== "Inbox" &&
+        {decisions.length > 0 && screen !== "Inbox" && screen !== "Bots" &&
           <Action theme={theme} label="Inbox" onPress={() => navigate("Inbox")} />}
       </View>}
       {runId ? <RunDetailScreen key={runId} theme={theme} client={client} runId={runId}
@@ -317,7 +318,8 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
           <SafeAreaView style={[ui.flex, { backgroundColor: theme.bg }]} onAccessibilityEscape={() => setMenu(false)}>
             <ScrollView contentContainerStyle={[styles.frame, ui.list, { flex: 0 }]}>
               <View style={[ui.row, { justifyContent: "space-between" }]}>
-                <Text accessibilityRole="header" style={[ui.heading, { color: theme.ink }]}>Taskmaster</Text>
+                <Image source={require("./assets/bots/icon.png")} style={{ width: 42, height: 42, borderRadius: 12 }} />
+                <Text accessibilityRole="header" style={[ui.heading, ui.flex, { color: theme.ink }]}>Taskmaster</Text>
                 <Action theme={theme} label="Close navigation" glyph="×" onPress={() => setMenu(false)} />
               </View>
               <Text style={[ui.meta, { color: theme.muted, marginBottom: 18 }]}>{context}</Text>

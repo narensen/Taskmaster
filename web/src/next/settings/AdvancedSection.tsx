@@ -29,6 +29,11 @@ const APPROVAL_COPY: Record<ApprovalMode, string> = {
   never: "Off",
 };
 
+function expiryText(secs: number): string {
+  if (secs < 60 || secs % 60 !== 0) return secs === 1 ? "1 second" : `${secs} seconds`;
+  return secs === 60 ? "1 minute" : `${secs / 60} minutes`;
+}
+
 export function AdvancedSection() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -274,7 +279,7 @@ export function AdvancedSection() {
           {settings?.approvals && (
             <SettingSubsection
               title="Approvals"
-              description={`Choose when actions need your yes. Unanswered requests expire after ${settings.approvals.timeout_secs} seconds.`}
+              description={`Choose when actions need your yes. Unanswered requests expire after ${expiryText(settings.approvals.timeout_secs)}.`}
             >
               <div className="tm-setting-group">
                 <div className="tm-setting-row">

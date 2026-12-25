@@ -740,14 +740,21 @@
     padding: 10px 16px;
   }
 
+  /* The list just said this. Repeating it here wraps and pushes the section down. */
+  .tm-settings-detail-sub {
+    display: none;
+  }
+
   .tm-settings-section-back {
     display: inline-flex;
+    margin-left: -12px;
     min-width: 44px;
     min-height: 44px;
     flex-shrink: 0;
   }
 
   .tm-settings-nav-head .tm-mobile-back {
+    margin-left: -12px;
     min-width: 44px;
     min-height: 44px;
     flex-shrink: 0;

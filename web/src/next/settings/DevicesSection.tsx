@@ -1,0 +1,508 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { Laptop, Monitor, RefreshCw, Server, Smartphone } from "lucide-react";
+import {
+  api,
+  type ConnectRoute,
+  type ConnectView,
+  type Device,
+  type DeviceKind,
+  type PairingOffer,
+} from "../../api";
+import { QrCode } from "../../components/QrCode";
+import { ago } from "../../format";
+import { store } from "../store/clientStore";
+import {
+  CopyAction,
+  InlineConfirm,
+  SectionEmpty,
+  SectionError,
+  SectionLoading,
+  SettingSubsection,
+} from "./sectionShared";
+
+const ROUTE_LABEL: Record<ConnectRoute["kind"], string> = {
+  "this-computer": "This computer",
+  "local-network": "Local network",
+  tailscale: "Tailscale",
+  public: "Public web",
+  network: "Network",
+};
+
+const KIND_LABEL: Record<DeviceKind, string> = {
+  phone: "Phone",
+  browser: "Browser",
+  desktop: "Desktop app",
+  machine: "Another computer",
+  agent: "External tool",
+};
+
+function DeviceIcon({ kind }: { kind: DeviceKind | string }) {
+  const props = { size: 15, strokeWidth: 1.7, "aria-hidden": true } as const;
+  if (kind === "phone") return <Smartphone {...props} />;
+  if (kind === "desktop") return <Monitor {...props} />;
+  if (kind === "machine") return <Server {...props} />;
+  return <Laptop {...props} />;
+}
+
+function PairedDeviceRow({
+  device,
+  onChanged,
+}: {
+  device: Device;
+  onChanged: () => Promise<void>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [nameDraft, setNameDraft] = useState(device.label);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [busy, setBusy] = useState<"rename" | "remove" | null>(null);
+  const [rowError, setRowError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setNameDraft(device.label);
+  }, [device.label]);
+
+  const saveRename = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = nameDraft.trim();
+    if (!trimmed || trimmed === device.label) {
+      setEditing(false);
+      return;
+    }
+    setBusy("rename");
+    setRowError(null);
+    try {
+      await api.renameDevice(device.id, trimmed);
+      setEditing(false);
+      await onChanged();
+      store.pushNotice(`Renamed to ${trimmed}.`);
+    } catch {
+      setRowError("Couldn’t rename this device. Try again.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeDevice = async () => {
+    setBusy("remove");
+    setRowError(null);
+    try {
+      await api.revokeDevice(device.id);
+      setConfirmRemove(false);
+      await onChanged();
+      store.pushNotice(`${device.label} removed.`);
+    } catch {
+      setRowError("Couldn’t remove this device. Try again.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="tm-setting-row-block" data-testid={`device-row-${device.id}`}>
+      <div className="tm-setting-row-top">
+        <div className="tm-setting-copy">
+          {editing ? (
+            <form className="tm-settings-form-row" onSubmit={(e) => void saveRename(e)}>
+              <label className="tm-settings-field" htmlFor={`device-rename-${device.id}`}>
+                <span>Device name</span>
+                <input
+                  id={`device-rename-${device.id}`}
+                  className="tm-input"
+                  value={nameDraft}
+                  maxLength={60}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  disabled={busy !== null}
+                />
+              </label>
+              <button type="submit" className="tm-btn-accent" disabled={busy !== null || !nameDraft.trim()}>
+                {busy === "rename" ? "Saving…" : "Save"}
+              </button>
+              <button
+                type="button"
+                className="tm-btn-text"
+                disabled={busy !== null}
+                onClick={() => {
+                  setNameDraft(device.label);
+                  setEditing(false);
+                }}
+              >
+                Cancel
+              </button>
+            </form>
+          ) : (
+            <>
+              <div className="tm-setting-label">
+                <DeviceIcon kind={device.kind} />
+                <span>{device.label}</span>
+                {device.current && <span className="tm-setting-status">· This device</span>}
+              </div>
+              <p className="tm-setting-desc">
+                {KIND_LABEL[device.kind] ?? device.kind}
+                {device.created ? ` · paired ${ago(device.created)}` : ""}
+                {device.last_seen ? ` · last seen ${ago(device.last_seen)}` : ""}
+              </p>
+            </>
+          )}
+        </div>
+
+        {!editing && (
+          <div className="tm-setting-actions">
+            <button
+              type="button"
+              className="tm-btn-text"
+              disabled={busy !== null}
+              onClick={() => setEditing(true)}
+            >
+              Rename
+            </button>
+            <button
+              type="button"
+              className="tm-btn-text is-danger"
+              disabled={busy !== null}
+              onClick={() => setConfirmRemove(true)}
+              data-testid={`device-remove-${device.id}`}
+            >
+              Remove
+            </button>
+          </div>
+        )}
+      </div>
+
+      {rowError && <SectionError message={rowError} />}
+
+      {confirmRemove && (
+        <InlineConfirm
+          prompt={
+            device.current
+              ? `Sign out and remove ${device.label}? You will need to sign in again here.`
+              : `Remove ${device.label}? It will be signed out right away.`
+          }
+          confirmLabel={device.current ? "Sign out" : "Confirm remove"}
+          busy={busy === "remove"}
+          onConfirm={() => void removeDevice()}
+          onCancel={() => setConfirmRemove(false)}
+          testId={`device-confirm-${device.id}`}
+        />
+      )}
+    </div>
+  );
+}
+
+export function DevicesSection() {
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [connectView, setConnectView] = useState<ConnectView | null>(null);
+  const [devices, setDevices] = useState<Device[]>([]);
+
+  const [label, setLabel] = useState("");
+  const [kind, setKind] = useState<"phone" | "browser">("phone");
+  const [offer, setOffer] = useState<PairingOffer | null>(null);
+  const [routeIndex, setRouteIndex] = useState(0);
+  const [makingOffer, setMakingOffer] = useState(false);
+  const [offerError, setOfferError] = useState<string | null>(null);
+  const [netBusy, setNetBusy] = useState<"local" | "lan" | "tailscale" | null>(null);
+  const [netError, setNetError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const load = useCallback(async (isRefresh = false) => {
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError(null);
+
+    // One batch of requests per open section (no background polling).
+    const [viewRes, devRes] = await Promise.allSettled([api.connect(), api.devices()]);
+    if (viewRes.status === "rejected" && devRes.status === "rejected") {
+      setError("Couldn’t load paired devices.");
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+    if (viewRes.status === "fulfilled") setConnectView(viewRes.value);
+    if (devRes.status === "fulfilled") setDevices(devRes.value);
+    if (devRes.status === "rejected") {
+      setError("Couldn’t load the list of paired devices.");
+    }
+    setLoading(false);
+    setRefreshing(false);
+  }, []);
+
+  useEffect(() => {
+    void load(false);
+  }, [load]);
+
+  // Local display countdown only while a pairing link is open; performs zero network calls.
+  useEffect(() => {
+    if (!offer) return;
+    setNowMs(Date.now());
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [offer]);
+
+  // Frequency x cardinality: 1 load x N paired devices (typically <= 20).
+  const pairedDevices = useMemo(
+    () => devices.filter((d) => d.kind !== "agent"),
+    [devices],
+  );
+
+  const createPairing = async (e: FormEvent) => {
+    e.preventDefault();
+    setMakingOffer(true);
+    setOfferError(null);
+    try {
+      const created = await api.createPairing({ label: label.trim(), kind });
+      setOffer(created);
+      const nonLocalIdx = created.links.findIndex((l) => l.kind !== "this-computer");
+      setRouteIndex(kind === "phone" && nonLocalIdx >= 0 ? nonLocalIdx : 0);
+    } catch {
+      setOfferError("Couldn’t create a pairing link. Try again.");
+    } finally {
+      setMakingOffer(false);
+    }
+  };
+
+  const switchNetwork = async (mode: "local" | "lan" | "tailscale") => {
+    setNetBusy(mode);
+    setNetError(null);
+    try {
+      const updated = await api.setConnectNetwork(mode);
+      setConnectView(updated);
+      store.pushNotice(
+        mode === "lan"
+          ? "Local network access turned on."
+          : mode === "tailscale"
+            ? "Tailscale access turned on."
+            : "Switched back to this computer only.",
+      );
+    } catch {
+      setNetError("Couldn’t change network access. Check your network and try again.");
+    } finally {
+      setNetBusy(null);
+    }
+  };
+
+  if (loading) {
+    return <SectionLoading label="Loading devices…" />;
+  }
+
+  if (error && !connectView && devices.length === 0) {
+    return <SectionError message={error} onRetry={() => void load(false)} />;
+  }
+
+  const activeLink = offer?.links[routeIndex] ?? offer?.links[0] ?? null;
+  const secsLeft = offer ? Math.max(0, Math.round((Date.parse(offer.expires_at) - nowMs) / 1000)) : 0;
+  const expired = Boolean(offer) && secsLeft === 0;
+  const netMode = connectView?.network_mode ?? (connectView?.only_this_computer ? "local" : "lan");
+  const canSwitchNetwork = Boolean(connectView) && netMode !== "all";
+
+  return (
+    <div className="tm-settings-section-body" data-testid="settings-devices">
+      {error && <SectionError message={error} onRetry={() => void load(true)} />}
+
+      <SettingSubsection
+        title="Pair a phone or browser"
+        description="Create a one-time QR code or pairing code. Anyone who opens it gets signed in."
+      >
+        {connectView && (
+          <div className="tm-setting-row">
+            <div className="tm-setting-copy">
+              <div className="tm-setting-label">Network access</div>
+              <p className="tm-setting-desc">
+                {connectView.routes.length > 0
+                  ? connectView.routes.map((r) => `${ROUTE_LABEL[r.kind]} (${r.address})`).join(" · ")
+                  : connectView.only_this_computer
+                    ? "This computer only"
+                    : "Available on your network"}
+              </p>
+            </div>
+            {canSwitchNetwork && (
+              <div className="tm-setting-actions">
+                {netMode !== "lan" && (
+                  <button
+                    type="button"
+                    className="tm-btn-subtle"
+                    disabled={netBusy !== null}
+                    onClick={() => void switchNetwork("lan")}
+                  >
+                    {netBusy === "lan" ? "Turning on…" : "Use local network"}
+                  </button>
+                )}
+                {netMode !== "tailscale" && (
+                  <button
+                    type="button"
+                    className="tm-btn-subtle"
+                    disabled={netBusy !== null}
+                    onClick={() => void switchNetwork("tailscale")}
+                  >
+                    {netBusy === "tailscale" ? "Turning on…" : "Use Tailscale"}
+                  </button>
+                )}
+                {!connectView.only_this_computer && connectView.can_disconnect !== false && (
+                  <button
+                    type="button"
+                    className="tm-btn-text"
+                    disabled={netBusy !== null}
+                    onClick={() => void switchNetwork("local")}
+                  >
+                    {netBusy === "local" ? "Turning off…" : "This computer only"}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {netError && <SectionError message={netError} />}
+
+        <form className="tm-settings-form-row" onSubmit={(e) => void createPairing(e)} data-testid="pair-form">
+          <label className="tm-settings-field" htmlFor="tm-pair-label">
+            <span>Device name</span>
+            <input
+              id="tm-pair-label"
+              className="tm-input"
+              value={label}
+              maxLength={60}
+              placeholder={kind === "phone" ? "My phone" : "Work browser"}
+              onChange={(e) => setLabel(e.target.value)}
+              data-testid="pair-label-input"
+            />
+          </label>
+
+          <div className="tm-settings-field" style={{ flex: "0 0 auto" }}>
+            <span className="tm-settings-field-label">Device type</span>
+            <div className="tm-segmented" role="radiogroup" aria-label="Device type">
+              {(["phone", "browser"] as const).map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  role="radio"
+                  aria-checked={kind === opt}
+                  className={`tm-seg-btn ${kind === opt ? "is-on" : ""}`}
+                  onClick={() => setKind(opt)}
+                >
+                  {opt === "phone" ? "Phone" : "Browser"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="tm-btn-accent"
+            disabled={makingOffer}
+            data-testid="pair-create-btn"
+          >
+            {makingOffer ? "Creating…" : offer ? "Create new link" : "Create pairing link"}
+          </button>
+        </form>
+
+        {offerError && <SectionError message={offerError} />}
+
+        {offer && activeLink && (
+          <div className="tm-pair-offer" data-testid="pair-offer">
+            <div className="tm-pair-qr">
+              <QrCode
+                value={activeLink.url}
+                size={184}
+                label={`QR code to pair ${offer.label || "a device"} at ${activeLink.address}`}
+              />
+            </div>
+
+            <div className="tm-pair-side">
+              {offer.links.length > 1 && (
+                <div className="tm-segmented" role="radiogroup" aria-label="Address for this device">
+                  {offer.links.map((l, idx) => (
+                    <button
+                      key={l.url}
+                      type="button"
+                      role="radio"
+                      aria-checked={idx === routeIndex}
+                      className={`tm-seg-btn ${idx === routeIndex ? "is-on" : ""}`}
+                      onClick={() => setRouteIndex(idx)}
+                    >
+                      {ROUTE_LABEL[l.kind]}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="tm-settings-cmd-line">
+                <code className="tm-settings-code" data-testid="pair-offer-url">
+                  {activeLink.url}
+                </code>
+                <CopyAction
+                  text={activeLink.url}
+                  label="Copy link"
+                  onCopied={() => store.pushNotice("Pairing link copied.")}
+                  testId="pair-copy-link"
+                />
+              </div>
+
+              {offer.code && (
+                <div className="tm-settings-cmd-line">
+                  <code className="tm-settings-code" data-testid="pair-offer-code">
+                    {offer.code}
+                  </code>
+                  <CopyAction
+                    text={offer.code}
+                    label="Copy code"
+                    onCopied={() => store.pushNotice("Pairing code copied.")}
+                    testId="pair-copy-code"
+                  />
+                </div>
+              )}
+
+              <p className="tm-setting-desc tm-tabular">
+                {expired
+                  ? "This link expired. Create a new link above."
+                  : `Works once · expires in ${Math.floor(secsLeft / 60)}:${String(secsLeft % 60).padStart(2, "0")}${
+                      offer.label ? ` · pairs as “${offer.label}”` : ""
+                    }`}
+              </p>
+
+              {activeLink.kind === "this-computer" && kind === "phone" && (
+                <p className="tm-setting-status is-warn">
+                  Only this computer can open this address. Turn on local network or Tailscale above, then create a new link for a phone.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+      </SettingSubsection>
+
+      <SettingSubsection
+        title="Paired devices"
+        description="Removing a device signs it out right away."
+        actions={
+          <button
+            type="button"
+            className="tm-btn-text"
+            disabled={refreshing}
+            onClick={() => void load(true)}
+            data-testid="devices-refresh"
+          >
+            <RefreshCw size={13} strokeWidth={1.7} aria-hidden />
+            <span>{refreshing ? "Refreshing…" : "Refresh"}</span>
+          </button>
+        }
+      >
+        {pairedDevices.length === 0 ? (
+          <SectionEmpty
+            title="No devices paired yet."
+            detail="Create a pairing link above to connect a phone or another browser."
+          />
+        ) : (
+          <div className="tm-setting-group" data-testid="devices-list">
+            {pairedDevices.map((device) => (
+              <PairedDeviceRow
+                key={device.id}
+                device={device}
+                onChanged={() => load(true)}
+              />
+            ))}
+          </div>
+        )}
+      </SettingSubsection>
+    </div>
+  );
+}

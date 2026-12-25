@@ -655,7 +655,7 @@ impl BotStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let mut loaded = path
             .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<BotsDiskFile>(&b).ok())
             .map(|f| f.bots)
             .unwrap_or_default();
@@ -725,15 +725,7 @@ impl BotStore {
         let Some(ref path) = self.path else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&BotsDiskFile { bots: items.to_vec() }) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
-        }
+        let _ = crate::log::write_private_json(path, &BotsDiskFile { bots: items.to_vec() });
     }
 
     pub fn list(&self) -> Vec<Bot> {

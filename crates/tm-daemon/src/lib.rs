@@ -83,6 +83,7 @@ pub mod pr_loop;
 pub mod preview;
 pub mod pricing;
 pub mod project_config;
+pub mod redact;
 pub mod repomap;
 pub mod reply;
 pub mod report;

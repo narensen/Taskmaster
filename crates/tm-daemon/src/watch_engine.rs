@@ -421,7 +421,7 @@ impl WatchEngineStore {
 
     fn load_disk(&self, routine_id: &str) -> SeenStoreDisk {
         if let Some(p) = self.path_for(routine_id)
-            && let Ok(bytes) = std::fs::read(&p)
+            && let Ok(bytes) = crate::log::read_private(&p)
             && let Ok(disk) = serde_json::from_slice::<SeenStoreDisk>(&bytes)
         {
             return disk;
@@ -441,15 +441,7 @@ impl WatchEngineStore {
 
     fn save_disk(&self, routine_id: &str, disk: &SeenStoreDisk) {
         if let Some(p) = self.path_for(routine_id) {
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = p.with_extension("tmp");
-            if let Ok(bytes) = serde_json::to_vec_pretty(disk)
-                && std::fs::write(&tmp, bytes).is_ok()
-            {
-                let _ = std::fs::rename(&tmp, &p);
-            }
+            let _ = crate::log::write_private_json(&p, disk);
         }
         self.mem.lock().unwrap().insert(
             routine_id.to_string(),

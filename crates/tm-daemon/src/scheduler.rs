@@ -349,13 +349,7 @@ pub fn routines_path() -> Result<PathBuf> {
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::log::write_private_json(path, value)
 }
 
 /// Expand preset keywords into standard 5-field cron strings and validate syntax.

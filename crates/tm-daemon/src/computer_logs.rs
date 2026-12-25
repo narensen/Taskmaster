@@ -181,9 +181,9 @@ fn learn_playbook_into(
     };
 
     let _guard = PLAYBOOK_LOCK.lock().unwrap();
-    let mut books: Vec<ComputerPlaybook> = std::fs::read_to_string(path)
+    let mut books: Vec<ComputerPlaybook> = crate::log::read_private(path)
         .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default();
     let now = crate::time::rfc3339_now();
     for key in keys {
@@ -222,12 +222,7 @@ fn learn_playbook_into(
     }
     books.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.successes.cmp(&a.successes)));
     books.truncate(MAX_PLAYBOOKS);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&books) {
-        let _ = std::fs::write(path, json);
-    }
+    let _ = crate::log::write_private_json(path, &books);
 }
 
 /// Recall compact verified playbooks relevant to the user's request and current live windows/tabs.
@@ -239,10 +234,10 @@ pub fn format_relevant_playbooks(task: &str, live_ctx: &str) -> String {
 }
 
 fn format_relevant_playbooks_from(path: &Path, task: &str, live_ctx: &str) -> String {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = crate::log::read_private(path) else {
         return String::new();
     };
-    let Ok(books) = serde_json::from_str::<Vec<ComputerPlaybook>>(&raw) else {
+    let Ok(books) = serde_json::from_slice::<Vec<ComputerPlaybook>>(&raw) else {
         return String::new();
     };
     let hay = format!("{task} {live_ctx}");
@@ -374,7 +369,7 @@ pub struct ComputerLogsReport {
 }
 
 pub(crate) fn truncate_scrubbed(s: &str, max_chars: usize) -> String {
-    let scrubbed = crate::secrets::redact_text(s);
+    let scrubbed = crate::redact::redact_with_runtime(s);
     let compact: String = scrubbed
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -485,18 +480,19 @@ pub fn classify_session_issues(entry: &SessionLogEntry) -> Vec<String> {
 }
 
 fn append_record_to(path: &Path, record: &LogRecord, max_bytes: u64) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= max_bytes) {
         let rotated = path.with_extension("jsonl.1");
-        let _ = std::fs::rename(path, rotated);
+        let _ = std::fs::rename(path, &rotated);
+        crate::log::tighten_file_mode(&rotated);
     }
-    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+    let Ok(mut file) = crate::log::open_private_append(path) else {
         return;
     };
-    if let Ok(line) = serde_json::to_string(record) {
-        let _ = writeln!(file, "{line}");
+    if let Ok(mut value) = serde_json::to_value(record) {
+        crate::redact::redact_json(&mut value);
+        if let Ok(line) = serde_json::to_string(&value) {
+            let _ = writeln!(file, "{line}");
+        }
     }
 }
 
@@ -524,7 +520,7 @@ pub fn record_session(mut entry: SessionLogEntry) {
 }
 
 fn read_records_from(path: &Path, window: u64) -> Vec<LogRecord> {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = crate::log::open_private_read(path) else {
         return Vec::new();
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -791,6 +787,60 @@ mod tests {
         assert!(recalled.contains("linkedin.com"));
         assert!(recalled.contains("browser_cdp"));
         assert!(!recalled.contains("1234567890abcdef"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_record_redacts_secrets_at_write_point_and_uses_0600_mode() {
+        let dir = std::env::temp_dir().join(format!("tm-comp-write-pt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("taskmaster");
+        let path = state_dir.join("computer-logs.jsonl");
+
+        // Pass raw unredacted secrets directly into append_record_to to prove the single write point scrubs them.
+        let raw_sess = SessionLogEntry {
+            ts: "2026-12-25T10:00:00Z".into(),
+            session_id: "comp-raw".into(),
+            task: "log in with pass: Hunter99! and otp 123456".into(),
+            mode: "virtual".into(),
+            harness: "claude".into(),
+            model: None,
+            status: "done".into(),
+            duration_ms: 100,
+            step_count: 1,
+            screen_count: 0,
+            act_count: 0,
+            read_file_count: 0,
+            error_count: 0,
+            ocr_miss_count: 0,
+            circuit_breaker_count: 0,
+            verified: Some(true),
+            verification_note: None,
+            limit_kind: None,
+            error: Some("Authorization: Bearer tok_secret_1234567890".into()),
+            final_reply_preview: "key sb_secret_abcd1234efgh5678".into(),
+            issues: Vec::new(),
+        };
+        append_record_to(&path, &LogRecord::Session(raw_sess), MAX_BYTES);
+
+        let raw_line = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw_line.contains("Hunter99!"), "{raw_line}");
+        assert!(!raw_line.contains("123456"), "{raw_line}");
+        assert!(!raw_line.contains("tok_secret_1234567890"), "{raw_line}");
+        assert!(!raw_line.contains("sb_secret_abcd1234efgh5678"), "{raw_line}");
+        assert!(raw_line.contains("pass: [hidden]"), "{raw_line}");
+        assert!(raw_line.contains("otp [hidden]"), "{raw_line}");
+        // Must remain valid JSONL.
+        let parsed: LogRecord = serde_json::from_str(raw_line.trim()).unwrap();
+        assert!(matches!(parsed, LogRecord::Session(_)));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

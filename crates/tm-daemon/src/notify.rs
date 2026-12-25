@@ -38,7 +38,7 @@ pub fn push_inbox(kind: &str, title: &str, detail: &str, route: Option<&str>) {
         return;
     };
     let _g = inbox_lock().lock().unwrap();
-    let mut items: Vec<InboxNotification> = std::fs::read(&path)
+    let mut items: Vec<InboxNotification> = crate::log::read_private(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -57,23 +57,15 @@ pub fn push_inbox(kind: &str, title: &str, detail: &str, route: Option<&str>) {
         InboxNotification {
             id,
             kind: kind.to_string(),
-            title: crate::secrets::redact_text(title),
-            detail: crate::secrets::redact_text(detail),
+            title: crate::redact::redact_with_runtime(title).into_owned(),
+            detail: crate::redact::redact_with_runtime(detail).into_owned(),
             route: route.map(str::to_string),
             created_at: crate::time::rfc3339_now(),
             read: false,
         },
     );
     items.truncate(60);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    if let Ok(bytes) = serde_json::to_vec_pretty(&items)
-        && std::fs::write(&tmp, &bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = crate::log::write_private_json(&path, &items);
 }
 
 pub fn list_inbox() -> Vec<InboxNotification> {
@@ -81,7 +73,7 @@ pub fn list_inbox() -> Vec<InboxNotification> {
         return Vec::new();
     };
     let _g = inbox_lock().lock().unwrap();
-    std::fs::read(&path)
+    crate::log::read_private(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
@@ -92,7 +84,7 @@ pub fn mark_inbox_read(id: Option<&str>) -> Vec<InboxNotification> {
         return Vec::new();
     };
     let _g = inbox_lock().lock().unwrap();
-    let mut items: Vec<InboxNotification> = std::fs::read(&path)
+    let mut items: Vec<InboxNotification> = crate::log::read_private(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -101,12 +93,7 @@ pub fn mark_inbox_read(id: Option<&str>) -> Vec<InboxNotification> {
             item.read = true;
         }
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(&items) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
+    let _ = crate::log::write_private_json(&path, &items);
     items
 }
 
@@ -115,7 +102,7 @@ pub fn clear_inbox() {
         return;
     };
     let _g = inbox_lock().lock().unwrap();
-    let _ = std::fs::write(&path, b"[]");
+    let _ = crate::log::write_private_atomic(&path, b"[]");
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,12 +169,7 @@ pub fn save(project: &Path, cfg: &NotificationConfig) -> anyhow::Result<()> {
         }
     }
     let path = config_path(project);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(cfg)?)?;
-    std::fs::rename(&tmp, &path)?;
+    crate::log::write_private_json(&path, cfg)?;
     Ok(())
 }
 

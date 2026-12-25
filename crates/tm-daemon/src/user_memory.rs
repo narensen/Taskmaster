@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use tm_dictionary::{Extension, Grant};
 
 use crate::secret::random_hex;
-use crate::secrets::redact_text;
 use crate::settings::home_dir;
 use crate::time::rfc3339_now;
 use crate::web_access::{WebRole, mcp_err, mcp_ok};
@@ -82,10 +81,10 @@ fn sanitize_content(raw: &str) -> anyhow::Result<String> {
     if trimmed.is_empty() {
         anyhow::bail!("memory content cannot be empty");
     }
-    if looks_like_raw_secret(trimmed) {
+    if looks_like_raw_secret(trimmed) || matches!(crate::redact::redact(trimmed), std::borrow::Cow::Owned(_)) {
         anyhow::bail!("refusing to save credentials/tokens in user memory (use Vault secrets instead)");
     }
-    let scrubbed = redact_text(trimmed);
+    let scrubbed = crate::redact::redact_with_runtime(trimmed);
     let collapsed: String = scrubbed
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -128,7 +127,7 @@ impl UserMemoryStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let loaded = path
             .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<MemoryDiskFile>(&b).ok())
             .map(|f| f.memories)
             .unwrap_or_default();
@@ -146,17 +145,12 @@ impl UserMemoryStore {
         let Some(ref path) = self.path else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&MemoryDiskFile {
-            memories: items.to_vec(),
-        }) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
-        }
+        let _ = crate::log::write_private_json(
+            path,
+            &MemoryDiskFile {
+                memories: items.to_vec(),
+            },
+        );
     }
 
     pub fn list(&self, category: Option<&str>, query: Option<&str>) -> Vec<UserMemory> {

@@ -31,15 +31,7 @@ fn state_root() -> Option<PathBuf> {
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, val: &T) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("tmp");
-    if let Ok(bytes) = serde_json::to_vec_pretty(val)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = crate::log::write_private_json(path, val);
 }
 
 // ---------------------------------------------------------------------------
@@ -144,7 +136,7 @@ impl BotCardsStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let cards = path
             .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<CardsDisk>(&b).ok())
             .map(|d| d.cards)
             .unwrap_or_default();
@@ -553,7 +545,7 @@ impl BotPagesStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let pages = path
             .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<PagesDisk>(&b).ok())
             .map(|d| d.pages)
             .unwrap_or_default();
@@ -683,7 +675,7 @@ impl BotTasksStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let tasks = path
             .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<TasksDisk>(&b).ok())
             .map(|d| d.tasks)
             .unwrap_or_default();
@@ -833,7 +825,7 @@ impl ToolClassStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let entries = path
             .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<ToolClassDisk>(&b).ok())
             .map(|d| d.entries)
             .unwrap_or_default();

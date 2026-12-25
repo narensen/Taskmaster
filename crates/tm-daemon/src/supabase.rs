@@ -3405,6 +3405,9 @@ mod tests {
             ack_line: None,
             is_inline: false,
             task_id: None,
+            origin: "user".into(),
+            title: None,
+            notices: Vec::new(),
             job: crate::bot_jobs::JobState {
                 milestones: vec![crate::bot_jobs::Milestone {
                     seq: 1,

@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
+use crate::bot_threads;
 use crate::browser_cdp::BrowserCdpTools;
 use crate::computer_use::ComputerTools;
 use crate::doc_tools::{DocArtifact, DocTools};
@@ -31,7 +32,13 @@ use crate::settings::Settings;
 use crate::store::Records;
 use crate::web_access::WebTools;
 
-const MAX_SESSIONS: usize = 30;
+/// Turns kept for each bot. A bot's conversation does not lose turns because another bot is busy.
+const MAX_TURNS_PER_BOT: usize = 150;
+/// Turns kept in all. The history file is rewritten when a turn starts and ends.
+const MAX_SESSIONS: usize = 900;
+/// How much of the earlier conversation a new provider session is given.
+const HISTORY_TURNS: usize = 16;
+const HISTORY_CHARS: usize = 14_000;
 const MAX_ACTIVITY_PER_AGENT: usize = 40;
 const MAX_STEPS_PER_SESSION: usize = 80;
 const MAX_SPECIALISTS_PER_SESSION: usize = 4;
@@ -240,52 +247,27 @@ impl ComputerSettings {
 }
 
 /// Text-only conversation without tool, current data, or workspace requests.
+/// A greeting or a thank-you, and nothing else. The local model has no tools and little
+/// knowledge: given a real question it guesses, and given a request it pretends.
 pub(crate) fn is_pure_small_talk(task: &str) -> bool {
-    let trimmed = task.trim();
-    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains("```") {
-        return false;
-    }
-    let low = trimmed.to_ascii_lowercase();
-    if requests_action(&low)
-        || low.contains("http://")
-        || low.contains("https://")
-        || low.contains("www.")
-        || low.contains('/')
-        || low.contains('\\')
-        || low.contains(".com")
-        || low.contains(".in")
-        || low.contains(".org")
-        || low.contains(".io")
-        || low.contains(".rs")
-        || low.contains(".ts")
-        || low.contains(".py")
-    {
-        return false;
-    }
-    const TOOL_SIGNALS: &[&str] = &[
-        "open ", "click ", "browse", "search ", "google ", "find ", "look up", "lookup",
-        "check my", "my screen", "my tabs", "my email", "my gmail", "my calendar", "my inbox",
-        "linkedin", "github", "youtube", "gmail", "slack", "notion", "chrome", "browser",
-        "create ", "write ", "edit ", "build ", "fix ", "run ", "execute ", "install ",
-        "schedule ", "remind ", "watch ", "routine", "draft ", "send ", "reply ",
-        "read ", "file", "folder", "terminal", "command", "screenshot", "capture",
-        "remember ", "forget ", "patent", "research ", "analyze ", "analyse ",
-        "latest ", "today’s ", "current price", "weather", "live data", "real-time", "news ",
-        "debug", "implement", "refactor", "deploy", "commit ", "push ", "pull request",
-        "codebase", "repository", "my repo", "my project", "deep dive", "detailed report",
-        "benchmark", "audit ", "test ", "generate code", "generate an image", "my computer",
-        "check ", "inspect ", "review ", "download ", "upload ", "use the ", "call ",
-        "translate the file", "attached", "attachment", "continue the task", "resume ",
-        "stop ", "cancel ", "steer ", "make a ", "make me ", "generate a ", "turn on ", "turn off ",
-        "t3code", "mcp", "map out", "summarize the page", "bot ", "connector",
+    const WORDS: &[&str] = &[
+        "hi", "hello", "hey", "yo", "hiya", "howdy", "good", "morning", "afternoon", "evening", "night", "thanks", "thank",
+        "you", "so", "much", "very", "a", "lot", "there", "how", "are", "is", "it", "going", "s", "bye", "goodbye", "see", "later",
+        "ok", "okay", "cool", "nice", "great", "awesome", "perfect", "lol", "haha", "that", "helps", "what", "up", "sup",
     ];
-    if matches!(low.trim_end_matches(['.', '!']), "do it" | "do that" | "continue" | "proceed" | "go ahead" | "retry" | "try again" | "keep going" | "progress" | "status" | "go on")
-        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| matches!(word, "t3" | "code" | "coding" | "pdf" | "pptx" | "xlsx" | "docx" | "ssh" | "sql" | "bash" | "python" | "git" | "research" | "perf"))
-        || TOOL_SIGNALS.iter().any(|kw| low.contains(kw))
-    {
-        return false;
-    }
-    true
+    const OPENERS: &[&str] = &[
+        "hi", "hello", "hey", "yo", "hiya", "howdy", "good", "thanks", "thank", "bye", "goodbye", "see", "lol", "haha", "sup", "how", "what",
+    ];
+    let low = task.trim().to_ascii_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // "How is it going" is a greeting. "What is that" is a question about something on hand.
+    let greeting = match words.as_slice() {
+        [] => false,
+        ["how", rest @ ..] => matches!(rest, ["are", "you", ..] | ["is", "it", "going"] | ["s", "it", "going"]),
+        ["what", rest @ ..] => matches!(rest, ["s", "up"] | ["is", "up"]),
+        [first, ..] => OPENERS.contains(first),
+    };
+    greeting && words.len() <= 8 && words.iter().all(|w| WORDS.contains(w))
 }
 
 fn ollama_base_url() -> String {
@@ -739,6 +721,49 @@ pub struct ComputerSession {
     /// Background-job state: milestones, mid-run questions, and steers.
     #[serde(default)]
     pub job: crate::bot_jobs::JobState,
+    /// Who started it: "user", "promise" (the scheduler or a watch) or "bot".
+    #[serde(default = "default_origin")]
+    pub origin: String,
+    /// What to show in place of `task` when a person did not write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Plain sentences about what changed on the way, such as a move to another engine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Notice {
+    pub at: u64,
+    pub text: String,
+}
+
+/// Who started a turn, and what to call it when that was not a person.
+#[derive(Debug, Clone)]
+pub struct Origin {
+    pub kind: &'static str,
+    pub title: Option<String>,
+}
+
+impl Origin {
+    pub fn user() -> Self {
+        Self { kind: "user", title: None }
+    }
+
+    pub fn promise(title: impl Into<String>) -> Self {
+        Self { kind: "promise", title: Some(title.into()) }
+    }
+}
+
+fn default_origin() -> String {
+    "user".into()
+}
+
+/// How an attempt on one engine ended.
+enum Attempt {
+    Finished,
+    /// It could not work. The job carries on with `next`, told what already happened.
+    MoveTo { next: String, handover: String },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -765,6 +790,11 @@ pub struct ComputerSessionSummary {
     pub latest_milestone: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<ComputerVerification>,
+    pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
 }
 
 struct SteerLaunchCtx {
@@ -776,6 +806,8 @@ struct SteerLaunchCtx {
 
 pub struct ComputerTeamManager {
     history_path: Option<PathBuf>,
+    /// Provider sessions the bots can carry on with.
+    threads: Arc<bot_threads::Threads>,
     sessions: Mutex<HashMap<String, ComputerSession>>,
     order: Mutex<Vec<String>>,
     handles: Mutex<HashMap<String, AbortHandle>>,
@@ -794,6 +826,31 @@ pub struct ComputerTeamManager {
 impl Default for ComputerTeamManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Drop the oldest turns of `bot` past its own limit, then the oldest overall. Runs once per
+/// started turn over at most `MAX_SESSIONS` ids.
+fn trim_history(order: &mut Vec<String>, sessions: &mut HashMap<String, ComputerSession>, bot: &str) {
+    let mut seen = 0;
+    let mut kept = 0;
+    order.retain(|id| {
+        let own = sessions.get(id).is_some_and(|s| s.bot_id == bot);
+        seen += usize::from(own);
+        let keep = kept < MAX_SESSIONS && !(own && seen > MAX_TURNS_PER_BOT);
+        kept += usize::from(keep);
+        if !keep {
+            sessions.remove(id);
+        }
+        keep
+    });
+}
+
+/// Sessions saved before `origin` existed show a scheduler's prompt as the person's words.
+fn mark_scheduled(s: &mut ComputerSession) {
+    if s.origin == "user" && s.task.starts_with("[SCHEDULED ") {
+        s.origin = "promise".into();
+        s.title = s.task.split('"').nth(1).map(|name| name.chars().take(120).collect());
     }
 }
 
@@ -823,13 +880,16 @@ impl ComputerTeamManager {
                     s.handoff = None;
                 }
                 s.latest_screen = None;
+                mark_scheduled(&mut s);
                 order.push(s.id.clone());
                 sessions.insert(s.id.clone(), s);
             }
         }
         let (stream_tx, _) = broadcast::channel(512);
+        let threads = bot_threads::Threads::open(history_path.as_deref().map(|p| p.with_file_name("bot-threads.json")));
         Self {
             history_path,
+            threads,
             sessions: Mutex::new(sessions),
             order: Mutex::new(order),
             handles: Mutex::new(HashMap::new()),
@@ -849,6 +909,7 @@ impl ComputerTeamManager {
         let (stream_tx, _) = broadcast::channel(64);
         Self {
             history_path: None,
+            threads: bot_threads::Threads::open(None),
             sessions: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             handles: Mutex::new(HashMap::new()),
@@ -887,7 +948,7 @@ impl ComputerTeamManager {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&list) {
+        if let Ok(bytes) = serde_json::to_vec(&list) {
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, &bytes).is_ok() {
                 let _ = std::fs::rename(&tmp, path);
@@ -896,6 +957,7 @@ impl ComputerTeamManager {
     }
 
     pub fn clear_history(&self) {
+        self.threads.forget_all();
         let active: Vec<String> = self.handles.lock().unwrap().keys().cloned().collect();
         {
             let mut sessions = self.sessions.lock().unwrap();
@@ -922,6 +984,7 @@ impl ComputerTeamManager {
                 .map(|(id, _)| id.clone())
                 .collect()
         };
+        self.threads.forget_bot(target_bot);
         if to_delete.is_empty() {
             return 0;
         }
@@ -989,6 +1052,10 @@ impl ComputerTeamManager {
         for sid in &to_delete {
             self.cancel(sid);
         }
+        // The provider's transcript still holds the deleted turns.
+        if let Some(bot) = self.sessions.lock().unwrap().get(id).map(|s| s.bot_id.clone()) {
+            self.threads.forget_bot(&bot);
+        }
         {
             let mut sessions = self.sessions.lock().unwrap();
             let mut order = self.order.lock().unwrap();
@@ -1030,6 +1097,9 @@ impl ComputerTeamManager {
                     // Six list refreshes/minute × retained sessions. Reuse the saved
                     // check in O(1) per row without loading steps or screenshots.
                     verification: s.verification.clone(),
+                    origin: s.origin.clone(),
+                    title: s.title.clone(),
+                    notices: s.notices.clone(),
                 })
             })
             .collect()
@@ -1868,7 +1938,7 @@ impl ComputerTeamManager {
                     break;
                 }
                 chain.push(prev);
-                if chain.len() >= 6 {
+                if chain.len() >= HISTORY_TURNS {
                     break;
                 }
                 match prev.parent_session_id.as_deref() {
@@ -1885,7 +1955,7 @@ impl ComputerTeamManager {
                 .filter(|id| id.as_str() != current_id)
                 .filter_map(|id| sessions.get(id))
                 .filter(|s| s.bot_id == target_bot)
-                .take(6)
+                .take(HISTORY_TURNS)
                 .collect();
             recent.reverse();
             turns.extend(recent);
@@ -1894,9 +1964,14 @@ impl ComputerTeamManager {
             return String::new();
         }
 
+        // The newest turns matter most, so they get the room first and older ones are shortened.
+        let count = turns.len();
+        let reply_room = |idx: usize| if idx + 3 >= count { 2_400 } else { HISTORY_CHARS / (2 * HISTORY_TURNS) };
         let mut lines = vec![format!("CONVERSATION HISTORY FOR THIS BOT (`{target_bot}`):")];
         for (idx, prev) in turns.iter().enumerate() {
-            lines.push(format!("[Turn {} | {} | {}] User: {}", idx + 1, prev.id, prev.status, prev.task));
+            let asked: String = prev.task.chars().take(reply_room(idx)).collect();
+            let who = if prev.origin == "user" { "User" } else { "Scheduled" };
+            lines.push(format!("[Turn {} | {} | {}] {who}: {asked}", idx + 1, prev.id, prev.status));
             if !prev.steps.is_empty() {
                 let mut deduped = Vec::new();
                 let mut prev_s = String::new();
@@ -1932,7 +2007,7 @@ impl ComputerTeamManager {
                 }
             }
             if !prev.final_reply.is_empty() {
-                let clip: String = prev.final_reply.chars().take(500).collect();
+                let clip: String = prev.final_reply.chars().take(reply_room(idx)).collect();
                 lines.push(format!("  Assistant: {clip}"));
             }
         }
@@ -2006,6 +2081,27 @@ impl ComputerTeamManager {
         chain_depth: u32,
         bot_id: Option<String>,
     ) -> Result<ComputerSession> {
+        self.start_for_bot_from(
+            Origin::user(), task, harness_id, model, parent_session_id, attachment_ids, project, live, records, chain_depth, bot_id,
+        )
+    }
+
+    /// [`Self::start_for_bot`] for work a person did not type: a kept promise or another bot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_for_bot_from(
+        self: &Arc<Self>,
+        origin: Origin,
+        task: String,
+        harness_id: String,
+        model: Option<String>,
+        parent_session_id: Option<String>,
+        attachment_ids: Vec<String>,
+        project: PathBuf,
+        live: Arc<Live>,
+        records: Records,
+        chain_depth: u32,
+        bot_id: Option<String>,
+    ) -> Result<ComputerSession> {
         let bot = crate::bots::BotStore::global().resolve_or_default(bot_id.as_deref());
         // If this bot was still in conversational onboarding, a real task ends onboarding at once.
         if matches!(bot.onboarding.state.as_str(), "pending" | "active")
@@ -2021,19 +2117,31 @@ impl ComputerTeamManager {
         if !local && tm_harness::harness(&harness_id).is_err() {
             anyhow::bail!("unknown provider `{harness_id}`");
         }
+        // Do not send the job to an engine that just said it cannot work.
+        let (mut harness_id, mut model) = (harness_id, model);
+        let mut notices = Vec::new();
+        if !local && bot_threads::resting(&harness_id, unix_now())
+            && let Some(next) = bot_threads::next_engine(std::slice::from_ref(&harness_id), unix_now())
+        {
+            notices.push(Notice {
+                at: unix_now(),
+                text: format!("Using {} while {} is unavailable.", bot_threads::display_name(&next), bot_threads::display_name(&harness_id)),
+            });
+            harness_id = next;
+            model = None;
+        }
         let attachments: Vec<DocArtifact> = attachment_ids
             .iter()
             .filter_map(|aid| crate::doc_tools::get_artifact(aid))
             .collect();
         let open_t3 = attachment_ids.is_empty() && crate::t3_code::wants_workspace(&task);
         let needs_job = !local && !open_t3 && crate::bot_cards::triage_needs_background_job(&task, !attachments.is_empty());
-        let ack_line = needs_job.then(|| crate::bot_cards::instant_acknowledgement_line(&bot.name, &task));
         let id = format!("comp-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into()));
         let task_id = if needs_job {
             let created = crate::bot_cards::BotTasksStore::global().create_for_session(
                 &bot.id,
                 &id,
-                ack_line.as_deref().unwrap_or(&task),
+                &origin.title.clone().unwrap_or_else(|| task.chars().take(120).collect()),
                 &format!("Queued task: {}", task.chars().take(240).collect::<String>()),
             );
             Some(created.id)
@@ -2081,10 +2189,13 @@ impl ComputerTeamManager {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             cost_usd: None,
-            ack_line,
+            ack_line: None,
             is_inline: !needs_job,
             task_id,
             job: Default::default(),
+            origin: origin.kind.into(),
+            title: origin.title,
+            notices,
         };
         crate::log::note(&format!(
             "computer {id}: start harness={} model={} parent={}",
@@ -2097,11 +2208,7 @@ impl ComputerTeamManager {
             let mut order = self.order.lock().unwrap();
             sessions.insert(id.clone(), session.clone());
             order.insert(0, id.clone());
-            while order.len() > MAX_SESSIONS {
-                if let Some(old) = order.pop() {
-                    sessions.remove(&old);
-                }
-            }
+            trim_history(&mut order, &mut sessions, &bot.id);
         }
         self.persist_history();
         let history_ctx = if open_t3 { String::new() } else {
@@ -2129,7 +2236,7 @@ impl ComputerTeamManager {
             let outcome = if open_t3 {
                 mgr.open_t3_workspace(&run_id, bot.has_capability("code")).await
             } else {
-                mgr.drive_session(&run_id, bot, task, history_ctx, attachments, harness_id, model, project, live, records, chain_depth, local).await
+                mgr.drive_to_end(&run_id, bot, task, history_ctx, attachments, harness_id, model, project, live, records, chain_depth, local).await
             };
             if let Err(err) = outcome {
                 let msg = format!("{err:#}");
@@ -2143,6 +2250,17 @@ impl ComputerTeamManager {
                         }
                     }
                 });
+                // It ended before the usual closing steps, so close it here: nobody else will.
+                if !local && let Some(snap) = mgr.get(&run_id) {
+                    if let Some(task) = &snap.task_id {
+                        crate::log::note(&format!("computer {run_id}: task {task} could not start: {msg}"));
+                        crate::bot_cards::BotTasksStore::global().update_for_session(&run_id, Some("failed"), Some(&msg), None);
+                    }
+                    crate::notify::push_inbox("bot_failed", &format!("{} stopped", snap.bot_name), &msg, Some(&format!("/?bot={}", snap.bot_id)));
+                    let mut done = ComputerStreamEvent::of(&run_id, "done");
+                    done.status = Some("failed".into());
+                    mgr.emit_stream(done);
+                }
             }
             if local && mgr.sessions.lock().unwrap().get(&run_id).is_some_and(|s| s.status == "failed") {
                 let mut done = ComputerStreamEvent::of(&run_id, "done");
@@ -2189,7 +2307,9 @@ impl ComputerTeamManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn drive_session(
+    /// Run one job to its end, moving it to another engine when the first cannot work.
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_to_end(
         self: &Arc<Self>,
         session_id: &str,
         bot: crate::bots::Bot,
@@ -2204,6 +2324,58 @@ impl ComputerTeamManager {
         chain_depth: u32,
         local: bool,
     ) -> Result<()> {
+        let (mut engine, mut model, mut handover) = (harness_id, model, String::new());
+        let mut tried = Vec::new();
+        loop {
+            tried.push(engine.clone());
+            let attempt = self
+                .drive_session(
+                    session_id, bot.clone(), task.clone(), history_ctx.clone(), attachments.clone(), engine, model.take(),
+                    project.clone(), live.clone(), records.clone(), chain_depth, local, &tried, &handover,
+                )
+                .await?;
+            match attempt {
+                Attempt::Finished => return Ok(()),
+                Attempt::MoveTo { next, handover: told } => {
+                    self.update_session(session_id, |s| {
+                        s.harness = next.clone();
+                        s.model = None;
+                        s.status = "running".into();
+                        s.error = None;
+                        s.limit = None;
+                        if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                            main.harness = next.clone();
+                            main.model = None;
+                        }
+                    });
+                    self.reset_stream_text(session_id);
+                    let mut ev = ComputerStreamEvent::of(session_id, "status");
+                    ev.status = Some("running".into());
+                    self.emit_stream(ev);
+                    (engine, handover) = (next, told);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        bot: crate::bots::Bot,
+        task: String,
+        history_ctx: String,
+        attachments: Vec<DocArtifact>,
+        harness_id: String,
+        model: Option<String>,
+        project: PathBuf,
+        live: Arc<Live>,
+        records: Records,
+        chain_depth: u32,
+        local: bool,
+        tried: &[String],
+        handover: &str,
+    ) -> Result<Attempt> {
         let mut bot = bot;
         // Scope only this turn. A T3 request must not fall back to screen,
         // shell or browser control when the connector rejects access.
@@ -2256,7 +2428,7 @@ impl ComputerTeamManager {
                 done_ev.text = Some(clean);
                 self.emit_stream(done_ev);
                 crate::log::note(&format!("computer {session_id}: fast-local reply via ollama/{fast_model}"));
-                return Ok(());
+                return Ok(Attempt::Finished);
             }
             if started || !comp_cfg.fast_chat_fallback {
                 anyhow::bail!("Local chat interrupted. Check Ollama and the selected model, then retry. No provider was called.");
@@ -2264,10 +2436,13 @@ impl ComputerTeamManager {
         }
         let harness = tm_harness::harness(&harness_id)
             .with_context(|| format!("unknown provider `{harness_id}`"))?;
-        let scratch = std::env::temp_dir().join(format!("tm-computer-{session_id}"));
+        // The work folder stays the same for a bot, so its provider can find the conversation again.
+        // What belongs to this turn alone is in `run_dir` and goes when the turn ends.
+        let scratch = bot_threads::work_dir(self.history_path.as_deref().and_then(|p| p.parent()), &bot.id, session_id);
         let _ = std::fs::create_dir_all(&scratch);
-        let dict_dir = scratch.join("dict");
-        let commons_dir = scratch.join("commons");
+        let run_dir = std::env::temp_dir().join(format!("tm-computer-{session_id}"));
+        let dict_dir = run_dir.join("dict");
+        let commons_dir = run_dir.join("commons");
         let _ = std::fs::create_dir_all(&dict_dir);
         let _ = std::fs::create_dir_all(&commons_dir);
 
@@ -2534,7 +2709,7 @@ impl ComputerTeamManager {
             project.clone(),
             live.clone(),
             records.clone(),
-            harness.id().to_string(),
+            tm_harness::canonical_name(harness.id()).to_string(),
             model.clone(),
             session_id.to_string(),
             chain_depth,
@@ -2878,6 +3053,24 @@ impl ComputerTeamManager {
              GOAL CHECK: Complete every part of the request. Before finishing an action, inspect the resulting state (screen, page, saved artifact, receipt or tool result). Compare it with the original goal. A click, draft, plan or screenshot alone is not proof. Finish missing work within the granted permissions. Never repeat an uncertain send, purchase, deletion or submission. If blocked or unable to verify, call `request_human_intervention` with the exact missing input or step. After you confirm the full outcome, make your last tool call `report_milestone` with text 'Verified: ' followed by the specific observable evidence, without private details. Ordinary conversation needs no checkpoint.\n\nUser request:\n{task}"
         );
 
+        // What the opening brief was built from. When none of it changed, a resumed session already
+        // knows its tools and rules and only needs what is new.
+        let setup = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            (env!("CARGO_PKG_VERSION"), &bot_persona_block, &bot.capabilities, &bot.custom_mcps, &comp_settings.approval_mode).hash(&mut h);
+            (computer_desktop_enabled, terminal_enabled, has_virtual, t3_turn, t3_enabled, &workspace_rule, &model).hash(&mut h);
+            format!("{:016x}", h.finish())
+        };
+        let mut lease = self.threads.lease(&bot.id, harness.id());
+        let previous_turn = self.get(session_id).and_then(|s| s.parent_session_id);
+        let mut resume = lease.thread().filter(|t| t.usable(&setup, unix_now())).map(|t| t.session.clone());
+        let missed = if lease.thread().is_some_and(|t| Some(&t.last_turn) == previous_turn.as_ref()) { "" } else { history_block.as_str() };
+        let next_message = format!(
+            "The rules and tools you were given at the start still apply.{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{missed}{handover}\n\nUser request:\n{task}"
+        );
+        let brief = format!("{brief}{handover}");
+
         let turn_timeout = comp_settings.timeout_secs;
         let turn_stall = comp_settings.stall_secs;
         // Keep the Host overlay lazy: it starts inside `spawn_agent_event_collector` only when
@@ -2885,8 +3078,9 @@ impl ComputerTeamManager {
         let allow_host_overlay = !has_virtual && computer_desktop_enabled;
         let has_web_cap = bot.has_capability("web");
         let has_code_cap = bot.has_capability("code");
-        let run_once = |chosen_model: Option<String>, continuation: &str| {
-            let brief_c = format!("{brief}{continuation}");
+        // `resume` carries on with a provider session and sends only `message`.
+        let run_once = |chosen_model: Option<String>, resume: Option<String>, message: String| {
+            let brief_c = message;
             let scratch_c = scratch.clone();
             let project_c = project.clone();
             let mcp_url_c = mcp_url.clone();
@@ -2963,9 +3157,17 @@ impl ComputerTeamManager {
                     rx,
                 );
 
-                let res = harness_c.run(worker_task, gate, tx).await;
+                let (res, kept) = match resume {
+                    Some(id) => {
+                        let prompt = std::mem::take(&mut worker_task.brief);
+                        harness_c.resume_kept(&id, prompt, worker_task, gate, tx).await
+                    }
+                    None => harness_c.run_kept(worker_task, gate, tx).await,
+                };
+                // Let the process go and keep the conversation: an idle bot costs no memory.
+                let thread = kept.and_then(|session| session.detach());
                 let (text, denied_tools) = collector.await.unwrap_or_default();
-                (res, text, denied_tools)
+                (res, text, denied_tools, thread)
             }
         };
 
@@ -2977,7 +3179,29 @@ impl ComputerTeamManager {
         // One autonomous recovery, then one recheck with the human's answer.
         // Provider limits keep their separate retry policy.
         let (run_res, reply_text, denied_tools) = loop {
-            let (mut attempt_res, mut attempt_reply, mut attempt_denied) = run_once(model.clone(), &continuation).await;
+            let resumed = resume.is_some();
+            let message = match (&resume, continuation.is_empty()) {
+                (Some(_), true) => next_message.clone(),
+                (Some(_), false) => continuation.clone(),
+                (None, _) => format!("{brief}{continuation}"),
+            };
+            let steps_before = self.get(session_id).map_or(0, |s| s.steps.len());
+            let (mut attempt_res, mut attempt_reply, mut attempt_denied, mut thread) =
+                run_once(model.clone(), resume.clone(), message).await;
+
+            // The provider lost the old conversation. Nothing has happened yet, so open a new one.
+            if resumed
+                && let Err(err) = &attempt_res
+                && reply::limit_from_error(err).is_none()
+                && self.get(session_id).is_some_and(|s| s.steps.len() == steps_before)
+            {
+                crate::log::note(&format!("computer {session_id}: could not resume, starting a new session: {err:#}"));
+                lease.discard();
+                resume = None;
+                self.reset_stream_text(session_id);
+                (attempt_res, attempt_reply, attempt_denied, thread) =
+                    run_once(model.clone(), None, format!("{brief}{continuation}")).await;
+            }
 
             // Pillar 5: If a stale/removed model ID fails immediately (e.g. `Unknown model ID`),
             // transparently retry once with the provider's default model instead of crashing.
@@ -3002,12 +3226,14 @@ impl ComputerTeamManager {
                     }
                 });
                 forget_saved_model(harness.id(), stale);
-                let retry = run_once(None, &continuation).await;
-                attempt_res = retry.0;
-                attempt_reply = retry.1;
-                attempt_denied = retry.2;
+                (attempt_res, attempt_reply, attempt_denied, thread) =
+                    run_once(None, None, format!("{brief}{continuation}")).await;
             }
 
+            if let Some(id) = thread {
+                lease.keep(id.clone(), session_id, &setup, unix_now());
+                resume = Some(id);
+            }
             if let Ok(summary) = &attempt_res {
                 self.update_session(session_id, |s| {
                     s.input_tokens = s.input_tokens.saturating_add(summary.usage.input);
@@ -3023,6 +3249,33 @@ impl ComputerTeamManager {
                 Ok(_) => reply::limit_of(&attempt_reply),
                 Err(err) => reply::limit_from_error(err),
             };
+            let error_text = attempt_res.as_ref().err().map(|err| format!("{err:#}"));
+            let short_wait = transient_limit.as_ref().is_some_and(|limit| {
+                quota_cfg.auto_retry
+                    && quota_attempt < quota_cfg.max_retries
+                    && matches!(limit.disposition(quota_attempt, quota_cfg.max_wait_secs), reply::LimitDisposition::Retryable { after_secs, .. } if after_secs <= 30)
+            });
+            if !short_wait
+                && let Some((why, rest)) = bot_threads::switch_reason(harness.id(), transient_limit.as_ref(), error_text.as_deref())
+                && let Some(snapshot) = self.get(session_id)
+                && matches!(snapshot.status.as_str(), "running" | "paused")
+            {
+                bot_threads::rest(harness.id(), unix_now() + rest);
+                // A message may already have gone out. Only a person can tell, so do not try again.
+                let may_have_sent = requests_delivery(&snapshot.task.to_ascii_lowercase())
+                    && compute_verification(&snapshot.task, &snapshot.steps).mutating_actions > 0;
+                if !may_have_sent && let Some(next) = bot_threads::next_engine(tried, unix_now()) {
+                    let text = format!("{why} Continuing with {}.", bot_threads::display_name(&next));
+                    crate::log::note(&format!(
+                        "computer {session_id}: {text} | detail={}",
+                        error_text.as_deref().unwrap_or(&attempt_reply).chars().take(320).collect::<String>()
+                    ));
+                    self.update_session(session_id, |s| s.notices.push(Notice { at: unix_now(), text }));
+                    server_task.abort();
+                    let _ = std::fs::remove_dir_all(&run_dir);
+                    return Ok(Attempt::MoveTo { next, handover: handover_note(&snapshot.steps, &attempt_reply) });
+                }
+            }
             if let Some(limit) = transient_limit {
                 let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
                 if let reply::LimitDisposition::Retryable {
@@ -3076,40 +3329,18 @@ impl ComputerTeamManager {
                 }
                 let blocked = !check.verified && comp_settings.strict_verification;
                 checked = Some(check.clone());
-                if blocked && recovery < 2 && snapshot.status == "running" {
+                // Never run a possible delivery again because its receipt is missing.
+                let may_have_sent = snapshot.steps.iter().any(|step| normalize_tool_name(&step.tool) == "t3_code_prompt")
+                    || (requests_delivery(&snapshot.task.to_ascii_lowercase()) && check.action_count > 0);
+                if blocked && !may_have_sent && recovery == 0 && snapshot.status == "running" {
                     self.update_session(session_id, |s| s.verification = Some(check.clone()));
                     self.reset_stream_text(session_id);
-                    // Never rerun a potential delivery on the strength of a missing receipt.
-                    let need_help = snapshot.steps.iter().any(|step| normalize_tool_name(&step.tool) == "t3_code_prompt")
-                        || recovery > 0 || summary.denied > 0 || !attempt_denied.is_empty()
-                        || (requests_delivery(&snapshot.task.to_ascii_lowercase()) && check.action_count > 0);
-                    let mut answer = String::new();
-                    if need_help {
-                        let decision = self.wait_for_human(session_id, "main", HumanHandoffPrompt {
-                            agent_name: bot.name.clone(),
-                            category: "clarification".into(),
-                            reason: check.note.clone(),
-                            instructions: if requests_delivery(&snapshot.task.to_ascii_lowercase()) {
-                                "Check the destination or sent folder. Is the item already there? I’ll verify before taking any further action.".into()
-                            } else {
-                                "What can you confirm or change so I can finish? Describe what you see or provide the missing detail. I’ll check again before continuing.".into()
-                            },
-                            options: vec![],
-                        }).await;
-                        if !decision.resume {
-                            self.update_session(session_id, |s| s.handoff = None);
-                            break (attempt_res, attempt_reply, attempt_denied);
-                        }
-                        answer = decision.note.unwrap_or_default();
-                        recovery = 2;
-                    } else {
-                        recovery = 1;
-                    }
+                    recovery += 1;
                     self.add_milestone(session_id, "Checking the requested outcome", "progress");
                     let trace = snapshot.steps.iter().rev().take(12).rev()
                         .map(|st| format!("{} ({})", normalize_tool_name(&st.tool), if st.ok && st.result_received { "returned" } else { "unconfirmed" }))
                         .collect::<Vec<_>>().join(", ");
-                    continuation = format!("\n\nContinue this same run. Verification gap: {} Recent tools: {trace}. Prior reply (unverified): {}\nHuman update: {answer}\nInspect current state first. Do not restart or repeat side effects. Complete only missing authorized work. Check each outcome and end with the required Verified: checkpoint. If still blocked ask for the specific human help needed.", check.note, attempt_reply.chars().take(1500).collect::<String>());
+                    continuation = format!("\n\nContinue this same run. Verification gap: {} Recent tools: {trace}. Prior reply (unverified): {}\nInspect current state first. Do not restart or repeat side effects. Complete only missing authorized work. If the work is already complete, repeat your answer in full. If something cannot be done, say plainly what is done, what is not, and the one thing you need.", check.note, attempt_reply.chars().take(1500).collect::<String>());
                     continue;
                 }
             }
@@ -3117,7 +3348,7 @@ impl ComputerTeamManager {
         };
 
         server_task.abort();
-        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(&run_dir);
 
         // Keep the Virtual Desktop card thumbnail synced with the latest screen after fast CDP actions.
         let needs_ui_screen_refresh = crate::virtual_desktop::active_virtual_display().is_some()
@@ -3151,6 +3382,7 @@ impl ComputerTeamManager {
             Ok(summary) => {
                 if reply::limit_of(&reply_text).is_none() {
                     live.usage.record_success(harness.id());
+                    bot_threads::wake(harness.id());
                 }
                 if let Some(limit) = reply::limit_of(&reply_text) {
                     let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
@@ -3196,19 +3428,15 @@ impl ComputerTeamManager {
                     let trimmed = reply_text.trim().to_string();
                     self.update_session(session_id, |s| {
                         let ver = checked.unwrap_or_else(|| goal_check(&s.task, &s.steps));
-                        let blocked = !ver.verified && comp_settings.strict_verification;
+                        // The check is a guess from tool names. It is shown beside the reply
+                        // (`verification.note`) and never throws the reply away.
                         s.verification = Some(ver.clone());
-                        s.status = if blocked { "failed" } else { "done" }.into();
+                        s.status = "done".into();
                         s.handoff = None;
-                        if blocked {
-                            s.error = Some(format!("Goal unverified. {}", ver.note));
-                            s.stream_text.clear();
-                        } else {
-                            s.final_reply = trimmed.clone();
-                        }
+                        s.final_reply = trimmed.clone();
                         if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
-                            main.status = if blocked { "failed" } else { "reported" }.into();
-                            main.report = if blocked { ver.note.clone() } else { trimmed };
+                            main.status = "reported".into();
+                            main.report = trimmed;
                         }
                         let step_tuples = s
                             .steps
@@ -3395,7 +3623,7 @@ impl ComputerTeamManager {
                 issues: Vec::new(),
             });
         }
-        Ok(())
+        Ok(Attempt::Finished)
     }
 }
 
@@ -5319,6 +5547,25 @@ fn is_unknown_model_error(err: &anyhow::Error) -> bool {
         || (low.contains("model") && low.contains("does not exist"))
 }
 
+/// What the next engine is told when a job moves to it halfway.
+fn handover_note(steps: &[ComputerStep], reply: &str) -> String {
+    if steps.is_empty() && reply.trim().is_empty() {
+        return String::new();
+    }
+    let done = steps
+        .iter()
+        .rev()
+        .take(20)
+        .rev()
+        .map(|st| format!("- {} ({})", st.summary, if st.ok && st.result_received { "done" } else { "not confirmed" }))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let said: String = reply.trim().chars().take(1500).collect();
+    format!(
+        "\n\nANOTHER AGENT STARTED THIS JOB AND HAD TO STOP. Its steps so far:\n{done}\nIts last words (not checked): {said}\nLook at the current state first, then carry on from there. Do not repeat a step that is done, and never send, submit, buy or delete anything twice."
+    )
+}
+
 fn requests_delivery(low: &str) -> bool {
     let task = low.trim_start();
     if ["how ", "explain ", "do not send", "don't send"].iter().any(|v| task.starts_with(v)) {
@@ -6133,6 +6380,9 @@ impl ComputerTeamManager {
                 is_inline: false,
                 task_id: None,
                 job: Default::default(),
+            origin: default_origin(),
+            title: None,
+            notices: Vec::new(),
             },
         );
     }
@@ -6772,6 +7022,9 @@ for line in sys.stdin:
                 is_inline: false,
                 task_id: None,
                 job: Default::default(),
+            origin: default_origin(),
+            title: None,
+            notices: Vec::new(),
             };
             sessions.insert("s1".into(), make("s1", "bot-alpha", "Draft email", "Email ready"));
             sessions.insert("s2".into(), make("s2", "bot-beta", "Join call", "Joined call"));
@@ -6827,6 +7080,9 @@ for line in sys.stdin:
                 is_inline: false,
                 task_id: None,
                 job: Default::default(),
+            origin: default_origin(),
+            title: None,
+            notices: Vec::new(),
             };
             sessions.insert("old".into(), make("old", "taskmaster-pa"));
             sessions.insert("writer".into(), make("writer", "writer"));
@@ -7158,6 +7414,9 @@ for line in sys.stdin:
             is_inline: false,
             task_id: None,
             job: crate::bot_jobs::JobState::default(),
+            origin: default_origin(),
+            title: None,
+            notices: Vec::new(),
         };
         assert_eq!(compute_status_line(&s), "Paused: provider quota, retrying at in 2m");
     }
@@ -7230,22 +7489,39 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn small_talk_classifier_keeps_tool_and_url_tasks_on_primary_provider() {
-        assert!(is_pure_small_talk("Explain tides in simple terms.\nInclude an analogy."));
-        assert!(is_pure_small_talk(&"Tell me about clouds. ".repeat(12)));
-        assert!(!is_pure_small_talk("do it"));
-        assert!(!is_pure_small_talk("Implement a dashboard"));
-        assert!(!is_pure_small_talk("Run a perf audit"));
-        assert!(is_pure_small_talk("Hey, how are you?"));
-        assert!(is_pure_small_talk("What is the capital of Japan?"));
-        assert!(is_pure_small_talk("Thanks, that helps"));
-        assert!(!is_pure_small_talk("T3 Code MCP"));
-        assert!(!is_pure_small_talk("How is T3 doing?"));
-        assert!(!is_pure_small_talk("https://saral.democratiseresearch.in/discoveranrfresearch"));
-        assert!(!is_pure_small_talk("Open GitHub and check my notifications"));
-        assert!(!is_pure_small_talk("Search for patents in TRL 4 and 5"));
-        assert!(!is_pure_small_talk("Fix the bug in crates/tm-daemon/src/voice.rs"));
+    fn small_talk_is_only_greetings_and_thanks() {
+        for hello in ["hi", "Hey, how are you?", "Thanks, that helps", "Good morning!", "what's up", "How's it going?"] {
+            assert!(is_pure_small_talk(hello), "{hello}");
+        }
+        for work in [
+            "", "do it", "ok", "try again", "connect with T3 code", "I mean the MCP", "What is the capital of Japan?",
+            "Explain tides in simple terms.", "hey search for recent AI news", "What is that?", "Hi, open my mail",
+        ] {
+            assert!(!is_pure_small_talk(work), "{work}");
+        }
     }
+    #[test]
+    fn each_bot_keeps_its_own_turns_and_old_scheduler_prompts_are_marked() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        mgr.insert_test_running_session("quiet");
+        let base = mgr.sessions.lock().unwrap()["quiet"].clone();
+        let mut sessions = HashMap::from([("quiet".to_string(), base.clone())]);
+        let mut order = vec!["quiet".to_string()];
+        for i in 0..MAX_TURNS_PER_BOT + 5 {
+            let id = format!("busy-{i}");
+            sessions.insert(id.clone(), ComputerSession { id: id.clone(), bot_id: "busy".into(), ..base.clone() });
+            order.insert(0, id);
+        }
+        trim_history(&mut order, &mut sessions, "busy");
+        assert_eq!(order.len(), MAX_TURNS_PER_BOT + 1);
+        assert_eq!(sessions.len(), order.len());
+        assert!(sessions.contains_key("quiet") && !sessions.contains_key("busy-0"));
+
+        let mut old = ComputerSession { task: "[SCHEDULED TASK · \"Check the build\" · self-scheduled]\n- internal".into(), ..base };
+        mark_scheduled(&mut old);
+        assert_eq!((old.origin.as_str(), old.title.as_deref()), ("promise", Some("Check the build")));
+    }
+
     #[test]
     fn relay_session_omits_screenshots_streams_steps_agents_and_previews() {
         let session = ComputerSession {
@@ -7340,6 +7616,9 @@ for line in sys.stdin:
                 steers: Vec::new(),
                 status_line: String::new(),
             },
+            origin: default_origin(),
+            title: None,
+            notices: Vec::new(),
         };
         let full_size = serde_json::to_string(&session).unwrap().len();
         let mut relay = session.clone();

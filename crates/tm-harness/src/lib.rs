@@ -174,10 +174,21 @@ pub fn parent_session_vars() -> Vec<String> {
 /// Every harness Taskmaster can drive, by the name used on the command line.
 pub const HARNESSES: [&str; 6] = ["claude", "agy", "grok", "codex", "opencode", "openrouter"];
 
+/// The one name a built-in provider is stored and looked up by. An adapter's own `id` is
+/// spelled differently, and saving that once sent a scheduled job to the wrong program.
+pub fn canonical_name(name: &str) -> &str {
+    match name {
+        "antigravity" => "agy",
+        "grok-build" => "grok",
+        "claude-code" => "claude",
+        other => other,
+    }
+}
+
 /// Build the adapter for a built-in harness in [`HARNESSES`], or an enabled custom/preset
 /// ACP agent from [`acp_registry`].
 pub fn harness(name: &str) -> anyhow::Result<Arc<dyn Harness>> {
-    Ok(match name {
+    Ok(match canonical_name(name) {
         "claude" => Arc::new(claude::ClaudeCode::default()),
         "agy" => Arc::new(acp::AcpHarness::antigravity()?),
         "grok" => Arc::new(acp::AcpHarness::grok()?),

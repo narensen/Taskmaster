@@ -293,6 +293,7 @@ impl AcpHarness {
             tools: BTreeSet::new(),
             tool_names: HashMap::new(),
             id: None,
+            loading: false,
             model_used: None,
             cost: None,
             requests: 0,
@@ -574,6 +575,8 @@ struct Session {
     tool_names: HashMap<String, String>,
     /// The ACP session, once `session/new` answered.
     id: Option<String>,
+    /// While `session/load` runs the agent sends the old conversation again.
+    loading: bool,
     /// The actual model id selected for this session (after effort routing / catalog check / fallback).
     model_used: Option<String>,
     /// The session's running cost, from the agent's `usage_update` events, when it sends one.
@@ -637,7 +640,11 @@ impl Session {
 
         if let Some((session_id, prompt)) = resume {
             let load = json!({ "sessionId": session_id, "cwd": task.cwd, "mcpServers": mcp_servers });
-            let loaded = self.call("session/load", load).await?;
+            // The agent replays the old conversation while it loads. That is not this turn's reply.
+            self.loading = true;
+            let loaded = self.call("session/load", load).await;
+            self.loading = false;
+            let loaded = loaded?;
             let used = loaded["models"]["currentModelId"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -879,6 +886,7 @@ impl Session {
     async fn incoming(&mut self, msg: Value) -> anyhow::Result<()> {
         let params = &msg["params"];
         match msg["method"].as_str() {
+            Some("session/update") if self.loading => {}
             Some("session/update") => {
                 if params["update"]["sessionUpdate"].as_str() == Some("config_option_update")
                     && let Some(opts) = params["update"]["configOptions"].as_array()

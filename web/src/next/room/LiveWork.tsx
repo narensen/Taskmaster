@@ -1,0 +1,151 @@
+import { memo, useEffect, useState } from "react";
+import { ChevronRight } from "lucide-react";
+import type { ComputerSession } from "../../api";
+import { useSessionStream } from "../store/clientStore";
+import { formatElapsed, humanizeStep } from "../store/humanize";
+import { NextMarkdown } from "../ui/NextMarkdown";
+
+function ElapsedClock({ startUnix }: { startUnix: number }) {
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  return <span className="tm-tabular">{formatElapsed(now - startUnix)}</span>;
+}
+
+function collectPlainSteps(turn: ComputerSession): string[] {
+  const lines: string[] = [];
+  const push = (line: string) => {
+    const clean = line.trim();
+    if (clean && lines[lines.length - 1] !== clean) lines.push(clean);
+  };
+  for (const m of turn.job?.milestones ?? []) {
+    if (m.text?.trim()) push(m.text.trim());
+  }
+  for (const st of turn.steps ?? []) {
+    push(humanizeStep(st.tool, st.summary));
+  }
+  return lines;
+}
+
+function estimateDurationSec(turn: ComputerSession): number | null {
+  if (!turn.created_at) return null;
+  const lastStepTs = turn.steps?.[turn.steps.length - 1]?.ts ?? 0;
+  const lastMsTs = turn.job?.milestones?.[turn.job.milestones.length - 1]?.ts ?? 0;
+  const end = Math.max(lastStepTs, lastMsTs);
+  if (end > turn.created_at) return end - turn.created_at;
+  return null;
+}
+
+/** Isolated thought reader so streamed thoughts never re-render the rest of the transcript. */
+function LiveThought({ sessionId, fallback }: { sessionId: string; fallback?: string }) {
+  const stream = useSessionStream(sessionId);
+  const text = (stream.thought || fallback || "").trim();
+  if (!text) return null;
+  return <p className="tm-work-thought">{text}</p>;
+}
+
+/** Isolated streaming text leaf so incoming tokens never re-render sibling turns. */
+export const StreamingReply = memo(function StreamingReply({
+  sessionId,
+  fallback,
+}: {
+  sessionId: string;
+  fallback?: string;
+}) {
+  const stream = useSessionStream(sessionId);
+  const text = stream.text || fallback || "";
+  if (!text.trim()) return null;
+  return (
+    <div className="tm-reply is-streaming" data-testid="live-stream-reply">
+      <NextMarkdown text={text} />
+    </div>
+  );
+});
+
+export const LiveWork = memo(function LiveWork({ turn }: { turn: ComputerSession }) {
+  const [open, setOpen] = useState(false);
+  const isRunning = turn.status === "running";
+  const steps = collectPlainSteps(turn);
+  const stepCount = turn.steps?.length || steps.length;
+  const hasRealThought = Boolean(turn.stream_thought?.trim());
+
+  if (isRunning) {
+    const current = steps[steps.length - 1] ?? "Working on it";
+    const finishedSteps = steps.slice(0, -1);
+    const hasHistory = finishedSteps.length > 0 || hasRealThought;
+
+    return (
+      <div className="tm-work is-live" data-testid="live-work">
+        <div className="tm-work-row">
+          <button
+            type="button"
+            className="tm-work-toggle"
+            aria-expanded={open}
+            disabled={!hasHistory}
+            onClick={() => setOpen((v) => !v)}
+          >
+            {hasHistory && <ChevronRight size={14} className={`tm-chev ${open ? "is-open" : ""}`} aria-hidden />}
+            <span className="tm-work-current">{current}</span>
+          </button>
+          <span className="tm-work-time">
+            <ElapsedClock startUnix={turn.created_at} />
+          </span>
+        </div>
+        {open && (
+          <div className="tm-work-details">
+            <LiveThought sessionId={turn.id} fallback={turn.stream_thought} />
+            {finishedSteps.length > 0 && (
+              <ol className="tm-work-steps">
+                {finishedSteps.map((step, idx) => (
+                  <li key={`${idx}-${step}`}>{step}</li>
+                ))}
+              </ol>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // Collapsed receipt line once work has finished (only shown when steps or thought exist).
+  if (stepCount === 0 && !hasRealThought) return null;
+  const duration = estimateDurationSec(turn);
+  const stepWord = stepCount === 1 ? "1 step" : `${stepCount} steps`;
+  const verb = turn.status === "cancelled" ? "Stopped" : turn.status === "failed" ? "Stopped" : "Done";
+  const receipt =
+    duration && stepCount > 0
+      ? `${verb} in ${formatElapsed(duration)}, ${stepWord}`
+      : duration
+        ? `${verb} in ${formatElapsed(duration)}`
+        : stepCount > 0
+          ? `${verb}, ${stepWord}`
+          : verb;
+
+  return (
+    <div className="tm-receipt" data-testid="work-receipt">
+      <button
+        type="button"
+        className="tm-receipt-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <ChevronRight size={13} className={`tm-chev ${open ? "is-open" : ""}`} aria-hidden />
+        <span>{receipt}</span>
+      </button>
+      {open && (
+        <div className="tm-work-details">
+          {hasRealThought && <p className="tm-work-thought">{turn.stream_thought?.trim()}</p>}
+          {steps.length > 0 && (
+            <ol className="tm-work-steps">
+              {steps.map((step, idx) => (
+                <li key={`${idx}-${step}`}>{step}</li>
+              ))}
+            </ol>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});

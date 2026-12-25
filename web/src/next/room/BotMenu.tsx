@@ -1,0 +1,328 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { MoreHorizontal, X } from "lucide-react";
+import type { Bot, BotPage } from "../../api";
+import { store } from "../store/clientStore";
+import { botPalette, resolveBotShape } from "../store/humanize";
+import { go } from "../store/router";
+import type { BotShape } from "../store/types";
+import { BotMark } from "../ui/BotMark";
+
+const SHAPES: BotShape[] = ["chad", "lumi", "pip", "nova", "bolt", "hex", "rex", "orb", "milo"];
+const SWATCHES = ["#E65A24", "#2563EB", "#159957", "#7C4DFF", "#D62E49", "#C99600", "#0F9680", "#4C6A7B"];
+
+type SubPanel = null | "rename" | "look" | "job" | "pages" | "clear" | "delete";
+
+export function BotMenu({
+  bot,
+  pages,
+  onOpenPage,
+}: {
+  bot: Bot;
+  pages: BotPage[];
+  onOpenPage: (page: BotPage) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [panel, setPanel] = useState<SubPanel>(null);
+  const [name, setName] = useState(bot.name);
+  const [job, setJob] = useState(bot.instructions || bot.tagline || "");
+  const [shape, setShape] = useState<BotShape>(() => resolveBotShape(bot));
+  const [color, setColor] = useState(() => botPalette(bot).accent);
+  const [saving, setSaving] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setName(bot.name);
+    setJob(bot.instructions || bot.tagline || "");
+    setShape(resolveBotShape(bot));
+    setColor(botPalette(bot).accent);
+  }, [bot]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setPanel(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+        setPanel(null);
+      }
+    };
+    window.addEventListener("pointerdown", onPointer);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onPointer);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const close = () => {
+    setOpen(false);
+    setPanel(null);
+  };
+
+  const saveRename = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || saving) return;
+    setSaving(true);
+    await store.updateBot(bot.id, { name: name.trim() });
+    setSaving(false);
+    close();
+  };
+
+  const saveLook = async (e: FormEvent) => {
+    e.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    await store.updateBot(bot.id, {
+      model_3d: shape,
+      colors: { ...bot.colors, primary: color, accent: color },
+    });
+    setSaving(false);
+    close();
+  };
+
+  const saveJob = async (e: FormEvent) => {
+    e.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    const trimmed = job.trim();
+    await store.updateBot(bot.id, {
+      instructions: trimmed,
+      tagline: trimmed.split("\n")[0]?.slice(0, 100) || "",
+    });
+    setSaving(false);
+    close();
+  };
+
+  const confirmDelete = async () => {
+    if (saving) return;
+    setSaving(true);
+    if (bot.builtin) {
+      await store.resetBot(bot.id);
+      setSaving(false);
+      close();
+    } else {
+      const ok = await store.deleteBot(bot.id);
+      setSaving(false);
+      if (ok) {
+        close();
+        go("/");
+      }
+    }
+  };
+
+  return (
+    <div className="tm-menu-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className="tm-icon-btn"
+        aria-label={`Options for ${bot.name}`}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        onClick={() => {
+          setOpen((v) => !v);
+          setPanel(null);
+        }}
+        data-testid="room-menu-btn"
+      >
+        <MoreHorizontal size={17} strokeWidth={1.7} aria-hidden />
+      </button>
+
+      {open && (
+        <div className="tm-menu" role={panel ? "dialog" : "menu"} aria-label={`${bot.name} menu`}>
+          {panel === null && (
+            <>
+              <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("rename")}>
+                Rename
+              </button>
+              <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("look")}>
+                Change look
+              </button>
+              <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("job")}>
+                Edit job
+              </button>
+              {pages.length > 0 && (
+                <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("pages")}>
+                  Saved pages ({pages.length})
+                </button>
+              )}
+              <div className="tm-menu-rule" role="separator" />
+              <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("clear")}>
+                Clear conversation
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="tm-menu-item is-danger"
+                onClick={() => setPanel("delete")}
+              >
+                {bot.builtin ? "Reset to defaults" : "Delete bot"}
+              </button>
+            </>
+          )}
+
+          {panel === "rename" && (
+            <form className="tm-menu-panel" onSubmit={saveRename}>
+              <div className="tm-menu-panel-head">
+                <span>Rename</span>
+                <button type="button" className="tm-icon-btn" aria-label="Close" onClick={() => setPanel(null)}>
+                  <X size={14} aria-hidden />
+                </button>
+              </div>
+              <input
+                className="tm-input"
+                value={name}
+                maxLength={60}
+                autoFocus
+                aria-label="Bot name"
+                onChange={(e) => setName(e.target.value)}
+              />
+              <div className="tm-menu-panel-foot">
+                <button type="button" className="tm-btn-text" onClick={() => setPanel(null)}>Cancel</button>
+                <button type="submit" className="tm-btn-accent" disabled={saving || !name.trim()}>Save</button>
+              </div>
+            </form>
+          )}
+
+          {panel === "look" && (
+            <form className="tm-menu-panel" onSubmit={saveLook}>
+              <div className="tm-menu-panel-head">
+                <span>Look</span>
+                <button type="button" className="tm-icon-btn" aria-label="Close" onClick={() => setPanel(null)}>
+                  <X size={14} aria-hidden />
+                </button>
+              </div>
+              <div className="tm-look-shapes" role="radiogroup" aria-label="Shape">
+                {SHAPES.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    role="radio"
+                    aria-checked={shape === s}
+                    className={`tm-look-choice ${shape === s ? "is-picked" : ""}`}
+                    onClick={() => setShape(s)}
+                  >
+                    <BotMark shape={s} color={s === "chad" ? "#FF692C" : color} size={24} />
+                  </button>
+                ))}
+              </div>
+              <div className="tm-look-swatches" role="radiogroup" aria-label="Colour">
+                {SWATCHES.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    role="radio"
+                    aria-checked={color.toLowerCase() === hex.toLowerCase()}
+                    aria-label={hex}
+                    className={`tm-swatch ${color.toLowerCase() === hex.toLowerCase() ? "is-picked" : ""}`}
+                    style={{ background: hex }}
+                    onClick={() => setColor(hex)}
+                  />
+                ))}
+              </div>
+              <div className="tm-menu-panel-foot">
+                <button type="button" className="tm-btn-text" onClick={() => setPanel(null)}>Cancel</button>
+                <button type="submit" className="tm-btn-accent" disabled={saving}>Save</button>
+              </div>
+            </form>
+          )}
+
+          {panel === "job" && (
+            <form className="tm-menu-panel" onSubmit={saveJob}>
+              <div className="tm-menu-panel-head">
+                <span>Job</span>
+                <button type="button" className="tm-icon-btn" aria-label="Close" onClick={() => setPanel(null)}>
+                  <X size={14} aria-hidden />
+                </button>
+              </div>
+              <textarea
+                className="tm-textarea"
+                rows={4}
+                autoFocus
+                aria-label="What this bot does"
+                placeholder="What should this bot take care of?"
+                value={job}
+                onChange={(e) => setJob(e.target.value)}
+              />
+              <div className="tm-menu-panel-foot">
+                <button type="button" className="tm-btn-text" onClick={() => setPanel(null)}>Cancel</button>
+                <button type="submit" className="tm-btn-accent" disabled={saving}>Save</button>
+              </div>
+            </form>
+          )}
+
+          {panel === "pages" && (
+            <div className="tm-menu-panel">
+              <div className="tm-menu-panel-head">
+                <span>Saved pages</span>
+                <button type="button" className="tm-icon-btn" aria-label="Close" onClick={() => setPanel(null)}>
+                  <X size={14} aria-hidden />
+                </button>
+              </div>
+              <div className="tm-menu-pages">
+                {pages.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="tm-menu-item"
+                    onClick={() => {
+                      onOpenPage(p);
+                      close();
+                    }}
+                  >
+                    {p.title}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {panel === "clear" && (
+            <div className="tm-menu-panel">
+              <p className="tm-menu-confirm">Clear every turn in {bot.name}’s room? Saved memory stays intact.</p>
+              <div className="tm-menu-panel-foot">
+                <button type="button" className="tm-btn-text" onClick={() => setPanel(null)}>Cancel</button>
+                <button
+                  type="button"
+                  className="tm-btn-subtle"
+                  onClick={async () => {
+                    await store.clearBotConversation(bot.id);
+                    close();
+                  }}
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+
+          {panel === "delete" && (
+            <div className="tm-menu-panel">
+              <p className="tm-menu-confirm">
+                {bot.builtin
+                  ? "Reset Taskmaster to its default name, look and instructions?"
+                  : `Delete ${bot.name}? This cannot be undone.`}
+              </p>
+              <div className="tm-menu-panel-foot">
+                <button type="button" className="tm-btn-text" onClick={() => setPanel(null)}>Cancel</button>
+                <button
+                  type="button"
+                  className="tm-btn-text is-danger"
+                  disabled={saving}
+                  onClick={() => void confirmDelete()}
+                >
+                  {bot.builtin ? "Reset" : "Delete"}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

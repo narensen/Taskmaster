@@ -1,0 +1,146 @@
+/* Promises view. */
+
+.tm-promise-create {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.tm-promise-label {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.tm-promise-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tm-promise-bar .tm-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.tm-promise-bot-pick {
+  width: auto;
+  max-width: 160px;
+  flex-shrink: 0;
+}
+
+.tm-promise-sent {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.tm-inline-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--bot-accent-ink);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.tm-promises-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tm-promise-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.tm-promise-row.is-focused {
+  border-left: 2px solid var(--bot-accent-ink);
+  padding-left: 12px;
+}
+
+.tm-promise-row.is-paused .tm-promise-name {
+  color: var(--muted);
+}
+
+.tm-promise-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tm-promise-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tm-promise-name {
+  font-size: var(--text-base);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.tm-promise-owner {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.tm-promise-desc {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+}
+
+.tm-promise-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.tm-promise-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tm-promise-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+@media (max-width: 768px) {
+  .tm-promise-bar {
+    flex-wrap: wrap;
+  }
+  .tm-promise-row {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .tm-promise-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}

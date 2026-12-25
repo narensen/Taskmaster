@@ -1,0 +1,206 @@
+import { memo, useState } from "react";
+import { Check, ChevronRight, Copy, Download, ExternalLink, FileText, RotateCcw } from "lucide-react";
+import { api, type BotCard, type ComputerSession, type ComputerSessionSummary } from "../../api";
+import { store, useStore } from "../store/clientStore";
+import {
+  formatClock,
+  humanizeFailure,
+  isNonUserSession,
+  nonUserSessionLabel,
+} from "../store/humanize";
+import { CardAsk, HandoffAsk, LimitAsk } from "../ui/AskView";
+import { NextMarkdown } from "../ui/NextMarkdown";
+import { LiveWork, StreamingReply } from "./LiveWork";
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export const TurnItem = memo(function TurnItem({
+  botId,
+  summary,
+  detail,
+  cards,
+}: {
+  botId: string;
+  summary: ComputerSessionSummary;
+  detail?: ComputerSession;
+  cards: BotCard[];
+}) {
+  const [copied, setCopied] = useState(false);
+  const retrying = useStore((s) => Boolean(s.busyAction[`retry:${summary.id}`]));
+
+  const turn: ComputerSession | null = detail ?? null;
+  const status = turn?.status ?? summary.status;
+  const isRunning = status === "running";
+  const isSettled = status === "done" || status === "failed" || status === "cancelled";
+  const nonUser = isNonUserSession(turn ?? summary);
+  const notices = turn?.notices ?? summary.notices ?? [];
+  const steers = turn?.job?.steers ?? [];
+  const finalReply = turn?.final_reply ?? "";
+  const handoff = turn?.handoff ?? summary.handoff ?? null;
+  const limit = turn?.limit ?? null;
+  const rawError = turn?.error ?? summary.error ?? null;
+
+  const copyReply = () => {
+    if (!finalReply) return;
+    void navigator.clipboard?.writeText(finalReply).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
+  };
+
+  return (
+    <article
+      className={`tm-turn ${isSettled ? "is-settled" : "is-active"}`}
+      data-session-id={summary.id}
+      data-testid={`turn-${summary.id}`}
+    >
+      {nonUser ? (
+        <div className="tm-origin-divider" data-testid="scheduled-divider">
+          <span className="tm-origin-line" aria-hidden />
+          <span className="tm-origin-label">
+            {nonUserSessionLabel(turn ?? summary)}
+            {summary.created_at ? ` · ${formatClock(summary.created_at * 1000)}` : ""}
+          </span>
+          <span className="tm-origin-line" aria-hidden />
+        </div>
+      ) : (
+        <div className="tm-user-turn">
+          {turn?.attachments && turn.attachments.length > 0 && (
+            <div className="tm-user-files">
+              {turn.attachments.map((att) => (
+                <span key={att.id} className="tm-user-file">
+                  <FileText size={12} aria-hidden />
+                  <span>{att.filename}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="tm-user-text">{turn?.task ?? summary.task}</div>
+        </div>
+      )}
+
+      <div className="tm-bot-turn">
+        {notices.map((n, idx) => (
+          <p key={`${n.at}-${idx}`} className="tm-notice-line" data-testid="session-notice">
+            {n.text}
+          </p>
+        ))}
+
+        {turn && <LiveWork turn={turn} />}
+
+        {steers.length > 0 && (
+          <div className="tm-steers">
+            {steers.map((st, idx) => (
+              <div key={`${st.ts}-${idx}`} className="tm-steer-line">
+                <span className="tm-steer-text">Steered: “{st.text}”</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {isRunning && !finalReply && (
+          <StreamingReply sessionId={summary.id} fallback={turn?.stream_text} />
+        )}
+
+        {finalReply && (
+          <div className="tm-reply" data-testid="bot-reply">
+            <NextMarkdown text={finalReply} />
+            <div className="tm-reply-foot">
+              <button
+                type="button"
+                className="tm-btn-text tm-reply-copy"
+                aria-label="Copy reply"
+                onClick={copyReply}
+              >
+                {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
+                <span>{copied ? "Copied" : "Copy"}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {turn?.artifacts && turn.artifacts.length > 0 && (
+          <div className="tm-artifacts">
+            {turn.artifacts.map((art) => (
+              <div key={art.id} className="tm-artifact-row">
+                <FileText size={14} strokeWidth={1.7} aria-hidden />
+                <span className="tm-artifact-name">{art.filename}</span>
+                <span className="tm-artifact-meta tm-tabular">{formatBytes(art.size_bytes)}</span>
+                <button
+                  type="button"
+                  className="tm-btn-text"
+                  onClick={() => void api.openComputerDoc(art.id).catch(() => store.pushNotice("Could not open file.", "error"))}
+                >
+                  <ExternalLink size={12} aria-hidden />
+                  <span>Open</span>
+                </button>
+                <a
+                  className="tm-btn-text"
+                  href={api.computerDocAssetUrl(art.download_url)}
+                  download={art.filename}
+                >
+                  <Download size={12} aria-hidden />
+                  <span>Download</span>
+                </a>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {status === "needs_human" && handoff && (
+          <HandoffAsk sessionId={summary.id} handoff={handoff} />
+        )}
+
+        {status === "paused" && turn && limit && (
+          <LimitAsk botId={botId} session={turn} />
+        )}
+
+        {status === "failed" && (
+          limit && turn ? (
+            <LimitAsk botId={botId} session={turn} />
+          ) : (
+            <div className="tm-failure" role="status" data-testid="turn-failure">
+              <div className="tm-failure-row">
+                <p className="tm-failure-text">
+                  {humanizeFailure({ limit, error: rawError, verification: turn?.verification ?? summary.verification })}
+                </p>
+                {turn && (
+                  <button
+                    type="button"
+                    className="tm-btn-subtle"
+                    disabled={retrying}
+                    onClick={() => void store.retrySession(botId, turn)}
+                  >
+                    <RotateCcw size={13} strokeWidth={1.7} aria-hidden />
+                    <span>{retrying ? "Trying…" : "Try again"}</span>
+                  </button>
+                )}
+              </div>
+              {rawError && (
+                <details className="tm-failure-details">
+                  <summary>
+                    <ChevronRight size={13} className="tm-chev" aria-hidden />
+                    <span>Details</span>
+                  </summary>
+                  <pre className="tm-failure-raw tm-mono">{rawError}</pre>
+                </details>
+              )}
+            </div>
+          )
+        )}
+
+        {status === "cancelled" && !finalReply && (
+          <p className="tm-notice-line">Stopped before finishing.</p>
+        )}
+
+        {cards.map((card) => (
+          <CardAsk key={card.id} botId={botId} card={card} />
+        ))}
+      </div>
+    </article>
+  );
+});

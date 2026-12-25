@@ -3,7 +3,9 @@
  * Also exports helpers under CommonJS for automated unit testing.
  */
 (function initTaskmasterContent(globalScope) {
-  if (globalScope.__taskmasterExt && globalScope.__taskmasterExt.version === "0.1.0") {
+  // Loaded again before every command. Starting over would forget the numbered elements.
+  const VERSION = "2.3.0";
+  if (globalScope.__taskmasterExt && globalScope.__taskmasterExt.version === VERSION) {
     return;
   }
 
@@ -367,7 +369,9 @@
         }
       }
     }
-    const needle = normalizeText(options.text || options.label || options.placeholder || "").toLowerCase();
+    // For a field, `text` is what gets typed and not the field's name.
+    const named = inputsOnly ? options.label || options.placeholder : options.text || options.label || options.placeholder;
+    const needle = normalizeText(named || "").toLowerCase();
     if (needle) {
       let best = null;
       let bestScore = 0;
@@ -413,9 +417,10 @@
     flashHighlight(el, elLabel ? `Click · ${elLabel}` : "Click");
     el.focus?.();
     const opts = { bubbles: true, cancelable: true, view: el.ownerDocument?.defaultView || globalScope };
-    el.dispatchEvent(new MouseEvent("pointerdown", opts));
+    const Pointer = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+    el.dispatchEvent(new Pointer("pointerdown", opts));
     el.dispatchEvent(new MouseEvent("mousedown", opts));
-    el.dispatchEvent(new MouseEvent("pointerup", opts));
+    el.dispatchEvent(new Pointer("pointerup", opts));
     el.dispatchEvent(new MouseEvent("mouseup", opts));
     el.click();
     return {
@@ -457,21 +462,112 @@
     }
   }
 
+  /** A wrapper around a field stands for the field inside it (React, WhatsApp). */
+  function editableIn(el) {
+    const tag = (el?.tagName || "").toLowerCase();
+    if (!el || tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable) return el;
+    return el.querySelector?.('input:not([type="hidden"]):not([type="file"]), textarea, select, [contenteditable="true"]') || el;
+  }
+
+  /** Type into a rich editor the way a person does. Setting its text directly leaves the
+   * editor's own copy empty, and then Send does nothing. */
+  function typeInEditor(el, text, clear) {
+    const doc = el.ownerDocument || document;
+    const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
+    const before = norm(el.innerText);
+    try {
+      const sel = doc.defaultView.getSelection();
+      const range = doc.createRange();
+      range.selectNodeContents(el);
+      if (!clear) range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      // Chrome does not announce text that a script inserts. Editors that build the text themselves
+      // (Slate, Lexical) take it from this event and refuse the default.
+      const ask = new InputEvent("beforeinput", { bubbles: true, cancelable: true, composed: true, data: text, inputType: "insertText" });
+      if (!el.dispatchEvent(ask)) return;
+      if (doc.execCommand("insertText", false, text)) {
+        const now = norm(el.innerText);
+        if (now.includes(norm(text)) || now !== before) return;
+      }
+    } catch {
+      // Fall through to setting the text.
+    }
+    el.textContent = clear ? text : `${el.textContent || ""}${text}`;
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+  }
+
+  /** Press a key once. Enter submits a form only when the page did not handle it itself.
+   * Returns false when Enter did nothing. */
+  function strike(el, key) {
+    const codes = { Enter: 13, Escape: 27, Tab: 9, Backspace: 8, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, " ": 32 };
+    const parts = String(key || "Enter").split("+");
+    const last = parts.pop() || "+";
+    const mods = parts.map((m) => m.trim().toLowerCase());
+    const name = { return: "Enter", enter: "Enter", esc: "Escape", escape: "Escape", space: " ", tab: "Tab" }[last.toLowerCase()] || last;
+    const code = codes[name] || (name.length === 1 ? name.toUpperCase().charCodeAt(0) : 0);
+    const opts = {
+      key: name,
+      code: name === " " ? "Space" : /^[a-z]$/i.test(name) ? `Key${name.toUpperCase()}` : name,
+      keyCode: code,
+      which: code,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      ctrlKey: mods.includes("ctrl") || mods.includes("control"),
+      shiftKey: mods.includes("shift"),
+      altKey: mods.includes("alt"),
+      metaKey: mods.includes("meta") || mods.includes("cmd"),
+    };
+    const down = el.dispatchEvent(new KeyboardEvent("keydown", opts));
+    const press = down && el.dispatchEvent(new KeyboardEvent("keypress", opts));
+    el.dispatchEvent(new KeyboardEvent("keyup", opts));
+    if (name !== "Enter" || !down || !press || mods.length) return true;
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "input" && el.form && typeof el.form.requestSubmit === "function") {
+      const button = el.form.querySelector?.('button:not([type]),button[type="submit"],input[type="submit"]');
+      if (button) button.click();
+      else el.form.requestSubmit();
+    } else if (tag === "button" || tag === "a" || el.getAttribute?.("role") === "button") {
+      el.click();
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  /** What a click, or Enter, would send. See commit.js. */
+  function readCommit(options = {}) {
+    if (typeof commitOf !== "function") return { ok: false, error: "commit.js is missing" };
+    const act = String(options.act || "click");
+    let commit = null;
+    if (act === "press") {
+      commit = pressOf(deepActive(), null);
+    } else {
+      const typing = act === "fill";
+      const named = options.idx != null || options.selector || options.label || options.placeholder || (!typing && options.text);
+      const el = named ? locateElement(options, typing) : deepActive();
+      const target = typing ? editableIn(el) : el;
+      if (target) commit = commitOf(target, typing, typing ? String(options.text ?? "") : undefined);
+    }
+    return { ok: true, found: Boolean(commit), commit, url: String(globalScope.location?.href || "") };
+  }
+
+  /** What the page shows about `text`. See look.js. */
+  function readReceipt(options = {}) {
+    if (typeof lookAtPage !== "function") return { ok: false, error: "look.js is missing" };
+    return { ok: true, view: lookAtPage(String(options.text || "").toLowerCase(), collectRoots(document)) };
+  }
+
   function fillElement(options = {}) {
     const text = options.text != null ? String(options.text) : "";
     const clear = options.clear !== false;
     const submit = Boolean(options.submit || options.press_enter);
     const hasLocator =
       options.idx != null || Boolean(options.selector) || Boolean(options.label) || Boolean(options.placeholder);
-    let el = hasLocator ? locateElement(options, true) : document.activeElement;
+    const el = hasLocator ? editableIn(locateElement(options, true)) : document.activeElement;
     if (!el) {
       return { ok: false, error: "Input element not found in active tab. Run browser_dom to inspect inputs." };
-    }
-    // If a wrapper element (e.g. React/WhatsApp div) was matched, descend into its inner editable control.
-    const initialTag = (el.tagName || "").toLowerCase();
-    if (initialTag !== "input" && initialTag !== "textarea" && initialTag !== "select" && !el.isContentEditable) {
-      const inner = el.querySelector?.('input:not([type="hidden"]):not([type="file"]), textarea, select, [contenteditable="true"]');
-      if (inner) el = inner;
     }
     try {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -495,9 +591,7 @@
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
     } else if (el.isContentEditable) {
-      if (clear) el.textContent = "";
-      el.textContent = clear ? text : `${el.textContent || ""}${text}`;
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+      typeInEditor(el, text, clear);
     } else {
       const next = clear ? text : `${el.value || ""}${text}`;
       setNativeValue(el, next);
@@ -505,19 +599,8 @@
       el.dispatchEvent(new Event("change", { bubbles: true }));
     }
 
-    if (submit) {
-      const keyOpts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
-      el.dispatchEvent(new KeyboardEvent("keydown", keyOpts));
-      el.dispatchEvent(new KeyboardEvent("keypress", keyOpts));
-      el.dispatchEvent(new KeyboardEvent("keyup", keyOpts));
-      if (el.form && typeof el.form.requestSubmit === "function") {
-        try {
-          el.form.requestSubmit();
-        } catch {
-          // Form might handle Enter via JS.
-        }
-      }
-    }
+    // Enter in a text box is only a new line unless the page says otherwise. Submit was asked for.
+    if (submit && !strike(el, "Enter") && el.form?.requestSubmit) el.form.requestSubmit();
 
     return {
       ok: true,
@@ -683,11 +766,8 @@
 
   function pressKey(options = {}) {
     const key = String(options.key || "Enter");
-    const target = document.activeElement || document.body || document.documentElement;
-    const keyOpts = { key, bubbles: true, cancelable: true };
-    target.dispatchEvent(new KeyboardEvent("keydown", keyOpts));
-    target.dispatchEvent(new KeyboardEvent("keypress", keyOpts));
-    target.dispatchEvent(new KeyboardEvent("keyup", keyOpts));
+    const target = (typeof deepActive === "function" && deepActive()) || document.activeElement || document.body || document.documentElement;
+    strike(target, key);
     return { ok: true, key };
   }
 
@@ -767,12 +847,14 @@
   }
 
   const api = {
-    version: "2.2.0",
+    version: VERSION,
     snapshotDom,
     clickElement,
     fillElement,
     uploadFile,
     pressKey,
+    readCommit,
+    readReceipt,
     scrollPage,
     readPage,
     detectChallenge,

@@ -379,6 +379,11 @@ impl ChromeExtensionHub {
         }
     }
 
+    pub fn tab_url(&self, id: i64) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        st.session.as_ref()?.tabs.iter().find(|t| t.id == id).map(|t| t.url.clone())
+    }
+
     pub fn active_tab_url(&self) -> Option<String> {
         let st = self.state.lock().unwrap();
         let sess = st.session.as_ref()?;

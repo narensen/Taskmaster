@@ -23,7 +23,8 @@ const MAX_CLAIMS: usize = 12;
 const MAX_KEPT: usize = 64;
 /// Directory entries read in one check, over all folders.
 const MAX_ENTRIES: usize = 4000;
-/// With the last look at the page (150 ms) and the spare below, a check stays under 300 ms.
+/// With the last look at the page (150 ms, 600 ms in the person's Chrome) and the spare below, a
+/// check of the bot's own browser stays under 300 ms.
 const LOOK_BUDGET: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +326,14 @@ impl Evidence {
         Some(t.presses.len() - 1)
     }
 
+    /// There was nothing to press after all.
+    pub fn never_pressed(&self, press: usize) {
+        let mut t = self.0.lock().unwrap();
+        if press + 1 == t.presses.len() {
+            t.presses.pop();
+        }
+    }
+
     /// What the page shows after the press.
     pub fn saw(&self, press: usize, after: &PageView) -> Receipt {
         let mut t = self.0.lock().unwrap();
@@ -480,54 +489,10 @@ pub(crate) fn needle(commit: &Commit) -> String {
 /// Read the page once: one pass over its text, no change to it.
 pub fn look_js(collect_roots: &str, text: &str) -> String {
     let needle = serde_json::to_string(&text.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
-    LOOK_JS.replace("__COLLECT_ROOTS__", collect_roots).replace("__NEEDLE__", &needle)
+    format!("(function() {{\n{collect_roots}\n{LOOK_JS}\nreturn lookAtPage({needle}, collectRoots());\n}})()")
 }
 
-const LOOK_JS: &str = r#"(function() {
-__COLLECT_ROOTS__
-  const needle = __NEEDLE__;
-  const lc = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-  const FIELD = 'textarea,input,[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]';
-  const NOTICE = '[role="alert"],[role="status"],[role="alertdialog"],[aria-live],[class*="error" i],[class*="alert" i],[class*="toast" i],[class*="snack" i],[class*="invalid" i],[id*="error" i],[id*="status" i],[id*="notice" i]';
-  const STEM = /sen[dt]|submi|post|publish|deliver|thank|receiv|fail|error|wrong|try again|declin|reject|order|payment|purchase|donation|transfer|booking|delet|remov|erased|trash|required|invalid|please|unable|upload/i;
-  const BUSY = /^(sending|posting|submitting|publishing|uploading|processing)\b/i;
-  const count = (raw) => {
-    if (!needle) return 0;
-    if (needle.length < 12) return raw.split('\n').filter((l) => lc(l) === needle).length;
-    return lc(raw).split(needle).length - 1;
-  };
-  const seen = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.opacity !== '0'; };
-  let boxed = false, shown = 0, busy = document.readyState === 'loading', hash = 0;
-  const lines = [], alerts = [];
-  const add = (list, raw, cap) => {
-    for (const l of raw.split('\n')) {
-      const line = l.replace(/\s+/g, ' ').trim();
-      if (line.length < 3 || line.length > 160) continue;
-      if (BUSY.test(line)) busy = true;
-      if (list.length < cap && STEM.test(line)) list.push(line);
-    }
-  };
-  for (const { root } of collectRoots()) {
-    const raw = String(root.body ? root.body.innerText : Array.from(root.children || []).map((c) => c.innerText || '').join('\n')).slice(0, 400000);
-    shown += count(raw);
-    add(lines, raw, 60);
-    for (let i = 0; i < raw.length; i++) hash = (hash * 31 + raw.charCodeAt(i)) | 0;
-    for (const f of root.querySelectorAll(FIELD)) {
-      const editable = f.tagName !== 'INPUT' && f.tagName !== 'TEXTAREA';
-      if (editable && f.parentElement && f.parentElement.closest('[contenteditable="true"],[contenteditable=""]')) continue;
-      const v = editable ? f.innerText : (f.type === 'password' ? '' : f.value);
-      if (editable) shown -= count(String(v || ''));
-      if (needle && lc(v).includes(needle) && seen(f)) boxed = true;
-    }
-    for (const n of Array.from(root.querySelectorAll(NOTICE)).slice(0, 60)) {
-      if (n.matches(FIELD) || n.closest('[role="log"]') || !seen(n)) continue;
-      const t = String(n.innerText || '');
-      if (t.length <= 300) add(alerts, t, 20);
-    }
-    if (root.querySelector('[aria-busy="true"]')) busy = true;
-  }
-  return { url: location.href, boxed, shown: Math.max(0, shown), lines, alerts, busy, hash: String(hash) };
-})()"#;
+const LOOK_JS: &str = include_str!("../../../extension/look.js");
 
 fn same_place(a: &str, b: &str) -> bool {
     let bare = |u: &str| u.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').to_string();
@@ -628,6 +593,7 @@ fn is_receipt(kind: Kind, line: &str, same_page: bool) -> bool {
             ];
             let bare = same_page && list.first().is_some_and(|w| SENT_WORDS[..7].contains(w)) && list[1..].iter().all(|w| matches!(*w, "just" | "now" | "successfully"));
             near(&nouns, &SENT_WORDS)
+                || (nouns.contains(list.first().unwrap_or(&"")) && list.len() == 2 && list[1] == "successful")
                 || bare
                 || has("received your")
                 || has("got your message")

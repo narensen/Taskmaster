@@ -6,7 +6,7 @@
  * `/api/extension/reply`.
  */
 
-const EXT_VERSION = "0.1.0";
+const EXT_VERSION = chrome.runtime.getManifest().version;
 const DEFAULT_DAEMON_URL = "http://127.0.0.1:4310";
 const KEEPALIVE_ALARM = "taskmaster-ext-keepalive";
 
@@ -136,10 +136,20 @@ async function resolveTargetTab(tabId) {
       return await chrome.tabs.get(parsed);
     }
   }
-  const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (active.length > 0) return active[0];
-  const any = await chrome.tabs.query({ active: true });
-  if (any.length > 0) return any[0];
+  // The person may be answering the bot in Taskmaster itself. That tab is never the one meant.
+  const home = new URL((await loadSettings()).daemonUrl).host;
+  const own = (t) => {
+    try {
+      return new URL(t.url || t.pendingUrl || "").host === home;
+    } catch {
+      return false;
+    }
+  };
+  const front = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const rest = await chrome.tabs.query({});
+  rest.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  const tab = [...front, ...rest].find((t) => /^https?:/i.test(t.url || "") && !own(t)) || front[0] || rest[0];
+  if (tab) return tab;
   throw new Error("No active Chrome tab found");
 }
 
@@ -159,7 +169,7 @@ function assertAutomatableUrl(url) {
 async function ensureContentScript(tabId) {
   await chrome.scripting.executeScript({
     target: { tabId },
-    files: ["content.js"],
+    files: ["commit.js", "look.js", "content.js"],
   });
 }
 
@@ -254,6 +264,8 @@ async function executeCommand(method, params = {}) {
     }
     case "tabs.screenshot": {
       const tab = await resolveTargetTab(params.tab_id);
+      // A picture shows whatever is in front, which may be something private of the person's.
+      if (!tab.active) throw new Error("That tab is not in front, so it cannot be pictured. Read it with browser_dom.");
       const format = params.format === "png" ? "png" : "jpeg";
       const quality = Math.min(Math.max(Number(params.quality || 70), 30), 95);
       const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
@@ -283,12 +295,28 @@ async function executeCommand(method, params = {}) {
     case "page.read": {
       const tab = await resolveTargetTab(params.tab_id);
       assertAutomatableUrl(tab.url);
-      return await runContentMethod(tab.id, "readPage", params);
+      return { ...(await runContentMethod(tab.id, "readPage", params)), tab_id: tab.id };
+    }
+    // These two run beside the page, not in it, so a site's script rules cannot stop them.
+    case "page.commit":
+    case "page.look": {
+      const tab = await resolveTargetTab(params.tab_id);
+      assertAutomatableUrl(tab.url);
+      const res = await runContentMethod(tab.id, method === "page.look" ? "readReceipt" : "readCommit", params);
+      if (!res || res.ok === false) throw new Error(res?.error || "The page could not be read");
+      return { ...res, tab_id: tab.id };
     }
     case "page.click": {
       const tab = await resolveTargetTab(params.tab_id);
       assertAutomatableUrl(tab.url);
-      const res = await runContentMethod(tab.id, "clickElement", params);
+      let res;
+      try {
+        res = await runContentMethod(tab.id, "clickElement", params);
+      } catch (err) {
+        // The click opened another page before it could answer.
+        if (!/frame .*(removed|detached)|No frame|message channel|navigat/i.test(String(err?.message || err))) throw err;
+        res = { ok: true, clicked: { label: String(params.text || "") }, navigated: true };
+      }
       if (!res || res.ok === false) {
         throw new Error(res?.error || "Click failed");
       }
@@ -343,7 +371,10 @@ async function executeCommand(method, params = {}) {
           throw new Error(clickRes?.error || "Download trigger click failed");
         }
       }
-      const deadline = Date.now() + timeoutMs;
+      // A large file may take long, as long as it keeps growing.
+      let deadline = Date.now() + timeoutMs;
+      const latest = Date.now() + 25000;
+      let last = null;
       while (Date.now() < deadline) {
         const query = downloadId != null
           ? { id: downloadId }
@@ -361,13 +392,26 @@ async function executeCommand(method, params = {}) {
             state: done.state,
           };
         }
+        const moving = items.find((it) => it.state === "in_progress");
+        if (moving) {
+          if (moving.bytesReceived > (last?.bytesReceived ?? -1)) deadline = Math.min(latest, Date.now() + Math.max(8000, timeoutMs));
+          last = moving;
+        }
         const failed = items.find((it) => it.state === "interrupted");
         if (failed) {
           throw new Error(`Download interrupted: ${failed.error || "unknown reason"}`);
         }
         await sleep(300);
       }
-      throw new Error(`Timed out after ${timeoutMs}ms waiting for Chrome download to complete.`);
+      if (last) {
+        const of = last.totalBytes > 0 ? ` of ${last.totalBytes}` : "";
+        throw new Error(
+          last.paused
+            ? `The download is paused in Chrome at ${last.bytesReceived}${of} bytes. The file is not complete.`
+            : `The download has not finished: ${last.bytesReceived}${of} bytes so far. The file is not complete. Do not start it again; tell the person.`
+        );
+      }
+      throw new Error("No download started. Nothing was saved.");
     }
     case "page.eval": {
       const tab = await resolveTargetTab(params.tab_id);
@@ -427,10 +471,12 @@ async function executeCommand(method, params = {}) {
       if (steps.length === 0 || steps.length > 12) {
         throw new Error("browser_batch requires 1..12 steps");
       }
+      // The tab a step opened or used stays the one for the steps after it.
+      let tabId = params.tab_id ?? null;
       const results = [];
       let lastWasDom = false;
       for (let i = 0; i < steps.length; i += 1) {
-        const step = steps[i] || {};
+        const step = { ...(tabId != null ? { tab_id: tabId } : {}), ...(steps[i] || {}) };
         const act = String(step.action || "").toLowerCase();
         lastWasDom = act === "dom";
         if (act === "open") {
@@ -458,11 +504,14 @@ async function executeCommand(method, params = {}) {
         } else {
           throw new Error(`Unsupported batch action: ${act}`);
         }
+        tabId = results[results.length - 1]?.result?.tab_id ?? step.tab_id ?? tabId;
       }
       const out = { ok: true, backend: "chrome_extension", steps_executed: results.length, results };
+      if (tabId != null) out.tab_id = tabId;
       if (params.dom_after !== false && !lastWasDom) {
         await sleep(Number(params.wait_ms ?? 140));
         out.dom = await executeCommand("page.dom", {
+          tab_id: tabId,
           filter: params.filter,
           include_text: params.include_text,
         });

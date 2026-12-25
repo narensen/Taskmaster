@@ -1032,6 +1032,8 @@ pub struct BrowserCdpTools {
     gate: Option<Arc<CommitGate>>,
     /// Element names from the last page the person's Chrome returned, by index.
     ext_labels: Mutex<HashMap<u64, String>>,
+    /// The tab this run works in, in the person's Chrome. They may be looking at another one.
+    chrome_tab: Mutex<Option<i64>>,
 }
 
 
@@ -1062,6 +1064,7 @@ impl BrowserCdpTools {
             confirmer: None,
             gate: None,
             ext_labels: Mutex::default(),
+            chrome_tab: Mutex::default(),
         })
     }
 
@@ -1076,6 +1079,7 @@ impl BrowserCdpTools {
             confirmer: Some(confirmer),
             gate: Some(gate),
             ext_labels: Mutex::default(),
+            chrome_tab: Mutex::default(),
         })
     }
 
@@ -1090,6 +1094,7 @@ impl BrowserCdpTools {
             confirmer: None,
             gate: None,
             ext_labels: Mutex::default(),
+            chrome_tab: Mutex::default(),
         })
     }
 
@@ -1104,6 +1109,7 @@ impl BrowserCdpTools {
             confirmer: None,
             gate: None,
             ext_labels: Mutex::default(),
+            chrome_tab: Mutex::default(),
         })
     }
 
@@ -1122,6 +1128,7 @@ impl BrowserCdpTools {
             confirmer,
             gate: None,
             ext_labels: Mutex::default(),
+            chrome_tab: Mutex::default(),
         })
     }
 
@@ -1137,13 +1144,59 @@ impl BrowserCdpTools {
         crate::virtual_desktop::active_virtual_display().is_none() || !is_cdp_reachable(self.port)
     }
 
+    /// One command to the person's Chrome, in the tab this run already works in. Without that, a
+    /// yes given in another tab would send the click to that other tab.
+    async fn chrome(&self, method: &str, mut params: Value, timeout_ms: Option<u64>) -> anyhow::Result<Value> {
+        let named = params.get("tab_id").is_some_and(|t| !t.is_null());
+        let mine = *self.chrome_tab.lock().unwrap();
+        if let (false, false, Some(id), Some(map)) = (named, matches!(method, "tabs.list" | "tabs.open"), mine, params.as_object_mut()) {
+            map.insert("tab_id".into(), json!(id));
+        }
+        let res = self.extension.call(method, params, timeout_ms).await;
+        match &res {
+            Ok(_) if method == "tabs.close" => *self.chrome_tab.lock().unwrap() = None,
+            Ok(v) if method != "tabs.list" => {
+                if let Some(id) = v.get("tab_id").and_then(Value::as_i64) {
+                    *self.chrome_tab.lock().unwrap() = Some(id);
+                }
+            }
+            Err(err) if !named && mine.is_some() && err.to_string().contains("No tab with id") => {
+                *self.chrome_tab.lock().unwrap() = None;
+                bail!("The tab was closed. Look at the open tabs with browser_tabs before going on.");
+            }
+            _ => {}
+        }
+        res
+    }
+
+    /// A press in the person's Chrome. When nothing was there to press, nothing was sent.
+    async fn press_in_chrome(&self, method: &str, params: Value, timeout_ms: Option<u64>, press: &Option<(usize, String)>) -> anyhow::Result<Value> {
+        let res = self.chrome(method, params, timeout_ms).await;
+        let (Err(err), Some((id, _))) = (&res, press) else { return res };
+        let why = err.to_string().to_lowercase();
+        if ["element not found", "is paused", "is disabled", "not connected", "tab was closed", "cannot automate"].iter().any(|w| why.contains(w)) {
+            if let Some(gate) = &self.gate {
+                gate.evidence.never_pressed(*id);
+            }
+            return res;
+        }
+        self.pressed();
+        Err(half_pressed())
+    }
+
+    /// Address of the tab this run works in, else of the one in front.
+    fn chrome_url(&self) -> Option<String> {
+        let mine = *self.chrome_tab.lock().unwrap();
+        mine.and_then(|id| self.extension.tab_url(id)).or_else(|| self.extension.active_tab_url())
+    }
+
     async fn confirm_if_sensitive(
         &self,
         agent_page: &str,
         action: &str,
         target_hint: &str,
     ) -> anyhow::Result<()> {
-        let tab_url = self.extension.active_tab_url().unwrap_or_default();
+        let tab_url = self.chrome_url().unwrap_or_default();
         if !tab_url.is_empty() {
             let _ = self.extension.check_url_policy(&tab_url)?;
         }
@@ -1177,12 +1230,19 @@ impl BrowserCdpTools {
 
     /// Read the page for a receipt. `page` is the bot's own browser, without it the person's Chrome.
     async fn view(&self, page: Option<&mut CdpPage>, tab: &Value, text: &str) -> Option<PageView> {
-        let js = crate::outcome::look_js(COLLECT_ROOTS_JS, text);
         let read = async {
-            match page {
-                Some(page) => page.eval_json(&js).await.ok(),
-                None => self.extension.call("page.eval", json!({ "js": js, "tab_id": tab }), Some(1_000)).await.ok()?.get("value").cloned(),
-            }
+            let Some(page) = page else {
+                return match self.chrome("page.look", json!({ "text": text, "tab_id": tab }), Some(1_000)).await {
+                    Ok(v) => v.get("view").cloned(),
+                    // An extension from before 2.3. Strict sites refuse this, and then it stays unknown.
+                    Err(err) if err.to_string().contains("Unknown extension command") => {
+                        let js = crate::outcome::look_js(COLLECT_ROOTS_JS, text);
+                        self.chrome("page.eval", json!({ "js": js, "tab_id": tab }), Some(1_000)).await.ok()?.get("value").cloned()
+                    }
+                    Err(_) => None,
+                };
+            };
+            page.eval_json(&crate::outcome::look_js(COLLECT_ROOTS_JS, text)).await.ok()
         };
         serde_json::from_value(tokio::time::timeout(Duration::from_millis(500), read).await.ok()??).ok()
     }
@@ -1196,21 +1256,24 @@ impl BrowserCdpTools {
         Some((evidence.pressing(commit, before)?, text))
     }
 
-    /// Wait up to a second for the page to show what became of the press. Reads only.
+    /// Wait for the page to show what became of the press. Reads only. A page that has not moved
+    /// gets a second, one that has moved a little longer, one that says "Sending" up to four.
     async fn receipt(&self, mut page: Option<&mut CdpPage>, tab: &Value, press: Option<(usize, String)>) -> Option<&'static str> {
         let evidence = &self.gate.as_ref()?.evidence;
         let (press, text) = press?;
-        let deadline = Instant::now() + Duration::from_millis(900);
+        let begun = Instant::now();
         let mut last = Receipt::Unknown;
-        while Instant::now() < deadline {
+        let mut wait = Duration::from_millis(2_500);
+        while begun.elapsed() < wait {
             tokio::time::sleep(Duration::from_millis(120)).await;
-            last = match self.view(page.as_deref_mut(), tab, &text).await {
-                Some(view) => evidence.saw(press, &view),
-                None => continue,
-            };
-            if matches!(last, Receipt::Confirmed | Receipt::Failed) {
-                break;
-            }
+            let Some(view) = self.view(page.as_deref_mut(), tab, &text).await else { continue };
+            last = evidence.saw(press, &view);
+            wait = Duration::from_millis(match last {
+                Receipt::Confirmed | Receipt::Failed => break,
+                _ if view.busy => 4_000,
+                Receipt::Stuck => 900,
+                Receipt::Unknown => 2_500,
+            });
         }
         Some(last.hint())
     }
@@ -1229,7 +1292,9 @@ impl BrowserCdpTools {
             self.release_page(&target, page).await;
             view
         };
-        match tokio::time::timeout(Duration::from_millis(150), read).await {
+        // The person's Chrome answers over a longer way than the bot's own browser.
+        let patience = if self.should_use_extension() { 600 } else { 150 };
+        match tokio::time::timeout(Duration::from_millis(patience), read).await {
             Ok(Some(view)) => evidence.saw_again(press, &view),
             _ => evidence.could_not_look_again(),
         }
@@ -1256,11 +1321,45 @@ impl BrowserCdpTools {
 
     /// The same question for the person's own Chrome, which answers over the extension.
     /// Returns what the press will do, when it sends, pays or deletes.
+    ///
+    /// The extension reads the very element it is going to press, beside the page's own scripts.
     async fn ask_first_in_chrome(&self, agent_page: &str, act: &str, hint: &str, args: &Value) -> anyhow::Result<Option<Commit>> {
+        if self.gate.is_none() || (matches!(act, "press" | "key") && !presses(args.get("key").and_then(Value::as_str).unwrap_or(""))) {
+            return self.ask_by_script(agent_page, act, hint, args).await;
+        }
+        let mut ask = args.clone();
+        if let Some(map) = ask.as_object_mut() {
+            map.insert("act".into(), json!(if act == "key" { "press" } else { act }));
+        }
+        let read = async || -> anyhow::Result<Option<Commit>> {
+            let seen = self.chrome("page.commit", ask.clone(), Some(5_000)).await?;
+            Ok(seen.get("commit").cloned().and_then(|c| serde_json::from_value(c).ok()))
+        };
+        let before = match read().await {
+            Ok(found) => found,
+            Err(err) if err.to_string().contains("Unknown extension command") => return self.ask_by_script(agent_page, act, hint, args).await,
+            Err(err) => return Err(err),
+        };
+        let Some(commit) = before else {
+            // Nothing there to press. The press itself then says so.
+            return self.confirm_if_sensitive(agent_page, act, hint).await.map(|_| None);
+        };
+        self.extension.check_url_policy(&commit.page)?;
+        if commit.kind().is_none() {
+            return self.confirm_if_sensitive(agent_page, act, hint).await.map(|_| None);
+        }
+        if self.ask_first(agent_page, Some(commit.clone())).await? && read().await?.as_ref() != Some(&commit) {
+            return Err(Refused("The page changed while waiting for the person's yes. Nothing was sent. Look at the page again.".into()).into());
+        }
+        Ok(Some(commit))
+    }
+
+    /// The same, for an extension from before 2.3.
+    async fn ask_by_script(&self, agent_page: &str, act: &str, hint: &str, args: &Value) -> anyhow::Result<Option<Commit>> {
         let Some(_) = &self.gate else {
             return self.confirm_if_sensitive(agent_page, act, hint).await.map(|_| None);
         };
-        if let Some(url) = self.extension.active_tab_url() {
+        if let Some(url) = self.chrome_url() {
             let _ = self.extension.check_url_policy(&url)?;
         }
         let str_arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
@@ -1276,7 +1375,7 @@ impl BrowserCdpTools {
             "fill" => render_locate_js(None, str_arg("selector"), str_arg("label").or(named.as_deref()), true, Some(str_arg("text").unwrap_or("")))?,
             _ => render_locate_js(None, str_arg("selector"), str_arg("text").or(named.as_deref()), false, None)?,
         };
-        let seen = self.extension.call("page.eval", json!({ "js": js, "tab_id": args.get("tab_id") }), Some(5_000)).await.ok();
+        let seen = self.chrome("page.eval", json!({ "js": js, "tab_id": args.get("tab_id") }), Some(5_000)).await.ok();
         let commit = seen
             .and_then(|v| v.get("value").cloned())
             .and_then(|v| commit_in(&v).or_else(|| serde_json::from_value(v).ok()))
@@ -1722,10 +1821,10 @@ impl BrowserCdpTools {
 
     async fn handle_dom(&self, args: &Value) -> anyhow::Result<Value> {
         if self.should_use_extension() {
-            if let Some(url) = self.extension.active_tab_url() {
+            if let Some(url) = self.chrome_url() {
                 let _ = self.extension.check_url_policy(&url)?;
             }
-            let res = self.extension.call("page.dom", args.clone(), None).await?;
+            let res = self.chrome("page.dom", args.clone(), None).await?;
             self.remember_labels(&res);
             return Ok(enrich_challenge_handoff(json!({
                 "backend": "chrome_extension",
@@ -1761,7 +1860,7 @@ impl BrowserCdpTools {
             let commit = self.ask_first_in_chrome(grant_page, "click", hint, args).await?;
             let tab = args.get("tab_id").cloned().unwrap_or(Value::Null);
             let press = self.pressing(None, &tab, commit.as_ref()).await;
-            let mut res = self.extension.call("page.click", args.clone(), None).await?;
+            let mut res = self.press_in_chrome("page.click", args.clone(), None, &press).await?;
             self.pressed();
             if let Some(hint) = self.receipt(None, &tab, press).await {
                 res["receipt"] = json!(hint);
@@ -1814,10 +1913,10 @@ impl BrowserCdpTools {
             if submit {
                 let commit = self.ask_first_in_chrome(grant_page, "fill", hint, args).await?;
                 press = self.pressing(None, &tab, commit.as_ref()).await;
-            } else if let Some(url) = self.extension.active_tab_url() {
+            } else if let Some(url) = self.chrome_url() {
                 let _ = self.extension.check_url_policy(&url)?;
             }
-            let mut res = self.extension.call("page.fill", args.clone(), None).await?;
+            let mut res = self.press_in_chrome("page.fill", args.clone(), None, &press).await?;
             if submit {
                 self.pressed();
             }
@@ -1878,14 +1977,14 @@ impl BrowserCdpTools {
                 let submits = act == "fill" && ["submit", "press_enter"].iter().any(|k| step.get(*k).and_then(Value::as_bool) == Some(true));
                 if self.gate.is_some() && (submits || matches!(act.as_str(), "click" | "press" | "key")) {
                     if !pending.is_empty() {
-                        let done = self.extension.call("page.batch", json!({ "steps": std::mem::take(&mut pending), "dom_after": false }), Some(25_000)).await?;
+                        let done = self.chrome("page.batch", json!({ "steps": std::mem::take(&mut pending), "dom_after": false }), Some(25_000)).await?;
                         results.extend(done["results"].as_array().cloned().unwrap_or_default());
                     }
                     let hint = ["text", "label", "selector"].iter().filter(|k| **k != "text" || act == "click").find_map(|k| step.get(*k).and_then(Value::as_str)).unwrap_or("");
                     let commit = self.ask_first_in_chrome(grant_page, &act, hint, step).await?;
                     let tab = step.get("tab_id").cloned().unwrap_or(Value::Null);
                     let press = self.pressing(None, &tab, commit.as_ref()).await;
-                    let mut done = self.extension.call("page.batch", json!({ "steps": [step], "dom_after": false }), Some(25_000)).await?;
+                    let mut done = self.press_in_chrome("page.batch", json!({ "steps": [step], "dom_after": false }), Some(25_000), &press).await?;
                     self.pressed();
                     if let Some(hint) = self.receipt(None, &tab, press).await
                         && let Some(first) = done.pointer_mut("/results/0").and_then(Value::as_object_mut)
@@ -1900,7 +1999,7 @@ impl BrowserCdpTools {
             let mut last = args.clone();
             // The extension refuses an empty batch; a short wait still returns the page.
             last["steps"] = if pending.is_empty() { json!([{ "action": "wait", "ms": 10 }]) } else { json!(pending) };
-            let mut res = self.extension.call("page.batch", last, Some(25_000)).await?;
+            let mut res = self.chrome("page.batch", last, Some(25_000)).await?;
             if !pending.is_empty() {
                 results.extend(res["results"].as_array().cloned().unwrap_or_default());
             }
@@ -2106,10 +2205,10 @@ impl BrowserCdpTools {
             bail!("browser_eval only reads pages. Press with browser_click, type with browser_fill, or use browser_batch.");
         }
         if self.should_use_extension() {
-            if let Some(url) = self.extension.active_tab_url() {
+            if let Some(url) = self.chrome_url() {
                 let _ = self.extension.check_url_policy(&url)?;
             }
-            let res = self.extension.call("page.eval", args.clone(), None).await?;
+            let res = self.chrome("page.eval", args.clone(), None).await?;
             return Ok(res);
         }
         let target = self.resolve_active_target_async().await?;
@@ -2168,7 +2267,7 @@ impl BrowserCdpTools {
         let label = args.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
 
         if self.should_use_extension() {
-            if let Some(url) = self.extension.active_tab_url() {
+            if let Some(url) = self.chrome_url() {
                 let _ = self.extension.check_url_policy(&url)?;
             }
             const MAX_EXT_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
@@ -2239,8 +2338,7 @@ impl BrowserCdpTools {
                 rpc_args["drop"] = json!(drop_flag);
             }
             let res = self
-                .extension
-                .call("page.upload", rpc_args, Some(25_000))
+                .chrome("page.upload", rpc_args, Some(25_000))
                 .await?;
             crate::computer_use::mark_capture_stale();
             return Ok(enrich_challenge_handoff(res));
@@ -2317,7 +2415,7 @@ impl BrowserCdpTools {
         }
 
         if self.should_use_extension() {
-            if let Some(url) = self.extension.active_tab_url() {
+            if let Some(url) = self.chrome_url() {
                 let _ = self.extension.check_url_policy(&url)?;
             }
             let timeout_ms = args
@@ -2326,8 +2424,7 @@ impl BrowserCdpTools {
                 .unwrap_or(15_000)
                 .clamp(2_000, 60_000);
             let res = self
-                .extension
-                .call("page.download", args.clone(), Some(timeout_ms + 5_000))
+                .chrome("page.download", args.clone(), Some(timeout_ms.max(25_000) + 5_000))
                 .await?;
             return Ok(res);
         }
@@ -2428,10 +2525,10 @@ impl BrowserCdpTools {
 
     async fn handle_extract(&self, args: &Value) -> anyhow::Result<Value> {
         if self.should_use_extension() {
-            if let Some(url) = self.extension.active_tab_url() {
+            if let Some(url) = self.chrome_url() {
                 let _ = self.extension.check_url_policy(&url)?;
             }
-            let res = self.extension.call("page.read", args.clone(), None).await?;
+            let res = self.chrome("page.read", args.clone(), None).await?;
             return Ok(enrich_challenge_handoff(res));
         }
         let mode = args.get("mode").and_then(Value::as_str).unwrap_or("markdown");
@@ -2495,7 +2592,7 @@ impl BrowserCdpTools {
                 "close" => "tabs.close",
                 other => bail!("browser_tabs action must be list|open|navigate|switch|close, got `{other}`"),
             };
-            let res = self.extension.call(method, args.clone(), None).await?;
+            let res = self.chrome(method, args.clone(), None).await?;
             return Ok(res);
         }
         let port = self.port;
@@ -2895,10 +2992,10 @@ impl BrowserCdpTools {
 
     async fn handle_screenshot(&self, args: &Value) -> anyhow::Result<Value> {
         if self.should_use_extension() {
-            if let Some(url) = self.extension.active_tab_url() {
+            if let Some(url) = self.chrome_url() {
                 let _ = self.extension.check_url_policy(&url)?;
             }
-            let res = self.extension.call("tabs.screenshot", args.clone(), Some(10_000)).await?;
+            let res = self.chrome("tabs.screenshot", args.clone(), Some(10_000)).await?;
             return Ok(json!({
                 "ok": true,
                 "backend": "chrome_extension",
@@ -2931,7 +3028,7 @@ impl BrowserCdpTools {
 
     async fn handle_wait(&self, args: &Value) -> anyhow::Result<Value> {
         if self.should_use_extension() {
-            let res = self.extension.call("page.wait", args.clone(), Some(20_000)).await?;
+            let res = self.chrome("page.wait", args.clone(), Some(20_000)).await?;
             return Ok(enrich_challenge_handoff(res));
         }
         let target = self.resolve_active_target_async().await?;
@@ -3350,6 +3447,7 @@ mod tests {
             confirmer: None,
             gate: None,
             ext_labels: Mutex::default(),
+            chrome_tab: Mutex::default(),
         });
 
         let planner = Grant { run: "r".into(), page: "master".into(), unit: String::new() };

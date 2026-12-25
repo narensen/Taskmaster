@@ -9,7 +9,15 @@ Connect your signed-in Chrome browser directly to your local `tm-daemon` so Task
 3. Click **Load unpacked** and select this `extension/` folder.
 4. Click the Taskmaster toolbar icon, paste a pairing link or code from **Taskmaster → Connect → Chrome Extension**, and click **Connect**.
 
+After an update of this folder, press the reload arrow on the extension in `chrome://extensions`.
+
+## Test
+
+`node --test extension/content.test.mjs extension/chrome.test.mjs` starts a real Chrome with its own empty profile, on a site that forbids eval. A bot can do the whole set of real tasks through the extension with `bench/real-tasks/run.py --my-chrome`.
+
 ## Safety
+
+- Works in the tab the bot opened or was asked to use, never in Taskmaster's own tab, and never takes a picture of a tab that is not in front.
 
 - Uses your authenticated local Taskmaster daemon token (`Authorization: Bearer`).
 - Never automates internal browser pages (`chrome://`, `chrome-extension://`, `about:`).

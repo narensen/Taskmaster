@@ -157,6 +157,8 @@ def handler(world):
             self.send_header("content-type", kind)
             for k, v in extra:
                 self.send_header(k, v)
+            if getattr(world, "strict", False):
+                self.send_header("content-security-policy", "script-src 'unsafe-inline'")
             self.send_header("content-length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)

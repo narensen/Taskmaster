@@ -48,6 +48,7 @@ interface TauriWindow {
   toggleMaximize: () => Promise<void>;
   close: () => Promise<void>;
   isMaximized: () => Promise<boolean>;
+  startDragging?: () => Promise<void>;
   onResized: (cb: () => void) => Promise<() => void>;
 }
 
@@ -95,6 +96,7 @@ export const windowControls = {
   },
   toggleMaximize: () => void currentWindow()?.toggleMaximize(),
   close: () => void currentWindow()?.close(),
+  drag: () => void currentWindow()?.startDragging?.(),
   isMaximized: async () => (await currentWindow()?.isMaximized()) ?? false,
   onResized: (cb: () => void) => currentWindow()?.onResized(cb) ?? Promise.resolve(() => {}),
 };

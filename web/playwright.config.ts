@@ -13,7 +13,8 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   timeout: 30_000,
-  reporter: [["list"]],
+  // On GitHub a failed test is named on the run's own page, without opening the log.
+  reporter: process.env.CI ? [["list"], ["github"]] : [["list"]],
   use: {
     launchOptions: { executablePath: process.env.TASKMASTER_CHROME ?? "/usr/bin/google-chrome" },
     viewport: { width: 1360, height: 860 },

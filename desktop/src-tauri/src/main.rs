@@ -205,6 +205,15 @@ fn lock_webview_zoom(win: &tauri::WebviewWindow) {
                 settings.set_enable_media_stream(true);
                 settings.set_enable_webaudio(true);
             }
+            // A dead web process leaves an empty window. Load the page again, but not in a loop.
+            let last = std::cell::Cell::new(None::<std::time::Instant>);
+            inner.connect_web_process_terminated(move |view, why| {
+                eprintln!("the web view stopped ({why:?})");
+                let now = std::time::Instant::now();
+                if last.replace(Some(now)).is_none_or(|t| now.duration_since(t).as_secs() > 5) {
+                    view.reload();
+                }
+            });
             inner.connect_permission_request(|_view, req| {
                 if req.is::<UserMediaPermissionRequest>() {
                     req.allow();
@@ -260,6 +269,12 @@ fn main() {
     // SAFETY: called once at startup before any threads or GTK are initialized.
     unsafe {
         std::env::remove_var("NO_AT_BRIDGE");
+        // WebKit's Skia painting threads crash inside NVIDIA's EGL library, which leaves the window
+        // blank. Paint on the processor there. Set the variable to 0 to try the graphics card.
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/proc/driver/nvidia/version").exists() && std::env::var_os("WEBKIT_SKIA_ENABLE_CPU_RENDERING").is_none() {
+            std::env::set_var("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1");
+        }
     }
 
     #[cfg(target_os = "windows")]

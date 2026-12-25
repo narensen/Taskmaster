@@ -19,6 +19,7 @@ import {
   selectNeeds,
 } from "./store/selectors";
 import { BotMark } from "./ui/BotMark";
+import { CrashGuard } from "./ui/CrashGuard";
 import { Palette } from "./ui/Palette";
 import "./shell.css";
 
@@ -306,35 +307,37 @@ export function Shell() {
           </div>
         )}
 
-        {loc.view === "room" && activeBotId && (
-          <RoomView
-            botId={activeBotId}
-            focusSessionId={loc.sessionId}
-            focusPageId={loc.pageId}
-            resolvedTheme={appearance.resolvedTheme}
-            composerRef={composerRef}
-            onMobileBack={() => setMobileListOpen(true)}
-            onWindowStateChange={onWindowStateChange}
-          />
-        )}
+        <CrashGuard place={`${loc.view}/${activeBotId ?? ""}/${loc.view === "settings" ? loc.section ?? "" : ""}`}>
+          {loc.view === "room" && activeBotId && (
+            <RoomView
+              botId={activeBotId}
+              focusSessionId={loc.sessionId}
+              focusPageId={loc.pageId}
+              resolvedTheme={appearance.resolvedTheme}
+              composerRef={composerRef}
+              onMobileBack={() => setMobileListOpen(true)}
+              onWindowStateChange={onWindowStateChange}
+            />
+          )}
 
-        {loc.view === "needs" && (
-          <NeedsView onMobileBack={() => setMobileListOpen(true)} />
-        )}
+          {loc.view === "needs" && (
+            <NeedsView onMobileBack={() => setMobileListOpen(true)} />
+          )}
 
-        {loc.view === "promises" && (
-          <PromisesView
-            focusRoutineId={loc.focusRoutineId}
-            onMobileBack={() => setMobileListOpen(true)}
-          />
-        )}
+          {loc.view === "promises" && (
+            <PromisesView
+              focusRoutineId={loc.focusRoutineId}
+              onMobileBack={() => setMobileListOpen(true)}
+            />
+          )}
 
-        {loc.view === "settings" && (
-          <SettingsView
-            section={loc.section}
-            onMobileBack={() => setMobileListOpen(true)}
-          />
-        )}
+          {loc.view === "settings" && (
+            <SettingsView
+              section={loc.section}
+              onMobileBack={() => setMobileListOpen(true)}
+            />
+          )}
+        </CrashGuard>
       </main>
 
       <Palette

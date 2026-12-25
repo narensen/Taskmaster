@@ -1,0 +1,77 @@
+import { expect, test, type Page } from "./fixtures";
+
+/** The desktop shell's window, as Tauri hands it to the page. */
+async function desktop(page: Page) {
+  await page.addInitScript(() => {
+    const w = window as unknown as { __calls: string[]; __TAURI__: unknown };
+    w.__calls = [];
+    let max = false;
+    const resized: (() => void)[] = [];
+    const win = {
+      label: "main",
+      minimize: async () => void w.__calls.push("minimize"),
+      toggleMaximize: async () => { w.__calls.push("maximize"); max = !max; resized.forEach((f) => f()); },
+      close: async () => void w.__calls.push("close"),
+      startDragging: async () => void w.__calls.push("drag"),
+      isMaximized: async () => max,
+      onResized: async (f: () => void) => { resized.push(f); return () => undefined; },
+    };
+    w.__TAURI__ = { core: { invoke: async () => null }, window: { getCurrentWindow: () => win } };
+  });
+}
+const calls = (page: Page) => page.evaluate(() => (window as unknown as { __calls: string[] }).__calls);
+
+test("the desktop window has its buttons in the header, clear of everything else there", async ({ openFixture, page }) => {
+  await desktop(page);
+  for (const width of [880, 1000, 1360]) {
+    await page.setViewportSize({ width, height: 800 });
+    for (const path of ["/", "/needs", "/promises", "/settings/engines"]) {
+      await openFixture(path);
+      const bar = page.getByTestId("window-buttons");
+      await expect(bar).toBeVisible();
+      await expect(page.locator("header button, header h1, header h2").first()).toBeAttached();
+      if (process.env.WINDOW_SHOTS) await page.screenshot({ path: `${process.env.WINDOW_SHOTS}/win-${width}${path.replaceAll("/", "-")}.png` });
+      const covered = await page.evaluate(() => {
+        const b = document.querySelector(".tm-win")!.getBoundingClientRect();
+        return [...document.querySelectorAll("header button, header h1, header h2, header p, header a")]
+          .map((el) => ({ el, r: el.getBoundingClientRect() }))
+          .filter(({ r }) => r.width > 0 && r.right > b.left && r.left < b.right && r.bottom > b.top && r.top < b.bottom)
+          .map(({ el }) => el.outerHTML.slice(0, 80));
+      });
+      expect(covered, `${path} at ${width}`).toEqual([]);
+    }
+  }
+});
+
+test("the window buttons work, and the header moves the window", async ({ openFixture, page }) => {
+  await desktop(page);
+  await openFixture("/");
+  const bar = page.getByTestId("window-buttons");
+  await bar.getByRole("button", { name: "Minimize" }).click();
+  await bar.getByRole("button", { name: "Maximize" }).click();
+  await bar.getByRole("button", { name: "Restore" }).click();
+  await bar.getByRole("button", { name: "Close window" }).click();
+  expect(await calls(page)).toEqual(["minimize", "maximize", "maximize", "close"]);
+  await page.getByRole("heading", { level: 1 }).first().click();
+  expect((await calls(page)).at(-1)).toBe("drag");
+  await page.getByTestId("talk-btn").click();
+  await expect(page.getByTestId("talk-view").getByTestId("window-buttons")).toBeVisible();
+  await page.getByRole("button", { name: "End conversation" }).click();
+  expect((await calls(page)).filter((c) => c === "drag")).toHaveLength(1);
+});
+
+test("a browser tab has no window buttons", async ({ openFixture, page }) => {
+  await openFixture("/");
+  await expect(page.getByTestId("next-shell")).toBeVisible();
+  await expect(page.getByTestId("window-buttons")).toHaveCount(0);
+});
+
+test("a broken screen says so, and the rest still works", async ({ openFixture, page }) => {
+  const nameless = { id: "x", bot_id: "taskmaster-pa", enabled: true, prompt: "Look at the build", schedule: "daily 09:00", name: null };
+  await page.route("**/api/computer/routines", (route) => route.fulfill({ json: { routines: [nameless] } }));
+  await openFixture("/promises");
+  await expect(page.getByTestId("crash-guard")).toContainText("This screen stopped working");
+  await page.getByTestId("rail-settings").click();
+  await expect(page.getByTestId("settings-page")).toBeVisible();
+  await expect(page.getByTestId("crash-guard")).toHaveCount(0);
+});

@@ -9,6 +9,7 @@ import type { BotMoodState } from "../store/types";
 import { HandoffAsk } from "../ui/AskView";
 import { BotMark } from "../ui/BotMark";
 import { NextMarkdown } from "../ui/NextMarkdown";
+import { WindowButtons } from "../ui/WindowBar";
 import "./talk.css";
 
 /** Said when the answer is taking a while, once for each thing asked. */
@@ -234,6 +235,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
         onClose();
       }}
     >
+      <WindowButtons />
       <button type="button" className="tm-icon-btn tm-talk-close" aria-label="End conversation" title="End conversation" onClick={onClose}>
         <X size={20} strokeWidth={1.7} aria-hidden />
       </button>

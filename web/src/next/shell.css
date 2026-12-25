@@ -324,3 +324,67 @@
   .tm-page-head-inner,
   .tm-page-column { padding-inline: 16px; }
 }
+
+/* The desktop window's own buttons, on the same line as the header under them. */
+.tm-win {
+  position: fixed;
+  top: 2px;
+  right: 0;
+  z-index: 58;
+  height: var(--head-h);
+  padding-right: 10px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.tm-win-btn {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.tm-win-btn:hover { background: var(--surface-hover); color: var(--ink); }
+.tm-win-btn.is-close:hover { background: var(--danger); color: var(--bg); }
+.tm-win-restore { transform: scaleX(-1); }
+
+/* A centered header gives way only by what the buttons would cover. */
+:root[data-own-window] { --win-w: 122px; }
+:root[data-own-window] .tm-room-head-inner,
+:root[data-own-window] .tm-page-head-inner {
+  padding-right: max(24px, calc(var(--win-w) - (100% - var(--measure) - 48px) / 2));
+}
+:root[data-own-window] .tm-settings-detail-head-inner {
+  padding-right: max(32px, calc(var(--win-w) - (100% - var(--measure) - 64px) / 2));
+}
+:root[data-own-window] .has-window .tm-room-head-inner { padding-right: 24px; }
+:root[data-own-window] .tm-window-head { padding-right: var(--win-w); }
+:root[data-own-window] .tm-talk-close { right: var(--win-w); top: 6px; }
+:root[data-own-window] :is(.tm-room-head, .tm-page-head, .tm-settings-nav-head, .tm-settings-detail-head, .tm-window-head, .tm-rail-head) {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tm-crash {
+  flex: 1;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  max-width: calc(var(--measure) + 48px);
+  margin: 0 auto;
+  padding: 24px;
+}
+.tm-crash h1 { margin: 0; font-size: var(--text-page); font-weight: 600; letter-spacing: -0.025em; }
+.tm-crash p { margin: 0 0 6px; color: var(--ink-secondary); }
+.tm-crash details { font-size: var(--text-sm); color: var(--muted); }
+.tm-crash pre { white-space: pre-wrap; overflow-wrap: anywhere; }

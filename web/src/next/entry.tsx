@@ -5,14 +5,28 @@ import "@fontsource/ubuntu-mono/latin-400.css";
 import "./styles/tokens.css";
 import "./ui/ui.css";
 import { AuthGate } from "./ui/AuthGate";
+import { CrashGuard } from "./ui/CrashGuard";
+import { WindowButtons, useWindowDrag } from "./ui/WindowBar";
 import { Shell } from "./Shell";
+
+function Frame() {
+  useWindowDrag();
+  return (
+    <>
+      <CrashGuard place="app">
+        <AuthGate>
+          <Shell />
+        </AuthGate>
+      </CrashGuard>
+      <WindowButtons />
+    </>
+  );
+}
 
 export function mountNext(root: HTMLElement) {
   createRoot(root).render(
     <StrictMode>
-      <AuthGate>
-        <Shell />
-      </AuthGate>
+      <Frame />
     </StrictMode>,
   );
 }

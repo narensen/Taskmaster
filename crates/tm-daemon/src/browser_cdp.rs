@@ -2113,6 +2113,22 @@ impl BrowserCdpTools {
         Ok(out)
     }
 
+    /// [`Self::handle_tabs`], with the page itself once a tab was opened, moved or switched to.
+    async fn tabs_with_page(&self, args: &Value) -> anyhow::Result<Value> {
+        let mut out = self.handle_tabs(args).await?;
+        let moved = matches!(args["action"].as_str().unwrap_or_default().trim(), "open" | "navigate" | "switch");
+        if moved && let Some(map) = out.as_object_mut() {
+            if self.should_use_extension() {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+            // The tab did open. A page that cannot be read yet is not a failed action.
+            if let Ok(page) = self.handle_dom(&json!({})).await {
+                map.insert("page".into(), page["dom"].clone());
+            }
+        }
+        Ok(out)
+    }
+
     async fn handle_tabs(&self, args: &Value) -> anyhow::Result<Value> {
         let action = args
             .get("action")
@@ -2670,21 +2686,21 @@ impl Extension for BrowserCdpTools {
             }),
             json!({
                 "name": click_name,
-                "description": "Click an exact element in Chrome via CDP (~15ms, zero OCR misses, works across open shadow roots and same-origin iframes). Target by `idx` from `browser_dom`, CSS `selector`, or visible `text`. Set `dom_after: true` to return updated DOM in the same call.",
+                "description": "Click an exact element in Chrome via CDP (~15ms, zero OCR misses, works across open shadow roots and same-origin iframes). Target by `idx` from `browser_dom`, CSS `selector`, or visible `text`. Returns the updated page, so do not call `browser_dom` after it.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "idx": { "type": "integer", "description": "Element `idx` returned by the latest `browser_dom` call" },
                         "selector": { "type": "string", "description": "CSS selector (e.g. '#submit', '[aria-label=\"Send\"]')" },
                         "text": { "type": "string", "description": "Visible button/link label or aria-label to match" },
-                        "dom_after": { "type": "boolean", "description": "Set true to include fresh `browser_dom` state after clicking (saves a full turn)" },
+                        "dom_after": { "type": "boolean", "description": "Return the updated page (default true)" },
                         "wait_ms": { "type": "integer", "description": "Optional ms (0-3000) to settle before `dom_after` (default 120)" }
                     }
                 }
             }),
             json!({
                 "name": "browser_fill",
-                "description": "Focus an input/textarea/contenteditable field in Chrome and insert text instantaneously via native CDP `Input.insertText` (~15ms — works on React, LinkedIn, Gmail, WhatsApp Web, Unicode, emojis, multiline text, and shadow/iframe inputs!). Set `submit: true` to press Enter, and `dom_after: true` for updated DOM.",
+                "description": "Focus an input/textarea/contenteditable field in Chrome and insert text instantaneously via native CDP `Input.insertText` (~15ms — works on React, LinkedIn, Gmail, WhatsApp Web, Unicode, emojis, multiline text, and shadow/iframe inputs!). Set `submit: true` to press Enter. Returns the updated page, so do not call `browser_dom` after it.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["text"],
@@ -2695,7 +2711,7 @@ impl Extension for BrowserCdpTools {
                         "label": { "type": "string", "description": "Visible label, placeholder, or aria-label of the input" },
                         "clear": { "type": "boolean", "description": "Clear existing value before inserting (default true)" },
                         "submit": { "type": "boolean", "description": "Press Enter immediately after filling (default false)" },
-                        "dom_after": { "type": "boolean", "description": "Set true to include fresh `browser_dom` state after filling (saves a full turn)" },
+                        "dom_after": { "type": "boolean", "description": "Return the updated page (default true)" },
                         "wait_ms": { "type": "integer", "description": "Optional ms (0-3000) to settle before `dom_after` (default 120)" }
                     }
                 }
@@ -2754,7 +2770,7 @@ impl Extension for BrowserCdpTools {
             }),
             json!({
                 "name": "browser_tabs",
-                "description": "Manage Chrome tabs over CDP: `list`, `open(url)`, `navigate(url)`, `switch(tab_id)`, or `close(tab_id)`. Automatically launches Virtual Chrome if not running yet in Virtual mode.",
+                "description": "Manage Chrome tabs over CDP: `list`, `open(url)`, `navigate(url)`, `switch(tab_id)`, or `close(tab_id)`. `open`, `navigate` and `switch` return the page's text and elements, so do not call `browser_dom` after them. Automatically launches Virtual Chrome if not running yet in Virtual mode.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -2853,13 +2869,22 @@ impl Extension for BrowserCdpTools {
             }
         }
         let stripped = tm_dictionary::strip_dict_prefix(name);
+        // An action answers with the page it led to. Asking for it separately costs the bot a whole
+        // model turn, which is far more than the snapshot.
+        let mut args = args.clone();
+        if matches!(stripped, "browser_click" | "browser_cdp_click" | "browser_fill")
+            && let Some(map) = args.as_object_mut()
+        {
+            map.entry("dom_after").or_insert(json!(true));
+        }
+        let args = &args;
         let res = match stripped {
             "browser_dom" => self.handle_dom(args).await,
             "browser_click" | "browser_cdp_click" => self.handle_click(&grant.page, args).await,
             "browser_fill" => self.handle_fill(&grant.page, args).await,
             "browser_batch" => self.handle_batch(&grant.page, args).await,
             "browser_eval" => self.handle_eval(args).await,
-            "browser_tabs" => self.handle_tabs(args).await,
+            "browser_tabs" => self.tabs_with_page(args).await,
             "browser_upload" => self.handle_upload(args).await,
             "browser_download" => self.handle_download(args).await,
             "browser_extract" => self.handle_extract(args).await,

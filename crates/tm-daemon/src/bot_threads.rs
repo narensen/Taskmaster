@@ -7,8 +7,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
+use tm_dictionary::{LocalStore, McpState};
 
 use crate::reply::{LimitKind, ProviderLimit};
 
@@ -36,11 +39,61 @@ impl Thread {
     }
 }
 
+/// How long an agent waits, running, for the next message. Restarting one and loading its
+/// transcript costs seconds; an idle one costs memory.
+const KEEP_WARM: Duration = Duration::from_secs(600);
+/// Running agents that may wait at once, across all bots.
+const MAX_WARM: usize = 2;
+
+/// The tool server an agent is connected to. It lives as long as the agent, and each turn puts
+/// its own tools on it.
+pub struct Desk {
+    pub mcp: Arc<McpState>,
+    pub url: String,
+    pub main_token: String,
+    pub worker_token: String,
+    dir: PathBuf,
+    server: tokio::task::AbortHandle,
+}
+
+impl Desk {
+    pub async fn open(id: &str) -> anyhow::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("tm-computer-{id}"));
+        let (dict, commons) = (dir.join("dict"), dir.join("commons"));
+        std::fs::create_dir_all(&dict)?;
+        std::fs::create_dir_all(&commons)?;
+        let mcp = McpState::with_commons(LocalStore::open(&dict)?, LocalStore::open(&commons)?);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.context("cannot bind the bot's tool server")?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let served = mcp.clone();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, tm_dictionary::router(served)).await;
+        })
+        .abort_handle();
+        Ok(Self { mcp, url, main_token: crate::secret::random_hex(16)?, worker_token: crate::secret::random_hex(16)?, dir, server })
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// An agent left running between two messages.
+pub struct Warm {
+    pub session: Box<dyn tm_harness::Session>,
+    pub desk: Arc<Desk>,
+    since: Instant,
+}
+
 /// Open provider sessions by bot and engine, kept in one small file.
 #[derive(Default)]
 pub struct Threads {
     path: Option<PathBuf>,
     open: Mutex<HashMap<String, Thread>>,
+    warm: Mutex<HashMap<String, Warm>>,
 }
 
 fn key(bot: &str, engine: &str) -> String {
@@ -54,7 +107,7 @@ impl Threads {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
-        Arc::new(Self { path, open: Mutex::new(open) })
+        Arc::new(Self { path, open: Mutex::new(open), warm: Mutex::default() })
     }
 
     /// Take a bot's session for one turn. A second turn at the same time gets none, so two
@@ -65,15 +118,52 @@ impl Threads {
         Lease { threads: Arc::clone(self), key, held }
     }
 
+    /// Take the agent still running for this bot, if there is one.
+    pub fn take_warm(&self, bot: &str, engine: &str) -> Option<Warm> {
+        self.warm.lock().unwrap().remove(&key(bot, engine))
+    }
+
+    /// Leave an agent running for the next message. The one that waited longest makes room.
+    pub fn keep_warm(self: &Arc<Self>, bot: &str, engine: &str, session: Box<dyn tm_harness::Session>, desk: Arc<Desk>) {
+        let (key, since) = (key(bot, engine), Instant::now());
+        let mut out = Vec::new();
+        {
+            let mut warm = self.warm.lock().unwrap();
+            out.extend(warm.insert(key.clone(), Warm { session, desk, since }));
+            while warm.len() > MAX_WARM {
+                let Some(oldest) = warm.iter().min_by_key(|(_, w)| w.since).map(|(k, _)| k.clone()) else { break };
+                out.extend(warm.remove(&oldest));
+            }
+        }
+        let threads = Arc::downgrade(self);
+        tokio::spawn(async move {
+            for old in out {
+                old.session.detach();
+            }
+            tokio::time::sleep(KEEP_WARM).await;
+            let Some(threads) = threads.upgrade() else { return };
+            let idle = {
+                let mut warm = threads.warm.lock().unwrap();
+                if warm.get(&key).is_some_and(|w| w.since == since) { warm.remove(&key) } else { None }
+            };
+            if let Some(idle) = idle {
+                // `detach` leaves the transcript on disk, so the next message can still resume it.
+                idle.session.detach();
+            }
+        });
+    }
+
     /// Forget every session of one bot, for a cleared or deleted conversation.
     pub fn forget_bot(&self, bot: &str) {
         let prefix = format!("{bot}|");
         self.open.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
+        self.warm.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
         self.save();
     }
 
     pub fn forget_all(&self) {
         self.open.lock().unwrap().clear();
+        self.warm.lock().unwrap().clear();
         self.save();
     }
 

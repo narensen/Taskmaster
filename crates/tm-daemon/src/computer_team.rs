@@ -16,9 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tm_dictionary::{Extension, Grant, LocalStore, McpState};
+use tm_dictionary::{Extension, Grant};
 use tm_harness::{DictionaryAccess, Harness, HarnessEvent, PermissionGate, WorkerTask, WorktreeGate};
-use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
@@ -172,7 +171,6 @@ pub struct ComputerSettings {
     #[serde(default)]
     pub voice_wake_word: String,
     /// Route quick conversational turns & mid-task voice asides to a small local Ollama model when available.
-    #[serde(default = "default_true")]
     pub fast_chat_enabled: bool,
     /// Preferred small local Ollama model for quick voice/chat turns (blank = auto-detect installed 1B-4B Ollama model).
     #[serde(default)]
@@ -207,7 +205,7 @@ impl Default for ComputerSettings {
             voice_cloud_fallback: true,
             voice_endpoint_ms: default_voice_endpoint_ms(),
             voice_wake_word: String::new(),
-            fast_chat_enabled: true,
+            fast_chat_enabled: false,
             fast_chat_model: String::new(),
             fast_chat_fallback: true,
         }
@@ -2437,24 +2435,15 @@ impl ComputerTeamManager {
         let harness = tm_harness::harness(&harness_id)
             .with_context(|| format!("unknown provider `{harness_id}`"))?;
         // The work folder stays the same for a bot, so its provider can find the conversation again.
-        // What belongs to this turn alone is in `run_dir` and goes when the turn ends.
         let scratch = bot_threads::work_dir(self.history_path.as_deref().and_then(|p| p.parent()), &bot.id, session_id);
         let _ = std::fs::create_dir_all(&scratch);
-        let run_dir = std::env::temp_dir().join(format!("tm-computer-{session_id}"));
-        let dict_dir = run_dir.join("dict");
-        let commons_dir = run_dir.join("commons");
-        let _ = std::fs::create_dir_all(&dict_dir);
-        let _ = std::fs::create_dir_all(&commons_dir);
-
-        let mcp = McpState::with_commons(LocalStore::open(&dict_dir)?, LocalStore::open(&commons_dir)?);
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("cannot bind computer team MCP server")?;
-        let addr = listener.local_addr()?;
-        let mcp_url = format!("http://{addr}/mcp");
-
-        let main_token = crate::secret::random_hex(16)?;
-        let worker_token = crate::secret::random_hex(16)?;
+        // The agent from the last message may still be running, connected to its tool server.
+        let (mut live_agent, desk) = match self.threads.take_warm(&bot.id, harness.id()) {
+            Some(warm) => (Some(warm.session), warm.desk),
+            None => (None, Arc::new(bot_threads::Desk::open(session_id).await?)),
+        };
+        let (mcp, mcp_url) = (&desk.mcp, desk.url.clone());
+        let (main_token, worker_token) = (desk.main_token.clone(), desk.worker_token.clone());
         mcp.grant(
             &main_token,
             Grant {
@@ -2755,11 +2744,6 @@ impl ComputerTeamManager {
             session_id: session_id.to_string(),
         }));
 
-        let served = mcp.clone();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, tm_dictionary::router(served)).await;
-        });
-
         let wants_desktop_ctx = computer_desktop_enabled
             || ((bot.has_capability("browser") || bot.has_capability("meet"))
                 && crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT));
@@ -2818,7 +2802,7 @@ impl ComputerTeamManager {
             "\
                  **LIVE CHROME BROWSER DOM TOOLS ENABLED (`browser_batch`, `browser_tabs`, `browser_dom`, `browser_click`, `browser_fill`, `browser_extract`, `browser_wait`, `browser_eval`, `browser_screenshot`)**: \
                  For ANY website, research portal, SPA (React/Next/Angular), table/filter directory, LinkedIn, Gmail, YouTube, WhatsApp Web, or GitHub task, ALWAYS use these `browser_*` tools FIRST (~15ms per call, 100% DOM accuracy with zero OCR misses!). \
-                 Open URLs with `browser_tabs(action='open', url=...)`, wait for client-side content with `browser_wait`, inspect filters/buttons/links with `browser_dom`, apply filters with `browser_click`/`browser_fill`, and extract full structured tables/pages with `browser_extract(mode='tables'|'markdown'|'links')`. \
+                 Open URLs with `browser_tabs(action='open', url=...)`, wait for client-side content with `browser_wait`, read the page it returns, apply filters with `browser_click`/`browser_fill`, and extract full structured tables/pages with `browser_extract(mode='tables'|'markdown'|'links')`. \
                  NEVER waste turns using `curl` or `python3` HTTP scripts to scrape interactive JS web apps when you have live Chrome DOM tools! \
                  For multi-step research prompts (e.g. searching a portal for patents, sectors, TRL filters, then verifying founders on LinkedIn and counting PhDs): work step by step, call `report_milestone` after each stage, combine `browser_extract`/`browser_dom` on the portal with `search_web` + signed-in Chrome tabs for founder verification, and ask for human help if blocked."
         } else {
@@ -3038,7 +3022,7 @@ impl ComputerTeamManager {
              5. ACT AUTONOMOUSLY — YES/NO ONLY FOR REAL GATES: Pick smart defaults without asking trivial questions. Use crisp 1-sentence `['Yes', 'No']` confirmations only for genuine decisions or irreversible external actions."
                 .to_string()
         };
-        let job_rules = "\n\nBACKGROUND JOB RULES:\n- CHECKPOINTS: After each meaningful step call `report_milestone` with 2-6 words ('Logged in', 'Form filled', 'Found 4 PDFs'). Not for every click. The user reads these while you work.\n\
+        let job_rules = "\n\nBACKGROUND JOB RULES:\n- CHECKPOINTS: In a job of many stages, call `report_milestone` with 2-6 words ('Logged in', 'Found 4 PDFs') when a stage ends, together with your next tool call and never on its own. Skip it for quick lookups.\n\
              - HAND OFF, DON'T GUESS: At a sign-in page, an account chooser with more than one account, 2FA, a CAPTCHA or a payment step, call `request_human_intervention` once with category 'login' (or 'captcha'/'payment') and one clear ask, then wait. Never look through browser profile folders or cookies to work out which account to use.\n\
              - STEERS: A tool result may end with `USER STEER`. Follow it from your next step without restarting the task.";
         let calibration_block = crate::bot_cards::CALIBRATION_PROMPT_BLOCK;
@@ -3048,9 +3032,9 @@ impl ComputerTeamManager {
              {terminal_tool_doc}{docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{canvas_secret_doc}{custom_mcp_doc}{desktop_gui_doc}\n\
              Cross-harness & response rules:\n\
              1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
-             2. CLEAN REASONING TRAILS & ZERO TOOL LEAKS: Leave brief, plain-English hints in your reasoning about what you are checking or searching (e.g. 'Checking public web results for Campus Fund founders…', '2 profiles were not indexed — checking LinkedIn…'). NEVER expose internal tool names (`computer_act`, `search_web`, `browser_dom`, `doc_create_pptx`, `handoff_to_bot`, `read_file`) or raw coordinates in your reply. Output ONLY a crisp, helpful final answer to the user.\n\
+             2. CLEAN REASONING TRAILS & ZERO TOOL LEAKS: Leave brief, plain-English hints in your reasoning about what you are checking or searching (e.g. 'Checking public web results for Campus Fund founders…', '2 profiles were not indexed — checking LinkedIn…'). NEVER expose internal tool names (`computer_act`, `search_web`, `browser_dom`, `doc_create_pptx`, `handoff_to_bot`, `read_file`) raw coordinates, or internal ids (`rt-…`, `comp-…`, `doc_id`) in your reply. Output ONLY a crisp, helpful final answer to the user.\n\
              3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{calibration_block}{job_rules}{history_block}\n\n\
-             GOAL CHECK: Complete every part of the request. Before finishing an action, inspect the resulting state (screen, page, saved artifact, receipt or tool result). Compare it with the original goal. A click, draft, plan or screenshot alone is not proof. Finish missing work within the granted permissions. Never repeat an uncertain send, purchase, deletion or submission. If blocked or unable to verify, call `request_human_intervention` with the exact missing input or step. After you confirm the full outcome, make your last tool call `report_milestone` with text 'Verified: ' followed by the specific observable evidence, without private details. Ordinary conversation needs no checkpoint.\n\nUser request:\n{task}"
+             GOAL CHECK: Complete every part of the request. Before finishing an action, inspect the resulting state (screen, page, saved artifact, receipt or tool result). Compare it with the original goal. A click, draft, plan or screenshot alone is not proof. Finish missing work within the granted permissions. Never repeat an uncertain send, purchase, deletion or submission. If blocked or unable to verify, call `request_human_intervention` with the exact missing input or step. Stop as soon as the result in front of you answers the request: do not look again to confirm what you already read.\n\nUser request:\n{task}"
         );
 
         // What the opening brief was built from. When none of it changed, a resumed session already
@@ -3065,6 +3049,9 @@ impl ComputerTeamManager {
         let mut lease = self.threads.lease(&bot.id, harness.id());
         let previous_turn = self.get(session_id).and_then(|s| s.parent_session_id);
         let mut resume = lease.thread().filter(|t| t.usable(&setup, unix_now())).map(|t| t.session.clone());
+        if resume.is_none() {
+            live_agent = None;
+        }
         let missed = if lease.thread().is_some_and(|t| Some(&t.last_turn) == previous_turn.as_ref()) { "" } else { history_block.as_str() };
         let next_message = format!(
             "The rules and tools you were given at the start still apply.{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{missed}{handover}\n\nUser request:\n{task}"
@@ -3078,8 +3065,8 @@ impl ComputerTeamManager {
         let allow_host_overlay = !has_virtual && computer_desktop_enabled;
         let has_web_cap = bot.has_capability("web");
         let has_code_cap = bot.has_capability("code");
-        // `resume` carries on with a provider session and sends only `message`.
-        let run_once = |chosen_model: Option<String>, resume: Option<String>, message: String| {
+        // `agent` or `resume` carries on with a provider session, so only `message` is sent.
+        let run_once = |chosen_model: Option<String>, agent: Option<Box<dyn tm_harness::Session>>, resume: Option<String>, message: String| {
             let brief_c = message;
             let scratch_c = scratch.clone();
             let project_c = project.clone();
@@ -3157,17 +3144,21 @@ impl ComputerTeamManager {
                     rx,
                 );
 
-                let (res, kept) = match resume {
-                    Some(id) => {
+                let (res, kept) = match (agent, resume) {
+                    (Some(mut agent), _) => {
+                        agent.rebind_gate(gate);
+                        let res = agent.follow_up(worker_task.brief, tx, worker_task.timeout).await;
+                        let kept = res.as_ref().is_ok_and(|summary| summary.ok).then_some(agent);
+                        (res, kept)
+                    }
+                    (None, Some(id)) => {
                         let prompt = std::mem::take(&mut worker_task.brief);
                         harness_c.resume_kept(&id, prompt, worker_task, gate, tx).await
                     }
-                    None => harness_c.run_kept(worker_task, gate, tx).await,
+                    (None, None) => harness_c.run_kept(worker_task, gate, tx).await,
                 };
-                // Let the process go and keep the conversation: an idle bot costs no memory.
-                let thread = kept.and_then(|session| session.detach());
                 let (text, denied_tools) = collector.await.unwrap_or_default();
-                (res, text, denied_tools, thread)
+                (res, text, denied_tools, kept)
             }
         };
 
@@ -3186,21 +3177,28 @@ impl ComputerTeamManager {
                 (None, _) => format!("{brief}{continuation}"),
             };
             let steps_before = self.get(session_id).map_or(0, |s| s.steps.len());
-            let (mut attempt_res, mut attempt_reply, mut attempt_denied, mut thread) =
-                run_once(model.clone(), resume.clone(), message).await;
+            let untouched = || self.get(session_id).is_some_and(|s| s.steps.len() == steps_before);
+            let was_live = live_agent.is_some();
+            let (mut attempt_res, mut attempt_reply, mut attempt_denied, mut kept) =
+                run_once(model.clone(), live_agent.take(), resume.clone(), message.clone()).await;
+            // The waiting agent had died. Its transcript is still on disk.
+            if was_live && attempt_res.as_ref().is_err_and(|err| reply::limit_from_error(err).is_none()) && untouched() {
+                self.reset_stream_text(session_id);
+                (attempt_res, attempt_reply, attempt_denied, kept) = run_once(model.clone(), None, resume.clone(), message).await;
+            }
 
             // The provider lost the old conversation. Nothing has happened yet, so open a new one.
             if resumed
                 && let Err(err) = &attempt_res
                 && reply::limit_from_error(err).is_none()
-                && self.get(session_id).is_some_and(|s| s.steps.len() == steps_before)
+                && untouched()
             {
                 crate::log::note(&format!("computer {session_id}: could not resume, starting a new session: {err:#}"));
                 lease.discard();
                 resume = None;
                 self.reset_stream_text(session_id);
-                (attempt_res, attempt_reply, attempt_denied, thread) =
-                    run_once(model.clone(), None, format!("{brief}{continuation}")).await;
+                (attempt_res, attempt_reply, attempt_denied, kept) =
+                    run_once(model.clone(), None, None, format!("{brief}{continuation}")).await;
             }
 
             // Pillar 5: If a stale/removed model ID fails immediately (e.g. `Unknown model ID`),
@@ -3226,11 +3224,12 @@ impl ComputerTeamManager {
                     }
                 });
                 forget_saved_model(harness.id(), stale);
-                (attempt_res, attempt_reply, attempt_denied, thread) =
-                    run_once(None, None, format!("{brief}{continuation}")).await;
+                (attempt_res, attempt_reply, attempt_denied, kept) =
+                    run_once(None, None, None, format!("{brief}{continuation}")).await;
             }
 
-            if let Some(id) = thread {
+            live_agent = kept;
+            if let Some(id) = live_agent.as_ref().and_then(|agent| agent.session_id().map(str::to_string)) {
                 lease.keep(id.clone(), session_id, &setup, unix_now());
                 resume = Some(id);
             }
@@ -3271,8 +3270,6 @@ impl ComputerTeamManager {
                         error_text.as_deref().unwrap_or(&attempt_reply).chars().take(320).collect::<String>()
                     ));
                     self.update_session(session_id, |s| s.notices.push(Notice { at: unix_now(), text }));
-                    server_task.abort();
-                    let _ = std::fs::remove_dir_all(&run_dir);
                     return Ok(Attempt::MoveTo { next, handover: handover_note(&snapshot.steps, &attempt_reply) });
                 }
             }
@@ -3327,7 +3324,9 @@ impl ComputerTeamManager {
                     check.verified = false;
                     check.note = "The bot reported that it could not confirm completion.".into();
                 }
-                let blocked = !check.verified && comp_settings.strict_verification;
+                // Only a gap in the work itself is worth another turn, not a missing note about it.
+                let blocked = !check.verified && !compute_verification(&snapshot.task, &snapshot.steps).verified && comp_settings.strict_verification
+                    || attempt_reply.trim().is_empty() || summary.denied > 0 || !attempt_denied.is_empty();
                 checked = Some(check.clone());
                 // Never run a possible delivery again because its receipt is missing.
                 let may_have_sent = snapshot.steps.iter().any(|step| normalize_tool_name(&step.tool) == "t3_code_prompt")
@@ -3347,8 +3346,10 @@ impl ComputerTeamManager {
             break (attempt_res, attempt_reply, attempt_denied);
         };
 
-        server_task.abort();
-        let _ = std::fs::remove_dir_all(&run_dir);
+        if run_res.as_ref().is_ok_and(|summary| summary.ok) && let Some(agent) = live_agent.take() {
+            self.threads.keep_warm(&bot.id, harness.id(), agent, Arc::clone(&desk));
+        }
+        drop(lease);
 
         // Keep the Virtual Desktop card thumbnail synced with the latest screen after fast CDP actions.
         let needs_ui_screen_refresh = crate::virtual_desktop::active_virtual_display().is_some()

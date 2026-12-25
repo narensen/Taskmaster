@@ -293,7 +293,10 @@ export const NextMarkdown = memo(function NextMarkdown({ text }: { text: string 
       );
       continue;
     }
-    const para: string[] = [];
+    // Always take this line. One that only looks like the start of a block, such as the "## " of a
+    // heading still arriving, would otherwise be offered here for ever and freeze the window.
+    const para: string[] = [line];
+    i++;
     while (
       i < lines.length &&
       (lines[i] ?? "").trim() &&

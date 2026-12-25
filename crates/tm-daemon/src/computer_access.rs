@@ -715,7 +715,7 @@ fn system_status_json() -> Value {
     } else {
         None
     };
-    let cdp_up = crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT);
+    let cdp_up = crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port());
     let vdisp = crate::virtual_desktop::active_virtual_display();
     let screen_dims = crate::wayland_input::last_screen_dims();
     json!({

@@ -5743,7 +5743,7 @@ pub async fn preview_cookies(
     )
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let cdp_injected = if crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT) {
+    let cdp_injected = if crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port()) {
         preview_recorder().inject_cookies(&body.cookies).await.unwrap_or(0)
     } else {
         0

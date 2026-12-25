@@ -28,7 +28,7 @@ use crate::chrome_extension::{
     BrowserActionConfirmer, ChromeExtensionHub, enrich_challenge_handoff,
     sensitive_browser_action_reason,
 };
-use crate::virtual_desktop::VIRTUAL_CDP_PORT;
+use crate::virtual_desktop::virtual_cdp_port;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CdpTarget {
@@ -1053,7 +1053,7 @@ fn half_pressed() -> anyhow::Error {
 impl BrowserCdpTools {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            port: VIRTUAL_CDP_PORT,
+            port: virtual_cdp_port(),
             active_tab_id: Mutex::new(None),
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
@@ -1067,7 +1067,7 @@ impl BrowserCdpTools {
 
     pub fn for_bot(confirmer: BrowserActionConfirmer, gate: Arc<CommitGate>) -> Arc<Self> {
         Arc::new(Self {
-            port: VIRTUAL_CDP_PORT,
+            port: virtual_cdp_port(),
             active_tab_id: Mutex::new(None),
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
@@ -1081,7 +1081,7 @@ impl BrowserCdpTools {
 
     pub fn for_coding_run(enabled: bool) -> Arc<Self> {
         Arc::new(Self {
-            port: VIRTUAL_CDP_PORT,
+            port: virtual_cdp_port(),
             active_tab_id: Mutex::new(None),
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),

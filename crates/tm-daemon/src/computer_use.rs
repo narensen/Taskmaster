@@ -4263,7 +4263,7 @@ pub(crate) fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<
             if let Some(ref vdisp) = virtual_display {
                 return crate::virtual_desktop::launch_browser_in_virtual(vdisp, url);
             }
-            if !crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT) {
+            if !crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port()) {
                 bail!(
                     "`open_chrome_cdp` is disabled in My Screen (Host) mode because it launches a separate unsigned-in Chrome profile that covers your signed-in browser. Use the user's open Chrome directly via `switch_app` ('chrome'), `open_url`, `computer_screen`, and `click_text`, or switch to Virtual mode."
                 );
@@ -4349,7 +4349,7 @@ impl Extension for ComputerTools {
             "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "list_apps", "open_url",
         ]);
         if crate::virtual_desktop::active_virtual_display().is_some()
-            || crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
+            || crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port())
         {
             act_enum.push("open_chrome_cdp");
         }
@@ -4656,7 +4656,7 @@ mod tests {
         assert!(VISION_WORKER_SCRIPT.contains("def _build_ocr_elements"));
 
         if crate::virtual_desktop::active_virtual_display().is_none()
-            && !crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
+            && !crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port())
         {
             let dir = std::env::temp_dir().join(format!("tm-comp-nocdp-{}", std::process::id()));
             let store = Arc::new(FileStore::in_project(&dir));

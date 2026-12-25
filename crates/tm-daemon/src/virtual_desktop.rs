@@ -38,7 +38,11 @@ pub struct VirtualAudioStatus {
 }
 
 /// Loopback Chrome DevTools Protocol port exposed by Virtual Computer Chrome instances.
-pub const VIRTUAL_CDP_PORT: u16 = 9222;
+/// `TASKMASTER_CDP_PORT` moves it, so two daemons on one machine never drive the same Chrome.
+pub fn virtual_cdp_port() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(|| std::env::var("TASKMASTER_CDP_PORT").ok().and_then(|p| p.trim().parse().ok()).unwrap_or(9222))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -585,7 +589,7 @@ pub fn launch_browser_in_virtual(display: &str, url: Option<&str>) -> anyhow::Re
                 "--force-renderer-accessibility".into(),
                 "--disable-background-timer-throttling".into(),
                 "--disable-renderer-backgrounding".into(),
-                format!("--remote-debugging-port={VIRTUAL_CDP_PORT}"),
+                format!("--remote-debugging-port={}", virtual_cdp_port()),
                 "--remote-debugging-address=127.0.0.1".into(),
                 "--remote-allow-origins=*".into(),
             ];
@@ -732,7 +736,7 @@ pub fn launch_virtual_chrome_login(url: Option<&str>) -> anyhow::Result<String> 
     // If Virtual Chrome is currently running headless inside Xvfb, close it so the Host window
     // opens visibly on the user's screen instead of forwarding a hidden tab into Xvfb.
     let virtual_browser_running =
-        active_virtual_display().is_some() || crate::browser_cdp::is_cdp_reachable(VIRTUAL_CDP_PORT);
+        active_virtual_display().is_some() || crate::browser_cdp::is_cdp_reachable(virtual_cdp_port());
     if virtual_browser_running {
         let pattern = format!("--user-data-dir={}", profile.display());
         if let Ok(pkill) = tm_harness::sandbox::resolve_binary("pkill") {
@@ -773,16 +777,17 @@ pub fn launch_virtual_chrome_login(url: Option<&str>) -> anyhow::Result<String> 
 /// and accessibility enabled, using its own profile directory so the user's personal Chrome
 /// stays untouched and CDP always binds cleanly.
 pub fn launch_cdp_chrome_host(url: Option<&str>) -> anyhow::Result<String> {
-    if crate::browser_cdp::is_cdp_reachable(VIRTUAL_CDP_PORT) {
+    let port = virtual_cdp_port();
+    if crate::browser_cdp::is_cdp_reachable(port) {
         if let Some(u) = url {
             let enc = crate::search::build_url("", u);
             let enc_url = enc.strip_prefix("?q=").unwrap_or(u);
-            let endpoint = format!("http://127.0.0.1:{VIRTUAL_CDP_PORT}/json/new?{enc_url}");
+            let endpoint = format!("http://127.0.0.1:{port}/json/new?{enc_url}");
             let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(2500)).build();
             let _ = agent.put(&endpoint).call().or_else(|_| agent.get(&endpoint).call());
-            return Ok(format!("opened {u} in CDP Chrome on 127.0.0.1:{VIRTUAL_CDP_PORT}"));
+            return Ok(format!("opened {u} in CDP Chrome on 127.0.0.1:{port}"));
         }
-        return Ok(format!("CDP Chrome already active on 127.0.0.1:{VIRTUAL_CDP_PORT}"));
+        return Ok(format!("CDP Chrome already active on 127.0.0.1:{port}"));
     }
     let profile = host_cdp_chrome_profile_dir();
     let _ = std::fs::create_dir_all(&profile);
@@ -793,7 +798,7 @@ pub fn launch_cdp_chrome_host(url: Option<&str>) -> anyhow::Result<String> {
             "--no-first-run",
             "--no-default-browser-check",
             "--force-renderer-accessibility",
-            &format!("--remote-debugging-port={VIRTUAL_CDP_PORT}"),
+            &format!("--remote-debugging-port={}", virtual_cdp_port()),
             "--remote-debugging-address=127.0.0.1",
             "--remote-allow-origins=*",
         ]);
@@ -807,12 +812,12 @@ pub fn launch_cdp_chrome_host(url: Option<&str>) -> anyhow::Result<String> {
             .with_context(|| format!("failed to launch `{bin}` with CDP"))?;
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
-            if crate::browser_cdp::is_cdp_reachable(VIRTUAL_CDP_PORT) {
-                return Ok(format!("launched {bin} with CDP on 127.0.0.1:{VIRTUAL_CDP_PORT}"));
+            if crate::browser_cdp::is_cdp_reachable(port) {
+                return Ok(format!("launched {bin} with CDP on 127.0.0.1:{port}"));
             }
             std::thread::sleep(Duration::from_millis(120));
         }
-        bail!("Launched `{bin}` but CDP port {VIRTUAL_CDP_PORT} did not open within 6s");
+        bail!("Launched `{bin}` but CDP port {port} did not open within 6s");
     }
     bail!("no Chrome/Chromium/Edge binary found on this system")
 }

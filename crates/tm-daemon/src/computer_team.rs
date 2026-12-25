@@ -3101,7 +3101,7 @@ impl ComputerTeamManager {
 
         let wants_desktop_ctx = computer_desktop_enabled
             || ((bot.has_capability("browser") || bot.has_capability("meet"))
-                && crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT));
+                && crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port()));
         let live_desktop_ctx = tokio::task::spawn_blocking(move || -> String {
             let mut parts = Vec::new();
             let clock = crate::scheduler::local_clock_now();
@@ -3115,8 +3115,8 @@ impl ComputerTeamManager {
                 parts.push(win_summary);
             }
             if wants_desktop_ctx
-                && crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
-                && let Ok(tabs) = crate::browser_cdp::list_page_targets(crate::virtual_desktop::VIRTUAL_CDP_PORT)
+                && crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port())
+                && let Ok(tabs) = crate::browser_cdp::list_page_targets(crate::virtual_desktop::virtual_cdp_port())
                 && !tabs.is_empty()
             {
                 let preview: Vec<String> = tabs
@@ -3148,7 +3148,7 @@ impl ComputerTeamManager {
             format!("\n\n{history_ctx}")
         };
         let has_virtual = crate::virtual_desktop::active_virtual_display().is_some();
-        let cdp_up = crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT);
+        let cdp_up = crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port());
         let ext_status = crate::chrome_extension::ChromeExtensionHub::global().status();
         let ext_ready = ext_status.connected && ext_status.enabled && !ext_status.paused;
         let has_browser_tools = (bot.has_capability("browser") || bot.has_capability("meet") || bot.has_capability("computer"))
@@ -3176,7 +3176,7 @@ impl ComputerTeamManager {
             } else if cdp_up {
                 format!(
                     "\n\nENVIRONMENT: Host Desktop mode with live Chrome CDP on 127.0.0.1:{}.\n{cdp_tools_note}",
-                    crate::virtual_desktop::VIRTUAL_CDP_PORT
+                    crate::virtual_desktop::virtual_cdp_port()
                 )
             } else {
                 "\n\nENVIRONMENT: Host Desktop (My Screen) mode (Taskmaster Chrome Extension is currently not connected) — use the user's ALREADY-SIGNED-IN desktop browser & apps directly via `open_url`, `switch_app`, `computer_screen`, and `computer_act` (`click_text`, `type`, `scroll`, `ui_tree`). If a target URL is an interactive JS/React portal where `web_fetch` returns an empty shell, DO NOT loop on `curl` or `python3` scrapers — open it in Chrome and read/interact with the rendered page via `computer_screen` + `click_text`/`scroll` (and mention that connecting the Taskmaster Chrome Extension in Devices makes web portal inspection instant).".to_string()
@@ -3191,7 +3191,7 @@ impl ComputerTeamManager {
             } else if cdp_up {
                 format!(
                     "\n\nENVIRONMENT: MCP & Browser mode (Chrome CDP active on 127.0.0.1:{}). Desktop OS screen/mouse control is disabled.\n{cdp_tools_note}",
-                    crate::virtual_desktop::VIRTUAL_CDP_PORT
+                    crate::virtual_desktop::virtual_cdp_port()
                 )
             } else {
                 "\n\nENVIRONMENT: MCP mode (Desktop OS screen/mouse control is disabled; neither Chrome Extension nor Virtual Chrome CDP is connected).".to_string()
@@ -4181,7 +4181,7 @@ impl TeamTools {
         });
 
         let cdp_hint = if crate::virtual_desktop::active_virtual_display().is_some()
-            || crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
+            || crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port())
         {
             " For web pages in Chrome, prefer `browser_batch` (chains up to 12 `open`/`navigate`/`click`/`fill`/`press`/`wait` steps in one call + returns DOM), `browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_extract`, `browser_upload`, `browser_download`, and `browser_eval`. To save a file from a website use `browser_download` (it takes a `url`), not `curl` or `wget`: it uses the signed-in browser, needs no approval, and says when a site stops sending."
         } else {

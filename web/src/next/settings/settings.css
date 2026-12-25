@@ -1,10 +1,5 @@
 /* Native Settings shell and all section layouts (light & dark, desktop split & phone screens). */
 
-:root[data-theme="dark"] .tm-settings-shell {
-  /* Ensure >= 4.5:1 contrast for focus outlines and links on dark surfaces. */
-  --bot-accent-ink: #f28557;
-}
-
 .tm-settings-shell {
   flex: 1;
   min-height: 0;
@@ -399,6 +394,17 @@
   background: var(--bot-btn-ink);
   transform: translateX(16px);
 }
+
+/* Check-ins: the day line, broken where bots stay quiet */
+.tm-quiet-day { position: relative; height: 58px; }
+.tm-quiet-day-awake, .tm-quiet-day-quiet { position: absolute; top: 35px; height: 0; }
+.tm-quiet-day-awake { border-top: 1px solid var(--bot-accent-ink); }
+.tm-quiet-day-quiet { border-top: 1px dashed var(--rule-strong); }
+.tm-quiet-day-time { position: absolute; top: 44px; transform: translateX(-50%); font-size: 11px; line-height: 1; color: var(--muted); }
+.tm-quiet-day-bot { position: absolute; top: 1px; margin-left: -18px; transition: left 600ms var(--ease-out); }
+.tm-settings-shell .tm-time { width: 118px; flex-shrink: 0; }
+:root[data-theme="dark"] .tm-settings-shell .tm-time { color-scheme: dark; }
+.tm-time-pair { display: flex; align-items: center; gap: 10px; font-size: var(--text-sm); color: var(--muted); }
 
 /* Loading, empty, error, notice, in-place confirm */
 .tm-settings-state {

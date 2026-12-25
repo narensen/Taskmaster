@@ -9,6 +9,7 @@ export type SettingsSectionId =
   | "connections"
   | "devices"
   | "voice"
+  | "check-ins"
   | "memory"
   | "appearance"
   | "advanced";
@@ -31,6 +32,9 @@ const DevicesSection = lazy(() =>
 );
 const VoiceSection = lazy(() =>
   import("./VoiceSection").then((m) => ({ default: m.VoiceSection })),
+);
+const CheckinsSection = lazy(() =>
+  import("./CheckinsSection").then((m) => ({ default: m.CheckinsSection })),
 );
 const MemorySection = lazy(() =>
   import("./MemorySection").then((m) => ({ default: m.MemorySection })),
@@ -66,6 +70,12 @@ const SECTIONS: SectionDef[] = [
     label: "Voice",
     description: "Dictation, spoken replies, and wake word.",
     component: VoiceSection,
+  },
+  {
+    id: "check-ins",
+    label: "Check-ins",
+    description: "Morning catch-up, quiet hours, and how often bots write first.",
+    component: CheckinsSection,
   },
   {
     id: "memory",

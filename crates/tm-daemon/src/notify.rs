@@ -1,5 +1,6 @@
 //! Desktop and webhook notifications for approvals, limits, and finished runs (Item 4.5).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -15,9 +16,61 @@ pub struct InboxNotification {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
     pub created_at: String,
     #[serde(default)]
     pub read: bool,
+}
+
+/// Extract a bot ID from a notification route such as `/?bot=<id>`, `/inbox?bot=<id>&card=...`,
+/// `/bots?bot=<id>`, or `/bots/<id>`.
+pub fn bot_id_from_route(route: &str) -> Option<String> {
+    let trimmed = route.trim();
+    if let Some((_, query)) = trimmed.split_once('?') {
+        let query = query.split('#').next().unwrap_or(query);
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "bot"
+                && !v.trim().is_empty()
+            {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    let path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some(rest) = path.strip_prefix("/bots/") {
+        let seg = rest.split('/').next().unwrap_or("").trim();
+        if !seg.is_empty() {
+            return Some(seg.to_string());
+        }
+    }
+    None
+}
+
+/// Effective bot ID associated with a notification, from `bot_id` or its `route`.
+pub fn notification_bot_id(item: &InboxNotification) -> Option<String> {
+    if let Some(ref bid) = item.bot_id {
+        let trimmed = bid.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    item.route.as_deref().and_then(bot_id_from_route)
+}
+
+/// Filter notifications to exclude deleted bots and compute the unread count
+/// from that exact visible list.
+pub fn visible_feed(
+    mut items: Vec<InboxNotification>,
+    existing_bot_ids: &HashSet<String>,
+) -> (Vec<InboxNotification>, usize) {
+    items.retain(|item| match notification_bot_id(item) {
+        Some(bid) => existing_bot_ids.contains(&bid),
+        None => true,
+    });
+    let unread = items.iter().filter(|i| !i.read).count();
+    (items, unread)
 }
 
 fn inbox_lock() -> &'static std::sync::Mutex<()> {
@@ -102,12 +155,31 @@ pub fn push_inbox(kind: &str, title: &str, detail: &str, route: Option<&str>) {
             title: crate::redact::redact_with_runtime(title).into_owned(),
             detail: crate::redact::redact_with_runtime(detail).into_owned(),
             route: route.map(str::to_string),
+            bot_id: route.and_then(bot_id_from_route),
             created_at: crate::time::rfc3339_now(),
             read: false,
         },
     );
     items.truncate(60);
     save_inbox_locked(path.as_deref(), &items);
+}
+
+/// Remove all inbox notifications pointing to a deleted bot.
+pub fn remove_for_bot(bot_id: &str) -> usize {
+    let target = bot_id.trim();
+    if target.is_empty() {
+        return 0;
+    }
+    let path = inbox_path();
+    let _g = inbox_lock().lock().unwrap();
+    let mut items = load_inbox_locked(path.as_deref());
+    let before = items.len();
+    items.retain(|item| notification_bot_id(item).as_deref() != Some(target));
+    let removed = before.saturating_sub(items.len());
+    if removed > 0 {
+        save_inbox_locked(path.as_deref(), &items);
+    }
+    removed
 }
 
 pub fn list_inbox() -> Vec<InboxNotification> {
@@ -367,5 +439,41 @@ mod tests {
         assert_eq!(items[0]["run_id"], "run-7");
         assert!(!items[0]["detail"].as_str().unwrap().contains("secret_token_1234567890"));
         srv.abort();
+    }
+
+    #[test]
+    fn visible_feed_computes_unread_from_same_list_and_drops_deleted_bots() {
+        let dir = std::env::temp_dir().join(format!("tm-notify-feed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("notifications-feed.json");
+
+        with_test_inbox_path(Some(path.clone()), || {
+            push_inbox("bot_done", "Alive finished", "All set", Some("/?bot=bot-alive"));
+            push_inbox("draft_ready", "Deleted draft", "Draft ready", Some("/inbox?bot=bot-gone&card=c1"));
+            push_inbox("watch_paused", "Deleted watch", "Paused", Some("/bots?bot=bot-gone"));
+            push_inbox("run_finished", "Global run", "Built cleanly", Some("/runs/r1"));
+
+            let all = list_inbox();
+            assert_eq!(all.len(), 4);
+
+            let existing = HashSet::from(["bot-alive".to_string()]);
+            let (visible, unread) = visible_feed(all, &existing);
+            assert_eq!(visible.len(), 2);
+            assert_eq!(unread, 2);
+            assert_eq!(unread, visible.iter().filter(|i| !i.read).count());
+            assert!(visible.iter().all(|i| notification_bot_id(i).as_deref() != Some("bot-gone")));
+
+            // Marking one visible item read reduces unread on the exact same visible list.
+            let after_read = mark_inbox_read(Some(&visible[0].id));
+            let (vis2, unread2) = visible_feed(after_read, &existing);
+            assert_eq!(vis2.len(), 2);
+            assert_eq!(unread2, 1);
+
+            // Deleting a bot removes its persisted notifications.
+            assert_eq!(remove_for_bot("bot-gone"), 2);
+            assert_eq!(list_inbox().len(), 2);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

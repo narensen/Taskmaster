@@ -343,9 +343,40 @@ fn store_path(project: &Path) -> PathBuf {
     project.join(".taskmaster").join("schedules.json")
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ROUTINES_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_test_routines_path<R>(override_path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_ROUTINES_PATH.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_ROUTINES_PATH.with(|cell| cell.replace(override_path));
+    let _guard = Guard(prev);
+    f()
+}
+
 pub fn routines_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".taskmaster").join("computer-routines.json"))
+    #[cfg(test)]
+    {
+        if let Some(p) = TEST_ROUTINES_PATH.with(|cell| cell.borrow().clone()) {
+            return Ok(p);
+        }
+        Ok(std::env::temp_dir()
+            .join(format!("tm-test-state-{}", std::process::id()))
+            .join("computer-routines.json"))
+    }
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        Ok(PathBuf::from(home).join(".taskmaster").join("computer-routines.json"))
+    }
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -2186,6 +2217,8 @@ pub async fn relay_computer_routine(
 
 /// Spawn the daemon background scheduler runner for both Computer routines and project runs.
 pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
+    // One-time startup pass redacting pre-existing session and daemon logs in place.
+    tokio::task::spawn_blocking(crate::computer_logs::run_one_time_log_redaction_cleanup);
     tokio::spawn(async move {
         // Brief startup settle so HTTP listener and local providers finish warming.
         tokio::time::sleep(Duration::from_secs(3)).await;

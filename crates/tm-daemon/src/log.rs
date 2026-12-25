@@ -199,12 +199,49 @@ pub(crate) fn write_private_json<T: serde::Serialize>(path: &Path, value: &T) ->
     Ok(())
 }
 
-pub fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))?;
+pub(crate) fn lock_write() -> std::sync::MutexGuard<'static, ()> {
+    WRITE.lock().unwrap()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LOG_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_test_log_path<R>(override_path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_LOG_PATH.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_LOG_PATH.with(|cell| cell.replace(override_path));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Resolve the default daemon log path from explicit XDG state / HOME inputs.
+pub fn default_path_from(xdg_state: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let base = xdg_state
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| home.filter(|p| !p.as_os_str().is_empty()).map(|h| h.join(".local/state")))?;
     Some(base.join("taskmaster/daemon.log"))
+}
+
+pub fn path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_LOG_PATH.with(|cell| cell.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        default_path_from(xdg.as_deref(), home.as_deref())
+    }
 }
 
 pub fn note(line: &str) {
@@ -338,6 +375,24 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_log_in_tests_does_not_resolve_to_real_home() {
+        assert!(path().is_none(), "daemon log path must stay isolated under cargo test");
+        // Calling note() without a test override must be a silent no-op.
+        note("test message that must never touch real daemon.log");
+        let dir = std::env::temp_dir().join(format!("tm-log-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let custom = dir.join("taskmaster/daemon.log");
+        with_test_log_path(Some(custom.clone()), || {
+            assert_eq!(path().as_deref(), Some(custom.as_path()));
+            note("scoped test line");
+        });
+        assert!(path().is_none());
+        let text = std::fs::read_to_string(&custom).unwrap();
+        assert!(text.contains("scoped test line"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

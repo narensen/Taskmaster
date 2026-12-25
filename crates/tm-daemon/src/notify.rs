@@ -25,23 +25,65 @@ fn inbox_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-fn inbox_path() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
+fn memory_inbox() -> &'static std::sync::Mutex<Vec<InboxNotification>> {
+    static MEM: std::sync::OnceLock<std::sync::Mutex<Vec<InboxNotification>>> = std::sync::OnceLock::new();
+    MEM.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_INBOX_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_test_inbox_path<R>(override_path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_INBOX_PATH.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".taskmaster").join("notifications-feed.json"))
+    let prev = TEST_INBOX_PATH.with(|cell| cell.replace(override_path));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn inbox_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_INBOX_PATH.with(|cell| cell.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join(".taskmaster").join("notifications-feed.json"))
+    }
+}
+
+fn load_inbox_locked(path: Option<&Path>) -> Vec<InboxNotification> {
+    if let Some(p) = path {
+        crate::log::read_private(p)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    } else {
+        memory_inbox().lock().unwrap().clone()
+    }
+}
+
+fn save_inbox_locked(path: Option<&Path>, items: &[InboxNotification]) {
+    if let Some(p) = path {
+        let _ = crate::log::write_private_json(p, &items);
+    } else {
+        *memory_inbox().lock().unwrap() = items.to_vec();
+    }
 }
 
 pub fn push_inbox(kind: &str, title: &str, detail: &str, route: Option<&str>) {
-    let Some(path) = inbox_path() else {
-        return;
-    };
+    let path = inbox_path();
     let _g = inbox_lock().lock().unwrap();
-    let mut items: Vec<InboxNotification> = crate::log::read_private(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut items = load_inbox_locked(path.as_deref());
     let id = format!(
         "ntf-{}",
         crate::secret::random_hex(4).unwrap_or_else(|_| {
@@ -65,44 +107,32 @@ pub fn push_inbox(kind: &str, title: &str, detail: &str, route: Option<&str>) {
         },
     );
     items.truncate(60);
-    let _ = crate::log::write_private_json(&path, &items);
+    save_inbox_locked(path.as_deref(), &items);
 }
 
 pub fn list_inbox() -> Vec<InboxNotification> {
-    let Some(path) = inbox_path() else {
-        return Vec::new();
-    };
+    let path = inbox_path();
     let _g = inbox_lock().lock().unwrap();
-    crate::log::read_private(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    load_inbox_locked(path.as_deref())
 }
 
 pub fn mark_inbox_read(id: Option<&str>) -> Vec<InboxNotification> {
-    let Some(path) = inbox_path() else {
-        return Vec::new();
-    };
+    let path = inbox_path();
     let _g = inbox_lock().lock().unwrap();
-    let mut items: Vec<InboxNotification> = crate::log::read_private(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut items = load_inbox_locked(path.as_deref());
     for item in &mut items {
         if id.is_none_or(|target| target == item.id) {
             item.read = true;
         }
     }
-    let _ = crate::log::write_private_json(&path, &items);
+    save_inbox_locked(path.as_deref(), &items);
     items
 }
 
 pub fn clear_inbox() {
-    let Some(path) = inbox_path() else {
-        return;
-    };
+    let path = inbox_path();
     let _g = inbox_lock().lock().unwrap();
-    let _ = crate::log::write_private_atomic(&path, b"[]");
+    save_inbox_locked(path.as_deref(), &[]);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

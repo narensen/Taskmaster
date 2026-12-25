@@ -10,7 +10,7 @@
 //! running many tasks highlights exact failure patterns and latency bottlenecks.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -24,15 +24,230 @@ const TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn log_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))?;
+#[cfg(test)]
+std::thread_local! {
+    static TEST_COMPUTER_LOG_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_log_path<R>(override_path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_COMPUTER_LOG_PATH.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_COMPUTER_LOG_PATH.with(|cell| cell.replace(override_path));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Resolve the default session log path from explicit XDG state / HOME inputs.
+pub fn default_log_path_from(xdg_state: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let base = xdg_state
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| home.filter(|p| !p.as_os_str().is_empty()).map(|h| h.join(".local/state")))?;
     Some(base.join("taskmaster").join("computer-logs.jsonl"))
+}
+
+pub fn log_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_COMPUTER_LOG_PATH.with(|cell| cell.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        let xdg = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        default_log_path_from(xdg.as_deref(), home.as_deref())
+    }
 }
 
 pub fn playbooks_path() -> Option<PathBuf> {
     log_path().map(|p| p.with_file_name("computer-playbooks.json"))
+}
+
+const CLEANUP_MARKER_NAME: &str = "log-redaction-v1.done";
+
+/// Count-only summary returned by the one-time startup log redaction cleanup pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupCounts {
+    pub files_scanned: usize,
+    pub files_updated: usize,
+    pub lines_redacted: usize,
+}
+
+impl CleanupCounts {
+    pub fn summary_line(&self) -> String {
+        format!(
+            "log redaction cleanup: scanned {} file(s), updated {}, redacted {} line(s)",
+            self.files_scanned, self.files_updated, self.lines_redacted
+        )
+    }
+}
+
+fn redact_log_file_in_place(path: &Path, is_jsonl: bool) -> anyhow::Result<(bool, usize)> {
+    let src = crate::log::open_private_read(path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    crate::log::ensure_private_dir(parent)?;
+
+    let suffix = crate::secret::random_hex(6).unwrap_or_else(|_| format!("{}", std::process::id()));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("log");
+    let tmp = path.with_file_name(format!(".{file_name}.{suffix}.redact.tmp"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut lines_redacted = 0usize;
+    let write_res = (|| -> anyhow::Result<()> {
+        let tmp_file = opts.open(&tmp)?;
+        #[cfg(unix)]
+        crate::log::tighten_open_file(&tmp_file);
+        let mut reader = BufReader::new(src);
+        let mut writer = BufWriter::new(tmp_file);
+        let mut raw_line = String::new();
+        loop {
+            raw_line.clear();
+            let n = reader.read_line(&mut raw_line)?;
+            if n == 0 {
+                break;
+            }
+            let had_newline = raw_line.ends_with('\n');
+            let line = raw_line.trim_end_matches(['\r', '\n']);
+
+            let maybe_json = is_jsonl || line.trim_start().starts_with('{');
+            let replaced: Option<String> = if maybe_json {
+                if let Ok(mut val) = serde_json::from_str::<Value>(line) {
+                    if crate::redact::redact_json(&mut val) {
+                        lines_redacted += 1;
+                        Some(serde_json::to_string(&val)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    match crate::redact::redact_with_runtime(line) {
+                        std::borrow::Cow::Owned(clean) => {
+                            lines_redacted += 1;
+                            Some(clean)
+                        }
+                        std::borrow::Cow::Borrowed(_) => None,
+                    }
+                }
+            } else {
+                match crate::redact::redact_with_runtime(line) {
+                    std::borrow::Cow::Owned(clean) => {
+                        lines_redacted += 1;
+                        Some(clean)
+                    }
+                    std::borrow::Cow::Borrowed(_) => None,
+                }
+            };
+
+            match replaced {
+                Some(clean) => {
+                    writer.write_all(clean.as_bytes())?;
+                    if had_newline {
+                        writer.write_all(b"\n")?;
+                    }
+                }
+                None => {
+                    writer.write_all(raw_line.as_bytes())?;
+                }
+            }
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if lines_redacted > 0 {
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        crate::log::tighten_file_mode(path);
+        Ok((true, lines_redacted))
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        Ok((false, 0))
+    }
+}
+
+/// One-time atomic redaction cleanup of existing session and daemon logs in `state_dir`.
+/// Returns `Ok(None)` when the marker file is already present. Reports counts only.
+pub fn cleanup_logs_in_dir(state_dir: &Path) -> anyhow::Result<Option<CleanupCounts>> {
+    let marker = state_dir.join(CLEANUP_MARKER_NAME);
+    if marker.exists() {
+        return Ok(None);
+    }
+
+    let mut counts = CleanupCounts::default();
+
+    // Clean session log and its rotated copy under WRITE_LOCK.
+    for name in ["computer-logs.jsonl", "computer-logs.jsonl.1"] {
+        let target = state_dir.join(name);
+        if target.is_file() {
+            let _guard = WRITE_LOCK.lock().unwrap();
+            counts.files_scanned += 1;
+            let (updated, redacted) = redact_log_file_in_place(&target, true)?;
+            if updated {
+                counts.files_updated += 1;
+                counts.lines_redacted += redacted;
+            }
+        }
+    }
+
+    // Clean daemon log and its rotated copy under daemon log's write lock.
+    for name in ["daemon.log", "daemon.log.1"] {
+        let target = state_dir.join(name);
+        if target.is_file() {
+            let _guard = crate::log::lock_write();
+            counts.files_scanned += 1;
+            let (updated, redacted) = redact_log_file_in_place(&target, false)?;
+            if updated {
+                counts.files_updated += 1;
+                counts.lines_redacted += redacted;
+            }
+        }
+    }
+
+    let marker_body = serde_json::json!({
+        "at": crate::time::rfc3339_now(),
+        "files_scanned": counts.files_scanned,
+        "files_updated": counts.files_updated,
+        "lines_redacted": counts.lines_redacted,
+    });
+    crate::log::write_private_json(&marker, &marker_body)?;
+    Ok(Some(counts))
+}
+
+/// Run the one-time startup redaction pass against the active state directory, logging counts only.
+pub fn run_one_time_log_redaction_cleanup() -> Option<CleanupCounts> {
+    let state_dir = log_path()?.parent().map(Path::to_path_buf)?;
+    match cleanup_logs_in_dir(&state_dir) {
+        Ok(Some(counts)) => {
+            crate::log::note(&counts.summary_line());
+            Some(counts)
+        }
+        Ok(None) => None,
+        Err(err) => {
+            crate::log::note(&format!("log redaction cleanup failed: {err}"));
+            None
+        }
+    }
 }
 
 const MAX_PLAYBOOKS: usize = 64;
@@ -841,6 +1056,155 @@ mod tests {
             assert_eq!(std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777, 0o700);
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_a_session_in_tests_does_not_touch_default_path() {
+        // Under cargo test, log_path() never falls back to real HOME / XDG_STATE_HOME.
+        assert!(log_path().is_none(), "computer_logs::log_path() must not fall back to real home in tests");
+        assert!(playbooks_path().is_none(), "computer_logs::playbooks_path() must not fall back to real home in tests");
+
+        // Compare against what production default_log_path_from would resolve for a fake HOME.
+        let fake_home = std::env::temp_dir().join(format!("tm-fake-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_home);
+        let default_target = default_log_path_from(None, Some(&fake_home)).unwrap();
+        assert!(!default_target.exists());
+
+        record_session(SessionLogEntry {
+            ts: "2026-12-25T10:00:00Z".into(),
+            session_id: "comp-fixture-1".into(),
+            task: "Fixture session must stay isolated".into(),
+            mode: "virtual".into(),
+            harness: "claude".into(),
+            model: None,
+            status: "done".into(),
+            duration_ms: 50,
+            step_count: 0,
+            screen_count: 0,
+            act_count: 0,
+            read_file_count: 0,
+            error_count: 0,
+            ocr_miss_count: 0,
+            circuit_breaker_count: 0,
+            verified: Some(true),
+            verification_note: None,
+            limit_kind: None,
+            error: None,
+            final_reply_preview: "Done.".into(),
+            issues: Vec::new(),
+        });
+        assert!(!default_target.exists(), "default path must remain untouched");
+
+        // Explicit test path override still lets tests exercise record_session cleanly.
+        let scoped = fake_home.join("scoped/computer-logs.jsonl");
+        with_test_log_path(Some(scoped.clone()), || {
+            record_session(SessionLogEntry {
+                ts: "2026-12-25T10:00:01Z".into(),
+                session_id: "comp-scoped-1".into(),
+                task: "My password is secretValue99".into(),
+                mode: "virtual".into(),
+                harness: "claude".into(),
+                model: None,
+                status: "done".into(),
+                duration_ms: 50,
+                step_count: 0,
+                screen_count: 0,
+                act_count: 0,
+                read_file_count: 0,
+                error_count: 0,
+                ocr_miss_count: 0,
+                circuit_breaker_count: 0,
+                verified: Some(true),
+                verification_note: None,
+                limit_kind: None,
+                error: None,
+                final_reply_preview: "Done.".into(),
+                issues: Vec::new(),
+            });
+        });
+        assert!(log_path().is_none());
+        let written = std::fs::read_to_string(&scoped).unwrap();
+        assert!(!written.contains("secretValue99"));
+        assert!(written.contains("password is [hidden]"));
+        let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn one_time_cleanup_redacts_session_rotated_and_daemon_logs_atomically_once() {
+        let dir = std::env::temp_dir().join(format!("tm-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("taskmaster");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let sess_log = state_dir.join("computer-logs.jsonl");
+        let sess_rot = state_dir.join("computer-logs.jsonl.1");
+        let daemon_log = state_dir.join("daemon.log");
+
+        let clean_rec = json!({"kind":"session","ts":"2026-12-25T00:00:00Z","session_id":"s0","task":"Check weather","mode":"virtual","harness":"claude","status":"done","duration_ms":10,"step_count":0,"screen_count":0,"act_count":0,"read_file_count":0,"error_count":0,"ocr_miss_count":0,"circuit_breaker_count":0,"final_reply_preview":"Sunny","issues":[]});
+        let dirty_rec = json!({"kind":"session","ts":"2026-12-25T00:00:01Z","session_id":"s1","task":"Login password is MySecret99 and key sk-ant-api03-abcd1234efgh5678","mode":"virtual","harness":"claude","status":"done","duration_ms":10,"step_count":0,"screen_count":0,"act_count":0,"read_file_count":0,"error_count":0,"ocr_miss_count":0,"circuit_breaker_count":0,"final_reply_preview":"ok","issues":[]});
+        let rot_rec = json!({"kind":"session","ts":"2026-12-24T00:00:01Z","session_id":"s2","task":"otp 654321 and sb_secret_abcd1234efgh5678","mode":"virtual","harness":"claude","status":"done","duration_ms":10,"step_count":0,"screen_count":0,"act_count":0,"read_file_count":0,"error_count":0,"ocr_miss_count":0,"circuit_breaker_count":0,"final_reply_preview":"ok","issues":[]});
+
+        std::fs::write(&sess_log, format!("{clean_rec}\n{dirty_rec}\n")).unwrap();
+        std::fs::write(&sess_rot, format!("{rot_rec}\n")).unwrap();
+        std::fs::write(
+            &daemon_log,
+            "2026-12-25T00:00:00Z serving http://127.0.0.1:8737/\n2026-12-25T00:00:02Z pass: TopSecret123\n{\"at\":\"2026-12-25T00:00:03Z\",\"msg\":\"Authorization: Bearer tok_secret_99887766\"}\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sess_log, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&daemon_log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let first = cleanup_logs_in_dir(&state_dir).unwrap().expect("first pass runs");
+        assert_eq!(first.files_scanned, 3);
+        assert_eq!(first.files_updated, 3);
+        assert_eq!(first.lines_redacted, 4);
+        let summary = first.summary_line();
+        assert!(!summary.contains("MySecret99") && !summary.contains("TopSecret123"));
+        assert!(summary.contains("redacted 4 line(s)"));
+
+        // Verify valid JSON lines and redacted values across all three files.
+        let s_text = std::fs::read_to_string(&sess_log).unwrap();
+        assert!(!s_text.contains("MySecret99") && !s_text.contains("sk-ant-api03"));
+        for line in s_text.lines() {
+            let parsed: LogRecord = serde_json::from_str(line).expect("valid JSONL line");
+            assert!(matches!(parsed, LogRecord::Session(_)));
+        }
+
+        let r_text = std::fs::read_to_string(&sess_rot).unwrap();
+        assert!(!r_text.contains("654321") && !r_text.contains("sb_secret_"));
+        for line in r_text.lines() {
+            let parsed: LogRecord = serde_json::from_str(line).expect("valid rotated JSONL line");
+            assert!(matches!(parsed, LogRecord::Session(_)));
+        }
+
+        let d_text = std::fs::read_to_string(&daemon_log).unwrap();
+        assert!(!d_text.contains("TopSecret123") && !d_text.contains("tok_secret_99887766"));
+        assert!(d_text.contains("pass: [hidden]"));
+        let d_lines: Vec<&str> = d_text.lines().collect();
+        let d_json: Value = serde_json::from_str(d_lines[2]).expect("JSON daemon log line stays valid JSON");
+        assert_eq!(d_json["msg"], "Authorization: Bearer [hidden]");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&sess_log).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&sess_rot).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&daemon_log).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(state_dir.join(CLEANUP_MARKER_NAME)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Second run is a no-op because marker file exists.
+        assert!(cleanup_logs_in_dir(&state_dir).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -70,12 +70,11 @@ export function go(to: string, replace = false) {
   notify();
 }
 
+function subscribeLocation(cb: () => void) {
+  listeners.add(cb);
+  return () => listeners.delete(cb);
+}
+
 export function useNextLocation(): NextLocation {
-  return useSyncExternalStore(
-    (cb) => {
-      listeners.add(cb);
-      return () => listeners.delete(cb);
-    },
-    parseLocation,
-  );
+  return useSyncExternalStore(subscribeLocation, parseLocation);
 }

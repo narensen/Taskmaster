@@ -1,16 +1,26 @@
 import type { Bot, BotCard, ComputerRoutine, ComputerSessionSummary } from "../../api";
 import { followUpTitle, formatElapsed, formatLimitReset, formatNextTime, formatClock, isNonUserSession, nonUserSessionLabel } from "./humanize";
+import { deepEqual, reconcileByKey, sameRefList } from "./structural";
 import type { BotMoodState, DayMark, NeedItem, StoreState } from "./types";
 
 export const DEFAULT_BOT_ID = "taskmaster-pa";
+
+const EMPTY_SESSIONS: ComputerSessionSummary[] = [];
+const EMPTY_ROUTINES: ComputerRoutine[] = [];
+const EMPTY_NEEDS: NeedItem[] = [];
 
 export function normalizeBotId(botId?: string | null): string {
   return botId?.trim() || DEFAULT_BOT_ID;
 }
 
+const botMapCache = new WeakMap<Bot[], Map<string, Bot>>();
+
 export function selectBotMap(bots: Bot[]): Map<string, Bot> {
+  const hit = botMapCache.get(bots);
+  if (hit) return hit;
   const map = new Map<string, Bot>();
   for (const bot of bots) map.set(bot.id, bot);
+  botMapCache.set(bots, map);
   return map;
 }
 
@@ -27,6 +37,33 @@ function isOpenAskCard(card: BotCard): boolean {
   return card.status === "open" && card.kind !== "result" && card.kind !== "team";
 }
 
+function sameNeedItem(a: NeedItem, b: NeedItem): boolean {
+  if (a === b) return true;
+  if (
+    a.kind !== b.kind ||
+    a.key !== b.key ||
+    a.botId !== b.botId ||
+    a.sessionId !== b.sessionId ||
+    a.createdAt !== b.createdAt
+  ) {
+    return false;
+  }
+  if (a.kind === "card" && b.kind === "card") {
+    return a.card === b.card || deepEqual(a.card, b.card);
+  }
+  if (a.kind === "handoff" && b.kind === "handoff") {
+    return (
+      a.session === b.session &&
+      a.fullSession === b.fullSession &&
+      (a.handoff === b.handoff || deepEqual(a.handoff, b.handoff))
+    );
+  }
+  if (a.kind === "limit" && b.kind === "limit") {
+    return a.session === b.session && a.fullSession === b.fullSession;
+  }
+  return false;
+}
+
 let cachedNeedsInputs: {
   sessions: StoreState["sessions"];
   sessionDetails: StoreState["sessionDetails"];
@@ -37,8 +74,9 @@ let cachedNeedsInputs: {
 
 /**
  * Single source of truth for all open asks across bots.
- * Memoized by input references so React 19 `useSyncExternalStore` stays referentially stable
- * and both the Rail counter and `/needs` read this exact list.
+ * Memoized by input references and reconciled by item key so React 19 `useSyncExternalStore`
+ * keeps the same array reference whenever open asks did not change.
+ * Frequency x cardinality: store updates that touch sessions/details/cards x total sessions + cards.
  */
 export function selectNeeds(state: StoreState): NeedItem[] {
   if (
@@ -112,18 +150,56 @@ export function selectNeeds(state: StoreState): NeedItem[] {
   }
 
   items.sort((a, b) => b.createdAt - a.createdAt || a.key.localeCompare(b.key));
+  const prevResult = cachedNeedsInputs?.result ?? EMPTY_NEEDS;
+  const result = reconcileByKey(prevResult, items, (item) => item.key, sameNeedItem);
   cachedNeedsInputs = {
     sessions: state.sessions,
     sessionDetails: state.sessionDetails,
     inboxCards: state.inboxCards,
     cardsByBot: state.cardsByBot,
-    result: items,
+    result,
   };
-  return items;
+  return result;
 }
 
-/** Index sessions by bot id once (O(N)) rather than filtering per bot row. */
+export function selectNeedsCount(state: StoreState): number {
+  return selectNeeds(state).length;
+}
+
+const needsByBotCache = new WeakMap<NeedItem[], Map<string, NeedItem[]>>();
+let lastNeedsByBot: Map<string, NeedItem[]> | null = null;
+
+export function selectNeedsByBot(state: StoreState): Map<string, NeedItem[]> {
+  const needs = selectNeeds(state);
+  const hit = needsByBotCache.get(needs);
+  if (hit) return hit;
+  const map = new Map<string, NeedItem[]>();
+  for (const n of needs) {
+    const bucket = map.get(n.botId);
+    if (bucket) bucket.push(n);
+    else map.set(n.botId, [n]);
+  }
+  if (lastNeedsByBot) {
+    for (const [id, list] of map) {
+      const prev = lastNeedsByBot.get(id);
+      if (sameRefList(prev, list)) map.set(id, prev!);
+    }
+  }
+  needsByBotCache.set(needs, map);
+  lastNeedsByBot = map;
+  return map;
+}
+
+const sessionsByBotCache = new WeakMap<ComputerSessionSummary[], Map<string, ComputerSessionSummary[]>>();
+let lastSessionsByBot: Map<string, ComputerSessionSummary[]> | null = null;
+
+/**
+ * Index sessions by bot id once per sessions array (O(N log N)) and reuse unchanged per-bot buckets.
+ * Frequency x cardinality: once per sessions array change x total sessions; O(1) on cache hits.
+ */
 export function indexSessionsByBot(sessions: ComputerSessionSummary[]): Map<string, ComputerSessionSummary[]> {
+  const hit = sessionsByBotCache.get(sessions);
+  if (hit) return hit;
   const map = new Map<string, ComputerSessionSummary[]>();
   for (const s of sessions) {
     const id = normalizeBotId(s.bot_id);
@@ -131,13 +207,22 @@ export function indexSessionsByBot(sessions: ComputerSessionSummary[]): Map<stri
     if (bucket) bucket.push(s);
     else map.set(id, [s]);
   }
-  for (const list of map.values()) {
+  for (const [id, list] of map) {
     list.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
+    const prev = lastSessionsByBot?.get(id);
+    if (sameRefList(prev, list)) map.set(id, prev!);
   }
+  sessionsByBotCache.set(sessions, map);
+  lastSessionsByBot = map;
   return map;
 }
 
+const routinesByBotCache = new WeakMap<ComputerRoutine[], Map<string, ComputerRoutine[]>>();
+let lastRoutinesByBot: Map<string, ComputerRoutine[]> | null = null;
+
 export function indexRoutinesByBot(routines: ComputerRoutine[]): Map<string, ComputerRoutine[]> {
+  const hit = routinesByBotCache.get(routines);
+  if (hit) return hit;
   const map = new Map<string, ComputerRoutine[]>();
   for (const r of routines) {
     const id = normalizeBotId(r.bot_id);
@@ -145,7 +230,28 @@ export function indexRoutinesByBot(routines: ComputerRoutine[]): Map<string, Com
     if (bucket) bucket.push(r);
     else map.set(id, [r]);
   }
+  if (lastRoutinesByBot) {
+    for (const [id, list] of map) {
+      const prev = lastRoutinesByBot.get(id);
+      if (sameRefList(prev, list)) map.set(id, prev!);
+    }
+  }
+  routinesByBotCache.set(routines, map);
+  lastRoutinesByBot = map;
   return map;
+}
+
+const activePromisesCache = new WeakMap<ComputerRoutine[], number>();
+
+export function selectActivePromisesCount(state: StoreState): number {
+  const hit = activePromisesCache.get(state.routines);
+  if (hit !== undefined) return hit;
+  let count = 0;
+  for (const r of state.routines) {
+    if (r.enabled && !r.watch?.backoff?.paused_reason) count++;
+  }
+  activePromisesCache.set(state.routines, count);
+  return count;
 }
 
 export function nextScheduledRoutine(routines: ComputerRoutine[]): ComputerRoutine | null {
@@ -163,23 +269,12 @@ export function nextScheduledRoutine(routines: ComputerRoutine[]): ComputerRouti
   return best;
 }
 
-/** True character state and one plain status sentence for a bot's room head and rail row. */
-export function selectBotStatus(
+function resolveNonRunningStatus(
   sessions: ComputerSessionSummary[],
   routines: ComputerRoutine[],
   needsForBot: NeedItem[],
-  nowSec: number,
   details?: Record<string, { status: string; limit?: { reset?: string | null; retry_at_unix?: number | null } | null }>,
 ): { state: BotMoodState; line: string } {
-  // A catch-up reports on the work. It is not work, so it never hides how the last job went.
-  const latest = sessions.findLast((s) => s.origin !== "checkin");
-  const running = [...sessions].reverse().find((s) => (details?.[s.id]?.status ?? s.status) === "running");
-
-  if (running) {
-    const elapsed = formatElapsed(nowSec - running.created_at);
-    return { state: "working", line: `Working for ${elapsed}` };
-  }
-
   if (needsForBot.length > 0) {
     const limitNeed = needsForBot.find((n) => n.kind === "limit");
     if (limitNeed && limitNeed.kind === "limit") {
@@ -192,6 +287,8 @@ export function selectBotStatus(
     return { state: "waiting", line: "Waiting for you" };
   }
 
+  // A catch-up reports on the work. It is not work, so it never hides how the last job went.
+  const latest = sessions.findLast((s) => s.origin !== "checkin");
   const latestStatus = latest ? (details?.[latest.id]?.status ?? latest.status) : null;
   if (latest && (latestStatus === "failed" || latestStatus === "cancelled")) {
     return {
@@ -210,10 +307,75 @@ export function selectBotStatus(
     return { state: "asleep", line: `Next: ${label} ${when}` };
   }
 
-  if (latest && latestStatus === "done") {
-    return { state: "rest", line: "Ready" };
-  }
   return { state: "rest", line: "Ready" };
+}
+
+/** True character state and one plain status sentence for a bot's room head and rail row. */
+export function selectBotStatus(
+  sessions: ComputerSessionSummary[],
+  routines: ComputerRoutine[],
+  needsForBot: NeedItem[],
+  nowSec: number,
+  details?: Record<string, { status: string; limit?: { reset?: string | null; retry_at_unix?: number | null } | null }>,
+): { state: BotMoodState; line: string } {
+  const running = sessions.findLast((s) => (details?.[s.id]?.status ?? s.status) === "running");
+
+  if (running) {
+    const elapsed = formatElapsed(nowSec - running.created_at);
+    return { state: "working", line: `Working for ${elapsed}` };
+  }
+
+  return resolveNonRunningStatus(sessions, routines, needsForBot, details);
+}
+
+export interface BotRailStatus {
+  state: BotMoodState;
+  /** Static status line when not working; empty while working because elapsed time ticks in its own leaf. */
+  line: string;
+  /** Unix start seconds for the running session, or null when not working. */
+  runningStartedAt: number | null;
+}
+
+const botRailStatusCache = new Map<string, BotRailStatus>();
+
+/**
+ * Stable per-bot status snapshot for one rail row.
+ * Frequency x cardinality: store notifications x visible rail bots (~12); returns the same object when unchanged.
+ */
+export function selectBotRailStatus(state: StoreState, botId: string): BotRailStatus {
+  const id = normalizeBotId(botId);
+  const botSessions = indexSessionsByBot(state.sessions).get(id) ?? EMPTY_SESSIONS;
+  const running = botSessions.findLast((s) => (state.sessionDetails[s.id]?.status ?? s.status) === "running");
+
+  let nextState: BotMoodState;
+  let nextLine: string;
+  let runningStartedAt: number | null;
+
+  if (running) {
+    nextState = "working";
+    nextLine = "";
+    runningStartedAt = running.created_at;
+  } else {
+    const botRoutines = indexRoutinesByBot(state.routines).get(id) ?? EMPTY_ROUTINES;
+    const botNeeds = selectNeedsByBot(state).get(id) ?? EMPTY_NEEDS;
+    const resolved = resolveNonRunningStatus(botSessions, botRoutines, botNeeds, state.sessionDetails);
+    nextState = resolved.state;
+    nextLine = resolved.line;
+    runningStartedAt = null;
+  }
+
+  const prev = botRailStatusCache.get(id);
+  if (
+    prev &&
+    prev.state === nextState &&
+    prev.line === nextLine &&
+    prev.runningStartedAt === runningStartedAt
+  ) {
+    return prev;
+  }
+  const next: BotRailStatus = { state: nextState, line: nextLine, runningStartedAt };
+  botRailStatusCache.set(id, next);
+  return next;
 }
 
 /** Day line marks for one bot: finished work today (left) and upcoming promises with times (right). */

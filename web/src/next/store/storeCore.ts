@@ -10,6 +10,7 @@ import { applyComputerStreamEvent, subscribeComputerStream } from "../../compute
 import { fetchComputerSessions, invalidateComputerSessions } from "../../query";
 import { isSilentRun, withoutSilentWord } from "./humanize";
 import { DEFAULT_BOT_ID, indexSessionsByBot, normalizeBotId } from "./selectors";
+import { deepEqual, reconcileByKey, reconcileList } from "./structural";
 import type { ScreenFrame, StoreState, StreamSlice } from "./types";
 
 export const PAGE_SIZE = 16;
@@ -42,13 +43,78 @@ const INITIAL_STATE: StoreState = {
 
 const EMPTY_STREAM: StreamSlice = { text: "", thought: "" };
 
+const cardKey = (c: BotCard) => `${normalizeBotId(c.bot_id)}:${c.id}`;
+const idKey = <T extends { id: string }>(item: T) => item.id;
+
+function summaryFromDetail(full: ComputerSession, existing?: ComputerSessionSummary): ComputerSessionSummary {
+  const milestone = full.job?.milestones?.[full.job.milestones.length - 1]?.text;
+  const out: ComputerSessionSummary = {
+    ...existing,
+    id: full.id,
+    bot_id: full.bot_id,
+    bot_name: full.bot_name,
+    bot_avatar: full.bot_avatar,
+    origin: full.origin,
+    title: full.title,
+    notices: full.notices,
+    finished_at: full.finished_at ?? existing?.finished_at,
+    limit: full.limit !== undefined ? full.limit : existing?.limit,
+    task: full.task,
+    harness: full.harness,
+    model: full.model,
+    status: full.status,
+    created_at: full.created_at,
+    parent_session_id: full.parent_session_id,
+    agent_count: full.agents.length,
+    step_count: full.steps.length,
+    error: full.error,
+    handoff: full.handoff,
+    verification: full.verification,
+  };
+  if (full.job?.status_line !== undefined) out.status_line = full.job.status_line;
+  if (milestone !== undefined) out.latest_milestone = milestone;
+  return out;
+}
+
+/** True when any summary field read by lists, status lines, needs, or turns differs from the full session. */
+function visibleSummaryChanged(existing: ComputerSessionSummary, full: ComputerSession): boolean {
+  return (
+    existing.bot_id !== full.bot_id ||
+    existing.bot_name !== full.bot_name ||
+    existing.bot_avatar !== full.bot_avatar ||
+    existing.origin !== full.origin ||
+    (existing.title ?? null) !== (full.title ?? null) ||
+    existing.task !== full.task ||
+    existing.harness !== full.harness ||
+    existing.model !== full.model ||
+    existing.status !== full.status ||
+    existing.created_at !== full.created_at ||
+    (existing.finished_at ?? null) !== (full.finished_at ?? null) ||
+    (existing.parent_session_id ?? null) !== (full.parent_session_id ?? null) ||
+    (existing.error ?? null) !== (full.error ?? null) ||
+    !deepEqual(existing.handoff ?? null, full.handoff ?? null) ||
+    !deepEqual(existing.verification ?? null, full.verification ?? null) ||
+    !deepEqual(existing.notices ?? [], full.notices ?? []) ||
+    !deepEqual(existing.limit ?? null, full.limit ?? null)
+  );
+}
+
+interface UpsertOptions {
+  fromStreamEvent?: boolean;
+  fromSnapshot?: boolean;
+  clearLoadingOlderForBot?: string;
+}
+
 export class StoreCore {
   private state: StoreState = INITIAL_STATE;
   private listeners = new Set<() => void>();
   private streams = new Map<string, StreamSlice>();
   private streamListeners = new Map<string, Set<() => void>>();
   private activeStreams = new Map<string, () => void>();
-  private inflightSessionFetch = new Set<string>();
+  private inflightSessionFetch = new Map<string, Promise<ComputerSession | null>>();
+  private inflightBotWork = new Map<string, Promise<void>>();
+  private refreshLightInFlight: Promise<void> | null = null;
+  private refreshLightQueued = false;
   private pollTimer: number | null = null;
   private screenTimer: number | null = null;
   private onVisible: (() => void) | null = null;
@@ -82,18 +148,43 @@ export class StoreCore {
   };
 
   setState(updater: Partial<StoreState> | ((prev: StoreState) => StoreState)) {
-    const next = typeof updater === "function" ? updater(this.state) : { ...this.state, ...updater };
-    if (next === this.state) return;
-    this.state = next;
+    if (typeof updater === "function") {
+      const next = updater(this.state);
+      if (next === this.state) return;
+      this.state = next;
+    } else {
+      let changed = false;
+      for (const k in updater) {
+        if (!Object.hasOwn(updater, k)) continue;
+        const key = k as keyof StoreState;
+        if (!Object.is(this.state[key], updater[key])) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return;
+      this.state = { ...this.state, ...updater };
+    }
     for (const listener of this.listeners) listener();
   }
 
   private heard(sessions: ComputerSessionSummary[]): ComputerSessionSummary[] {
-    return this.silent.size > 0 ? sessions.filter((s) => !this.silent.has(s.id)) : sessions;
+    if (this.silent.size === 0) return sessions;
+    let dropped = false;
+    for (let i = 0; i < sessions.length; i++) {
+      if (this.silent.has(sessions[i]!.id)) {
+        dropped = true;
+        break;
+      }
+    }
+    return dropped ? sessions.filter((s) => !this.silent.has(s.id)) : sessions;
   }
 
   setBusy(key: string, busy: boolean) {
-    this.setState((prev) => ({ ...prev, busyAction: { ...prev.busyAction, [key]: busy } }));
+    this.setState((prev) => {
+      if (Boolean(prev.busyAction[key]) === busy) return prev;
+      return { ...prev, busyAction: { ...prev.busyAction, [key]: busy } };
+    });
   }
 
   private setStream(sessionId: string, slice: StreamSlice) {
@@ -111,6 +202,11 @@ export class StoreCore {
     if (set) for (const listener of set) listener();
   }
 
+  protected dropSessionStream(sessionId: string) {
+    this.clearStream(sessionId);
+    this.closeStream(sessionId);
+  }
+
   pushNotice(text: string, tone: "info" | "error" = "info") {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     this.setState((prev) => ({ ...prev, notices: [...prev.notices.slice(-3), { id, text, tone }] }));
@@ -118,7 +214,10 @@ export class StoreCore {
   }
 
   dismissNotice(id: string) {
-    this.setState((prev) => ({ ...prev, notices: prev.notices.filter((n) => n.id !== id) }));
+    this.setState((prev) => {
+      if (!prev.notices.some((n) => n.id === id)) return prev;
+      return { ...prev, notices: prev.notices.filter((n) => n.id !== id) };
+    });
   }
 
   start() {
@@ -159,22 +258,24 @@ export class StoreCore {
         api.computerRoutines().catch(() => ({ routines: [] })),
         api.computerStatus().catch(() => null),
       ]);
+      const heardSessions = this.heard(sessRes.sessions);
+      const nextDefaultBot = botsRes.default_bot_id || DEFAULT_BOT_ID;
       this.setState((prev) => ({
         ...prev,
         ready: true,
         loading: false,
         error: null,
-        bots: botsRes.bots,
-        avatars: botsRes.avatars,
-        capabilities: botsRes.capabilities,
-        defaultBotId: botsRes.default_bot_id || DEFAULT_BOT_ID,
-        sessions: this.heard(sessRes.sessions),
-        inboxCards: inboxRes.cards,
-        routines: routinesRes.routines,
-        computerCaps: capsRes,
+        bots: reconcileByKey(prev.bots, botsRes.bots, idKey),
+        avatars: reconcileByKey(prev.avatars, botsRes.avatars, idKey),
+        capabilities: reconcileByKey(prev.capabilities, botsRes.capabilities, idKey),
+        defaultBotId: nextDefaultBot,
+        sessions: reconcileByKey(prev.sessions, heardSessions, idKey),
+        inboxCards: reconcileByKey(prev.inboxCards, inboxRes.cards, cardKey),
+        routines: reconcileByKey(prev.routines, routinesRes.routines, idKey),
+        computerCaps: deepEqual(prev.computerCaps, capsRes) ? prev.computerCaps : capsRes,
       }));
       this.syncLiveSubscriptions(sessRes.sessions);
-      if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId);
+      if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId, { includeInbox: false });
     } catch (err) {
       this.setState({
         ready: true,
@@ -185,71 +286,134 @@ export class StoreCore {
   }
 
   async refreshLight() {
-    try {
-      const [sessRes, inboxRes, routinesRes] = await Promise.all([
-        fetchComputerSessions(true),
-        api.botInbox(0).catch(() => null),
-        api.computerRoutines().catch(() => null),
-      ]);
-      this.setState((prev) => ({
-        ...prev,
-        sessions: this.heard(sessRes.sessions),
-        inboxCards: inboxRes ? inboxRes.cards : prev.inboxCards,
-        routines: routinesRes ? routinesRes.routines : prev.routines,
-      }));
-      this.syncLiveSubscriptions(sessRes.sessions);
-      for (const s of sessRes.sessions) {
-        if ((s.status === "needs_human" || s.status === "paused") && !this.state.sessionDetails[s.id]) {
-          void this.fetchSessionDetail(s.id);
-        }
+    if (this.refreshLightInFlight) {
+      this.refreshLightQueued = true;
+      await this.refreshLightInFlight;
+      return;
+    }
+    const run = (async () => {
+      try {
+        const [sessRes, inboxRes, routinesRes] = await Promise.all([
+          fetchComputerSessions(true),
+          api.botInbox(0).catch(() => null),
+          api.computerRoutines().catch(() => null),
+        ]);
+        const heardSessions = this.heard(sessRes.sessions);
+        this.setState((prev) => {
+          const sessions = reconcileByKey(prev.sessions, heardSessions, idKey);
+          const inboxCards = inboxRes ? reconcileByKey(prev.inboxCards, inboxRes.cards, cardKey) : prev.inboxCards;
+          const routines = routinesRes ? reconcileByKey(prev.routines, routinesRes.routines, idKey) : prev.routines;
+          if (sessions === prev.sessions && inboxCards === prev.inboxCards && routines === prev.routines) {
+            return prev;
+          }
+          return { ...prev, sessions, inboxCards, routines };
+        });
+        this.syncLiveSubscriptions(sessRes.sessions);
+        if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId, { includeInbox: false });
+      } catch {
+        // Keep current state on background poll hiccup.
       }
-      if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId);
-    } catch {
-      // Keep current state on background poll hiccup.
+    })();
+    this.refreshLightInFlight = run;
+    try {
+      await run;
+    } finally {
+      this.refreshLightInFlight = null;
+      if (this.refreshLightQueued) {
+        this.refreshLightQueued = false;
+        void this.refreshLight();
+      }
     }
   }
 
   async refreshBots() {
     const res = await api.bots();
-    this.setState({
-      bots: res.bots,
-      avatars: res.avatars,
-      capabilities: res.capabilities,
-      defaultBotId: res.default_bot_id || DEFAULT_BOT_ID,
+    const nextDefaultBot = res.default_bot_id || DEFAULT_BOT_ID;
+    this.setState((prev) => {
+      const bots = reconcileByKey(prev.bots, res.bots, idKey);
+      const avatars = reconcileByKey(prev.avatars, res.avatars, idKey);
+      const capabilities = reconcileByKey(prev.capabilities, res.capabilities, idKey);
+      if (
+        bots === prev.bots &&
+        avatars === prev.avatars &&
+        capabilities === prev.capabilities &&
+        nextDefaultBot === prev.defaultBotId
+      ) {
+        return prev;
+      }
+      return { ...prev, bots, avatars, capabilities, defaultBotId: nextDefaultBot };
     });
   }
 
   async refreshRoutines() {
     const res = await api.computerRoutines();
-    this.setState({ routines: res.routines });
+    this.setState((prev) => {
+      const routines = reconcileByKey(prev.routines, res.routines, idKey);
+      return routines === prev.routines ? prev : { ...prev, routines };
+    });
   }
 
-  async refreshBotWork(botId: string) {
+  async refreshBotWork(botId: string, opts?: { includeInbox?: boolean }) {
     const id = normalizeBotId(botId);
-    const [cardsRes, pagesRes, inboxRes] = await Promise.all([
-      api.botCards(id).catch(() => null),
-      api.botPages(id).catch(() => null),
-      api.botInbox(0).catch(() => null),
-    ]);
-    this.setState((prev) => ({
-      ...prev,
-      cardsByBot: cardsRes ? { ...prev.cardsByBot, [id]: cardsRes.cards } : prev.cardsByBot,
-      pagesByBot: pagesRes ? { ...prev.pagesByBot, [id]: pagesRes.pages } : prev.pagesByBot,
-      inboxCards: inboxRes ? inboxRes.cards : prev.inboxCards,
-    }));
+    const includeInbox = opts?.includeInbox !== false;
+    const inflightKey = `${id}:${includeInbox ? "1" : "0"}`;
+    const existing = this.inflightBotWork.get(inflightKey);
+    if (existing) return existing;
+
+    const req = (async () => {
+      const [cardsRes, pagesRes, inboxRes] = await Promise.all([
+        api.botCards(id).catch(() => null),
+        api.botPages(id).catch(() => null),
+        includeInbox ? api.botInbox(0).catch(() => null) : Promise.resolve(null),
+      ]);
+      this.setState((prev) => {
+        let cardsByBot = prev.cardsByBot;
+        if (cardsRes) {
+          const prevCards = prev.cardsByBot[id];
+          if (prevCards !== undefined || cardsRes.cards.length > 0) {
+            const nextCards = reconcileByKey(prevCards ?? [], cardsRes.cards, cardKey);
+            if (nextCards !== prevCards) cardsByBot = { ...prev.cardsByBot, [id]: nextCards };
+          }
+        }
+        let pagesByBot = prev.pagesByBot;
+        if (pagesRes) {
+          const prevPages = prev.pagesByBot[id];
+          if (prevPages !== undefined || pagesRes.pages.length > 0) {
+            const nextPages = reconcileByKey(prevPages ?? [], pagesRes.pages, idKey);
+            if (nextPages !== prevPages) pagesByBot = { ...prev.pagesByBot, [id]: nextPages };
+          }
+        }
+        const inboxCards = inboxRes ? reconcileByKey(prev.inboxCards, inboxRes.cards, cardKey) : prev.inboxCards;
+        if (cardsByBot === prev.cardsByBot && pagesByBot === prev.pagesByBot && inboxCards === prev.inboxCards) {
+          return prev;
+        }
+        return { ...prev, cardsByBot, pagesByBot, inboxCards };
+      });
+    })();
+    this.inflightBotWork.set(inflightKey, req);
+    try {
+      await req;
+    } finally {
+      if (this.inflightBotWork.get(inflightKey) === req) this.inflightBotWork.delete(inflightKey);
+    }
   }
 
-  async loadRoom(botId: string) {
+  async loadRoom(botId: string, opts?: { includeInbox?: boolean }) {
     const id = normalizeBotId(botId);
     this.activeRoomBotId = id;
     const count = this.state.loadedCountByBot[id] ?? PAGE_SIZE;
     if (!this.state.loadedCountByBot[id]) {
-      this.setState((prev) => ({ ...prev, loadedCountByBot: { ...prev.loadedCountByBot, [id]: count } }));
+      this.setState((prev) => {
+        if (prev.loadedCountByBot[id] !== undefined) return prev;
+        return { ...prev, loadedCountByBot: { ...prev.loadedCountByBot, [id]: count } };
+      });
     }
-    void this.refreshBotWork(id);
+    void this.refreshBotWork(id, opts);
     const list = indexSessionsByBot(this.state.sessions).get(id) ?? [];
     const missing = list.slice(-count).filter((s) => !this.state.sessionDetails[s.id]);
-    await Promise.all(missing.map((s) => this.fetchSessionDetail(s.id)));
+    if (missing.length > 0) {
+      await this.fetchSessionDetails(missing.map((s) => s.id));
+    }
   }
 
   async loadOlderTurns(botId: string) {
@@ -264,11 +428,9 @@ export class StoreCore {
       loadingOlderByBot: { ...prev.loadingOlderByBot, [id]: true },
       loadedCountByBot: { ...prev.loadedCountByBot, [id]: nextCount },
     }));
-    await Promise.all(list.slice(-nextCount, list.length - cur).map((s) => this.fetchSessionDetail(s.id)));
-    this.setState((prev) => ({
-      ...prev,
-      loadingOlderByBot: { ...prev.loadingOlderByBot, [id]: false },
-    }));
+    const slice = list.slice(-nextCount, list.length - cur);
+    const fetched = await this.fetchRawSessions(slice.map((s) => s.id));
+    this.upsertSessionDetails(fetched, { clearLoadingOlderForBot: id });
   }
 
   async ensureSessionLoaded(botId: string, sessionId: string) {
@@ -285,78 +447,171 @@ export class StoreCore {
     await this.fetchSessionDetail(sessionId);
   }
 
-  async fetchSessionDetail(sessionId: string): Promise<ComputerSession | null> {
-    if (this.inflightSessionFetch.has(sessionId)) return this.state.sessionDetails[sessionId] ?? null;
-    this.inflightSessionFetch.add(sessionId);
-    try {
-      const full = await api.getComputerSession(sessionId);
-      this.upsertSessionDetail(full);
-      return full;
-    } catch {
-      return null;
-    } finally {
-      this.inflightSessionFetch.delete(sessionId);
+  private fetchRawSession(sessionId: string): Promise<ComputerSession | null> {
+    const inflight = this.inflightSessionFetch.get(sessionId);
+    if (inflight) return inflight;
+    const req = api
+      .getComputerSession(sessionId)
+      .catch(() => null)
+      .finally(() => {
+        if (this.inflightSessionFetch.get(sessionId) === req) {
+          this.inflightSessionFetch.delete(sessionId);
+        }
+      });
+    this.inflightSessionFetch.set(sessionId, req);
+    return req;
+  }
+
+  private async fetchRawSessions(sessionIds: string[]): Promise<ComputerSession[]> {
+    if (sessionIds.length === 0) return [];
+    const unique = sessionIds.length === 1 ? sessionIds : Array.from(new Set(sessionIds));
+    const settled = await Promise.all(unique.map((id) => this.fetchRawSession(id)));
+    const out: ComputerSession[] = [];
+    for (const item of settled) {
+      if (item) out.push(item);
     }
+    return out;
+  }
+
+  async fetchSessionDetails(sessionIds: string[]): Promise<ComputerSession[]> {
+    const fetched = await this.fetchRawSessions(sessionIds);
+    if (fetched.length > 0) this.upsertSessionDetails(fetched);
+    return fetched;
+  }
+
+  async fetchSessionDetail(sessionId: string): Promise<ComputerSession | null> {
+    const full = await this.fetchRawSession(sessionId);
+    if (full) this.upsertSessionDetails([full]);
+    return full;
   }
 
   upsertSessionDetail(raw: ComputerSession) {
-    if (isSilentRun(raw)) {
-      this.silent.add(raw.id);
-      this.clearStream(raw.id);
-      this.closeStream(raw.id);
-      this.setState((prev) => {
-        const { [raw.id]: _gone, ...sessionDetails } = prev.sessionDetails;
-        return { ...prev, sessions: this.heard(prev.sessions), sessionDetails };
-      });
-      return;
+    this.upsertSessionDetails([raw]);
+  }
+
+  /**
+   * Merge one or more full sessions in a single setState.
+   * Frequency x cardinality: room load / batch fetch / stream event x batch size (typically 1-16).
+   */
+  protected upsertSessionDetails(rawList: ComputerSession[], opts?: UpsertOptions) {
+    const clearBot = opts?.clearLoadingOlderForBot;
+    if (rawList.length === 0 && !clearBot) return;
+
+    const silentIds: string[] = [];
+    const kept: ComputerSession[] = [];
+    for (const raw of rawList) {
+      if (isSilentRun(raw)) {
+        this.silent.add(raw.id);
+        this.clearStream(raw.id);
+        this.closeStream(raw.id);
+        silentIds.push(raw.id);
+      } else {
+        const cleanReply = raw.final_reply ? withoutSilentWord(raw.final_reply) : raw.final_reply;
+        kept.push(cleanReply !== raw.final_reply ? { ...raw, final_reply: cleanReply } : raw);
+      }
     }
-    const full = raw.final_reply ? { ...raw, final_reply: withoutSilentWord(raw.final_reply) } : raw;
-    const summary: ComputerSessionSummary = {
-      id: full.id,
-      bot_id: full.bot_id,
-      bot_name: full.bot_name,
-      bot_avatar: full.bot_avatar,
-      origin: full.origin,
-      title: full.title,
-      notices: full.notices,
-      task: full.task,
-      harness: full.harness,
-      model: full.model,
-      status: full.status,
-      created_at: full.created_at,
-      parent_session_id: full.parent_session_id,
-      agent_count: full.agents.length,
-      step_count: full.steps.length,
-      error: full.error,
-      handoff: full.handoff,
-      verification: full.verification,
-      status_line: full.job?.status_line,
-      latest_milestone: full.job?.milestones?.[full.job.milestones.length - 1]?.text ?? null,
-    };
+
     this.setState((prev) => {
-      const exists = prev.sessions.some((s) => s.id === full.id);
-      const sessions = exists
-        ? prev.sessions.map((s) => (s.id === full.id ? { ...s, ...summary } : s))
-        : [...prev.sessions, summary];
-      const liveScreen =
-        full.status === "running" || full.status === "needs_human"
-          ? (full.latest_screen && prev.liveScreen?.sessionId !== full.id
-            ? { ...full.latest_screen, sessionId: full.id }
-            : prev.liveScreen)
-          : prev.liveScreen;
+      let nextDetails = prev.sessionDetails;
+      let detailsCopied = false;
+      const ensureDetailsCopy = () => {
+        if (!detailsCopied) {
+          nextDetails = { ...prev.sessionDetails };
+          detailsCopied = true;
+        }
+      };
+
+      for (const sid of silentIds) {
+        if (sid in nextDetails) {
+          ensureDetailsCopy();
+          delete nextDetails[sid];
+        }
+      }
+
+      let nextSessions = silentIds.length > 0 ? this.heard(prev.sessions) : prev.sessions;
+      let sessionsCopied = nextSessions !== prev.sessions;
+      let indexById: Map<string, number> | null = null;
+      const ensureIndex = () => {
+        if (!indexById) {
+          indexById = new Map<string, number>();
+          for (let i = 0; i < nextSessions.length; i++) indexById.set(nextSessions[i]!.id, i);
+        }
+        return indexById;
+      };
+      const ensureSessionsCopy = () => {
+        if (!sessionsCopied) {
+          nextSessions = nextSessions.slice();
+          sessionsCopied = true;
+        }
+      };
+
+      let nextLiveScreen = prev.liveScreen;
+
+      for (const full of kept) {
+        const prevDetail = nextDetails[full.id];
+        if (!prevDetail || (prevDetail !== full && !deepEqual(prevDetail, full))) {
+          ensureDetailsCopy();
+          nextDetails[full.id] = full;
+        }
+
+        const idx = ensureIndex().get(full.id);
+        if (idx === undefined) {
+          ensureSessionsCopy();
+          const summary = summaryFromDetail(full);
+          ensureIndex().set(full.id, nextSessions.length);
+          nextSessions.push(summary);
+        } else {
+          const existing = nextSessions[idx]!;
+          if (visibleSummaryChanged(existing, full)) {
+            ensureSessionsCopy();
+            nextSessions[idx] = summaryFromDetail(full, existing);
+          }
+        }
+
+        if (
+          (full.status === "running" || full.status === "needs_human") &&
+          full.latest_screen &&
+          nextLiveScreen?.sessionId !== full.id
+        ) {
+          nextLiveScreen = { ...full.latest_screen, sessionId: full.id };
+        }
+      }
+
+      let nextLoadingOlder = prev.loadingOlderByBot;
+      if (clearBot && prev.loadingOlderByBot[clearBot]) {
+        nextLoadingOlder = { ...prev.loadingOlderByBot, [clearBot]: false };
+      }
+
+      if (
+        nextSessions === prev.sessions &&
+        nextDetails === prev.sessionDetails &&
+        nextLiveScreen === prev.liveScreen &&
+        nextLoadingOlder === prev.loadingOlderByBot
+      ) {
+        return prev;
+      }
+
       return {
         ...prev,
-        sessions,
-        sessionDetails: { ...prev.sessionDetails, [full.id]: full },
-        liveScreen,
+        sessions: nextSessions,
+        sessionDetails: nextDetails,
+        liveScreen: nextLiveScreen,
+        loadingOlderByBot: nextLoadingOlder,
       };
     });
-    if (full.status === "running") {
-      this.setStream(full.id, { text: full.stream_text ?? "", thought: full.stream_thought ?? "" });
-      this.ensureStream(full.id);
-    } else {
-      this.clearStream(full.id);
-      this.closeStream(full.id);
+
+    for (const full of kept) {
+      if (full.status === "running") {
+        if (opts?.fromSnapshot) {
+          this.setStream(full.id, { text: full.stream_text ?? "", thought: full.stream_thought ?? "" });
+        } else if (!opts?.fromStreamEvent && !this.streams.has(full.id)) {
+          this.setStream(full.id, { text: full.stream_text ?? "", thought: full.stream_thought ?? "" });
+        }
+        this.ensureStream(full.id);
+      } else {
+        this.clearStream(full.id);
+        this.closeStream(full.id);
+      }
     }
   }
 
@@ -364,14 +619,19 @@ export class StoreCore {
     const botId = normalizeBotId(card.bot_id);
     this.setState((prev) => {
       const existing = prev.cardsByBot[botId] ?? [];
-      const nextBot = [...existing.filter((c) => c.id !== card.id), card];
-      const nextInbox =
-        card.status === "open"
-          ? [...prev.inboxCards.filter((c) => !(c.id === card.id && normalizeBotId(c.bot_id) === botId)), card]
-          : prev.inboxCards.filter((c) => !(c.id === card.id && normalizeBotId(c.bot_id) === botId));
+      const nextBotRaw = [...existing.filter((c) => c.id !== card.id), card];
+      const nextBot = reconcileByKey(existing, nextBotRaw, cardKey);
+      const filteredInbox = prev.inboxCards.filter((c) => !(c.id === card.id && normalizeBotId(c.bot_id) === botId));
+      const nextInboxRaw = card.status === "open" ? [...filteredInbox, card] : filteredInbox;
+      const nextInbox = reconcileByKey(prev.inboxCards, nextInboxRaw, cardKey);
+      if (nextBot === existing && prev.cardsByBot[botId] !== undefined && nextInbox === prev.inboxCards) {
+        return prev;
+      }
       return {
         ...prev,
-        cardsByBot: { ...prev.cardsByBot, [botId]: nextBot },
+        cardsByBot: nextBot === existing && prev.cardsByBot[botId] !== undefined
+          ? prev.cardsByBot
+          : { ...prev.cardsByBot, [botId]: nextBot },
         inboxCards: nextInbox,
       };
     });
@@ -381,9 +641,11 @@ export class StoreCore {
     const botId = normalizeBotId(page.bot_id);
     this.setState((prev) => {
       const existing = prev.pagesByBot[botId] ?? [];
+      const nextPages = reconcileList(existing, [page, ...existing.filter((p) => p.id !== page.id)]);
+      if (nextPages === existing && prev.pagesByBot[botId] !== undefined) return prev;
       return {
         ...prev,
-        pagesByBot: { ...prev.pagesByBot, [botId]: [page, ...existing.filter((p) => p.id !== page.id)] },
+        pagesByBot: { ...prev.pagesByBot, [botId]: nextPages },
       };
     });
   }
@@ -422,14 +684,18 @@ export class StoreCore {
 
   private syncLiveSubscriptions(sessions: ComputerSessionSummary[]) {
     const liveIds = new Set<string>();
+    const missingDetailIds: string[] = [];
     for (const s of sessions) {
       if (s.status === "running") {
         liveIds.add(s.id);
         this.ensureStream(s.id);
-        if (!this.state.sessionDetails[s.id]) void this.fetchSessionDetail(s.id);
+        if (!this.state.sessionDetails[s.id]) missingDetailIds.push(s.id);
       } else if ((s.status === "needs_human" || s.status === "paused") && !this.state.sessionDetails[s.id]) {
-        void this.fetchSessionDetail(s.id);
+        missingDetailIds.push(s.id);
       }
+    }
+    if (missingDetailIds.length > 0) {
+      void this.fetchSessionDetails(missingDetailIds);
     }
     for (const id of this.activeStreams.keys()) {
       if (!liveIds.has(id)) this.closeStream(id);
@@ -457,7 +723,7 @@ export class StoreCore {
     const close = subscribeComputerStream(sessionId, {
       onSnapshot: (snap) => {
         pendingText.length = 0;
-        this.upsertSessionDetail(snap);
+        this.upsertSessionDetails([snap], { fromSnapshot: true });
         if (snap.status !== "running") {
           invalidateComputerSessions();
           void this.refreshLight();
@@ -482,14 +748,14 @@ export class StoreCore {
               at: typeof data.at === "number" ? data.at : Math.floor(Date.now() / 1000),
               text: data.text.trim(),
             };
-            this.upsertSessionDetail({ ...cur, notices: [...(cur.notices ?? []), notice] });
+            this.upsertSessionDetails([{ ...cur, notices: [...(cur.notices ?? []), notice] }], { fromStreamEvent: true });
           }
           return;
         }
         const cur = this.state.sessionDetails[sessionId];
         if (cur) {
           const eff = applyComputerStreamEvent(cur, eventName, data);
-          if (eff.next !== cur) this.upsertSessionDetail(eff.next);
+          if (eff.next !== cur) this.upsertSessionDetails([eff.next], { fromStreamEvent: true });
           if (eff.card) this.mergeCard(eff.card);
           if (eff.page) this.mergePage(eff.page);
           if (eff.needsRefresh || eff.terminal) {

@@ -111,7 +111,16 @@ const INK_DARK: [number, number, number] = [20, 19, 17];
 const LIGHT_BG: [number, number, number] = [247, 246, 242];
 const DARK_BG: [number, number, number] = [17, 17, 16];
 
+const paletteCache = new WeakMap<object, BotPalette>();
+let defaultPalette: BotPalette | null = null;
+
 export function botPalette(bot?: Pick<Bot, "id" | "model_3d" | "avatar" | "colors"> | null): BotPalette {
+  if (!bot) {
+    if (defaultPalette) return defaultPalette;
+  } else {
+    const hit = paletteCache.get(bot);
+    if (hit) return hit;
+  }
   const shape = resolveBotShape(bot);
   const raw = bot?.colors?.primary?.trim();
   const parsedRaw = raw ? parseHex(raw) : null;
@@ -147,7 +156,7 @@ export function botPalette(bot?: Pick<Bot, "id" | "model_3d" | "avatar" | "color
   const lightTextRgb = ensureContrast(baseRgb, LIGHT_BG, INK_DARK, 4.7);
   const darkTextRgb = ensureContrast(baseRgb, DARK_BG, WHITE, 4.7);
 
-  return {
+  const result: BotPalette = {
     shape,
     body: shape === "chad" ? "#FF692C" : baseHex,
     accent: baseHex,
@@ -156,6 +165,9 @@ export function botPalette(bot?: Pick<Bot, "id" | "model_3d" | "avatar" | "color
     accentLight: toHex(...lightTextRgb),
     accentDark: toHex(...darkTextRgb),
   };
+  if (bot) paletteCache.set(bot, result);
+  else defaultPalette = result;
+  return result;
 }
 
 /** True when a session was started by a schedule/watch/other bot and must never render `task`. */
@@ -309,15 +321,29 @@ export function humanizeStep(toolRaw: string, summaryRaw: string): string {
 const CHECK_ORDER = ["missing", "unknown", "confirmed"] as const;
 export type CheckState = (typeof CHECK_ORDER)[number];
 
+const EMPTY_CHECKED: { text: string; state: CheckState }[] = [];
+const checkedCache = new WeakMap<object, { text: string; state: CheckState }[]>();
+
 /** What was looked at, what needs attention first. A state this version does not know is never a success. */
 export function checkedItems(verification?: ComputerSession["verification"] | null): { text: string; state: CheckState }[] {
+  if (!verification) return EMPTY_CHECKED;
+  const hit = checkedCache.get(verification);
+  if (hit) return hit;
   const stateOf = (item: CheckedItem): CheckState =>
     item.state === "confirmed" || item.state === "missing" ? item.state : "unknown";
-  return (verification?.checked ?? [])
+  const raw = verification.checked;
+  if (!raw || raw.length === 0) {
+    checkedCache.set(verification, EMPTY_CHECKED);
+    return EMPTY_CHECKED;
+  }
+  const items = raw
     .filter((item) => item?.text?.trim())
     .slice(0, 6)
     .map((item) => ({ text: item.text.trim(), state: stateOf(item) }))
     .sort((a, b) => CHECK_ORDER.indexOf(a.state) - CHECK_ORDER.indexOf(b.state));
+  const result = items.length === 0 ? EMPTY_CHECKED : items;
+  checkedCache.set(verification, result);
+  return result;
 }
 
 /**

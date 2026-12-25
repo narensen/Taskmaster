@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { NextStore } from "./actions";
 import type { StoreState, StreamSlice } from "./types";
 
@@ -10,8 +10,7 @@ export function useStore<T>(selector: (state: StoreState) => T): T {
 
 /** Subscribe only to fast-streaming deltas for a single session so other turns never re-render. */
 export function useSessionStream(sessionId: string): StreamSlice {
-  return useSyncExternalStore(
-    (cb) => store.subscribeStream(sessionId, cb),
-    () => store.getStream(sessionId),
-  );
+  const subscribe = useCallback((cb: () => void) => store.subscribeStream(sessionId, cb), [sessionId]);
+  const getSnapshot = useCallback(() => store.getStream(sessionId), [sessionId]);
+  return useSyncExternalStore(subscribe, getSnapshot);
 }

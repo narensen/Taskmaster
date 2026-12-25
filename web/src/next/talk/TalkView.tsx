@@ -13,7 +13,7 @@ import "./talk.css";
 /** Said when the answer is taking a while, once for each thing asked. */
 const ACK_AFTER_MS = 2200;
 const SPOKEN_LIMIT = 420;
-const POINTS = 48;
+const POINTS = 160;
 
 /** The spoken part of a reply: whole sentences up to a limit. The rest is in the chat. */
 export function spokenPart(reply: string): string {
@@ -157,7 +157,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     return () => window.clearTimeout(t);
   }, [phase]);
 
-  // One path of 48 points, once a frame, only while this screen is open.
+  // One path of 160 points, once a frame, only while this screen is open.
   useEffect(() => {
     const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.motion === "reduced";
     let frame = 0;

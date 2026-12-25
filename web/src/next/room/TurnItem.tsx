@@ -1,16 +1,22 @@
 import { memo, useState } from "react";
 import { Check, ChevronRight, Copy, Download, ExternalLink, FileText, RotateCcw } from "lucide-react";
-import { api, type BotCard, type ComputerSession, type ComputerSessionSummary } from "../../api";
+import { api, type Bot, type BotCard, type ComputerSession, type ComputerSessionSummary } from "../../api";
 import { store, useStore } from "../store/clientStore";
 import {
+  catchUpText,
+  checkedItems,
   formatClock,
+  formatPosted,
   humanizeFailure,
+  isBotFirst,
   isNonUserSession,
   nonUserSessionLabel,
   unconfirmedNote,
 } from "../store/humanize";
 import { CardAsk, HandoffAsk, LimitAsk } from "../ui/AskView";
+import { BotMark } from "../ui/BotMark";
 import { NextMarkdown } from "../ui/NextMarkdown";
+import { CheckedFoot } from "./CheckedFoot";
 import { LiveWork, StreamingReply } from "./LiveWork";
 
 function formatBytes(bytes: number): string {
@@ -21,11 +27,13 @@ function formatBytes(bytes: number): string {
 
 export const TurnItem = memo(function TurnItem({
   botId,
+  bot,
   summary,
   detail,
   cards,
 }: {
   botId: string;
+  bot: Bot | null;
   summary: ComputerSessionSummary;
   detail?: ComputerSession;
   cards: BotCard[];
@@ -38,6 +46,8 @@ export const TurnItem = memo(function TurnItem({
   const isRunning = status === "running";
   const isSettled = status === "done" || status === "failed" || status === "cancelled";
   const nonUser = isNonUserSession(turn ?? summary);
+  const botFirst = isBotFirst(turn ?? summary);
+  const checks = isSettled ? checkedItems(turn?.verification ?? summary.verification) : [];
   const notices = turn?.notices ?? summary.notices ?? [];
   const steers = turn?.job?.steers ?? [];
   const unconfirmed = status === "done" ? unconfirmedNote(turn?.verification ?? summary.verification) : null;
@@ -56,11 +66,21 @@ export const TurnItem = memo(function TurnItem({
 
   return (
     <article
-      className={`tm-turn ${isSettled ? "is-settled" : "is-active"}`}
+      className={`tm-turn ${isSettled ? "is-settled" : "is-active"} ${botFirst ? "is-bot-first" : ""}`}
       data-session-id={summary.id}
       data-testid={`turn-${summary.id}`}
     >
-      {nonUser ? (
+      {botFirst ? (
+        <header className="tm-bot-first" data-testid="bot-first">
+          <BotMark bot={bot} size={30} />
+          <span className="tm-bot-first-title">{nonUserSessionLabel(turn ?? summary)}</span>
+          {summary.created_at ? (
+            <time className="tm-tabular" dateTime={new Date(summary.created_at * 1000).toISOString()}>
+              {formatPosted(summary.created_at * 1000)}
+            </time>
+          ) : null}
+        </header>
+      ) : nonUser ? (
         <div className="tm-origin-divider" data-testid="scheduled-divider">
           <span className="tm-origin-line" aria-hidden />
           <span className="tm-origin-label">
@@ -110,9 +130,9 @@ export const TurnItem = memo(function TurnItem({
 
         {finalReply && (
           <div className="tm-reply" data-testid="bot-reply">
-            <NextMarkdown text={finalReply} />
+            <NextMarkdown text={botFirst ? catchUpText(finalReply) : finalReply} />
             {unconfirmed && <p className="tm-unconfirmed" data-testid="unconfirmed-note">{unconfirmed}</p>}
-            <div className="tm-reply-foot">
+            <CheckedFoot items={checks}>
               <button
                 type="button"
                 className="tm-btn-text tm-reply-copy"
@@ -122,9 +142,10 @@ export const TurnItem = memo(function TurnItem({
                 {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
                 <span>{copied ? "Copied" : "Copy"}</span>
               </button>
-            </div>
+            </CheckedFoot>
           </div>
         )}
+        {!finalReply && checks.length > 0 && <CheckedFoot items={checks} />}
 
         {turn?.artifacts && turn.artifacts.length > 0 && (
           <div className="tm-artifacts">

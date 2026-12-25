@@ -2263,6 +2263,15 @@ export interface ComputerRoutine {
   last_acknowledged_note?: string | null;
   next_run_at?: string | null;
   created_at?: string;
+  follow_up?: FollowUp | null;
+}
+
+/** Someone the bot is waiting to hear from. It only reads, and ends with an answer or at `until`. */
+export interface FollowUp {
+  who: string;
+  about?: string | null;
+  where?: string | null;
+  until?: string | number | null;
 }
 
 export interface ComputerSettings {
@@ -2291,6 +2300,12 @@ export interface ComputerSettings {
   fast_chat_enabled?: boolean;
   fast_chat_fallback?: boolean;
   fast_chat_model?: string;
+  checkins_enabled?: boolean;
+  /** "08:30" */
+  checkin_time?: string;
+  /** "22:00-07:00" */
+  checkin_quiet?: string;
+  checkin_daily_limit?: number;
 }
 
 export interface SavedMacro {
@@ -4073,7 +4088,7 @@ export interface ComputerSessionSummary {
   bot_id?: string;
   bot_name?: string;
   bot_avatar?: string;
-  origin?: "user" | "promise" | "bot" | string;
+  origin?: "user" | "promise" | "bot" | "checkin" | string;
   title?: string | null;
   notices?: SessionNotice[];
   finished_at?: number | null;
@@ -4098,6 +4113,13 @@ export interface ComputerVerification {
   typed_or_sent: boolean;
   post_action_screen: boolean;
   note: string;
+  /** What the engine looked at after the work, at most 6. Missing from older daemons. */
+  checked?: CheckedItem[] | null;
+}
+
+export interface CheckedItem {
+  text: string;
+  state: "confirmed" | "missing" | "unknown" | string;
 }
 
 export interface UiPreviewCard {
@@ -4113,7 +4135,7 @@ export interface ComputerSession {
   bot_id?: string;
   bot_name?: string;
   bot_avatar?: string;
-  origin?: "user" | "promise" | "bot" | string;
+  origin?: "user" | "promise" | "bot" | "checkin" | string;
   title?: string | null;
   finished_at?: number | null;
   notices?: SessionNotice[];

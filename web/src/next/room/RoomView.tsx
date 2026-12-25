@@ -3,7 +3,7 @@ import { ArrowLeft, AudioLines, Monitor, X } from "lucide-react";
 import type { BotPage, ComputerSession } from "../../api";
 import { welcomeCards } from "../../components/botWelcome";
 import { store, useStore } from "../store/clientStore";
-import { botPalette } from "../store/humanize";
+import { botPalette, isBotFirst, nonUserSessionLabel } from "../store/humanize";
 import { go } from "../store/router";
 import {
   indexRoutinesByBot,
@@ -293,7 +293,8 @@ export function RoomView({
     if (!last) return "";
     const detail = sessionDetails[last.id];
     if (detail?.status === "done" && detail.final_reply) {
-      return `${bot?.name || "Bot"} replied: ${detail.final_reply.slice(0, 180)}`;
+      const lead = isBotFirst(detail) ? `, ${nonUserSessionLabel(detail)}` : " replied";
+      return `${bot?.name || "Bot"}${lead}: ${detail.final_reply.slice(0, 180)}`;
     }
     return "";
   }, [visibleSummaries, sessionDetails, bot?.name]);
@@ -464,6 +465,7 @@ export function RoomView({
                   <TurnItem
                     key={summary.id}
                     botId={botId}
+                    bot={bot}
                     summary={summary}
                     detail={sessionDetails[summary.id]}
                     cards={cardsBySessionId.get(summary.id) ?? []}

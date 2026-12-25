@@ -283,13 +283,15 @@ export class NextStore extends StoreCore {
     }
   }
 
-  async deleteRoutine(id: string): Promise<void> {
+  async deleteRoutine(id: string): Promise<boolean> {
     this.setBusy(`routine:del:${id}`, true);
     try {
       await api.removeComputerRoutine(id);
       await this.refreshRoutines();
+      return true;
     } catch (err) {
       this.pushNotice(err instanceof Error ? err.message : "Could not delete promise.", "error");
+      return false;
     } finally {
       this.setBusy(`routine:del:${id}`, false);
     }

@@ -3,11 +3,12 @@ import { X } from "lucide-react";
 import { api, type Bot } from "../../api";
 import { VoiceController, type VoicePhase } from "../../voice";
 import { store, useStore } from "../store/clientStore";
-import { humanizeFailure, humanizeStep } from "../store/humanize";
+import { catchUpText, formatPosted, humanizeFailure, humanizeStep, isBotFirst, isNonUserSession, nonUserSessionLabel } from "../store/humanize";
 import { indexSessionsByBot } from "../store/selectors";
 import type { BotMoodState } from "../store/types";
 import { HandoffAsk } from "../ui/AskView";
 import { BotMark } from "../ui/BotMark";
+import { NextMarkdown } from "../ui/NextMarkdown";
 import "./talk.css";
 
 /** Said when the answer is taking a while, once for each thing asked. */
@@ -43,16 +44,25 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   const awaiting = useRef<{ before: string | null } | null>(null);
   const alive = useRef(true);
 
-  const latest = useMemo(() => {
-    const list = indexSessionsByBot(sessions).get(botId) ?? [];
-    return list[list.length - 1] ?? null;
-  }, [sessions, botId]);
+  /** The running job a spoken note was added to. Its end is the answer. */
+  const [steered, setSteered] = useState<string | null>(null);
+  const list = useMemo(() => indexSessionsByBot(sessions).get(botId) ?? [], [sessions, botId]);
+  const running = list.findLast((s) => (details[s.id]?.status ?? s.status) === "running");
+  const lastAsked = list.findLast((s) => !isNonUserSession(s));
+  // What the bot starts by itself while someone waits is never taken for their answer.
+  const latest = steered
+    ? list.find((s) => s.id === steered)
+    : asked
+      ? lastAsked
+      : running ?? list.findLast((s) => !isBotFirst(s));
   const session = latest ? details[latest.id] : undefined;
   const status = session?.status ?? latest?.status;
-  const latestId = useRef<string | null>(null);
-  latestId.current = latest?.id ?? null;
-  const busy = useRef(false);
-  busy.current = status === "running";
+  const runningId = useRef<string | null>(null);
+  runningId.current = running?.id ?? null;
+  const lastAskedId = useRef<string | null>(null);
+  lastAskedId.current = lastAsked?.id ?? null;
+  const last = list[list.length - 1];
+  const news = last && isBotFirst(last) ? details[last.id] : undefined;
 
   const listen = useCallback(async () => {
     if (!alive.current || !voice.current) return;
@@ -76,17 +86,20 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     setProblem("");
     setHeard(text);
     setSaying("");
-    if (/^(stop|cancel)( it| that)?[.!]?$/i.test(text) && busy.current && latestId.current) {
+    if (/^(stop|cancel)( it| that)?[.!]?$/i.test(text) && runningId.current) {
       awaiting.current = null;
       setAsked(false);
-      await store.stopSession(latestId.current);
+      setSteered(null);
+      await store.stopSession(runningId.current);
       return void say("Stopped.", "listen");
     }
-    awaiting.current = { before: busy.current ? null : latestId.current };
+    awaiting.current = { before: runningId.current ? null : lastAskedId.current };
+    setSteered(runningId.current);
     setAsked(true);
     if (!(await store.sendMessage(botId, text))) {
       awaiting.current = null;
       setAsked(false);
+      setSteered(null);
       setProblem("That didn’t reach your computer. Tap to try again.");
     }
   }, [botId, listen, say]);
@@ -136,6 +149,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     }
     awaiting.current = null;
     setAsked(false);
+    setSteered(null);
     const reply = session.final_reply?.trim();
     void say(reply ? spokenPart(reply) : humanizeFailure(session), "listen");
   }, [session, saying, say]);
@@ -242,7 +256,18 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
             <HandoffAsk sessionId={session!.id} handoff={needs} onResolved={() => setAsked(true)} />
           </div>
         ) : (
-          <p className="tm-talk-saying" aria-live="polite">{problem || saying}</p>
+          <>
+            <p className="tm-talk-saying" aria-live="polite">{problem || saying}</p>
+            {news?.final_reply && !problem && !saying && !heard && !interim && (
+              <section className="tm-talk-news" aria-label={nonUserSessionLabel(news)} data-testid="talk-news">
+                <p className="tm-talk-news-title">
+                  <strong>{nonUserSessionLabel(news)}</strong>{" "}
+                  <span className="tm-tabular">{formatPosted(news.created_at * 1000)}</span>
+                </p>
+                <NextMarkdown text={catchUpText(news.final_reply)} />
+              </section>
+            )}
+          </>
         )}
       </div>
     </dialog>

@@ -8,6 +8,7 @@ import {
 } from "../../api";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../../computerStream";
 import { fetchComputerSessions, invalidateComputerSessions } from "../../query";
+import { isSilentRun, withoutSilentWord } from "./humanize";
 import { DEFAULT_BOT_ID, indexSessionsByBot, normalizeBotId } from "./selectors";
 import type { ScreenFrame, StoreState, StreamSlice } from "./types";
 
@@ -55,6 +56,8 @@ export class StoreCore {
   screenHash: string | undefined;
   private watched: string | null = null;
   private started = false;
+  /** Runs that looked and found nothing. Only the full session says so, and the list keeps sending them. */
+  private silent = new Set<string>();
 
   getState = (): StoreState => this.state;
 
@@ -83,6 +86,10 @@ export class StoreCore {
     if (next === this.state) return;
     this.state = next;
     for (const listener of this.listeners) listener();
+  }
+
+  private heard(sessions: ComputerSessionSummary[]): ComputerSessionSummary[] {
+    return this.silent.size > 0 ? sessions.filter((s) => !this.silent.has(s.id)) : sessions;
   }
 
   setBusy(key: string, busy: boolean) {
@@ -161,7 +168,7 @@ export class StoreCore {
         avatars: botsRes.avatars,
         capabilities: botsRes.capabilities,
         defaultBotId: botsRes.default_bot_id || DEFAULT_BOT_ID,
-        sessions: sessRes.sessions,
+        sessions: this.heard(sessRes.sessions),
         inboxCards: inboxRes.cards,
         routines: routinesRes.routines,
         computerCaps: capsRes,
@@ -186,7 +193,7 @@ export class StoreCore {
       ]);
       this.setState((prev) => ({
         ...prev,
-        sessions: sessRes.sessions,
+        sessions: this.heard(sessRes.sessions),
         inboxCards: inboxRes ? inboxRes.cards : prev.inboxCards,
         routines: routinesRes ? routinesRes.routines : prev.routines,
       }));
@@ -292,7 +299,18 @@ export class StoreCore {
     }
   }
 
-  upsertSessionDetail(full: ComputerSession) {
+  upsertSessionDetail(raw: ComputerSession) {
+    if (isSilentRun(raw)) {
+      this.silent.add(raw.id);
+      this.clearStream(raw.id);
+      this.closeStream(raw.id);
+      this.setState((prev) => {
+        const { [raw.id]: _gone, ...sessionDetails } = prev.sessionDetails;
+        return { ...prev, sessions: this.heard(prev.sessions), sessionDetails };
+      });
+      return;
+    }
+    const full = raw.final_reply ? { ...raw, final_reply: withoutSilentWord(raw.final_reply) } : raw;
     const summary: ComputerSessionSummary = {
       id: full.id,
       bot_id: full.bot_id,

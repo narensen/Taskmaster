@@ -1,4 +1,4 @@
-import type { Bot, ComputerRoutine, ComputerSession, ComputerSessionSummary } from "../../api";
+import type { Bot, CheckedItem, ComputerRoutine, ComputerSession, ComputerSessionSummary, FollowUp } from "../../api";
 import type { BotShape } from "./types";
 
 const DEFAULT_SHAPE_ACCENTS: Record<BotShape, string> = {
@@ -164,9 +164,46 @@ export function isNonUserSession(s: Pick<ComputerSessionSummary, "origin" | "tas
   return (s.task ?? "").trimStart().startsWith("[SCHEDULED");
 }
 
+/** Titles the engine gives a follow-up that ended: "Priya replied", "No reply from Priya". */
+const FOLLOW_UP_ENDED = /\b(replied|answered|wrote back)[.!]?$|^(still )?no (reply|answer|word)\b/i;
+
+/** True when the bot came to the person by itself: a catch-up, or news about someone it was waiting for. */
+export function isBotFirst(s: Pick<ComputerSessionSummary, "origin" | "title">): boolean {
+  if (s.origin === "checkin") return true;
+  return s.origin === "promise" && FOLLOW_UP_ENDED.test(s.title?.trim() ?? "");
+}
+
+/** A catch-up is a few separate lines. Each gets its own paragraph, so a wrapped line never runs into the next. */
+export function catchUpText(text: string): string {
+  return text.includes("```") || text.includes("|") ? text : text.replace(/\n+/g, "\n\n");
+}
+
+/** What the engine answers when a look found nothing. It is a signal and never something to read. */
+const SILENT = "NOTHING_NEW";
+const SILENT_ANYWHERE = /[*_`"']*NOTHING_NEW[*_`"'.!]*/g;
+
+export function withoutSilentWord(text: string): string {
+  return text.includes(SILENT) ? text.replace(SILENT_ANYWHERE, "").trim() : text;
+}
+
+/** The same for a reply still arriving, so the word never shows half written either. */
+export function streamedText(text: string): string {
+  const clean = withoutSilentWord(text);
+  const start = clean.trim();
+  return start && SILENT.startsWith(start) ? "" : clean;
+}
+
+/** A run that looked, found nothing and said so. It leaves no trace in the conversation. */
+export function isSilentRun(s: Pick<ComputerSession, "origin" | "task" | "status" | "final_reply">): boolean {
+  const reply = s.final_reply ?? "";
+  return s.status === "done" && isNonUserSession(s) && reply.includes(SILENT) && !withoutSilentWord(reply);
+}
+
 /** Plain label for a scheduled or bot-originated session; never returns the raw internal prompt. */
 export function nonUserSessionLabel(s: Pick<ComputerSessionSummary, "origin" | "title" | "task">): string {
   const title = s.title?.trim();
+  if (s.origin === "checkin") return title || "Catch-up";
+  if (title && isBotFirst(s)) return title;
   if (s.origin === "bot") {
     return title ? `From ${title}` : "From another bot";
   }
@@ -269,10 +306,32 @@ export function humanizeStep(toolRaw: string, summaryRaw: string): string {
   return "Working on the next step";
 }
 
-/** Said beside a finished reply when the record does not back it up. Null when there is nothing to warn about. */
+const CHECK_ORDER = ["missing", "unknown", "confirmed"] as const;
+export type CheckState = (typeof CHECK_ORDER)[number];
+
+/** What was looked at, what needs attention first. A state this version does not know is never a success. */
+export function checkedItems(verification?: ComputerSession["verification"] | null): { text: string; state: CheckState }[] {
+  const stateOf = (item: CheckedItem): CheckState =>
+    item.state === "confirmed" || item.state === "missing" ? item.state : "unknown";
+  return (verification?.checked ?? [])
+    .filter((item) => item?.text?.trim())
+    .slice(0, 6)
+    .map((item) => ({ text: item.text.trim(), state: stateOf(item) }))
+    .sort((a, b) => CHECK_ORDER.indexOf(a.state) - CHECK_ORDER.indexOf(b.state));
+}
+
+/**
+ * Said beside a finished reply when the record does not back it up. Null when there is nothing to warn about.
+ * Looking at the result beats guessing from the steps, so the guesses go once something was checked.
+ */
 export function unconfirmedNote(verification?: ComputerSession["verification"] | null): string | null {
   if (!verification || verification.verified) return null;
-  const note = verification.note;
+  const note = verification.note ?? "";
+  const checks = checkedItems(verification);
+  if (checks.length > 0 && !note.startsWith("A tool was denied")) {
+    // A file can be there while a send stays unproven. That is a different thing, so it is still said.
+    if (!note.startsWith("No send or submit") || checks.some((c) => c.state !== "confirmed")) return null;
+  }
   if (note.startsWith("No successful action")) return "No action was recorded for this request. Check before relying on it.";
   if (note.startsWith("No send or submit")) return "Sending was not confirmed. Check the destination before trying again.";
   if (note.startsWith("The last action failed")) return "The last action did not go through. Check the result.";
@@ -363,6 +422,39 @@ export function formatNextTime(iso?: string | null): string {
     tomorrow.getDate() === target.getDate();
   if (isTomorrow) return `tomorrow at ${clock}`;
   return `${target.toLocaleDateString([], { month: "short", day: "numeric" })} at ${clock}`;
+}
+
+/** The time something was posted, with the day when that was not today. */
+export function formatPosted(ms: number): string {
+  const at = new Date(ms);
+  if (at.toDateString() === new Date().toDateString()) return formatClock(ms);
+  return `${at.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}, ${formatClock(ms)}`;
+}
+
+/** "Waiting for Priya, about Friday practice" */
+export function followUpTitle(f: FollowUp, ended = false): string {
+  const who = f.who?.trim() || "a reply";
+  const about = f.about?.trim().replace(/^about\s+/i, "");
+  return `${ended ? "Waited" : "Waiting"} for ${who}${about ? `, about ${about}` : ""}`;
+}
+
+export function followUpPlace(f: FollowUp): string | null {
+  const where = f.where?.trim();
+  return where ? `Looks in ${extractHost(where) ?? where}` : null;
+}
+
+/** When it stops looking. Words it cannot read as a date are shown as they came. */
+export function followUpUntil(f: FollowUp): string | null {
+  const until = f.until;
+  if (typeof until === "number") return until > 0 ? formatNextTime(new Date(until * 1000).toISOString()) : null;
+  const text = until?.trim();
+  if (!text) return null;
+  const day = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (day) {
+    const date = new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3]));
+    return date.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  }
+  return /^\d{4}-\d{2}-\d{2}T/.test(text) ? formatNextTime(text) : text;
 }
 
 export function formatRelativeUnix(unixSec: number): string {

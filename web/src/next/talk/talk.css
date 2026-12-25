@@ -82,6 +82,11 @@
   letter-spacing: -0.015em;
   text-wrap: balance;
 }
+/* News the bot brought by itself, to read until the talking starts. */
+.tm-talk-news { width: fit-content; max-width: min(46ch, 100%); margin: 6px auto 0; text-align: left; }
+.tm-talk-news .tm-md-p { margin-bottom: 6px; }
+.tm-talk-news-title { margin: 0 0 6px; font-size: var(--text-sm); color: var(--ink-secondary); }
+.tm-talk-news-title strong { font-weight: 600; color: var(--ink); }
 .tm-talk-ask { max-width: 460px; margin: 14px auto 0; text-align: left; }
 
 /* Whole-body reactions. The page holds one bot, so nothing competes. */

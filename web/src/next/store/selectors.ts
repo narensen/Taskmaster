@@ -1,5 +1,5 @@
 import type { Bot, BotCard, ComputerRoutine, ComputerSessionSummary } from "../../api";
-import { formatElapsed, formatLimitReset, formatNextTime, formatClock, isNonUserSession, nonUserSessionLabel } from "./humanize";
+import { followUpTitle, formatElapsed, formatLimitReset, formatNextTime, formatClock, isNonUserSession, nonUserSessionLabel } from "./humanize";
 import type { BotMoodState, DayMark, NeedItem, StoreState } from "./types";
 
 export const DEFAULT_BOT_ID = "taskmaster-pa";
@@ -171,7 +171,8 @@ export function selectBotStatus(
   nowSec: number,
   details?: Record<string, { status: string; limit?: { reset?: string | null; retry_at_unix?: number | null } | null }>,
 ): { state: BotMoodState; line: string } {
-  const latest = sessions[sessions.length - 1];
+  // A catch-up reports on the work. It is not work, so it never hides how the last job went.
+  const latest = sessions.findLast((s) => s.origin !== "checkin");
   const running = [...sessions].reverse().find((s) => (details?.[s.id]?.status ?? s.status) === "running");
 
   if (running) {
@@ -202,6 +203,9 @@ export function selectBotStatus(
   const upcoming = nextScheduledRoutine(routines);
   if (upcoming && upcoming.next_run_at) {
     const when = formatNextTime(upcoming.next_run_at);
+    if (upcoming.follow_up) {
+      return { state: "asleep", line: `Waiting for ${upcoming.follow_up.who?.trim() || "a reply"}, looks again ${when}` };
+    }
     const label = upcoming.name?.trim() || "scheduled check";
     return { state: "asleep", line: `Next: ${label} ${when}` };
   }
@@ -225,6 +229,7 @@ export function selectDayLine(
   const past: DayMark[] = [];
   for (const s of sessions) {
     if (s.status === "running" || s.status === "needs_human" || s.status === "paused") continue;
+    if (s.origin === "checkin") continue;
     const ms = (s.finished_at ?? s.created_at) * 1000;
     if (ms < startMs || ms > nowMs + 60_000) continue;
     const title = isNonUserSession(s)
@@ -254,8 +259,8 @@ export function selectDayLine(
       side: "future",
       atMs: ms,
       timeLabel: formatNextTime(r.next_run_at).replace(/^at /, ""),
-      title: r.name?.trim() || "Scheduled promise",
-      detail: `Next ${formatNextTime(r.next_run_at)}`,
+      title: r.follow_up ? followUpTitle(r.follow_up) : r.name?.trim() || "Scheduled promise",
+      detail: `${r.follow_up ? "Looks again" : "Next"} ${formatNextTime(r.next_run_at)}`,
       status: "scheduled",
       routineId: r.id,
     });

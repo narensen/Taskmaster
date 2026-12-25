@@ -63,12 +63,19 @@
 .tm-transcript { display: flex; flex-direction: column; gap: 28px; }
 .tm-older-row { display: flex; justify-content: center; padding-bottom: 4px; }
 .tm-turn { display: flex; flex-direction: column; gap: 12px; animation: tm-turn-in var(--dur-fast) var(--ease-out); }
+/* Settled turns clip at their edge. The room at the sides keeps focus rings whole. */
+.tm-turn { margin-inline: -6px; padding-inline: 6px; }
 .tm-turn.is-settled { content-visibility: auto; contain-intrinsic-size: auto 120px; }
 @keyframes tm-turn-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 
 .tm-origin-divider { display: flex; align-items: center; gap: 12px; margin: 4px 0; }
 .tm-origin-line { flex: 1; height: 1px; background: var(--rule); }
 .tm-origin-label { font-size: var(--text-xs); color: var(--muted); text-align: center; }
+
+/* The bot speaks first: it stands at the start of its own message, with nothing from the person above. */
+.tm-bot-first { display: flex; align-items: center; gap: 9px; font-size: var(--text-sm); color: var(--muted); }
+.is-bot-first .tm-md-p { margin-bottom: 5px; }
+.tm-bot-first-title { color: var(--ink); font-weight: 500; }
 
 .tm-user-turn {
   align-self: flex-end; max-width: min(84%, 52ch);
@@ -102,9 +109,25 @@
 .tm-steer-line { font-size: var(--text-sm); color: var(--muted); }
 
 .tm-unconfirmed { margin: 10px 0 0; font-size: var(--text-sm); font-weight: 500; color: var(--danger); }
-.tm-reply-foot { margin-top: 4px; opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
-.tm-turn:hover .tm-reply-foot, .tm-turn:focus-within .tm-reply-foot { opacity: 1; }
-.tm-reply-copy { padding-left: 0; font-size: var(--text-xs); }
+.tm-reply-foot { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
+.tm-reply-copy { padding-left: 0; font-size: var(--text-xs); opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
+.tm-turn:hover .tm-reply-copy, .tm-turn:focus-within .tm-reply-copy { opacity: 1; }
+
+/* What was looked at after the work. Words carry the state, so colour is never needed to read it. */
+.tm-checked {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 0; border: 0; background: transparent;
+  font-size: var(--text-sm); color: var(--muted); text-align: left;
+}
+button.tm-checked { cursor: pointer; }
+button.tm-checked:hover { color: var(--ink); }
+.tm-checked.is-confirmed > svg:first-child { color: var(--bot-accent-ink); }
+.tm-checked.is-missing { color: var(--ink); font-weight: 500; }
+.tm-checked.is-missing > svg:first-child { color: var(--danger); }
+.tm-checked-list { list-style: none; margin: 4px 0 6px; padding: 0; display: grid; gap: 5px; font-size: var(--text-sm); line-height: 1.45; }
+.tm-checked-list li { display: grid; grid-template-columns: 9ch minmax(0, 1fr); gap: 12px; color: var(--ink-secondary); overflow-wrap: anywhere; }
+.tm-checked-state { color: var(--muted); }
+.tm-checked-list .is-missing { color: var(--ink); }
+.tm-checked-list .is-missing .tm-checked-state { color: var(--danger); font-weight: 500; }
 
 .tm-artifacts { display: flex; flex-direction: column; border-top: 1px solid var(--rule); }
 .tm-artifact-row {
@@ -200,5 +223,6 @@
   .tm-room-head-inner, .tm-room-column, .tm-dayline { padding-inline: 16px; }
   .tm-room-head-inner { height: calc(var(--head-h) + 8px); }
   .tm-user-turn { max-width: 90%; }
-  .tm-reply-foot { opacity: 1; }
+  .tm-reply-copy { opacity: 1; }
+  button.tm-checked { min-height: 44px; }
 }

@@ -2,7 +2,7 @@ import { memo, useEffect, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ComputerSession } from "../../api";
 import { useSessionStream } from "../store/clientStore";
-import { formatElapsed, humanizeStep } from "../store/humanize";
+import { formatElapsed, humanizeStep, streamedText, withoutSilentWord } from "../store/humanize";
 import { NextMarkdown } from "../ui/NextMarkdown";
 
 function ElapsedClock({ startUnix }: { startUnix: number }) {
@@ -17,7 +17,7 @@ function ElapsedClock({ startUnix }: { startUnix: number }) {
 export function collectPlainSteps(turn: ComputerSession): string[] {
   const lines: string[] = [];
   const push = (line: string) => {
-    const clean = line.trim();
+    const clean = withoutSilentWord(line).trim();
     if (clean && lines[lines.length - 1] !== clean) lines.push(clean);
   };
   for (const m of turn.job?.milestones ?? []) {
@@ -42,7 +42,7 @@ function estimateDurationSec(turn: ComputerSession): number | null {
 /** Isolated thought reader so streamed thoughts never re-render the rest of the transcript. */
 function LiveThought({ sessionId, fallback }: { sessionId: string; fallback?: string }) {
   const stream = useSessionStream(sessionId);
-  const text = (stream.thought || fallback || "").trim();
+  const text = streamedText(stream.thought || fallback || "").trim();
   if (!text) return null;
   return <p className="tm-work-thought">{text}</p>;
 }
@@ -56,7 +56,7 @@ export const StreamingReply = memo(function StreamingReply({
   fallback?: string;
 }) {
   const stream = useSessionStream(sessionId);
-  const text = stream.text || fallback || "";
+  const text = streamedText(stream.text || fallback || "");
   if (!text.trim()) return null;
   return (
     <div className="tm-reply is-streaming" data-testid="live-stream-reply">
@@ -70,7 +70,8 @@ export const LiveWork = memo(function LiveWork({ turn }: { turn: ComputerSession
   const isRunning = turn.status === "running";
   const steps = collectPlainSteps(turn);
   const stepCount = turn.steps?.length || steps.length;
-  const hasRealThought = Boolean(turn.stream_thought?.trim());
+  const thought = streamedText(turn.stream_thought ?? "").trim();
+  const hasRealThought = Boolean(thought);
 
   if (isRunning) {
     const current = steps[steps.length - 1] ?? "Working on it";
@@ -145,7 +146,7 @@ export const LiveWork = memo(function LiveWork({ turn }: { turn: ComputerSession
       </button>
       {open && (
         <div className="tm-work-details">
-          {hasRealThought && <p className="tm-work-thought">{turn.stream_thought?.trim()}</p>}
+          {hasRealThought && <p className="tm-work-thought">{thought}</p>}
           {steps.length > 0 && (
             <ol className="tm-work-steps">
               {steps.map((step, idx) => (

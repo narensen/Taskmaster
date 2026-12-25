@@ -185,7 +185,7 @@ describe("NextMarkdown incremental parsing", () => {
   before(async () => {
     server = await createServer({
       root: WEB_ROOT,
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: "custom",
       logLevel: "error",
     });

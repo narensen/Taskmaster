@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { memo, useId, useState, type ReactNode } from "react";
 import { Check, ChevronRight, CircleAlert, CircleQuestionMark } from "lucide-react";
 import type { CheckState } from "../store/humanize";
 
@@ -6,7 +6,7 @@ const WORD: Record<CheckState, string> = { confirmed: "Confirmed", missing: "Mis
 const GLYPH = { confirmed: Check, missing: CircleAlert, unknown: CircleQuestionMark };
 
 /** The foot of a reply: what was looked at after the work. Anything missing is said without a tap. */
-export function CheckedFoot({ items, children }: { items: { text: string; state: CheckState }[]; children?: ReactNode }) {
+export const CheckedFoot = memo(function CheckedFoot({ items, children }: { items: { text: string; state: CheckState }[]; children?: ReactNode }) {
   const [open, setOpen] = useState(false);
   const listId = useId();
   const count = (state: CheckState) => items.filter((i) => i.state === state).length;
@@ -55,4 +55,4 @@ export function CheckedFoot({ items, children }: { items: { text: string; state:
       )}
     </>
   );
-}
+});

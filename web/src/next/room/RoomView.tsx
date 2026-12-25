@@ -1,63 +1,73 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent } from "react";
 import { ArrowLeft, AudioLines, Monitor, X } from "lucide-react";
-import type { BotPage, ComputerSession } from "../../api";
+import type { BotPage } from "../../api";
 import { welcomeCards } from "../../components/botWelcome";
 import { store, useStore } from "../store/clientStore";
-import { botPalette, isBotFirst, nonUserSessionLabel } from "../store/humanize";
+import { botPalette, formatElapsed } from "../store/humanize";
 import { go } from "../store/router";
-import {
-  indexRoutinesByBot,
-  indexSessionsByBot,
-  normalizeBotId,
-  selectBotStatus,
-  selectDayLine,
-  selectNeeds,
-} from "../store/selectors";
 import { CardAsk } from "../ui/AskView";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { LiveWindow } from "../window/LiveWindow";
 import { BotMenu } from "./BotMenu";
 import { Composer } from "./Composer";
 import { DayLine } from "./DayLine";
+import {
+  normalizeBotId,
+  sameRefArray,
+  sameRoomDayLine,
+  sameRoomStatus,
+  sameRoomTurnList,
+  sameRoomWindow,
+  selectLatestSettledReply,
+  selectRoomDayLine,
+  selectRoomStatus,
+  selectRoomTurnList,
+  selectRoomWindow,
+  selectTrailingCards,
+  useRoomStore,
+} from "./roomSelectors";
 import { TurnItem } from "./TurnItem";
 import "./room.css";
 
 const TalkView = lazy(() => import("../talk/TalkView"));
 
-function usesScreen(session: ComputerSession): boolean {
-  return session.steps.some((s) => /browser_|computer_(act|screen|inspect|macro)/.test(s.tool));
-}
-
 const EMPTY_PAGES: BotPage[] = [];
 
-function LiveStatusLine({
-  botId,
-  hasRunning,
-  fallback,
-}: {
-  botId: string;
-  hasRunning: boolean;
-  fallback: string;
-}) {
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const sessions = useStore((s) => s.sessions);
-  const details = useStore((s) => s.sessionDetails);
-  const routines = useStore((s) => s.routines);
-  const needs = useStore(selectNeeds);
+/** 1 tick/sec for 1 mounted room header while running; updates only its own text node. */
+const RunningStatusText = memo(function RunningStatusText({ startUnix }: { startUnix: number }) {
+  const spanRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
-    if (!hasRunning) return;
-    const t = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    const el = spanRef.current;
+    if (!el) return;
+    const paint = () => {
+      const next = `Working for ${formatElapsed(Math.floor(Date.now() / 1000) - startUnix)}`;
+      if (el.textContent !== next) el.textContent = next;
+    };
+    paint();
+    const t = window.setInterval(paint, 1000);
     return () => window.clearInterval(t);
-  }, [hasRunning]);
+  }, [startUnix]);
 
-  if (!hasRunning) return <span className="tm-room-status tm-tabular">{fallback}</span>;
-  const botSessions = indexSessionsByBot(sessions).get(botId) ?? [];
-  const botRoutines = indexRoutinesByBot(routines).get(botId) ?? [];
-  const botNeeds = needs.filter((n) => n.botId === botId);
-  const { line } = selectBotStatus(botSessions, botRoutines, botNeeds, nowSec, details);
-  return <span className="tm-room-status tm-tabular">{line}</span>;
-}
+  return (
+    <span ref={spanRef} className="tm-room-status tm-tabular">
+      {`Working for ${formatElapsed(Math.floor(Date.now() / 1000) - startUnix)}`}
+    </span>
+  );
+});
+
+const LiveStatusLine = memo(function LiveStatusLine({
+  runningCreatedAt,
+  fallback,
+}: {
+  runningCreatedAt: number | null;
+  fallback: string;
+}) {
+  if (runningCreatedAt !== null) {
+    return <RunningStatusText key={runningCreatedAt} startUnix={runningCreatedAt} />;
+  }
+  return <span className="tm-room-status tm-tabular">{fallback}</span>;
+});
 
 export function RoomView({
   botId: rawBotId,
@@ -77,20 +87,37 @@ export function RoomView({
   onWindowStateChange: (closeFn: (() => void) | null) => void;
 }) {
   const botId = normalizeBotId(rawBotId);
-  const bots = useStore((s) => s.bots);
-  const sessions = useStore((s) => s.sessions);
-  const sessionDetails = useStore((s) => s.sessionDetails);
-  const loadedCount = useStore((s) => s.loadedCountByBot[botId] ?? 16);
-  const loadingOlder = useStore((s) => Boolean(s.loadingOlderByBot[botId]));
-  const cardsByBot = useStore((s) => s.cardsByBot[botId]);
-  const pages = useStore((s) => s.pagesByBot[botId] ?? EMPTY_PAGES);
-  const routines = useStore((s) => s.routines);
-  const liveScreen = useStore((s) => s.liveScreen);
-  const windowDismissed = useStore((s) => s.windowDismissedFor[botId]);
-  const pendingPrompt = useStore((s) => s.pendingPromptByBot[botId]);
-  const allNeeds = useStore(selectNeeds);
 
-  const [draft, setDraft] = useState("");
+  const bot = useStore(useCallback((s) => s.bots.find((b) => b.id === botId) ?? null, [botId]));
+  const botName = bot?.name || "Taskmaster";
+  const loadingOlder = useStore(useCallback((s) => Boolean(s.loadingOlderByBot[botId]), [botId]));
+  const pages = useStore(useCallback((s) => s.pagesByBot[botId] ?? EMPTY_PAGES, [botId]));
+  const pendingPrompt = useStore(useCallback((s) => s.pendingPromptByBot[botId] ?? null, [botId]));
+
+  const turnList = useRoomStore(
+    useCallback((s) => selectRoomTurnList(s, botId), [botId]),
+    sameRoomTurnList,
+  );
+  const statusInfo = useRoomStore(
+    useCallback((s) => selectRoomStatus(s, botId), [botId]),
+    sameRoomStatus,
+  );
+  const dayLine = useRoomStore(
+    useCallback((s) => selectRoomDayLine(s, botId), [botId]),
+    sameRoomDayLine,
+  );
+  const windowInfo = useRoomStore(
+    useCallback((s) => selectRoomWindow(s, botId), [botId]),
+    sameRoomWindow,
+  );
+  const trailingCards = useRoomStore(
+    useCallback((s) => selectTrailingCards(s, botId), [botId]),
+    sameRefArray,
+  );
+  const latestSettledReply = useStore(
+    useCallback((s) => selectLatestSettledReply(s, botId, botName), [botId, botName]),
+  );
+
   const [talking, setTalking] = useState(false);
   const endTalk = useCallback(() => setTalking(false), []);
   const [openPage, setOpenPage] = useState<BotPage | null>(null);
@@ -99,58 +126,16 @@ export function RoomView({
   const columnRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const fillDraftRef = useRef<((next: string) => void) | null>(null);
 
-  const bot = useMemo(() => bots.find((b) => b.id === botId) ?? null, [bots, botId]);
   const palette = useMemo(() => botPalette(bot), [bot]);
 
-  const botSessions = useMemo(() => indexSessionsByBot(sessions).get(botId) ?? [], [sessions, botId]);
-  const botRoutines = useMemo(() => indexRoutinesByBot(routines).get(botId) ?? [], [routines, botId]);
-  const botNeeds = useMemo(() => allNeeds.filter((n) => n.botId === botId), [allNeeds, botId]);
-
-  const statusInfo = useMemo(
-    () => selectBotStatus(botSessions, botRoutines, botNeeds, Math.floor(Date.now() / 1000), sessionDetails),
-    [botSessions, botRoutines, botNeeds, sessionDetails],
-  );
-
-  const dayLine = useMemo(
-    () => selectDayLine(botSessions, botRoutines, Date.now()),
-    [botSessions, botRoutines],
-  );
-
-  const visibleSummaries = useMemo(
-    () => botSessions.slice(-loadedCount),
-    [botSessions, loadedCount],
-  );
-  const hasOlder = botSessions.length > visibleSummaries.length;
-
-  const runningSummary = useMemo(
-    () => [...botSessions].reverse().find((s) => (sessionDetails[s.id]?.status ?? s.status) === "running") ?? null,
-    [botSessions, sessionDetails],
-  );
-
-  // Active session eligible to open The Window: running or waiting with a browser/screen frame.
-  const activeWindowSession = useMemo(() => {
-    const candidate = [...botSessions]
-      .reverse()
-      .find((s) => {
-        const st = sessionDetails[s.id]?.status ?? s.status;
-        return st === "running" || st === "needs_human";
-      });
-    if (!candidate) return null;
-    return sessionDetails[candidate.id] ?? null;
-  }, [botSessions, sessionDetails]);
-
-  const windowFrame = activeWindowSession && liveScreen?.sessionId === activeWindowSession.id ? liveScreen : null;
-  const hasWindowFrame = Boolean(activeWindowSession && windowFrame);
-  const windowOpen = Boolean(
-    hasWindowFrame && activeWindowSession && windowDismissed !== activeWindowSession.id,
-  );
+  const visibleIds = turnList.ids;
+  const hasOlder = turnList.hasOlder;
+  const { activeSessionId, session: activeWindowSession, frame: windowFrame, hasWindowFrame, windowOpen, watchId } =
+    windowInfo;
 
   // Look over the bot's shoulder only while it uses a browser or its screen, and only if the view is wanted.
-  const watchId =
-    activeWindowSession && windowDismissed !== activeWindowSession.id && usesScreen(activeWindowSession)
-      ? activeWindowSession.id
-      : null;
   useEffect(() => {
     if (!watchId) return;
     store.startScreenPolling(watchId);
@@ -158,13 +143,13 @@ export function RoomView({
   }, [watchId]);
 
   useEffect(() => {
-    if (windowOpen && activeWindowSession) {
-      onWindowStateChange(() => store.closeWindow(botId, activeWindowSession.id));
+    if (windowOpen && activeSessionId) {
+      onWindowStateChange(() => store.closeWindow(botId, activeSessionId));
     } else {
       onWindowStateChange(null);
     }
     return () => onWindowStateChange(null);
-  }, [windowOpen, activeWindowSession, botId, onWindowStateChange]);
+  }, [windowOpen, activeSessionId, botId, onWindowStateChange]);
 
   useEffect(() => {
     void store.loadRoom(botId);
@@ -173,8 +158,8 @@ export function RoomView({
   }, [botId]);
 
   useEffect(() => {
-    if (botSessions.length > 0) void store.loadRoom(botId);
-  }, [botId, botSessions.length]);
+    if (turnList.totalCount > 0) void store.loadRoom(botId);
+  }, [botId, turnList.totalCount]);
 
   useEffect(() => {
     if (!focusPageId) return;
@@ -206,7 +191,7 @@ export function RoomView({
   }, [botId, hasOlder, loadingOlder]);
 
   // Scroll to bottom when new turns arrive, or jump to requested session.
-  const latestId = visibleSummaries[visibleSummaries.length - 1]?.id ?? null;
+  const latestId = visibleIds[visibleIds.length - 1] ?? null;
   useEffect(() => {
     if (focusSessionId) {
       followRef.current = false;
@@ -253,51 +238,26 @@ export function RoomView({
     };
   }, []);
 
-  const jumpToSession = (sessionId: string) => {
-    followRef.current = false;
-    void store.ensureSessionLoaded(botId, sessionId).then(() => {
-      requestAnimationFrame(() => {
-        document.querySelector(`[data-session-id="${CSS.escape(sessionId)}"]`)?.scrollIntoView({
-          behavior: "smooth",
-          block: "center",
+  const jumpToSession = useCallback(
+    (sessionId: string) => {
+      followRef.current = false;
+      void store.ensureSessionLoaded(botId, sessionId).then(() => {
+        requestAnimationFrame(() => {
+          document.querySelector(`[data-session-id="${CSS.escape(sessionId)}"]`)?.scrollIntoView({
+            behavior: "smooth",
+            block: "center",
+          });
         });
       });
-    });
-  };
+    },
+    [botId],
+  );
 
-  // Partition open cards: those attached to a rendered turn vs unattached cards at the foot.
-  const openCards = useMemo(
-    () => (cardsByBot ?? []).filter((c) => c.status === "open" && c.kind !== "result" && c.kind !== "team"),
-    [cardsByBot],
-  );
-  const renderedSessionIds = useMemo(() => new Set(visibleSummaries.map((s) => s.id)), [visibleSummaries]);
-  const cardsBySessionId = useMemo(() => {
-    const map = new Map<string, typeof openCards>();
-    for (const card of openCards) {
-      if (card.session_id && renderedSessionIds.has(card.session_id)) {
-        const list = map.get(card.session_id);
-        if (list) list.push(card);
-        else map.set(card.session_id, [card]);
-      }
-    }
-    return map;
-  }, [openCards, renderedSessionIds]);
-  const trailingCards = useMemo(
-    () => openCards.filter((c) => !c.session_id || !renderedSessionIds.has(c.session_id)),
-    [openCards, renderedSessionIds],
-  );
+  const selectFutureRoutine = useCallback((routineId: string) => {
+    go(`/promises?id=${encodeURIComponent(routineId)}`);
+  }, []);
 
   const suggestions = useMemo(() => (bot ? welcomeCards(bot).slice(0, 4) : []), [bot]);
-  const latestSettledReply = useMemo(() => {
-    const last = visibleSummaries[visibleSummaries.length - 1];
-    if (!last) return "";
-    const detail = sessionDetails[last.id];
-    if (detail?.status === "done" && detail.final_reply) {
-      const lead = isBotFirst(detail) ? `, ${nonUserSessionLabel(detail)}` : " replied";
-      return `${bot?.name || "Bot"}${lead}: ${detail.final_reply.slice(0, 180)}`;
-    }
-    return "";
-  }, [visibleSummaries, sessionDetails, bot?.name]);
 
   const roomVars = useMemo(
     () =>
@@ -329,8 +289,6 @@ export function RoomView({
     if (dx > 64 && dy < 48) onMobileBack();
   };
 
-  const botName = bot?.name || "Taskmaster";
-
   return (
     <div
       className={`tm-room-layout ${windowOpen ? "has-window" : ""}`}
@@ -361,18 +319,17 @@ export function RoomView({
             <div className="tm-room-id">
               <h1 className="tm-room-name">{botName}</h1>
               <LiveStatusLine
-                botId={botId}
-                hasRunning={statusInfo.state === "working"}
+                runningCreatedAt={statusInfo.runningCreatedAt}
                 fallback={statusInfo.line}
               />
             </div>
 
             <div className="tm-room-head-actions">
-              {hasWindowFrame && !windowOpen && activeWindowSession && (
+              {hasWindowFrame && !windowOpen && activeSessionId && (
                 <button
                   type="button"
                   className="tm-btn-subtle"
-                  onClick={() => store.reopenWindow(botId, activeWindowSession.id)}
+                  onClick={() => store.reopenWindow(botId, activeSessionId)}
                   data-testid="reopen-window-btn"
                 >
                   <Monitor size={14} strokeWidth={1.7} aria-hidden />
@@ -400,7 +357,7 @@ export function RoomView({
           past={dayLine.past}
           future={dayLine.future}
           onSelectPast={jumpToSession}
-          onSelectFuture={(routineId) => go(`/promises?id=${encodeURIComponent(routineId)}`)}
+          onSelectFuture={selectFutureRoutine}
         />
 
         <div className="tm-room-scroll" ref={scrollRef}>
@@ -421,7 +378,7 @@ export function RoomView({
                 {openPage.summary && <p className="tm-page-sheet-summary">{openPage.summary}</p>}
                 <NextMarkdown text={openPage.markdown} />
               </div>
-            ) : visibleSummaries.length === 0 && !pendingPrompt ? (
+            ) : visibleIds.length === 0 && !pendingPrompt ? (
               <div className="tm-empty-room" data-testid="empty-room">
                 <p className="tm-empty-greeting">
                   {bot?.greeting?.trim() || `Ask ${botName} to take something off your plate.`}
@@ -436,7 +393,7 @@ export function RoomView({
                         role="listitem"
                         className="tm-suggestion-row"
                         onClick={() => {
-                          setDraft(item.prompt);
+                          fillDraftRef.current?.(item.prompt);
                           composerRef.current?.focus();
                         }}
                       >
@@ -461,14 +418,12 @@ export function RoomView({
                   </div>
                 )}
 
-                {visibleSummaries.map((summary) => (
+                {visibleIds.map((sessionId) => (
                   <TurnItem
-                    key={summary.id}
+                    key={sessionId}
                     botId={botId}
                     bot={bot}
-                    summary={summary}
-                    detail={sessionDetails[summary.id]}
-                    cards={cardsBySessionId.get(summary.id) ?? []}
+                    sessionId={sessionId}
                   />
                 ))}
 
@@ -501,10 +456,9 @@ export function RoomView({
             <Composer
               botId={botId}
               botName={botName}
-              runningSessionId={runningSummary?.id ?? null}
+              runningSessionId={statusInfo.runningSessionId}
               inputRef={composerRef}
-              draft={draft}
-              onDraftChange={setDraft}
+              fillDraftRef={fillDraftRef}
             />
           </div>
         </div>

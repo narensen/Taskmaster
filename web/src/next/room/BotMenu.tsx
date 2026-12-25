@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { memo, useEffect, useRef, useState, type FormEvent } from "react";
 import { MoreHorizontal, X } from "lucide-react";
 import type { Bot, BotPage } from "../../api";
 import { store } from "../store/clientStore";
@@ -13,7 +13,7 @@ const SWATCHES = ["#E65A24", "#2563EB", "#159957", "#7C4DFF", "#D62E49", "#C9960
 
 type SubPanel = null | "rename" | "look" | "job" | "pages" | "clear" | "delete";
 
-export function BotMenu({
+export const BotMenu = memo(function BotMenu({
   bot,
   pages,
   onOpenPage,
@@ -328,4 +328,4 @@ export function BotMenu({
       )}
     </div>
   );
-}
+});

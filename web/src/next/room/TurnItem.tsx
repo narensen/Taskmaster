@@ -1,7 +1,7 @@
-import { memo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { Check, ChevronRight, Copy, Download, ExternalLink, FileText, RotateCcw } from "lucide-react";
-import { api, type Bot, type BotCard, type ComputerSession, type ComputerSessionSummary } from "../../api";
-import { store, useStore } from "../store/clientStore";
+import { api, type Bot, type ComputerSession, type SessionNotice } from "../../api";
+import { store } from "../store/clientStore";
 import {
   catchUpText,
   checkedItems,
@@ -12,12 +12,18 @@ import {
   isNonUserSession,
   nonUserSessionLabel,
   unconfirmedNote,
+  type CheckState,
 } from "../store/humanize";
 import { CardAsk, HandoffAsk, LimitAsk } from "../ui/AskView";
 import { BotMark } from "../ui/BotMark";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { CheckedFoot } from "./CheckedFoot";
 import { LiveWork, StreamingReply } from "./LiveWork";
+import { sameTurnSlice, selectTurnSlice, useRoomStore } from "./roomSelectors";
+
+const EMPTY_CHECKS: { text: string; state: CheckState }[] = [];
+const EMPTY_NOTICES: SessionNotice[] = [];
+const EMPTY_STEERS: NonNullable<NonNullable<ComputerSession["job"]>["steers"]> = [];
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes < 1024) return `${bytes || 0} B`;
@@ -28,29 +34,39 @@ function formatBytes(bytes: number): string {
 export const TurnItem = memo(function TurnItem({
   botId,
   bot,
-  summary,
-  detail,
-  cards,
+  sessionId,
 }: {
   botId: string;
   bot: Bot | null;
-  summary: ComputerSessionSummary;
-  detail?: ComputerSession;
-  cards: BotCard[];
+  sessionId: string;
 }) {
   const [copied, setCopied] = useState(false);
-  const retrying = useStore((s) => Boolean(s.busyAction[`retry:${summary.id}`]));
+
+  // Up to ~80 mounted turns × ~6 store updates/sec; one O(1) subscription per turn via WeakMap indexes.
+  const { summary, detail, cards, retrying } = useRoomStore(
+    useCallback((s) => selectTurnSlice(s, botId, sessionId), [botId, sessionId]),
+    sameTurnSlice,
+  );
 
   const turn: ComputerSession | null = detail ?? null;
-  const status = turn?.status ?? summary.status;
+  const status = turn?.status ?? summary?.status ?? "done";
   const isRunning = status === "running";
   const isSettled = status === "done" || status === "failed" || status === "cancelled";
+  const verification = turn?.verification ?? summary?.verification;
+
+  const checks = useMemo(() => {
+    if (!isSettled) return EMPTY_CHECKS;
+    const list = checkedItems(verification);
+    return list.length === 0 ? EMPTY_CHECKS : list;
+  }, [isSettled, verification]);
+
+  if (!summary) return null;
+
   const nonUser = isNonUserSession(turn ?? summary);
   const botFirst = isBotFirst(turn ?? summary);
-  const checks = isSettled ? checkedItems(turn?.verification ?? summary.verification) : [];
-  const notices = turn?.notices ?? summary.notices ?? [];
-  const steers = turn?.job?.steers ?? [];
-  const unconfirmed = status === "done" ? unconfirmedNote(turn?.verification ?? summary.verification) : null;
+  const notices = turn?.notices ?? summary.notices ?? EMPTY_NOTICES;
+  const steers = turn?.job?.steers ?? EMPTY_STEERS;
+  const unconfirmed = status === "done" ? unconfirmedNote(verification) : null;
   const finalReply = turn?.final_reply ?? "";
   const handoff = turn?.handoff ?? summary.handoff ?? null;
   const limit = turn?.limit ?? null;

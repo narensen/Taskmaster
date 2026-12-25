@@ -7,7 +7,7 @@
 //! - `ToolClass` table & deterministic outbound classifier (custom tools default to outbound until marked read-only;
 //!   schema hash changes reset classification to `unknown`; voice sends enforce Section 7.2 confirmation rules)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,15 +31,7 @@ fn state_root() -> Option<PathBuf> {
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, val: &T) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("tmp");
-    if let Ok(bytes) = serde_json::to_vec_pretty(val)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = crate::log::write_private_json(path, val);
 }
 
 // ---------------------------------------------------------------------------
@@ -144,7 +136,7 @@ impl BotCardsStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let cards = path
             .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<CardsDisk>(&b).ok())
             .map(|d| d.cards)
             .unwrap_or_default();
@@ -176,13 +168,22 @@ impl BotCardsStore {
     /// One snapshot per Inbox open. Count and page under the same lock so a
     /// concurrent answer cannot change the total halfway through a read.
     pub fn inbox(&self, offset: usize) -> (Vec<Card>, usize) {
-        Self::open_page(&self.cards.lock().unwrap(), offset)
+        Self::open_page(&self.cards.lock().unwrap(), None, offset)
     }
 
-    fn open_page(cards: &[Card], offset: usize) -> (Vec<Card>, usize) {
+    /// Inbox snapshot filtered to bots that currently exist so deleted bots never appear.
+    pub fn inbox_for_bots(&self, existing_bots: &HashSet<String>, offset: usize) -> (Vec<Card>, usize) {
+        Self::open_page(&self.cards.lock().unwrap(), Some(existing_bots), offset)
+    }
+
+    fn open_page(cards: &[Card], existing_bots: Option<&HashSet<String>>, offset: usize) -> (Vec<Card>, usize) {
         let mut page = Vec::new();
         let mut total = 0;
-        for card in cards.iter().rev().filter(|c| c.status == "open") {
+        for card in cards
+            .iter()
+            .rev()
+            .filter(|c| c.status == "open" && existing_bots.is_none_or(|set| set.contains(&c.bot_id)))
+        {
             if total >= offset && page.len() < 80 {
                 page.push(card.clone());
             }
@@ -191,10 +192,44 @@ impl BotCardsStore {
         (page, total)
     }
 
+    /// Close all open or in-flight cards owned by a deleted bot.
+    pub fn close_for_bot(&self, bot_id: &str) -> usize {
+        let target = bot_id.trim();
+        if target.is_empty() {
+            return 0;
+        }
+        let now = unix_now();
+        let mut closed = 0usize;
+        let mut guard = self.cards.lock().unwrap();
+        for card in guard.iter_mut() {
+            if card.bot_id == target && matches!(card.status.as_str(), "open" | "sending") {
+                card.status = "cancelled".into();
+                card.answered_by = Some("system".into());
+                card.answered_at = Some(now);
+                card.answer = Some(json!({ "bot_deleted": true }));
+                if card.kind == "draft" {
+                    card.audit_log.push(DraftAuditEntry {
+                        at: now,
+                        action: "discarded".into(),
+                        via: "system".into(),
+                        channel: card.payload["server"].as_str().unwrap_or("mcp").to_string(),
+                        text: card.payload["preview"].as_str().unwrap_or(&card.prompt).to_string(),
+                        transcript: None,
+                    });
+                }
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            self.persist_locked(&guard);
+        }
+        closed
+    }
+
     /// Keep pending decisions ahead of completed activity in the relay snapshot.
     pub fn relay_cards(&self) -> (Vec<Card>, usize) {
         let cards = self.cards.lock().unwrap();
-        let (mut page, total) = Self::open_page(&cards, 0);
+        let (mut page, total) = Self::open_page(&cards, None, 0);
         let remaining = 80 - page.len();
         if remaining > 0 {
             page.extend(cards.iter().rev().filter(|c| c.status != "open").take(remaining).cloned());
@@ -553,7 +588,7 @@ impl BotPagesStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let pages = path
             .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<PagesDisk>(&b).ok())
             .map(|d| d.pages)
             .unwrap_or_default();
@@ -683,7 +718,7 @@ impl BotTasksStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let tasks = path
             .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<TasksDisk>(&b).ok())
             .map(|d| d.tasks)
             .unwrap_or_default();
@@ -711,10 +746,22 @@ impl BotTasksStore {
         body: &str,
     ) -> BotTask {
         let now = unix_now();
+        let clean_title = title.trim();
+        let resolved_title: String = if !clean_title.is_empty() {
+            clean_title.chars().take(160).collect()
+        } else {
+            body.trim()
+                .strip_prefix("Queued task:")
+                .unwrap_or(body.trim())
+                .trim()
+                .chars()
+                .take(160)
+                .collect()
+        };
         let task = BotTask {
             id: format!("task-{session_id}"),
             bot_id: bot_id.to_string(),
-            title: title.trim().chars().take(160).collect(),
+            title: resolved_title,
             status: "working".into(),
             session_id: session_id.to_string(),
             body: body.to_string(),
@@ -792,6 +839,28 @@ impl BotTasksStore {
             .find(|t| t.session_id == session_id)
             .cloned()
     }
+
+    /// Stop all open (`working` or `waiting`) tracked tasks owned by a deleted bot.
+    pub fn close_for_bot(&self, bot_id: &str) -> usize {
+        let target = bot_id.trim();
+        if target.is_empty() {
+            return 0;
+        }
+        let now = unix_now();
+        let mut closed = 0usize;
+        let mut guard = self.tasks.lock().unwrap();
+        for task in guard.iter_mut() {
+            if task.bot_id == target && matches!(task.status.as_str(), "working" | "waiting") {
+                task.status = "stopped".into();
+                task.updated_at = now;
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            self.persist_locked(&guard);
+        }
+        closed
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -833,7 +902,7 @@ impl ToolClassStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let entries = path
             .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<ToolClassDisk>(&b).ok())
             .map(|d| d.entries)
             .unwrap_or_default();
@@ -1112,19 +1181,10 @@ pub fn triage_needs_background_job(task: &str, has_attachments: bool) -> bool {
     false
 }
 
-/// Immediate 1-line acknowledgment spoken & shown before a worker starts.
-pub fn instant_acknowledgement_line(bot_name: &str, task: &str) -> String {
-    let snippet: String = task
-        .split_whitespace()
-        .take(8)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let clip: String = snippet.chars().take(60).collect();
-    if clip.is_empty() {
-        format!("{bot_name} is on it now.")
-    } else {
-        format!("On it — handling \"{clip}\" now.")
-    }
+/// Retired canned echo acknowledgment; returns an empty string until `computer_team.rs`
+/// drops its call site.
+pub fn instant_acknowledgement_line(_bot_name: &str, _task: &str) -> String {
+    String::new()
 }
 
 #[cfg(test)]
@@ -1436,5 +1496,31 @@ mod tests {
         assert!(infer_outbound_by_name("create_issue"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instant_acknowledgement_line_returns_empty_and_never_echoes_user_words() {
+        assert_eq!(instant_acknowledgement_line("Taskmaster", "Email Alice about Q4"), "");
+        assert_eq!(instant_acknowledgement_line("Mail", ""), "");
+    }
+
+    #[test]
+    fn inbox_for_bots_excludes_deleted_bots_and_create_task_handles_empty_title() {
+        let store = BotCardsStore::open(None);
+        store.create(serde_json::from_value(json!({
+            "id": "alive-1", "bot_id": "bot-alive", "kind": "question", "prompt": "Proceed?", "created_at": 1, "status": "open"
+        })).unwrap());
+        store.create(serde_json::from_value(json!({
+            "id": "gone-1", "bot_id": "bot-gone", "kind": "question", "prompt": "Orphan?", "created_at": 2, "status": "open"
+        })).unwrap());
+        let existing = HashSet::from(["bot-alive".to_string()]);
+        let (page, total) = store.inbox_for_bots(&existing, 0);
+        assert_eq!(total, 1);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, "alive-1");
+
+        let tasks = BotTasksStore::open(None);
+        let t = tasks.create_for_session("bot-alive", "s-1", "", "Queued task: Summarize quarterly report");
+        assert_eq!(t.title, "Summarize quarterly report");
     }
 }

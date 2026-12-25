@@ -4,8 +4,9 @@
 //! to bots by stable ID. Display names can change independently of those links.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
@@ -595,6 +596,165 @@ fn taken_names(bots: &[Bot]) -> HashMap<String, usize> {
     bots.iter().map(|b| (name_key(&b.name), 1)).collect()
 }
 
+/// Deduplication window for identical conversational bot requests (10 minutes).
+const CONVERSE_DEDUP_WINDOW_SECS: u64 = 10 * 60;
+
+fn normalize_request_key(text: &str) -> String {
+    text.to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalize_job_key(text: &str) -> String {
+    const FILLER: &[&str] = &[
+        "please", "can", "you", "make", "create", "build", "set", "up", "me", "a", "an", "new",
+        "bot", "assistant", "agent", "that", "which", "who", "to", "for", "my", "the",
+    ];
+    let normalized = normalize_request_key(text);
+    let mut words: Vec<&str> = normalized.split_whitespace().collect();
+    // Strip leading conversational request scaffolding ("make me a bot to ...").
+    let first_job = words
+        .iter()
+        .position(|w| !FILLER.contains(w))
+        .unwrap_or(words.len());
+    words.drain(..first_job);
+    // Drop trailing "bot"/"assistant" suffix ("create a research analyst bot").
+    while words.last().is_some_and(|w| matches!(*w, "bot" | "assistant" | "agent")) {
+        words.pop();
+    }
+    words.join(" ")
+}
+
+fn strip_numeric_suffix(name: &str) -> &str {
+    let trimmed = name.trim();
+    if let Some(open) = trimmed.rfind(" (")
+        && let Some(inner) = trimmed[open + 2..].strip_suffix(')')
+        && !inner.is_empty()
+        && inner.bytes().all(|b| b.is_ascii_digit())
+    {
+        return trimmed[..open].trim_end();
+    }
+    trimmed
+}
+
+/// Derive a short, sensible role noun for a bot created from a sentence (never a verb or fragment).
+pub fn derive_conversation_role_name(prompt: &str) -> &'static str {
+    let low = prompt.trim().to_ascii_lowercase();
+    let cleaned: String = low
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect();
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    let has_word = |targets: &[&str]| words.iter().any(|w| targets.contains(w));
+
+    if has_word(&["twitter", "tweet", "tweets"])
+        || low.contains("x account")
+        || low.contains("x feed")
+        || low.contains(" x ")
+        || low.ends_with(" x")
+    {
+        return "Scout";
+    }
+    if has_word(&["mail", "gmail", "email", "emails", "inbox", "outlook", "newsletter", "newsletters"]) {
+        return "Mail";
+    }
+    if has_word(&["meeting", "meetings", "calendar", "standup", "jitsi", "zoom", "appointment", "appointments"])
+        || low.contains("call notes")
+    {
+        return "Meetings";
+    }
+    if has_word(&["research", "analyst", "news", "monitor", "watch", "trends", "competitor", "competitors", "market"]) {
+        return "Researcher";
+    }
+    if has_word(&["t3", "t3code", "code", "coding", "repo", "repos", "github", "git", "pr", "prs", "bug", "bugs", "deploy", "devops", "ci"])
+        || low.contains("pull request")
+    {
+        return "Coder";
+    }
+    if has_word(&["finance", "budget", "expense", "expenses", "spending", "invoice", "invoices", "billing", "stock", "stocks", "crypto", "portfolio", "tax", "taxes", "accounting"]) {
+        return "Finance";
+    }
+    if has_word(&["linkedin", "instagram", "tiktok", "youtube", "reddit", "followers"])
+        || low.contains("social media")
+    {
+        return "Social";
+    }
+    if has_word(&["travel", "flight", "flights", "hotel", "hotels", "trip", "itinerary"]) {
+        return "Travel";
+    }
+    if has_word(&["notes", "note", "notion", "obsidian", "memo", "memos"]) {
+        return "Notes";
+    }
+    if has_word(&["slides", "deck", "pptx", "presentation", "spreadsheet", "xlsx", "docx", "document", "documents", "report", "reports"]) {
+        return "Docs";
+    }
+    if has_word(&["write", "writing", "blog", "copy", "editor", "proofread", "article", "articles"]) {
+        return "Writer";
+    }
+    if has_word(&["support", "ticket", "tickets", "customer", "customers", "helpdesk"]) {
+        return "Support";
+    }
+    if has_word(&["sales", "lead", "leads", "crm", "outreach", "prospect", "prospects"]) {
+        return "Sales";
+    }
+    if has_word(&["whatsapp", "slack", "discord", "telegram", "dm", "dms", "message", "messages", "chat", "reply", "replies"]) {
+        return "Messenger";
+    }
+    if has_word(&["fitness", "workout", "gym", "health", "sleep", "habit", "habits", "coach"]) {
+        return "Coach";
+    }
+    if has_word(&["shop", "shopping", "deal", "deals", "price", "prices", "order", "orders", "amazon"]) {
+        return "Shopper";
+    }
+    if has_word(&["browser", "scrape", "automate", "workflow", "workflows"])
+        || low.contains("web operator")
+    {
+        return "Operator";
+    }
+    if has_word(&["study", "learn", "tutor", "exam", "flashcard", "flashcards", "language"]) {
+        return "Tutor";
+    }
+    if has_word(&["plan", "meals", "meal", "recipe", "recipes", "grocery", "groceries", "todo", "tasks", "reminder", "reminders", "briefing", "schedule", "daily"]) {
+        return "Planner";
+    }
+    "Companion"
+}
+
+/// Counts of resources cleaned up when a custom bot is deleted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeletedBotCleanup {
+    pub cards_closed: usize,
+    pub tasks_closed: usize,
+    pub routines_removed: usize,
+    pub notifications_removed: usize,
+}
+
+/// Close open cards, tasks, routines, and notifications belonging to a deleted bot.
+pub fn cleanup_deleted_bot_resources(
+    bot_id: &str,
+    cards: &crate::bot_cards::BotCardsStore,
+    tasks: &crate::bot_cards::BotTasksStore,
+    routines_path: Option<&Path>,
+) -> DeletedBotCleanup {
+    let cards_closed = cards.close_for_bot(bot_id);
+    let tasks_closed = tasks.close_for_bot(bot_id);
+    let routines_removed = match routines_path {
+        Some(path) => crate::scheduler::close_routines_for_bot_at(path, bot_id).unwrap_or(0),
+        None => 0,
+    };
+    let notifications_removed = crate::notify::remove_for_bot(bot_id);
+    DeletedBotCleanup {
+        cards_closed,
+        tasks_closed,
+        routines_removed,
+        notifications_removed,
+    }
+}
+
 pub fn builtin_bots() -> Vec<Bot> {
     let ts = "2026-12-01T00:00:00Z".to_string();
     vec![
@@ -655,7 +815,7 @@ impl BotStore {
     pub fn open(path: Option<PathBuf>) -> Self {
         let mut loaded = path
             .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::log::read_private(p).ok())
             .and_then(|b| serde_json::from_slice::<BotsDiskFile>(&b).ok())
             .map(|f| f.bots)
             .unwrap_or_default();
@@ -725,15 +885,7 @@ impl BotStore {
         let Some(ref path) = self.path else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&BotsDiskFile { bots: items.to_vec() }) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
-        }
+        let _ = crate::log::write_private_json(path, &BotsDiskFile { bots: items.to_vec() });
     }
 
     pub fn list(&self) -> Vec<Bot> {
@@ -1073,29 +1225,50 @@ impl BotStore {
 
     /// Create a bot conversationally (`"make me a bot that handles my X account"`).
     /// Returns `(bot, assignment_to_start_immediately)`.
+    /// Names are sensible short role nouns (never verbs or sentence fragments);
+    /// repeating the same request within 10 minutes or matching an existing bot's
+    /// name and job returns the existing bot instead of creating duplicates.
     pub fn create_from_conversation(&self, prompt: &str) -> anyhow::Result<(Bot, Option<String>)> {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.create_from_conversation_at(prompt, now_unix)
+    }
+
+    pub fn create_from_conversation_at(
+        &self,
+        prompt: &str,
+        now_unix: u64,
+    ) -> anyhow::Result<(Bot, Option<String>)> {
         let clean = prompt.trim();
         let low = clean.to_ascii_lowercase();
-        let is_x = low.contains("twitter") || low.contains(" x ") || low.ends_with(" x") || low.contains("x account");
-        let name = if is_x {
-            "Scout".to_string()
-        } else if low.contains("mail") || low.contains("gmail") || low.contains("inbox") {
-            "Courier".to_string()
-        } else if low.contains("news") || low.contains("watch") || low.contains("research") {
-            "Researcher".to_string()
-        } else {
-            clean
-                .split_whitespace()
-                .filter(|w| !matches!(w.to_ascii_lowercase().as_str(), "make" | "me" | "a" | "bot" | "that" | "to" | "for" | "my"))
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim()
-                .chars()
-                .take(28)
-                .collect::<String>()
-        };
+        let base_role = derive_conversation_role_name(clean);
+        let is_x = base_role == "Scout";
         let direct_task = extract_direct_assignment(clean);
+        let req_key = normalize_request_key(clean);
+        let job_key = normalize_job_key(clean);
+        let role_key = name_key(base_role);
+
+        let mut guard = self.bots.lock().unwrap();
+        // 1. Return existing custom bot if the same request arrived within 10 minutes,
+        //    or if an existing custom bot already has the same role name and job.
+        for existing in guard.iter().filter(|b| !b.builtin) {
+            let ex_req = normalize_request_key(&existing.description);
+            let ex_job = normalize_job_key(&existing.description);
+            let within_window = crate::time::parse_rfc3339(&existing.created_at)
+                .is_some_and(|created_ts| now_unix.saturating_sub(created_ts) <= CONVERSE_DEDUP_WINDOW_SECS);
+            let same_request = (!req_key.is_empty() && ex_req == req_key)
+                || (!job_key.is_empty() && ex_job == job_key);
+            if within_window && same_request {
+                return Ok((existing.clone(), direct_task));
+            }
+            let same_name = name_key(strip_numeric_suffix(&existing.name)) == role_key;
+            if same_name && !job_key.is_empty() && ex_job == job_key {
+                return Ok((existing.clone(), direct_task));
+            }
+        }
+
         let onboarding = if direct_task.is_some() {
             BotOnboarding {
                 state: "skipped".into(),
@@ -1126,9 +1299,7 @@ impl BotStore {
                 "Something else".into(),
             ]
         };
-        let mut guard = self.bots.lock().unwrap();
-        let base = if name.is_empty() { "Companion" } else { name.trim() };
-        let bot_name = reserve_name(&mut taken_names(&guard), base);
+        let bot_name = reserve_name(&mut taken_names(&guard), base_role);
         // Match the directory's starter portraits. Other prompts rotate through
         // the colorful presets without modifying any existing bot's appearance.
         let model = if low.contains("research analyst") {
@@ -1144,7 +1315,7 @@ impl BotStore {
             MODELS[guard.len() % MODELS.len()]
         };
         let preset = avatar_presets().into_iter().find(|preset| preset.model_3d == model);
-        let bot = self.upsert_locked(&mut guard, BotUpsert {
+        let mut bot = self.upsert_locked(&mut guard, BotUpsert {
             avatar: preset.map(|preset| preset.path),
             model_3d: Some(model.into()),
             name: Some(bot_name.clone()),
@@ -1159,6 +1330,15 @@ impl BotStore {
             onboarding: Some(onboarding),
             ..Default::default()
         })?;
+        // Stamp deterministic timestamp for window deduplication.
+        let ts = crate::time::rfc3339(now_unix);
+        if let Some(slot) = guard.iter_mut().find(|b| b.id == bot.id) {
+            slot.created_at = ts.clone();
+            slot.updated_at = ts.clone();
+            bot.created_at = ts.clone();
+            bot.updated_at = ts;
+            self.persist_locked(&guard);
+        }
         Ok((bot, direct_task))
     }
 
@@ -1182,16 +1362,26 @@ impl BotStore {
     }
 
     pub fn delete(&self, id: &str) -> anyhow::Result<()> {
-        let mut guard = self.bots.lock().unwrap();
-        let idx = guard
-            .iter()
-            .position(|b| b.id == id.trim())
-            .with_context(|| format!("unknown bot `{id}`"))?;
-        if guard[idx].builtin {
-            anyhow::bail!("Built-in bots cannot be deleted; edit, unpin, or clone instead");
-        }
-        guard.remove(idx);
-        self.persist_locked(&guard);
+        let deleted_id = {
+            let mut guard = self.bots.lock().unwrap();
+            let idx = guard
+                .iter()
+                .position(|b| b.id == id.trim())
+                .with_context(|| format!("unknown bot `{id}`"))?;
+            if guard[idx].builtin {
+                anyhow::bail!("Built-in bots cannot be deleted; edit, unpin, or clone instead");
+            }
+            let removed = guard.remove(idx);
+            self.persist_locked(&guard);
+            removed.id
+        };
+        let rpath = crate::scheduler::routines_path().ok();
+        let _ = cleanup_deleted_bot_resources(
+            &deleted_id,
+            crate::bot_cards::BotCardsStore::global(),
+            crate::bot_cards::BotTasksStore::global(),
+            rpath.as_deref(),
+        );
         Ok(())
     }
 }
@@ -1457,5 +1647,163 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn conversation_bot_uses_short_role_names_and_deduplicates_requests() {
+        let store = BotStore::open(None);
+        let t0 = 1_760_000_000u64;
+
+        // Sentence fragments / verbs must become sensible short role names.
+        let (mail_bot, _) = store
+            .create_from_conversation_at("Reply with a short summary to every client email", t0)
+            .unwrap();
+        assert_eq!(mail_bot.name, "Mail");
+
+        let (meet_bot, _) = store
+            .create_from_conversation_at("Create Meeting notes after every Friday standup", t0)
+            .unwrap();
+        assert_eq!(meet_bot.name, "Meetings");
+
+        let (res_bot, _) = store
+            .create_from_conversation_at("Make me a bot to research AI startups", t0)
+            .unwrap();
+        assert_eq!(res_bot.name, "Researcher");
+
+        let (msg_bot, _) = store
+            .create_from_conversation_at("Reply with thanks when someone messages me", t0)
+            .unwrap();
+        assert_eq!(msg_bot.name, "Messenger");
+
+        // Same request repeated within 10 minutes returns the existing bot (no duplicates).
+        let (res_dup_fast, _) = store
+            .create_from_conversation_at("Make me a bot to research AI startups", t0 + 120)
+            .unwrap();
+        assert_eq!(res_dup_fast.id, res_bot.id);
+
+        // Same name and job even after 10 minutes returns the existing bot.
+        let (res_dup_later, _) = store
+            .create_from_conversation_at("Create a bot to research AI startups", t0 + 3600)
+            .unwrap();
+        assert_eq!(res_dup_later.id, res_bot.id);
+
+        // A genuinely different research job creates a distinct bot.
+        let (other_res, _) = store
+            .create_from_conversation_at("Research biotech funding rounds", t0 + 120)
+            .unwrap();
+        assert_ne!(other_res.id, res_bot.id);
+        assert_eq!(other_res.name, "Researcher (2)");
+    }
+
+    #[test]
+    fn deleting_a_bot_closes_its_open_cards_tasks_routines_and_notifications() {
+        let dir = std::env::temp_dir().join(format!("tm-bot-del-cascade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bots_path = dir.join("bots.json");
+        let cards_path = dir.join("cards.json");
+        let tasks_path = dir.join("tasks.json");
+        let routines_path = dir.join("routines.json");
+        let inbox_path = dir.join("inbox.json");
+
+        let store = BotStore::for_test(bots_path);
+        let cards = crate::bot_cards::BotCardsStore::for_test(cards_path);
+        let tasks = crate::bot_cards::BotTasksStore::for_test(tasks_path);
+
+        let bot = store.upsert(named("Temporary Mail")).unwrap();
+        let keeper = store.upsert(named("Keeper")).unwrap();
+
+        cards.create(crate::bot_cards::Card {
+            id: "c-gone".into(),
+            bot_id: bot.id.clone(),
+            session_id: None,
+            kind: "question".into(),
+            created_at: 100,
+            status: "open".into(),
+            prompt: "Confirm?".into(),
+            options: vec!["Yes".into()],
+            multi: false,
+            allow_custom: false,
+            allow_skip: true,
+            payload: json!({}),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            audit_log: Vec::new(),
+        });
+        cards.create(crate::bot_cards::Card {
+            id: "c-keep".into(),
+            bot_id: keeper.id.clone(),
+            session_id: None,
+            kind: "question".into(),
+            created_at: 101,
+            status: "open".into(),
+            prompt: "Keep me?".into(),
+            options: vec!["Yes".into()],
+            multi: false,
+            allow_custom: false,
+            allow_skip: true,
+            payload: json!({}),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            audit_log: Vec::new(),
+        });
+        tasks.create_for_session(&bot.id, "s-gone", "Check inbox", "body");
+        tasks.create_for_session(&keeper.id, "s-keep", "Stay working", "body");
+
+        let now = crate::scheduler::WallClock::from_unix_offset(1_760_000_000, 0, "UTC");
+        crate::scheduler::upsert_routine_at(
+            &routines_path,
+            crate::scheduler::ComputerRoutine {
+                name: "Gone routine".into(),
+                kind: "cron".into(),
+                schedule: "0 9 * * *".into(),
+                prompt: "Check".into(),
+                bot_id: Some(bot.id.clone()),
+                ..Default::default()
+            },
+            &now,
+        )
+        .unwrap();
+        crate::scheduler::upsert_routine_at(
+            &routines_path,
+            crate::scheduler::ComputerRoutine {
+                name: "Keeper routine".into(),
+                kind: "cron".into(),
+                schedule: "0 9 * * *".into(),
+                prompt: "Check".into(),
+                bot_id: Some(keeper.id.clone()),
+                ..Default::default()
+            },
+            &now,
+        )
+        .unwrap();
+
+        crate::notify::with_test_inbox_path(Some(inbox_path), || {
+            crate::notify::push_inbox("bot_done", "Gone notice", "Done", Some(&format!("/?bot={}", bot.id)));
+            crate::notify::push_inbox("bot_done", "Keep notice", "Done", Some(&format!("/?bot={}", keeper.id)));
+
+            let cleanup = cleanup_deleted_bot_resources(&bot.id, &cards, &tasks, Some(&routines_path));
+            assert_eq!(cleanup.cards_closed, 1);
+            assert_eq!(cleanup.tasks_closed, 1);
+            assert_eq!(cleanup.routines_removed, 1);
+            assert_eq!(cleanup.notifications_removed, 1);
+
+            assert_eq!(cards.get("c-gone").unwrap().status, "cancelled");
+            assert_eq!(cards.get("c-keep").unwrap().status, "open");
+            assert_eq!(tasks.get_for_session("s-gone").unwrap().status, "stopped");
+            assert_eq!(tasks.get_for_session("s-keep").unwrap().status, "working");
+
+            let rem_routines = crate::scheduler::list_routines_at(&routines_path, &now);
+            assert_eq!(rem_routines.len(), 1);
+            assert_eq!(rem_routines[0].bot_id.as_deref(), Some(keeper.id.as_str()));
+
+            let rem_notifs = crate::notify::list_inbox();
+            assert_eq!(rem_notifs.len(), 1);
+            assert_eq!(rem_notifs[0].title, "Keep notice");
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

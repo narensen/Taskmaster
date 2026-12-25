@@ -31,6 +31,86 @@ const MIN_AGENT_ONCE_DELAY_SECS: u64 = 15;
 const MIN_USER_ONCE_DELAY_SECS: u64 = 5;
 const MAX_ONCE_HORIZON_SECS: u64 = 90 * 86_400;
 const TICK_SECS: u64 = 10;
+/// Delay before a failed scheduled run is retried once (2 minutes).
+pub const RETRY_DELAY_SECS: u64 = 120;
+/// Maximum lateness for running a missed one-shot promise after sleep or shutdown (6 hours).
+pub const MAX_ONESHOT_LATE_SECS: u64 = 6 * 3600;
+/// Session origin tag for scheduled promises (matches `docs/rebuild-plan.md`).
+pub const PROMISE_SESSION_ORIGIN: &str = "promise";
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Map legacy/adapter provider aliases to canonical harness names.
+pub fn canonical_provider_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => "agy".into(),
+        "grok-build" | "grok" => "grok".into(),
+        "claude-code" | "claude" => "claude".into(),
+        "codex" => "codex".into(),
+        "opencode" => "opencode".into(),
+        "openrouter" => "openrouter".into(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Validate that a provider name resolves and return its canonical name.
+pub fn resolve_routine_provider(raw: &str) -> Result<String> {
+    let canonical = canonical_provider_name(raw);
+    if canonical.is_empty() {
+        bail!("provider name cannot be empty");
+    }
+    tm_harness::harness(&canonical)
+        .with_context(|| format!("unknown provider `{}`", raw.trim()))?;
+    Ok(canonical)
+}
+
+/// Compute the `(origin, title)` metadata passed to `start_for_bot_from` for a routine session.
+pub fn routine_session_meta(routine: &ComputerRoutine) -> (&'static str, String) {
+    let clean = routine.name.trim();
+    let title = if clean.is_empty() {
+        "Scheduled promise".to_string()
+    } else {
+        clean.chars().take(120).collect()
+    };
+    (PROMISE_SESSION_ORIGIN, title)
+}
+
+/// Single place in `scheduler.rs` that starts a Computer session for a scheduled run.
+/// Once `ComputerTeamManager::start_for_bot_from(origin, title, ...)` merges from the engine
+/// branch, replace the `team.start_for_bot(...)` call below with a one-line call to
+/// `team.start_for_bot_from(origin, Some(title), ...)`.
+#[allow(clippy::too_many_arguments)]
+fn start_scheduled_session(
+    team: &Arc<ComputerTeamManager>,
+    origin: &str,
+    title: String,
+    prompt: String,
+    harness_id: String,
+    model: Option<String>,
+    parent_session_id: Option<String>,
+    project: PathBuf,
+    live: Arc<Live>,
+    records: Records,
+    chain_depth: u32,
+    bot_id: Option<String>,
+) -> Result<crate::computer_team::ComputerSession> {
+    let _ = (origin, title);
+    team.start_for_bot(
+        prompt,
+        harness_id,
+        model,
+        parent_session_id,
+        Vec::new(),
+        project,
+        live,
+        records,
+        chain_depth,
+        bot_id,
+    )
+}
 
 static SCHEDULE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ROUTINE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -204,7 +284,17 @@ pub struct ScheduledRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_slot_minute: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failure_notified: bool,
 }
 
 impl Default for ScheduledRun {
@@ -227,7 +317,12 @@ impl Default for ScheduledRun {
             last_acknowledged_at: None,
             last_acknowledged_note: None,
             last_slot_minute: None,
+            next_run_unix: None,
             next_run_at: None,
+            retry_count: 0,
+            retry_at_unix: None,
+            last_error: None,
+            failure_notified: false,
         }
     }
 }
@@ -294,7 +389,19 @@ pub struct ComputerRoutine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_slot_minute: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failure_notified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_succeeded_at: Option<String>,
     /// Optional structured watch pipeline configuration (`kind == "feed"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<crate::watch_engine::WatchSpec>,
@@ -332,7 +439,13 @@ impl Default for ComputerRoutine {
             last_acknowledged_at: None,
             last_acknowledged_note: None,
             last_slot_minute: None,
+            next_run_unix: None,
             next_run_at: None,
+            retry_count: 0,
+            retry_at_unix: None,
+            last_error: None,
+            failure_notified: false,
+            last_succeeded_at: None,
             watch: None,
             created_at: String::new(),
         }
@@ -343,19 +456,44 @@ fn store_path(project: &Path) -> PathBuf {
     project.join(".taskmaster").join("schedules.json")
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ROUTINES_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_test_routines_path<R>(override_path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_ROUTINES_PATH.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_ROUTINES_PATH.with(|cell| cell.replace(override_path));
+    let _guard = Guard(prev);
+    f()
+}
+
 pub fn routines_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".taskmaster").join("computer-routines.json"))
+    #[cfg(test)]
+    {
+        if let Some(p) = TEST_ROUTINES_PATH.with(|cell| cell.borrow().clone()) {
+            return Ok(p);
+        }
+        Ok(std::env::temp_dir()
+            .join(format!("tm-test-state-{}", std::process::id()))
+            .join("computer-routines.json"))
+    }
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        Ok(PathBuf::from(home).join(".taskmaster").join("computer-routines.json"))
+    }
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::log::write_private_json(path, value)
 }
 
 /// Expand preset keywords into standard 5-field cron strings and validate syntax.
@@ -713,6 +851,10 @@ pub fn parse_future_when(
 }
 
 fn refresh_sched_next_run(item: &mut ScheduledRun, now: &WallClock) {
+    if let Some(retry_at) = item.retry_at_unix {
+        item.next_run_at = Some(crate::time::rfc3339(retry_at));
+        return;
+    }
     if !item.enabled {
         item.next_run_at = None;
         return;
@@ -720,7 +862,10 @@ fn refresh_sched_next_run(item: &mut ScheduledRun, now: &WallClock) {
     if item.kind == "once" {
         item.next_run_at = item.run_at.clone();
     } else {
-        item.next_run_at = next_cron_unix(&item.schedule, now).map(crate::time::rfc3339);
+        item.next_run_at = item
+            .next_run_unix
+            .or_else(|| next_cron_unix(&item.schedule, now))
+            .map(crate::time::rfc3339);
     }
 }
 
@@ -749,6 +894,10 @@ fn path_mtime_secs(target: &str) -> Option<u64> {
 }
 
 fn refresh_routine_next_run(r: &mut ComputerRoutine, now: &WallClock) {
+    if let Some(retry_at) = r.retry_at_unix {
+        r.next_run_at = Some(crate::time::rfc3339(retry_at));
+        return;
+    }
     if !r.enabled {
         r.next_run_at = None;
         return;
@@ -765,14 +914,89 @@ fn refresh_routine_next_run(r: &mut ComputerRoutine, now: &WallClock) {
                 .unwrap_or_else(|| "On file change".into()),
         );
     } else {
-        r.next_run_at = next_cron_unix(&r.schedule, now).map(crate::time::rfc3339);
+        r.next_run_at = r
+            .next_run_unix
+            .or_else(|| next_cron_unix(&r.schedule, now))
+            .map(crate::time::rfc3339);
     }
+}
+
+/// A one-shot promise may only be automatically deleted once it has finished
+/// successfully or the person has been told why it failed or was missed.
+pub fn can_delete_once_routine(r: &ComputerRoutine) -> bool {
+    if r.kind != "once" {
+        return true;
+    }
+    r.last_status.as_deref() == Some("done")
+        || r.last_status.as_deref() == Some("acknowledged")
+        || r.failure_notified
+}
+
+fn plain_failure_reason(raw: &str) -> String {
+    let scrubbed = crate::redact::redact_with_runtime(raw);
+    let first_line = scrubbed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned = first_line
+        .strip_prefix("Error:")
+        .or_else(|| first_line.strip_prefix("error:"))
+        .unwrap_or(first_line)
+        .trim();
+    if cleaned.is_empty() {
+        "the scheduled run did not finish".into()
+    } else {
+        cleaned.chars().take(200).collect()
+    }
+}
+
+fn routine_notify_route(r: &ComputerRoutine, session_id: Option<&str>) -> Option<String> {
+    if let Some(ref bid) = r.bot_id
+        && !bid.trim().is_empty()
+    {
+        return Some(format!("/?bot={}", bid.trim()));
+    }
+    if let Some(sid) = session_id
+        && !sid.trim().is_empty()
+    {
+        return Some(format!("/computer?session={}", sid.trim()));
+    }
+    Some("/computer".into())
+}
+
+/// Load routines from disk under `routine_lock()` and repair any legacy provider aliases in place.
+fn read_routines_locked(path: &Path) -> Vec<ComputerRoutine> {
+    let Ok(bytes) = crate::log::read_private(path) else {
+        return Vec::new();
+    };
+    let mut list: Vec<ComputerRoutine> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let mut repaired = false;
+    for r in &mut list {
+        if let Some(ref raw) = r.harness {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                r.harness = None;
+                repaired = true;
+            } else {
+                let canonical = canonical_provider_name(trimmed);
+                if canonical != *raw {
+                    r.harness = Some(canonical);
+                    repaired = true;
+                }
+            }
+        }
+    }
+    if repaired {
+        let _ = write_json_atomic(path, &list);
+    }
+    list
 }
 
 pub fn list(project: &Path) -> Vec<ScheduledRun> {
     let _g = sched_lock().lock().unwrap();
     let now = local_clock_now();
-    let Ok(bytes) = std::fs::read(store_path(project)) else {
+    let Ok(bytes) = crate::log::read_private(&store_path(project)) else {
         return Vec::new();
     };
     let mut items: Vec<ScheduledRun> = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -808,18 +1032,20 @@ pub fn upsert(project: &Path, mut item: ScheduledRun) -> Result<ScheduledRun> {
         };
         item.run_at_unix = Some(ts);
         item.run_at = Some(crate::time::rfc3339(ts));
+        item.next_run_unix = Some(ts);
         item.schedule = label;
     } else {
         item.kind = "cron".into();
         item.schedule = normalize_cron(&item.schedule)?;
         item.run_at_unix = None;
         item.run_at = None;
+        item.next_run_unix = next_cron_unix(&item.schedule, &now);
     }
     let _g = sched_lock().lock().unwrap();
     if item.id.trim().is_empty() {
         item.id = format!("sc-{}", crate::secret::random_hex(4)?);
     }
-    let mut items: Vec<ScheduledRun> = std::fs::read(store_path(project))
+    let mut items: Vec<ScheduledRun> = crate::log::read_private(&store_path(project))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -848,7 +1074,7 @@ pub fn upsert(project: &Path, mut item: ScheduledRun) -> Result<ScheduledRun> {
 pub fn toggle(project: &Path, id: &str, enabled: bool) -> Result<Option<ScheduledRun>> {
     let now = local_clock_now();
     let _g = sched_lock().lock().unwrap();
-    let mut items: Vec<ScheduledRun> = std::fs::read(store_path(project))
+    let mut items: Vec<ScheduledRun> = crate::log::read_private(&store_path(project))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -856,6 +1082,16 @@ pub fn toggle(project: &Path, id: &str, enabled: bool) -> Result<Option<Schedule
     for item in &mut items {
         if item.id == id {
             item.enabled = enabled;
+            if enabled {
+                item.retry_count = 0;
+                item.retry_at_unix = None;
+                item.failure_notified = false;
+                if item.kind != "once" {
+                    item.next_run_unix = next_cron_unix(&item.schedule, &now);
+                }
+            } else {
+                item.retry_at_unix = None;
+            }
             refresh_sched_next_run(item, &now);
             updated = Some(item.clone());
         }
@@ -868,7 +1104,7 @@ pub fn toggle(project: &Path, id: &str, enabled: bool) -> Result<Option<Schedule
 
 pub fn remove(project: &Path, id: &str) -> Result<bool> {
     let _g = sched_lock().lock().unwrap();
-    let mut items: Vec<ScheduledRun> = std::fs::read(store_path(project))
+    let mut items: Vec<ScheduledRun> = crate::log::read_private(&store_path(project))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -884,7 +1120,7 @@ pub fn get_schedule(project: &Path, id: &str) -> Option<ScheduledRun> {
 
 pub fn mark_ran(project: &Path, id: &str, run_id: &str) -> Result<()> {
     let _g = sched_lock().lock().unwrap();
-    let mut items: Vec<ScheduledRun> = std::fs::read(store_path(project))
+    let mut items: Vec<ScheduledRun> = crate::log::read_private(&store_path(project))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -893,46 +1129,148 @@ pub fn mark_ran(project: &Path, id: &str, run_id: &str) -> Result<()> {
             item.last_run_at = Some(crate::time::rfc3339_now());
             item.last_run_id = Some(run_id.to_string());
             item.last_status = Some("started".into());
+            item.retry_count = 0;
+            item.retry_at_unix = None;
+            item.last_error = None;
+            item.failure_notified = false;
         }
     }
     save_all_locked(project, &items)
 }
 
-pub fn claim_due_schedules(project: &Path, now: &WallClock) -> Vec<ScheduledRun> {
-    let _g = sched_lock().lock().unwrap();
-    let path = store_path(project);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    let mut items: Vec<ScheduledRun> = serde_json::from_slice(&bytes).unwrap_or_default();
-    let slot_min = (now.unix_secs / 60) as i64;
-    let mut due = Vec::new();
-    let mut dirty = false;
-    for item in &mut items {
-        if !item.enabled {
-            continue;
+pub fn handle_schedule_failure(project: &Path, id: &str, raw_error: &str, now_unix: u64) {
+    let reason = plain_failure_reason(raw_error);
+    let mut notify_payload: Option<(String, String)> = None;
+    {
+        let _g = sched_lock().lock().unwrap();
+        let mut items: Vec<ScheduledRun> = crate::log::read_private(&store_path(project))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut changed = false;
+        for item in &mut items {
+            if item.id == id {
+                item.last_error = Some(reason.clone());
+                if item.retry_count == 0 {
+                    let retry_at = now_unix.saturating_add(RETRY_DELAY_SECS);
+                    item.retry_count = 1;
+                    item.retry_at_unix = Some(retry_at);
+                    item.last_status = Some("retrying".into());
+                    item.next_run_at = Some(crate::time::rfc3339(retry_at));
+                } else {
+                    item.retry_at_unix = None;
+                    item.last_status = Some("failed".into());
+                    if !item.failure_notified {
+                        item.failure_notified = true;
+                        notify_payload = Some((
+                            format!("Could not start \"{}\"", item.name),
+                            format!("\"{}\" was not started after retrying once: {reason}", item.name),
+                        ));
+                    }
+                }
+                changed = true;
+            }
         }
-        let is_due = if item.kind == "once" {
-            item.run_at_unix.is_some_and(|ts| now.unix_secs >= ts)
-        } else {
-            item.last_slot_minute != Some(slot_min)
-                && matches_cron(&item.schedule, now.min, now.hour, now.dom, now.month, now.dow)
-        };
-        if !is_due {
-            continue;
+        if changed {
+            let _ = save_all_locked(project, &items);
         }
-        dirty = true;
-        item.last_slot_minute = Some(slot_min);
-        item.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
-        item.run_count = item.run_count.saturating_add(1);
-        item.last_status = Some("starting".into());
-        if item.kind == "once" {
-            item.enabled = false;
-        }
-        due.push(item.clone());
     }
-    if dirty {
-        let _ = save_all_locked(project, &items);
+    if let Some((title, detail)) = notify_payload {
+        crate::notify::notify_once(Some(project), "promise_failed", &title, &detail, None, true);
+    }
+}
+
+pub fn claim_due_schedules(project: &Path, now: &WallClock) -> Vec<ScheduledRun> {
+    let mut missed_notices: Vec<(String, String)> = Vec::new();
+    let due = {
+        let _g = sched_lock().lock().unwrap();
+        let path = store_path(project);
+        let Ok(bytes) = crate::log::read_private(&path) else {
+            return Vec::new();
+        };
+        let mut items: Vec<ScheduledRun> = serde_json::from_slice(&bytes).unwrap_or_default();
+        let slot_min = (now.unix_secs / 60) as i64;
+        let mut due = Vec::new();
+        let mut dirty = false;
+        // 6 ticks/min (every 10s) × project schedules; each check is O(1).
+        for item in &mut items {
+            if let Some(retry_at) = item.retry_at_unix {
+                if item.kind != "once" && !item.enabled {
+                    continue;
+                }
+                if now.unix_secs < retry_at {
+                    continue;
+                }
+                dirty = true;
+                item.retry_at_unix = None;
+                item.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
+                item.run_count = item.run_count.saturating_add(1);
+                item.last_status = Some("starting".into());
+                due.push(item.clone());
+                continue;
+            }
+            if !item.enabled {
+                continue;
+            }
+            let is_due = if item.kind == "once" {
+                if let Some(ts) = item.run_at_unix
+                    && now.unix_secs >= ts
+                {
+                    if now.unix_secs.saturating_sub(ts) >= MAX_ONESHOT_LATE_SECS {
+                        dirty = true;
+                        item.enabled = false;
+                        item.next_run_at = None;
+                        item.last_status = Some("missed".into());
+                        item.last_error = Some("missed by more than 6 hours while the app was off or asleep".into());
+                        if !item.failure_notified {
+                            item.failure_notified = true;
+                            missed_notices.push((
+                                format!("Missed scheduled run: \"{}\"", item.name),
+                                format!(
+                                    "\"{}\" was scheduled for {}, more than 6 hours ago while the app was off or asleep, so it was not run.",
+                                    item.name, item.schedule
+                                ),
+                            ));
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                item.last_slot_minute != Some(slot_min)
+                    && (matches_cron(&item.schedule, now.min, now.hour, now.dom, now.month, now.dow)
+                        || item.next_run_unix.is_some_and(|next_ts| now.unix_secs >= next_ts))
+            };
+            if !is_due {
+                continue;
+            }
+            dirty = true;
+            item.last_slot_minute = Some(slot_min);
+            item.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
+            item.run_count = item.run_count.saturating_add(1);
+            item.last_status = Some("starting".into());
+            item.retry_count = 0;
+            item.retry_at_unix = None;
+            item.failure_notified = false;
+            if item.kind == "once" {
+                item.enabled = false;
+                item.next_run_at = None;
+            } else {
+                item.next_run_unix = next_cron_unix(&item.schedule, now);
+                item.next_run_at = item.next_run_unix.map(crate::time::rfc3339);
+            }
+            due.push(item.clone());
+        }
+        if dirty {
+            let _ = save_all_locked(project, &items);
+        }
+        due
+    };
+    for (title, detail) in missed_notices {
+        crate::notify::notify_once(Some(project), "promise_missed", &title, &detail, None, true);
     }
     due
 }
@@ -950,10 +1288,7 @@ pub fn list_routines() -> Vec<ComputerRoutine> {
 
 pub fn list_routines_at(path: &Path, now: &WallClock) -> Vec<ComputerRoutine> {
     let _g = routine_lock().lock().unwrap();
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let mut items: Vec<ComputerRoutine> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let mut items = read_routines_locked(path);
     for r in &mut items {
         refresh_routine_next_run(r, now);
     }
@@ -1001,6 +1336,15 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
     {
         bail!("saved macro `{mac}` not found");
     }
+    // Validate that any specified provider resolves and store its canonical name.
+    if let Some(raw_harness) = item.harness.as_deref() {
+        let trimmed = raw_harness.trim();
+        if trimmed.is_empty() {
+            item.harness = None;
+        } else {
+            item.harness = Some(resolve_routine_provider(trimmed)?);
+        }
+    }
     item.mode = match item.mode.trim().to_ascii_lowercase().as_str() {
         "host" | "screen" => "host".into(),
         "keep" => "keep".into(),
@@ -1027,6 +1371,7 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         };
         item.run_at_unix = Some(ts);
         item.run_at = Some(crate::time::rfc3339(ts));
+        item.next_run_unix = Some(ts);
         item.schedule = label;
     } else if item.kind == "cron" || item.kind == "feed" {
         let sched_raw = if item.schedule.trim().is_empty() && item.kind == "feed" {
@@ -1041,6 +1386,7 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         item.schedule = norm;
         item.run_at_unix = None;
         item.run_at = None;
+        item.next_run_unix = next_cron_unix(&item.schedule, now);
     } else if item.kind == "webhook" {
         if item
             .webhook_token
@@ -1054,6 +1400,7 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         }
         item.run_at_unix = None;
         item.run_at = None;
+        item.next_run_unix = None;
     } else if item.kind == "watch" {
         let wp = item
             .watch_path
@@ -1080,6 +1427,7 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         item.watch_path = Some(expanded);
         item.run_at_unix = None;
         item.run_at = None;
+        item.next_run_unix = None;
     } else {
         bail!("routine `kind` must be `once`, `cron`, `feed`, `webhook`, or `watch`");
     }
@@ -1088,10 +1436,7 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
     }
 
     let _g = routine_lock().lock().unwrap();
-    let mut list: Vec<ComputerRoutine> = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut list = read_routines_locked(path);
     if item.id.trim().is_empty() {
         item.id = format!("rt-{}", crate::secret::random_hex(4)?);
     }
@@ -1127,7 +1472,11 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         *existing = item.clone();
     } else {
         if list.len() >= MAX_ROUTINES {
-            if let Some(pos) = list.iter().rposition(|r| !r.enabled && r.kind == "once") {
+            // Never evict a one-shot before it finished successfully or the person was told.
+            if let Some(pos) = list
+                .iter()
+                .rposition(|r| r.kind == "once" && !r.enabled && can_delete_once_routine(r))
+            {
                 list.remove(pos);
             } else {
                 bail!("maximum saved routines ({MAX_ROUTINES}) reached; delete unused routines first");
@@ -1152,10 +1501,7 @@ pub fn toggle_routine_at(
     now: &WallClock,
 ) -> Result<Option<ComputerRoutine>> {
     let _g = routine_lock().lock().unwrap();
-    let mut list: Vec<ComputerRoutine> = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut list = read_routines_locked(path);
     let mut updated = None;
     for r in &mut list {
         if r.id == id {
@@ -1163,8 +1509,18 @@ pub fn toggle_routine_at(
                 bail!("this one-shot task already passed; edit `when` or create a new schedule");
             }
             r.enabled = enabled;
-            if enabled && let Some(watch) = &mut r.watch {
-                watch.backoff = Default::default();
+            if enabled {
+                r.retry_count = 0;
+                r.retry_at_unix = None;
+                r.failure_notified = false;
+                if matches!(r.kind.as_str(), "cron" | "feed") {
+                    r.next_run_unix = next_cron_unix(&r.schedule, now);
+                }
+                if let Some(watch) = &mut r.watch {
+                    watch.backoff = Default::default();
+                }
+            } else {
+                r.retry_at_unix = None;
             }
             refresh_routine_next_run(r, now);
             updated = Some(r.clone());
@@ -1183,17 +1539,37 @@ pub fn remove_routine(id: &str) -> Result<bool> {
 
 pub fn remove_routine_at(path: &Path, id: &str) -> Result<bool> {
     let _g = routine_lock().lock().unwrap();
-    let mut list: Vec<ComputerRoutine> = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut list = read_routines_locked(path);
     let before = list.len();
     list.retain(|r| r.id != id);
     write_json_atomic(path, &list)?;
     Ok(list.len() != before)
 }
 
-/// Remove all disabled one-shot history entries while leaving active tasks & recurring routines intact.
+/// Remove all routines belonging to a deleted bot so nothing fires or points to a gone bot.
+pub fn close_routines_for_bot(bot_id: &str) -> Result<usize> {
+    let path = routines_path()?;
+    close_routines_for_bot_at(&path, bot_id)
+}
+
+pub fn close_routines_for_bot_at(path: &Path, bot_id: &str) -> Result<usize> {
+    let target = bot_id.trim();
+    if target.is_empty() || !path.exists() {
+        return Ok(0);
+    }
+    let _g = routine_lock().lock().unwrap();
+    let mut list = read_routines_locked(path);
+    let before = list.len();
+    list.retain(|r| r.bot_id.as_deref() != Some(target));
+    let removed = before.saturating_sub(list.len());
+    if removed > 0 {
+        write_json_atomic(path, &list)?;
+    }
+    Ok(removed)
+}
+
+/// Remove completed or notified one-shot history entries while never deleting an
+/// unfinished/unnotified one-shot or active recurring routine.
 pub fn clear_completed_routines() -> Result<usize> {
     let path = routines_path()?;
     clear_completed_routines_at(&path)
@@ -1201,12 +1577,9 @@ pub fn clear_completed_routines() -> Result<usize> {
 
 pub fn clear_completed_routines_at(path: &Path) -> Result<usize> {
     let _g = routine_lock().lock().unwrap();
-    let mut list: Vec<ComputerRoutine> = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut list = read_routines_locked(path);
     let before = list.len();
-    list.retain(|r| r.kind != "once" || r.enabled);
+    list.retain(|r| r.kind != "once" || r.enabled || !can_delete_once_routine(r));
     let removed = before.saturating_sub(list.len());
     if removed > 0 {
         write_json_atomic(path, &list)?;
@@ -1217,10 +1590,7 @@ pub fn clear_completed_routines_at(path: &Path) -> Result<usize> {
 pub fn record_routine_status(id: &str, session_id: Option<&str>, status: &str) {
     let Ok(path) = routines_path() else { return };
     let _g = routine_lock().lock().unwrap();
-    let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut list = read_routines_locked(&path);
     let mut changed = false;
     for r in &mut list {
         if r.id == id {
@@ -1236,6 +1606,187 @@ pub fn record_routine_status(id: &str, session_id: Option<&str>, status: &str) {
     }
 }
 
+/// Record a successful routine run, clearing retry/error state.
+pub fn record_routine_success_at(path: &Path, id: &str, session_id: Option<&str>, now_unix: u64) {
+    let _g = routine_lock().lock().unwrap();
+    let mut list = read_routines_locked(path);
+    let mut changed = false;
+    for r in &mut list {
+        if r.id == id {
+            if let Some(sid) = session_id {
+                r.last_run_id = Some(sid.to_string());
+            }
+            r.last_status = Some("done".into());
+            r.retry_count = 0;
+            r.retry_at_unix = None;
+            r.last_error = None;
+            r.failure_notified = false;
+            r.last_succeeded_at = Some(crate::time::rfc3339(now_unix));
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write_json_atomic(path, &list);
+    }
+}
+
+/// Outcome of handling a scheduled routine failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutineFailureAction {
+    RetryScheduled { retry_at_unix: u64 },
+    NotifiedFailure,
+    AlreadyNotified,
+    NotFound,
+}
+
+/// Handle a failed scheduled run (failed to start or session ended as failed):
+/// retry once after 2 minutes (`RETRY_DELAY_SECS`), then notify the person once in plain words.
+pub fn handle_routine_failure_at(
+    path: &Path,
+    id: &str,
+    session_id: Option<&str>,
+    raw_error: &str,
+    now_unix: u64,
+    project: Option<&Path>,
+) -> RoutineFailureAction {
+    let reason = plain_failure_reason(raw_error);
+    let mut notify_info: Option<(String, String, Option<String>, bool)> = None;
+    let action = {
+        let _g = routine_lock().lock().unwrap();
+        let mut list = read_routines_locked(path);
+        let Some(r) = list.iter_mut().find(|r| r.id == id) else {
+            return RoutineFailureAction::NotFound;
+        };
+        if let Some(sid) = session_id {
+            r.last_run_id = Some(sid.to_string());
+        }
+        r.last_error = Some(reason.clone());
+        let outcome = if r.retry_count == 0 {
+            let retry_at = now_unix.saturating_add(RETRY_DELAY_SECS);
+            r.retry_count = 1;
+            r.retry_at_unix = Some(retry_at);
+            r.last_status = Some("retrying".into());
+            r.next_run_at = Some(crate::time::rfc3339(retry_at));
+            crate::log::note(&format!(
+                "scheduler: `{}` failed; retrying once in 2 minutes ({reason})",
+                r.name
+            ));
+            RoutineFailureAction::RetryScheduled { retry_at_unix: retry_at }
+        } else {
+            r.retry_at_unix = None;
+            r.last_status = Some("failed".into());
+            if r.failure_notified {
+                RoutineFailureAction::AlreadyNotified
+            } else {
+                r.failure_notified = true;
+                let title = format!("Could not finish \"{}\"", r.name);
+                let detail = format!(
+                    "\"{}\" was not done after retrying once: {reason}",
+                    r.name
+                );
+                let route = routine_notify_route(r, session_id);
+                notify_info = Some((title, detail, route, r.notify));
+                RoutineFailureAction::NotifiedFailure
+            }
+        };
+        let _ = write_json_atomic(path, &list);
+        outcome
+    };
+    if let Some((title, detail, route, send_os)) = notify_info {
+        crate::notify::notify_once(project, "promise_failed", &title, &detail, route.as_deref(), send_os);
+    }
+    action
+}
+
+struct MissedNotice {
+    title: String,
+    detail: String,
+    route: Option<String>,
+    send_os: bool,
+    routine_id: String,
+    routine_name: String,
+    bot_id: Option<String>,
+}
+
+/// On daemon startup, recover any routines left `"running"` when the previous daemon shut down.
+/// Unfinished one-shots under 6 hours late are queued to run immediately once; older ones are reported missed.
+pub fn recover_interrupted_routines_at(
+    path: &Path,
+    now: &WallClock,
+    project: Option<&Path>,
+) -> usize {
+    let mut missed_notices: Vec<MissedNotice> = Vec::new();
+    let recovered = {
+        let _g = routine_lock().lock().unwrap();
+        let mut list = read_routines_locked(path);
+        let mut count = 0usize;
+        for r in &mut list {
+            if r.last_status.as_deref() != Some("running") {
+                continue;
+            }
+            count += 1;
+            if r.kind == "once" && !r.failure_notified {
+                let late_secs = r
+                    .run_at_unix
+                    .map(|ts| now.unix_secs.saturating_sub(ts))
+                    .unwrap_or(0);
+                if late_secs < MAX_ONESHOT_LATE_SECS && r.retry_count == 0 {
+                    r.retry_count = 1;
+                    r.retry_at_unix = Some(now.unix_secs);
+                    r.last_status = Some("retrying".into());
+                    r.next_run_at = Some(crate::time::rfc3339(now.unix_secs));
+                } else {
+                    r.enabled = false;
+                    r.retry_at_unix = None;
+                    r.next_run_at = None;
+                    r.last_status = Some("missed".into());
+                    r.failure_notified = true;
+                    let reason = "the app shut down before this scheduled task finished";
+                    r.last_error = Some(reason.into());
+                    let title = format!("Missed promise: \"{}\"", r.name);
+                    let detail = format!("\"{}\" was not done because {reason}.", r.name);
+                    let route = routine_notify_route(r, r.last_run_id.as_deref());
+                    missed_notices.push(MissedNotice {
+                        title,
+                        detail,
+                        route,
+                        send_os: r.notify,
+                        routine_id: r.id.clone(),
+                        routine_name: r.name.clone(),
+                        bot_id: r.bot_id.clone(),
+                    });
+                }
+            } else if r.kind != "once" {
+                r.last_status = Some("interrupted".into());
+            }
+        }
+        if count > 0 {
+            let _ = write_json_atomic(path, &list);
+        }
+        count
+    };
+    for m in missed_notices {
+        record_routine_history(
+            &m.routine_id,
+            &m.routine_name,
+            "once",
+            m.bot_id.as_deref(),
+            "missed",
+            None,
+            Some(m.detail.clone()),
+        );
+        crate::notify::notify_once(
+            project,
+            "promise_missed",
+            &m.title,
+            &m.detail,
+            m.route.as_deref(),
+            m.send_os,
+        );
+    }
+    recovered
+}
+
 /// A scan can finish after an edit, pause, deletion or another manual scan.
 /// Only the claim still on disk may advance cursors or deliver results.
 fn update_routine_watch_state_at(
@@ -1244,7 +1795,7 @@ fn update_routine_watch_state_at(
     watch: &crate::watch_engine::WatchSpec,
 ) -> Result<bool> {
     let _g = routine_lock().lock().unwrap();
-    let mut list: Vec<ComputerRoutine> = serde_json::from_slice(&std::fs::read(path)?)?;
+    let mut list = read_routines_locked(path);
     let Some(current) = list.iter_mut().find(|r| r.id == claimed.id) else {
         return Ok(false);
     };
@@ -1362,97 +1913,236 @@ pub fn claim_due_routines_with_digest_at(
     host_busy: bool,
     has_pending_digest: impl Fn(&str) -> bool,
 ) -> Vec<ComputerRoutine> {
-    let _g = routine_lock().lock().unwrap();
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let mut list: Vec<ComputerRoutine> = serde_json::from_slice(&bytes).unwrap_or_default();
-    let slot_min = (now.unix_secs / 60) as i64;
-    let mut claimed = Vec::new();
-    let mut dirty = false;
-    for r in &mut list {
-        if !r.enabled {
-            continue;
+    let mut missed_notices: Vec<MissedNotice> = Vec::new();
+    let claimed = {
+        let _g = routine_lock().lock().unwrap();
+        let mut list = read_routines_locked(path);
+        if list.is_empty() {
+            return Vec::new();
         }
-        if let Some(ref w) = r.watch {
-            if w.backoff.paused_reason.is_some() {
-                continue;
-            }
-            if let Some(retry_at) = w.backoff.next_retry_at
-                && now.unix_secs < retry_at
+        let slot_min = (now.unix_secs / 60) as i64;
+        let mut claimed = Vec::new();
+        let mut dirty = false;
+        // 6 ticks/min (every 10s) × at most MAX_ROUTINES (48) routines; each check is O(1).
+        for r in &mut list {
+            // Overlap guard: skip if the previous triggered session is still active.
+            if let Some(ref prev_id) = r.last_run_id
+                && let Some(st) = active_sessions.get(prev_id)
+                && matches!(st.as_str(), "running" | "needs_human")
             {
                 continue;
             }
-        }
-        // Overlap guard: skip if the previous triggered session is still active.
-        if let Some(ref prev_id) = r.last_run_id
-            && let Some(st) = active_sessions.get(prev_id)
-            && matches!(st.as_str(), "running" | "needs_human")
-        {
-            continue;
-        }
-        // Defer virtual desktop switches while an interactive host-screen session is running.
-        if r.mode == "virtual" && host_busy {
-            continue;
-        }
-        let is_due = if r.kind == "once" {
-            r.run_at_unix.is_some_and(|ts| now.unix_secs >= ts)
-        } else if r.kind == "webhook" {
-            false
-        } else if r.kind == "watch" {
-            if let Some(ref wp) = r.watch_path
-                && let Some(cur_mtime) = path_mtime_secs(wp)
-            {
-                let prev = r.last_watch_mtime.unwrap_or(0);
-                if cur_mtime > prev {
-                    r.last_watch_mtime = Some(cur_mtime);
-                    true
+            // Pending 2-minute retry takes precedence (even when a one-shot already flipped `enabled = false`).
+            if let Some(retry_at) = r.retry_at_unix {
+                if r.kind != "once" && !r.enabled {
+                    continue;
+                }
+                if now.unix_secs < retry_at {
+                    continue;
+                }
+                if r.mode == "virtual" && host_busy {
+                    continue;
+                }
+                if r.kind == "once"
+                    && now.unix_secs.saturating_sub(retry_at) >= MAX_ONESHOT_LATE_SECS
+                {
+                    dirty = true;
+                    r.enabled = false;
+                    r.retry_at_unix = None;
+                    r.next_run_at = None;
+                    r.last_status = Some("missed".into());
+                    let reason = "missed by more than 6 hours while the app was off or asleep";
+                    r.last_error = Some(reason.into());
+                    if !r.failure_notified {
+                        r.failure_notified = true;
+                        let title = format!("Missed promise: \"{}\"", r.name);
+                        let detail = format!(
+                            "\"{}\" was scheduled for {}, more than 6 hours ago while the app was off or asleep, so it was not run.",
+                            r.name, r.schedule
+                        );
+                        let route = routine_notify_route(r, r.last_run_id.as_deref());
+                        missed_notices.push(MissedNotice {
+                            title,
+                            detail,
+                            route,
+                            send_os: r.notify,
+                            routine_id: r.id.clone(),
+                            routine_name: r.name.clone(),
+                            bot_id: r.bot_id.clone(),
+                        });
+                    }
+                    continue;
+                }
+                dirty = true;
+                r.retry_at_unix = None;
+                r.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
+                r.run_count = r.run_count.saturating_add(1);
+                r.last_status = Some("running".into());
+                if r.kind == "once" {
+                    r.next_run_at = None;
+                }
+                claimed.push(r.clone());
+                if claimed.len() >= 2 {
+                    break;
+                }
+                continue;
+            }
+
+            if !r.enabled {
+                continue;
+            }
+            if let Some(ref w) = r.watch {
+                if w.backoff.paused_reason.is_some() {
+                    continue;
+                }
+                if let Some(retry_at) = w.backoff.next_retry_at
+                    && now.unix_secs < retry_at
+                {
+                    continue;
+                }
+            }
+            // Defer virtual desktop switches while an interactive host-screen session is running.
+            if r.mode == "virtual" && host_busy {
+                continue;
+            }
+            let mut advance_next = false;
+            let is_due = if r.kind == "once" {
+                if let Some(ts) = r.run_at_unix
+                    && now.unix_secs >= ts
+                {
+                    if now.unix_secs.saturating_sub(ts) >= MAX_ONESHOT_LATE_SECS {
+                        dirty = true;
+                        r.enabled = false;
+                        r.next_run_at = None;
+                        r.last_status = Some("missed".into());
+                        let reason = "missed by more than 6 hours while the app was off or asleep";
+                        r.last_error = Some(reason.into());
+                        if !r.failure_notified {
+                            r.failure_notified = true;
+                            let title = format!("Missed promise: \"{}\"", r.name);
+                            let detail = format!(
+                                "\"{}\" was scheduled for {}, more than 6 hours ago while the app was off or asleep, so it was not run.",
+                                r.name, r.schedule
+                            );
+                            let route = routine_notify_route(r, r.last_run_id.as_deref());
+                            missed_notices.push((
+                                title,
+                                detail,
+                                route,
+                                r.notify,
+                                r.id.clone(),
+                                r.name.clone(),
+                                r.bot_id.clone(),
+                            ));
+                        }
+                        false
+                    } else {
+                        true
+                    }
                 } else {
                     false
                 }
-            } else {
+            } else if r.kind == "webhook" {
                 false
-            }
-        } else if r.kind == "feed" {
-            if r.last_slot_minute == Some(slot_min) {
-                false
-            } else if matches_cron(&r.schedule, now.min, now.hour, now.dom, now.month, now.dow) {
-                true
-            } else if let Some(ref w) = r.watch {
-                let rid = if w.routine_id.trim().is_empty() {
-                    r.id.as_str()
+            } else if r.kind == "watch" {
+                if let Some(ref wp) = r.watch_path
+                    && let Some(cur_mtime) = path_mtime_secs(wp)
+                {
+                    let prev = r.last_watch_mtime.unwrap_or(0);
+                    if cur_mtime > prev {
+                        r.last_watch_mtime = Some(cur_mtime);
+                        true
+                    } else {
+                        false
+                    }
                 } else {
-                    w.routine_id.as_str()
-                };
-                crate::watch_engine::is_digest_due(&w.digest_times, now.hour, now.min)
-                    && !crate::watch_engine::in_quiet_hours(w.quiet_hours.as_deref(), now.hour, now.min)
-                    && has_pending_digest(rid)
+                    false
+                }
+            } else if r.kind == "feed" {
+                let in_quiet = r.watch.as_ref().is_some_and(|w| {
+                    crate::watch_engine::in_quiet_hours(w.quiet_hours.as_deref(), now.hour, now.min)
+                });
+                if r.last_slot_minute == Some(slot_min) {
+                    false
+                } else if matches_cron(&r.schedule, now.min, now.hour, now.dom, now.month, now.dow) {
+                    advance_next = true;
+                    true
+                } else if !in_quiet && r.next_run_unix.is_some_and(|next_ts| now.unix_secs >= next_ts) {
+                    // Catch up missed recurring feed slot once after sleep or shutdown.
+                    advance_next = true;
+                    true
+                } else if let Some(ref w) = r.watch {
+                    let rid = if w.routine_id.trim().is_empty() {
+                        r.id.as_str()
+                    } else {
+                        w.routine_id.as_str()
+                    };
+                    crate::watch_engine::is_digest_due(&w.digest_times, now.hour, now.min)
+                        && !in_quiet
+                        && has_pending_digest(rid)
+                } else {
+                    false
+                }
+            } else if r.last_slot_minute == Some(slot_min) {
+                false
+            } else if matches_cron(&r.schedule, now.min, now.hour, now.dom, now.month, now.dow)
+                || r.next_run_unix.is_some_and(|next_ts| now.unix_secs >= next_ts)
+            {
+                // Exact cron minute or single catch-up run after sleep/shutdown.
+                advance_next = true;
+                true
             } else {
                 false
+            };
+            if !is_due {
+                continue;
             }
-        } else {
-            r.last_slot_minute != Some(slot_min)
-                && matches_cron(&r.schedule, now.min, now.hour, now.dom, now.month, now.dow)
-        };
-        if !is_due {
-            continue;
+            dirty = true;
+            r.last_slot_minute = Some(slot_min);
+            r.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
+            r.run_count = r.run_count.saturating_add(1);
+            r.last_status = Some("running".into());
+            r.retry_count = 0;
+            r.retry_at_unix = None;
+            r.failure_notified = false;
+            if r.kind == "once" {
+                // Keep the one-shot record until it finishes successfully or the person is told.
+                r.enabled = false;
+                r.next_run_at = None;
+            } else if advance_next {
+                // Advance past all missed slots so recurring routines catch up once, not once per slot.
+                r.next_run_unix = next_cron_unix(&r.schedule, now);
+                r.next_run_at = r.next_run_unix.map(crate::time::rfc3339);
+            }
+            claimed.push(r.clone());
+            if claimed.len() >= 2 {
+                break;
+            }
         }
-        dirty = true;
-        r.last_slot_minute = Some(slot_min);
-        r.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
-        r.run_count = r.run_count.saturating_add(1);
-        r.last_status = Some("running".into());
-        if r.kind == "once" {
-            r.enabled = false;
-            r.next_run_at = None;
+        if dirty {
+            let _ = write_json_atomic(path, &list);
         }
-        claimed.push(r.clone());
-        if claimed.len() >= 2 {
-            break;
-        }
-    }
-    if dirty {
-        let _ = write_json_atomic(path, &list);
+        claimed
+    };
+
+    for m in missed_notices {
+        record_routine_history(
+            &m.routine_id,
+            &m.routine_name,
+            "once",
+            m.bot_id.as_deref(),
+            "missed",
+            None,
+            Some(m.detail.clone()),
+        );
+        crate::notify::notify_once(
+            None,
+            "promise_missed",
+            &m.title,
+            &m.detail,
+            m.route.as_deref(),
+            m.send_os,
+        );
     }
     claimed
 }
@@ -1800,32 +2490,42 @@ async fn execute_claimed_routine_with_options(
         let cdp = crate::browser_cdp::BrowserCdpTools::new();
         match crate::computer_access::run_saved_macro(&cdp, mac, &json!({})).await {
             Ok(_) => {
-                record_routine_status(&routine.id, None, "done");
+                if let Ok(rpath) = routines_path() {
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    record_routine_success_at(&rpath, &routine.id, None, now_unix);
+                } else {
+                    record_routine_status(&routine.id, None, "done");
+                }
                 if routine.notify {
-                    crate::notify::send_desktop(
+                    let route = routine_notify_route(&routine, None);
+                    crate::notify::notify_once(
+                        Some(&project),
+                        "routine_done",
                         &format!("Routine finished: {}", routine.name),
                         &format!("Ran saved macro `{mac}` cleanly."),
+                        route.as_deref(),
+                        true,
                     );
                 }
                 return Ok(None);
             }
             Err(err) => {
-                record_routine_status(&routine.id, None, "failed");
-                if routine.notify {
-                    crate::notify::send_desktop(
-                        &format!("Routine failed: {}", routine.name),
-                        &format!("{err:#}"),
-                    );
+                if manual_trigger {
+                    record_routine_status(&routine.id, None, "failed");
                 }
                 return Err(err);
             }
         }
     }
 
-    let harness_id = crate::computer_team::resolve_default_harness(
+    let preferred_harness = routine.harness.as_deref().map(canonical_provider_name);
+    let harness_id = canonical_provider_name(&crate::computer_team::resolve_default_harness(
         &project,
-        routine.harness.as_deref(),
-    );
+        preferred_harness.as_deref(),
+    ));
     let macro_note = routine
         .macro_name
         .as_deref()
@@ -1861,12 +2561,15 @@ async fn execute_claimed_routine_with_options(
         routine.model.clone().or_else(|| crate::computer_team::resolve_default_model(None)),
     )
     .await;
-    let session = match team.start_for_bot(
+    let (origin, title) = routine_session_meta(&routine);
+    let session = match start_scheduled_session(
+        &team,
+        origin,
+        title,
         full_prompt,
         harness_id,
         model,
         routine.parent_session_id.clone(),
-        Vec::new(),
         project.clone(),
         live,
         records,
@@ -1878,7 +2581,9 @@ async fn execute_claimed_routine_with_options(
             if let Some((rid_d, held)) = held_digest_for_rollback {
                 crate::watch_engine::WatchEngineStore::global().restore_pending_digest(&rid_d, held);
             }
-            record_routine_status(&routine.id, None, "failed");
+            if manual_trigger {
+                record_routine_status(&routine.id, None, "failed");
+            }
             record_routine_history(
                 &routine.id,
                 &routine.name,
@@ -1886,7 +2591,7 @@ async fn execute_claimed_routine_with_options(
                 routine.bot_id.as_deref(),
                 "failed",
                 None,
-                Some(format!("{err:#}")),
+                Some(plain_failure_reason(&format!("{err:#}"))),
             );
             return Err(err);
         }
@@ -1894,20 +2599,30 @@ async fn execute_claimed_routine_with_options(
     let sid = session.id.clone();
     record_routine_status(&routine.id, Some(&sid), "running");
 
-    // Lightweight completion/needs_human watcher so routine status & desktop notifications stay accurate.
+    // Lightweight completion/needs_human watcher so routine status, single retry, & notifications stay accurate.
     let rid = routine.id.clone();
     let rname = routine.name.clone();
     let rkind = routine.kind.clone();
     let rbot = routine.bot_id.clone();
+    let rroute = routine_notify_route(&routine, Some(&sid));
     let notify_on = routine.notify;
     let sid_watch = sid.clone();
     tokio::spawn(async move {
         let mut notified_human = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
+        // 30 polls/min (every 2s) × active scheduled sessions (at most 2 claimed/tick); O(1) map lookup.
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let Some(cur) = team.get(&sid_watch) else {
-                record_routine_status(&rid, Some(&sid_watch), "done");
+                if let Ok(rpath) = routines_path() {
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    record_routine_success_at(&rpath, &rid, Some(&sid_watch), now_unix);
+                } else {
+                    record_routine_status(&rid, Some(&sid_watch), "done");
+                }
                 record_routine_history(&rid, &rname, &rkind, rbot.as_deref(), "done", Some(&sid_watch), None);
                 break;
             };
@@ -1921,19 +2636,97 @@ async fn execute_claimed_routine_with_options(
                             .as_ref()
                             .map(|h| h.reason.clone())
                             .unwrap_or_else(|| "Needs human input".into());
-                        crate::notify::send_desktop(&format!("Routine paused: {rname}"), &reason);
+                        crate::notify::notify_once(
+                            Some(&project),
+                            "human_needed",
+                            &format!("Routine paused: {rname}"),
+                            &reason,
+                            rroute.as_deref(),
+                            true,
+                        );
                     }
                 }
                 "running" => {
                     notified_human = false;
                 }
+                "done" => {
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if let Ok(rpath) = routines_path() {
+                        record_routine_success_at(&rpath, &rid, Some(&sid_watch), now_unix);
+                    } else {
+                        record_routine_status(&rid, Some(&sid_watch), "done");
+                    }
+                    let detail = cur
+                        .final_reply
+                        .lines()
+                        .next()
+                        .unwrap_or("Completed cleanly.")
+                        .chars()
+                        .take(180)
+                        .collect::<String>();
+                    record_routine_history(
+                        &rid,
+                        &rname,
+                        &rkind,
+                        rbot.as_deref(),
+                        "done",
+                        Some(&sid_watch),
+                        Some(detail.clone()),
+                    );
+                    if notify_on {
+                        crate::notify::notify_once(
+                            Some(&project),
+                            "run_finished",
+                            &format!("Routine finished: {rname}"),
+                            &detail,
+                            rroute.as_deref(),
+                            true,
+                        );
+                    }
+                    break;
+                }
+                "failed" | "error" => {
+                    let raw_err = cur
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "the scheduled run failed".into());
+                    let detail = plain_failure_reason(&raw_err);
+                    record_routine_history(
+                        &rid,
+                        &rname,
+                        &rkind,
+                        rbot.as_deref(),
+                        "failed",
+                        Some(&sid_watch),
+                        Some(detail.clone()),
+                    );
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if let Ok(rpath) = routines_path() {
+                        handle_routine_failure_at(
+                            &rpath,
+                            &rid,
+                            Some(&sid_watch),
+                            &detail,
+                            now_unix,
+                            Some(&project),
+                        );
+                    } else {
+                        record_routine_status(&rid, Some(&sid_watch), "failed");
+                    }
+                    break;
+                }
                 other => {
                     record_routine_status(&rid, Some(&sid_watch), other);
-                    let detail = if other == "done" {
-                        cur.final_reply.lines().next().unwrap_or("Completed cleanly.").chars().take(180).collect::<String>()
-                    } else {
-                        cur.error.clone().unwrap_or_else(|| format!("Ended with status `{other}`"))
-                    };
+                    let detail = cur
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| format!("Ended with status `{other}`"));
                     record_routine_history(
                         &rid,
                         &rname,
@@ -1941,22 +2734,8 @@ async fn execute_claimed_routine_with_options(
                         rbot.as_deref(),
                         other,
                         Some(&sid_watch),
-                        Some(detail.clone()),
+                        Some(detail),
                     );
-                    if notify_on {
-                        let cfg = crate::notify::load(&project);
-                        if cfg.webhook_url.is_some() {
-                            let _ = crate::notify::dispatch(
-                                &cfg,
-                                crate::notify::NotifyKind::RunFinished,
-                                &sid_watch,
-                                &format!("Routine {other}: {rname}"),
-                                &detail,
-                            )
-                            .await;
-                        }
-                        crate::notify::send_desktop(&format!("Routine {other}: {rname}"), &detail);
-                    }
                     break;
                 }
             }
@@ -2003,10 +2782,7 @@ async fn trigger_routine_inner(
     let active_statuses = team.session_statuses();
     let routine = {
         let _g = routine_lock().lock().unwrap();
-        let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut list = read_routines_locked(&path);
         let r = if let Some(id) = by_id {
             list.iter_mut()
                 .find(|r| r.id == id)
@@ -2075,10 +2851,7 @@ pub async fn relay_computer_routine(
 
     let (routine, resume_sid) = {
         let _g = routine_lock().lock().unwrap();
-        let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut list = read_routines_locked(&path);
         let Some(r) = list.iter_mut().find(|r| r.id == id) else {
             bail!("computer routine `{id}` not found");
         };
@@ -2117,7 +2890,11 @@ pub async fn relay_computer_routine(
         return Ok((fresh, sid));
     }
 
-    let harness_id = crate::computer_team::resolve_default_harness(project, routine.harness.as_deref());
+    let preferred_harness = routine.harness.as_deref().map(canonical_provider_name);
+    let harness_id = canonical_provider_name(&crate::computer_team::resolve_default_harness(
+        project,
+        preferred_harness.as_deref(),
+    ));
     let model = crate::computer_team::model_if_still_offered(
         None,
         &harness_id,
@@ -2138,24 +2915,25 @@ pub async fn relay_computer_routine(
          The user confirmed they completed their action after this routine. Review prior steps/context and proceed with any remaining follow-up steps or confirm clearly.",
         routine.name, routine.prompt
     );
-    let session = team.start_with_options(
+    let (_, title) = routine_session_meta(&routine);
+    let session = start_scheduled_session(
+        team,
+        "user",
+        title,
         follow_prompt,
         harness_id,
         model,
         parent_sid,
-        Vec::new(),
         project.to_path_buf(),
         Arc::clone(live),
         records.clone(),
         routine.chain_depth,
+        routine.bot_id.clone(),
     )?;
     let sid = session.id.clone();
     {
         let _g = routine_lock().lock().unwrap();
-        let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut list = read_routines_locked(&path);
         if let Some(r) = list.iter_mut().find(|r| r.id == id) {
             r.last_run_id = Some(sid.clone());
             r.last_run_at = Some(now_iso);
@@ -2168,6 +2946,7 @@ pub async fn relay_computer_routine(
     let team_watch = Arc::clone(team);
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
+        // 30 polls/min (every 2s) × active relayed routine sessions; O(1) map lookup.
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let Some(cur) = team_watch.get(&sid_watch) else {
@@ -2192,9 +2971,31 @@ pub async fn relay_computer_routine(
 
 /// Spawn the daemon background scheduler runner for both Computer routines and project runs.
 pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
+    // One-time startup pass redacting pre-existing session and daemon logs in place.
+    tokio::task::spawn_blocking(crate::computer_logs::run_one_time_log_redaction_cleanup);
     tokio::spawn(async move {
         // Brief startup settle so HTTP listener and local providers finish warming.
         tokio::time::sleep(Duration::from_secs(3)).await;
+        // One-time startup recovery for promises left "running" across a shutdown or crash.
+        if let Some(app_init) = app.upgrade()
+            && let Ok(rpath) = routines_path()
+        {
+            let init_now = tokio::task::spawn_blocking(local_clock_now)
+                .await
+                .unwrap_or_else(|_| {
+                    let unix_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    WallClock::from_unix_offset(unix_secs, 0, "UTC")
+                });
+            let proj = app_init.project();
+            let _ = tokio::task::spawn_blocking(move || {
+                recover_interrupted_routines_at(&rpath, &init_now, Some(&proj))
+            })
+            .await;
+        }
+        // 6 ticks/min (every 10s) × at most MAX_ROUTINES (48) routines + open project schedules.
         loop {
             let Some(app) = app.upgrade() else { return };
             let now = tokio::task::spawn_blocking(local_clock_now)
@@ -2217,13 +3018,25 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
                     let project = app.project();
                     let live = app.live();
                     let records = app.records();
+                    let rpath_c = rpath.clone();
                     crate::log::note(&format!(
                         "scheduler: firing computer {} `{}` ({})",
                         routine.kind, routine.name, routine.id
                     ));
                     tokio::spawn(async move {
-                        if let Err(err) = execute_claimed_routine(team, project, live, records, routine.clone()).await {
-                            record_routine_status(&routine.id, None, "failed");
+                        if let Err(err) = execute_claimed_routine(team, project.clone(), live, records, routine.clone()).await {
+                            let now_unix = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            handle_routine_failure_at(
+                                &rpath_c,
+                                &routine.id,
+                                None,
+                                &format!("{err:#}"),
+                                now_unix,
+                                Some(&project),
+                            );
                             crate::log::note(&format!(
                                 "scheduler: computer routine `{}` failed: {err:#}",
                                 routine.name
@@ -2252,6 +3065,11 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
                                 let _ = mark_ran(&proj_c, &sid, &run_id);
                             }
                             Err(err) => {
+                                let now_unix = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                handle_schedule_failure(&proj_c, &sid, &err.1, now_unix);
                                 crate::log::note(&format!(
                                     "scheduler: project schedule `{sid}` could not start: {}",
                                     err.1
@@ -3016,5 +3834,283 @@ mod tests {
         assert!(claim_due_routines_with_digest_at(&rpath, &now_2315, &active, false, |_| true).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routine_provider_aliases_canonicalize_on_create_and_repair_on_load() {
+        let dir = std::env::temp_dir().join(format!("tm-sched-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpath = dir.join("routines.json");
+        let now = test_clock();
+
+        // Reject unknown provider on creation.
+        let bad = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Bad provider".into(),
+                kind: "once".into(),
+                schedule: "10m".into(),
+                prompt: "Check".into(),
+                harness: Some("definitely-not-a-provider".into()),
+                ..Default::default()
+            },
+            &now,
+        );
+        assert!(bad.is_err());
+
+        // Map antigravity, grok-build, and claude-code to canonical names before saving.
+        for (alias, expected) in [
+            ("antigravity", "agy"),
+            ("grok-build", "grok"),
+            ("claude-code", "claude"),
+        ] {
+            let saved = upsert_routine_at(
+                &rpath,
+                ComputerRoutine {
+                    name: format!("Check via {alias}"),
+                    kind: "once".into(),
+                    schedule: "10m".into(),
+                    prompt: "Follow up".into(),
+                    harness: Some(alias.into()),
+                    ..Default::default()
+                },
+                &now,
+            )
+            .unwrap();
+            assert_eq!(saved.harness.as_deref(), Some(expected));
+        }
+
+        // Repair legacy saved routines on load and persist the repaired file.
+        let legacy = vec![
+            ComputerRoutine {
+                id: "rt-leg-1".into(),
+                name: "Legacy agy".into(),
+                kind: "cron".into(),
+                schedule: "0 9 * * *".into(),
+                prompt: "Morning".into(),
+                harness: Some("antigravity".into()),
+                ..Default::default()
+            },
+            ComputerRoutine {
+                id: "rt-leg-2".into(),
+                name: "Legacy grok".into(),
+                kind: "cron".into(),
+                schedule: "0 10 * * *".into(),
+                prompt: "Check".into(),
+                harness: Some("grok-build".into()),
+                ..Default::default()
+            },
+            ComputerRoutine {
+                id: "rt-leg-3".into(),
+                name: "Legacy claude".into(),
+                kind: "cron".into(),
+                schedule: "0 11 * * *".into(),
+                prompt: "Digest".into(),
+                harness: Some("claude-code".into()),
+                ..Default::default()
+            },
+        ];
+        std::fs::write(&rpath, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let loaded = list_routines_at(&rpath, &now);
+        assert_eq!(
+            loaded.iter().find(|r| r.id == "rt-leg-1").unwrap().harness.as_deref(),
+            Some("agy")
+        );
+        assert_eq!(
+            loaded.iter().find(|r| r.id == "rt-leg-2").unwrap().harness.as_deref(),
+            Some("grok")
+        );
+        assert_eq!(
+            loaded.iter().find(|r| r.id == "rt-leg-3").unwrap().harness.as_deref(),
+            Some("claude")
+        );
+        let raw_on_disk = std::fs::read_to_string(&rpath).unwrap();
+        assert!(!raw_on_disk.contains("antigravity"));
+        assert!(!raw_on_disk.contains("grok-build"));
+        assert!(!raw_on_disk.contains("claude-code"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_promise_retries_once_after_two_minutes_then_notifies_once_and_keeps_oneshot() {
+        let dir = std::env::temp_dir().join(format!("tm-sched-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpath = dir.join("routines.json");
+        let inbox_path = dir.join("inbox.json");
+        let now = test_clock();
+
+        crate::notify::with_test_inbox_path(Some(inbox_path.clone()), || {
+            let due_ts = now.unix_secs + 60;
+            let once = upsert_routine_at(
+                &rpath,
+                ComputerRoutine {
+                    name: "Send status report".into(),
+                    kind: "once".into(),
+                    schedule: crate::time::rfc3339(due_ts),
+                    run_at_unix: Some(due_ts),
+                    run_at: Some(crate::time::rfc3339(due_ts)),
+                    prompt: "Prepare the weekly report".into(),
+                    harness: Some("claude".into()),
+                    ..Default::default()
+                },
+                &now,
+            )
+            .unwrap();
+
+            // Claim at due time.
+            let active = HashMap::new();
+            let t_due = WallClock::from_unix_offset(due_ts, now.offset_secs, &now.tz_abbr);
+            let claimed = claim_due_routines_at(&rpath, &t_due, &active, false);
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].id, once.id);
+
+            // One-shot cannot be cleared while running.
+            assert_eq!(clear_completed_routines_at(&rpath).unwrap(), 0);
+
+            // First failure schedules exactly one retry after 2 minutes without notifying yet.
+            let act1 = handle_routine_failure_at(&rpath, &once.id, Some("comp-1"), "provider timed out", due_ts + 5, None);
+            assert_eq!(act1, RoutineFailureAction::RetryScheduled { retry_at_unix: due_ts + 5 + RETRY_DELAY_SECS });
+            assert!(crate::notify::list_inbox().is_empty());
+
+            // One-shot still cannot be cleared while awaiting retry.
+            assert_eq!(clear_completed_routines_at(&rpath).unwrap(), 0);
+
+            // Before 2 minutes pass, retry is not claimed yet.
+            let t_early = WallClock::from_unix_offset(due_ts + 60, now.offset_secs, &now.tz_abbr);
+            assert!(claim_due_routines_at(&rpath, &t_early, &active, false).is_empty());
+
+            // At +2 minutes, retry fires once.
+            let t_retry = WallClock::from_unix_offset(due_ts + 5 + RETRY_DELAY_SECS, now.offset_secs, &now.tz_abbr);
+            let retried = claim_due_routines_at(&rpath, &t_retry, &active, false);
+            assert_eq!(retried.len(), 1);
+            assert_eq!(retried[0].id, once.id);
+            assert_eq!(retried[0].retry_count, 1);
+
+            // Second failure notifies the person ONCE in plain words.
+            let act2 = handle_routine_failure_at(&rpath, &once.id, Some("comp-2"), "provider timed out", t_retry.unix_secs + 5, None);
+            assert_eq!(act2, RoutineFailureAction::NotifiedFailure);
+            let notes = crate::notify::list_inbox();
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].title.contains("Send status report"));
+            assert!(notes[0].detail.contains("provider timed out"));
+
+            // Duplicate failure call does not send a second notification.
+            let act3 = handle_routine_failure_at(&rpath, &once.id, Some("comp-2"), "provider timed out", t_retry.unix_secs + 10, None);
+            assert_eq!(act3, RoutineFailureAction::AlreadyNotified);
+            assert_eq!(crate::notify::list_inbox().len(), 1);
+
+            // Now that the person was told, clear_completed may delete the one-shot.
+            assert_eq!(clear_completed_routines_at(&rpath).unwrap(), 1);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catch_up_after_sleep_runs_recent_oneshot_reports_old_missed_and_runs_recurring_once() {
+        let dir = std::env::temp_dir().join(format!("tm-sched-sleep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpath = dir.join("routines.json");
+        let inbox_path = dir.join("inbox.json");
+        let now = test_clock();
+
+        crate::notify::with_test_inbox_path(Some(inbox_path.clone()), || {
+            let active = HashMap::new();
+
+            // 1. One-shot under 6 hours late (2 hours late) runs at once.
+            let ts_recent = now.unix_secs + 300;
+            let recent_once = upsert_routine_at(
+                &rpath,
+                ComputerRoutine {
+                    name: "Recent follow-up".into(),
+                    kind: "once".into(),
+                    schedule: crate::time::rfc3339(ts_recent),
+                    run_at_unix: Some(ts_recent),
+                    run_at: Some(crate::time::rfc3339(ts_recent)),
+                    prompt: "Check build".into(),
+                    ..Default::default()
+                },
+                &now,
+            )
+            .unwrap();
+            let wake_2h = WallClock::from_unix_offset(ts_recent + 2 * 3600, now.offset_secs, &now.tz_abbr);
+            let due_2h = claim_due_routines_at(&rpath, &wake_2h, &active, false);
+            assert_eq!(due_2h.len(), 1);
+            assert_eq!(due_2h[0].id, recent_once.id);
+            assert!(crate::notify::list_inbox().is_empty());
+
+            // 2. One-shot 7 hours late (>= 6 hours) is NOT run, and the person is told once it was missed.
+            let ts_old = wake_2h.unix_secs + 300;
+            let old_once = upsert_routine_at(
+                &rpath,
+                ComputerRoutine {
+                    name: "Morning call prep".into(),
+                    kind: "once".into(),
+                    schedule: crate::time::rfc3339(ts_old),
+                    run_at_unix: Some(ts_old),
+                    run_at: Some(crate::time::rfc3339(ts_old)),
+                    prompt: "Prepare notes".into(),
+                    ..Default::default()
+                },
+                &wake_2h,
+            )
+            .unwrap();
+            let wake_7h = WallClock::from_unix_offset(ts_old + 7 * 3600, now.offset_secs, &now.tz_abbr);
+            assert!(claim_due_routines_at(&rpath, &wake_7h, &active, false).is_empty());
+            let notes = crate::notify::list_inbox();
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].title.contains("Missed"));
+            assert!(notes[0].detail.contains("Morning call prep"));
+            // Still retained on disk with status `missed` and `failure_notified`, never notified twice.
+            let old_saved = list_routines_at(&rpath, &wake_7h).into_iter().find(|r| r.id == old_once.id).unwrap();
+            assert_eq!(old_saved.last_status.as_deref(), Some("missed"));
+            assert!(old_saved.failure_notified);
+            assert!(claim_due_routines_at(&rpath, &wake_7h, &active, false).is_empty());
+            assert_eq!(crate::notify::list_inbox().len(), 1);
+
+            // 3. Recurring routine across 3 missed daily slots runs ONCE on wake, not 3 times.
+            let daily = upsert_routine_at(
+                &rpath,
+                ComputerRoutine {
+                    name: "Daily briefing".into(),
+                    kind: "cron".into(),
+                    schedule: "0 9 * * *".into(),
+                    prompt: "Morning summary".into(),
+                    ..Default::default()
+                },
+                &wake_7h,
+            )
+            .unwrap();
+            let wake_3days = WallClock::from_unix_offset(wake_7h.unix_secs + 3 * 86_400 + 1800, now.offset_secs, &now.tz_abbr);
+            let caught_up = claim_due_routines_at(&rpath, &wake_3days, &active, false);
+            assert_eq!(caught_up.len(), 1);
+            assert_eq!(caught_up[0].id, daily.id);
+            // Next minute must not re-fire for other missed slots.
+            let wake_next_min = WallClock::from_unix_offset(wake_3days.unix_secs + 60, now.offset_secs, &now.tz_abbr);
+            assert!(claim_due_routines_at(&rpath, &wake_next_min, &active, false).is_empty());
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routine_session_meta_sets_promise_origin_and_title() {
+        let r = ComputerRoutine {
+            name: "Morning briefing".into(),
+            ..Default::default()
+        };
+        let (origin, title) = routine_session_meta(&r);
+        assert_eq!(origin, "promise");
+        assert_eq!(title, "Morning briefing");
+
+        let blank = ComputerRoutine::default();
+        let (origin2, title2) = routine_session_meta(&blank);
+        assert_eq!(origin2, "promise");
+        assert_eq!(title2, "Scheduled promise");
     }
 }

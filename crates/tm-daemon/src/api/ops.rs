@@ -1636,11 +1636,42 @@ pub(super) async fn test_notification(State(app): State<Arc<App>>) -> Reply {
     ok(json!({ "sent": sent }))
 }
 
-pub(crate) async fn get_notifications_feed(State(app): State<Arc<App>>) -> Reply {
-    let mut items = crate::notify::list_inbox();
-    // Prepend live unresolved Computer `needs_human` handoffs so waiting prompts are always visible on top.
-    for s in app.computer_team.list_full() {
+fn notifications_feed_snapshot(app: &App) -> (Vec<crate::notify::InboxNotification>, usize) {
+    let existing_bots: std::collections::HashSet<String> = crate::bots::BotStore::global()
+        .list()
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
+    let full_sessions = app.computer_team.list_full();
+    let session_bot: HashMap<String, String> = full_sessions
+        .iter()
+        .map(|s| (s.id.clone(), s.bot_id.clone()))
+        .collect();
+
+    let mut items: Vec<crate::notify::InboxNotification> = crate::notify::list_inbox()
+        .into_iter()
+        .filter(|item| {
+            // Drop persisted session notifications whose bot was deleted.
+            if let Some(route) = item.route.as_deref()
+                && let Some((_, q)) = route.split_once('?')
+            {
+                for pair in q.split('&') {
+                    if let Some(("session", sid)) = pair.split_once('=')
+                        && let Some(bid) = session_bot.get(sid)
+                        && !existing_bots.contains(bid)
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+
+    // Prepend live unresolved Computer `needs_human` handoffs for existing bots only.
+    for s in full_sessions {
         if s.status == "needs_human"
+            && existing_bots.contains(&s.bot_id)
             && let Some(ho) = s.handoff
         {
             let route = format!("/computer?session={}", s.id);
@@ -1657,6 +1688,7 @@ pub(crate) async fn get_notifications_feed(State(app): State<Arc<App>>) -> Reply
                         },
                         detail: ho.instructions,
                         route: Some(route),
+                        bot_id: Some(s.bot_id),
                         created_at: crate::time::rfc3339(s.created_at),
                         read: false,
                     },
@@ -1664,7 +1696,12 @@ pub(crate) async fn get_notifications_feed(State(app): State<Arc<App>>) -> Reply
             }
         }
     }
-    let unread = items.iter().filter(|i| !i.read).count();
+
+    crate::notify::visible_feed(items, &existing_bots)
+}
+
+pub(crate) async fn get_notifications_feed(State(app): State<Arc<App>>) -> Reply {
+    let (items, unread) = notifications_feed_snapshot(&app);
     ok(json!({ "items": items, "unread": unread }))
 }
 
@@ -1674,16 +1711,20 @@ pub(super) struct ReadNotificationBody {
     id: Option<String>,
 }
 
-pub(super) async fn mark_notifications_read(body: Option<Json<ReadNotificationBody>>) -> Reply {
+pub(super) async fn mark_notifications_read(
+    State(app): State<Arc<App>>,
+    body: Option<Json<ReadNotificationBody>>,
+) -> Reply {
     let id = body.and_then(|b| b.0.id);
-    let items = crate::notify::mark_inbox_read(id.as_deref());
-    let unread = items.iter().filter(|i| !i.read).count();
+    let _ = crate::notify::mark_inbox_read(id.as_deref());
+    let (items, unread) = notifications_feed_snapshot(&app);
     ok(json!({ "items": items, "unread": unread }))
 }
 
-pub(super) async fn clear_notifications_feed() -> Reply {
+pub(super) async fn clear_notifications_feed(State(app): State<Arc<App>>) -> Reply {
     crate::notify::clear_inbox();
-    ok(json!({ "items": [], "unread": 0 }))
+    let (items, unread) = notifications_feed_snapshot(&app);
+    ok(json!({ "items": items, "unread": unread }))
 }
 
 // --- Scheduled runs (Item 4.6) ---
@@ -1909,10 +1950,20 @@ pub(crate) async fn upsert_computer_routine(
     } else {
         body.schedule
     };
-    let harness = Some(crate::computer_team::resolve_default_harness(
-        &app.project(),
-        body.harness.as_deref(),
-    ));
+    let harness = if let Some(raw) = body
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        Some(
+            crate::scheduler::resolve_routine_provider(raw)
+                .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?,
+        )
+    } else {
+        let resolved = crate::computer_team::resolve_default_harness(&app.project(), body.harness.as_deref());
+        Some(crate::scheduler::canonical_provider_name(&resolved))
+    };
     let item = crate::scheduler::ComputerRoutine {
         id: body.id,
         name: body.name,
@@ -2976,35 +3027,43 @@ pub(crate) async fn create_bot_converse(
             )
             .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
         session = Some(sess);
-    } else {
-        if let Some(updated) = crate::bots::BotStore::global().update_onboarding(&bot.id, "active", 1, None) {
-            bot = updated;
+    } else if bot.onboarding.state != "done" {
+        let existing_card = crate::bot_cards::BotCardsStore::global()
+            .list_for_bot(&bot.id, Some("open"))
+            .into_iter()
+            .find(|c| c.kind == "question" && c.payload["onboarding_step"].as_u64().is_some());
+        if let Some(open_card) = existing_card {
+            card = Some(open_card);
+        } else {
+            if let Some(updated) = crate::bots::BotStore::global().update_onboarding(&bot.id, "active", 1, None) {
+                bot = updated;
+            }
+            let c = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+                id: String::new(),
+                bot_id: bot.id.clone(),
+                session_id: None,
+                kind: "question".into(),
+                created_at: 0,
+                status: "open".into(),
+                prompt: bot.greeting.clone(),
+                options: if bot.is_t3_assistant() {
+                    vec!["Track recent threads".into(), "Review blockers".into(), "Prepare coding requests".into()]
+                } else if bot.starters.is_empty() {
+                    vec!["Research & monitor".into(), "Draft replies".into(), "Something else".into()]
+                } else {
+                    bot.starters.clone()
+                },
+                multi: true,
+                allow_custom: true,
+                allow_skip: true,
+                payload: json!({ "onboarding_step": 1 }),
+                answer: None,
+                answered_by: None,
+                answered_at: None,
+                audit_log: Vec::new(),
+            });
+            card = Some(c);
         }
-        let c = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
-            id: String::new(),
-            bot_id: bot.id.clone(),
-            session_id: None,
-            kind: "question".into(),
-            created_at: 0,
-            status: "open".into(),
-            prompt: bot.greeting.clone(),
-            options: if bot.is_t3_assistant() {
-                vec!["Track recent threads".into(), "Review blockers".into(), "Prepare coding requests".into()]
-            } else if bot.starters.is_empty() {
-                vec!["Research & monitor".into(), "Draft replies".into(), "Something else".into()]
-            } else {
-                bot.starters.clone()
-            },
-            multi: true,
-            allow_custom: true,
-            allow_skip: true,
-            payload: json!({ "onboarding_step": 1 }),
-            answer: None,
-            answered_by: None,
-            answered_at: None,
-            audit_log: Vec::new(),
-        });
-        card = Some(c);
     }
     app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": bot, "card": card, "session": session }))
@@ -3013,12 +3072,22 @@ pub(crate) async fn create_bot_converse(
 pub(crate) async fn bot_inbox(Query(query): Query<HashMap<String, String>>) -> Reply {
     let offset = query.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0);
     let feed = tokio::task::spawn_blocking(move || {
-        let (cards, open_count) = crate::bot_cards::BotCardsStore::global().inbox(offset);
-        let bots: Vec<_> = crate::bots::BotStore::global().list().into_iter()
-            .map(|bot| json!({ "id": bot.id, "name": bot.name })).collect();
+        let all_bots = crate::bots::BotStore::global().list();
+        let existing_bots: std::collections::HashSet<String> =
+            all_bots.iter().map(|b| b.id.clone()).collect();
+        let (cards, open_count) =
+            crate::bot_cards::BotCardsStore::global().inbox_for_bots(&existing_bots, offset);
+        let bots: Vec<_> = all_bots
+            .into_iter()
+            .map(|bot| json!({ "id": bot.id, "name": bot.name }))
+            .collect();
         // One disk scan per initial visit, independent of bot count.
         let mut watch_runs = if offset == 0 {
-            crate::watch_engine::WatchEngineStore::global().list_runs(None, None)
+            crate::watch_engine::WatchEngineStore::global()
+                .list_runs(None, None)
+                .into_iter()
+                .filter(|r| r.bot_id.is_empty() || existing_bots.contains(&r.bot_id))
+                .collect()
         } else {
             Vec::new()
         };

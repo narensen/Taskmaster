@@ -1166,7 +1166,19 @@ if (process.env.TM_SETTINGS_SHOTS === "1") {
 test("Engines: quick replies on this computer turn on with a model and stay on", async ({ openFixture, page }) => {
   await mockSettingsApi(page);
   await page.route("**/api/native-providers*", (route) =>
-    route.fulfill({ json: { providers: [{ id: "ollama", local_models: ["qwen3.5:4b", "llama3.2:3b"] }] } }),
+    route.fulfill({
+      json: {
+        providers: [
+          {
+            id: "ollama",
+            local_models: [
+              { id: "qwen3.5:4b", name: "qwen3.5:4b", default: true },
+              { id: "llama3.2:3b", name: "llama3.2:3b", default: false },
+            ],
+          },
+        ],
+      },
+    }),
   );
   await openFixture("/settings/engines");
   const toggle = page.getByTestId("quick-replies-switch");

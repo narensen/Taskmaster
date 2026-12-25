@@ -36,8 +36,10 @@ function SettingsForm({ compact, onSaved, initial, reload }: SettingsProps & { i
   const providers = useProviders();
   const ollama = useQuery({
     queryKey: ["computer-ollama-models"],
-    queryFn: async () => (await api.nativeProviders(true)).find(p => p.id === "ollama")?.local_models
-      ?.filter(name => !name.toLowerCase().includes("cloud")) ?? [],
+    queryFn: async () =>
+      ((await api.nativeProviders(true)).find(p => p.id === "ollama")?.local_models ?? [])
+        .map(m => (typeof m === "string" ? m : m?.id ?? m?.name ?? ""))
+        .filter(name => Boolean(name) && !name.toLowerCase().includes("cloud")),
     staleTime: 60_000, retry: false, refetchOnWindowFocus: false,
   });
   const installed = useMemo(

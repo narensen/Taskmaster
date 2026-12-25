@@ -1,13 +1,26 @@
 import { useEffect, useState } from "react";
-import { api, type ComputerSettings } from "../../api";
+import { api, type ComputerSettings, type ModelChoice } from "../../api";
 import { SectionError, SettingSubsection, SettingSwitch } from "./sectionShared";
 
 const SUGGESTED = "qwen3.5:4b";
 
+function normalizeLocalModels(raw: Array<ModelChoice | string> | undefined): ModelChoice[] {
+  const seen = new Set<string>();
+  const out: ModelChoice[] = [];
+  for (const item of raw ?? []) {
+    const id = (typeof item === "string" ? item : item?.id ?? item?.name ?? "").trim();
+    if (!id || id.toLowerCase().includes("cloud") || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof item === "string" ? id : (item?.name || id).trim();
+    out.push({ id, name, default: typeof item === "string" ? false : Boolean(item?.default) });
+  }
+  return out;
+}
+
 /** Small talk answered by a model on this computer, with the bot's own engine for everything else. */
 export function QuickReplies() {
   const [settings, setSettings] = useState<ComputerSettings | null>(null);
-  const [models, setModels] = useState<string[] | null>(null);
+  const [models, setModels] = useState<ModelChoice[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -17,7 +30,7 @@ export function QuickReplies() {
       .then((s) => live && setSettings(s))
       .catch(() => live && setError("Couldn’t load quick replies."));
     api.nativeProviders()
-      .then((r) => live && setModels(r.find((p) => p.id === "ollama")?.local_models ?? []))
+      .then((r) => live && setModels(normalizeLocalModels(r.find((p) => p.id === "ollama")?.local_models)))
       .catch(() => live && setModels([]));
     return () => {
       live = false;
@@ -43,7 +56,9 @@ export function QuickReplies() {
   if (!settings || !models) return error ? <SectionError message={error} /> : null;
   const on = Boolean(settings.fast_chat_enabled);
   const picked = settings.fast_chat_model ?? "";
-  const options = picked && !models.includes(picked) ? [picked, ...models] : models;
+  const options = picked && !models.some((m) => m.id === picked)
+    ? [{ id: picked, name: picked, default: false }, ...models]
+    : models;
 
   return (
     <SettingSubsection
@@ -82,7 +97,7 @@ export function QuickReplies() {
             >
               <option value="">Best installed</option>
               {options.map((m) => (
-                <option key={m} value={m}>{m}</option>
+                <option key={m.id} value={m.id}>{m.name || m.id}</option>
               ))}
             </select>
           </div>

@@ -95,7 +95,12 @@ test("Provider profiles stay filterable, monochrome and overflow-free at realist
     default_model: i === 0 ? "qwen2.5-coder:14b" : `model-v${i + 1}`,
     has_key: i % 2 === 0,
     preset: i < 2,
-    local_models: i === 0 ? ["qwen2.5-coder:14b", "llama3.3"] : [],
+    local_models: i === 0
+      ? [
+          { id: "qwen2.5-coder:14b", name: "qwen2.5-coder:14b", default: true },
+          { id: "llama3.3", name: "llama3.3", default: false },
+        ]
+      : [],
   }));
   await page.route("**/api/native-providers*", (route) =>
     route.fulfill({ json: { providers: profiles } }),

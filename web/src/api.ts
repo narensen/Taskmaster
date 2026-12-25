@@ -4595,7 +4595,7 @@ export interface NativeProviderProfileView {
   enabled: boolean;
   has_key: boolean;
   preset?: boolean;
-  local_models?: string[];
+  local_models?: ModelChoice[];
 }
 
 export interface ShareMeta {

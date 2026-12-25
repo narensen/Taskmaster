@@ -6,7 +6,7 @@ test("local chat settings persist and a missing model cannot fall through to a p
   const url = daemon.url + "/api/computer/settings";
   const before = (await (await fetch(url, { headers })).json()).settings;
   await page.route("**/api/native-providers?*", route => route.fulfill({ json: {
-    providers: [{ id: "ollama", local_models: ["missing-fixture:3b"] }],
+    providers: [{ id: "ollama", local_models: [{ id: "missing-fixture:3b", name: "missing-fixture:3b", default: true }] }],
   } }));
   try {
     await open("/settings?tab=computer");

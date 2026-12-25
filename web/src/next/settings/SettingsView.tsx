@@ -1,53 +1,103 @@
-import { ArrowLeft, ArrowUpRight, ChevronRight } from "lucide-react";
-import { useAppearance, type NextThemePref } from "../store/appearance";
+import { lazy, Suspense, useEffect, useSyncExternalStore, type ComponentType } from "react";
+import { ArrowLeft, ChevronRight } from "lucide-react";
 import { go } from "../store/router";
+import { SectionLoading } from "./sectionShared";
 import "./settings.css";
 
-interface SettingsLink {
-  id: string;
+export type SettingsSectionId =
+  | "engines"
+  | "connections"
+  | "devices"
+  | "voice"
+  | "memory"
+  | "appearance"
+  | "advanced";
+
+interface SectionDef {
+  id: SettingsSectionId;
   label: string;
   description: string;
-  href: string;
+  component: ComponentType;
 }
 
-const EXTERNAL_SECTIONS: SettingsLink[] = [
+const EnginesSection = lazy(() =>
+  import("./EnginesSection").then((m) => ({ default: m.EnginesSection })),
+);
+const ConnectionsSection = lazy(() =>
+  import("./ConnectionsSection").then((m) => ({ default: m.ConnectionsSection })),
+);
+const DevicesSection = lazy(() =>
+  import("./DevicesSection").then((m) => ({ default: m.DevicesSection })),
+);
+const VoiceSection = lazy(() =>
+  import("./VoiceSection").then((m) => ({ default: m.VoiceSection })),
+);
+const MemorySection = lazy(() =>
+  import("./MemorySection").then((m) => ({ default: m.MemorySection })),
+);
+const AppearanceSection = lazy(() =>
+  import("./AppearanceSection").then((m) => ({ default: m.AppearanceSection })),
+);
+const AdvancedSection = lazy(() =>
+  import("./AdvancedSection").then((m) => ({ default: m.AdvancedSection })),
+);
+
+const SECTIONS: SectionDef[] = [
   {
     id: "engines",
     label: "Engines",
-    description: "Choose which AI providers and models your bots run on.",
-    href: "/providers",
+    description: "Installed AI engines, sign-in, limits, and default model.",
+    component: EnginesSection,
   },
   {
     id: "connections",
     label: "Connections",
-    description: "Manage accounts, mail, calendars, and external tools.",
-    href: "/connectors",
+    description: "Connected accounts, tools, and what each bot may use.",
+    component: ConnectionsSection,
   },
   {
     id: "devices",
     label: "Devices",
-    description: "Pair phones, browsers, and other computers with Taskmaster.",
-    href: "/connect",
+    description: "Pair a phone or browser, and manage signed-in devices.",
+    component: DevicesSection,
   },
   {
     id: "voice",
     label: "Voice",
-    description: "Configure dictation, spoken replies, and wake word.",
-    href: "/studio/settings?tab=alerts#voice",
+    description: "Dictation, spoken replies, and wake word.",
+    component: VoiceSection,
   },
   {
     id: "memory",
     label: "Memory",
-    description: "Review and edit what your bots remember about you.",
-    href: "/studio/settings?tab=memory",
+    description: "What your bots remember about you.",
+    component: MemorySection,
+  },
+  {
+    id: "appearance",
+    label: "Appearance",
+    description: "Theme, motion, text size, and spacing.",
+    component: AppearanceSection,
   },
   {
     id: "advanced",
     label: "Advanced",
-    description: "Approvals, sandbox limits, diagnostics, exports, and updates.",
-    href: "/studio/settings?tab=operations",
+    description: "Approvals, sandbox, export, logs, and updates.",
+    component: AdvancedSection,
   },
 ];
+
+const SECTION_MAP = new Map<string, SectionDef>(SECTIONS.map((s) => [s.id, s]));
+
+function subscribePhone(cb: () => void) {
+  const m = window.matchMedia("(max-width: 768px)");
+  m.addEventListener("change", cb);
+  return () => m.removeEventListener("change", cb);
+}
+
+function isPhoneViewport(): boolean {
+  return typeof window !== "undefined" && window.matchMedia("(max-width: 768px)").matches;
+}
 
 export function SettingsView({
   section,
@@ -56,185 +106,102 @@ export function SettingsView({
   section: string | null;
   onMobileBack: () => void;
 }) {
-  const appearance = useAppearance();
-  const isAppearance = section === "appearance";
+  const isPhone = useSyncExternalStore(subscribePhone, isPhoneViewport, () => false);
+  const requested = section ? SECTION_MAP.get(section.toLowerCase()) ?? null : null;
 
-  if (isAppearance) {
-    return (
-      <section className="tm-page" aria-label="Appearance settings" data-testid="settings-appearance">
-        <header className="tm-page-head">
-          <div className="tm-page-head-inner">
+  // On desktop, always show an open section beside the list; on a phone, `/settings` is the list screen.
+  const activeDef: SectionDef | null = requested ?? (isPhone ? null : SECTIONS[0]!);
+
+  // If an unrecognized `/settings/<unknown>` slug is opened on a phone, settle back to `/settings`.
+  useEffect(() => {
+    if (section && !requested) {
+      go(isPhone ? "/settings" : "/settings/engines", true);
+    }
+  }, [section, requested, isPhone]);
+
+  const ActiveComponent = activeDef?.component ?? null;
+  const mobileModeClass = isPhone
+    ? activeDef
+      ? "is-mobile-section"
+      : "is-mobile-list"
+    : "";
+
+  return (
+    <section
+      className={`tm-settings-shell ${mobileModeClass}`}
+      aria-label="Settings"
+      data-testid="settings-page"
+    >
+      <div className="tm-settings-layout">
+        <div className="tm-settings-nav-pane" data-testid="settings-nav">
+          <header className="tm-settings-nav-head">
             <button
               type="button"
-              className="tm-icon-btn"
-              aria-label="Back to Settings"
-              onClick={() => go("/settings")}
+              className="tm-icon-btn tm-mobile-back"
+              aria-label="Back to bots"
+              onClick={onMobileBack}
+              data-testid="settings-mobile-bots-back"
             >
               <ArrowLeft size={18} strokeWidth={1.7} aria-hidden />
             </button>
-            <div className="tm-page-titles">
-              <h1>Appearance</h1>
-              <p className="tm-page-sub">Theme, motion, text size, and spacing.</p>
-            </div>
-          </div>
-        </header>
-
-        <div className="tm-page-scroll">
-          <div className="tm-page-column">
-            <div className="tm-setting-group">
-              <div className="tm-setting-row">
-                <div>
-                  <div className="tm-setting-label">Theme</div>
-                  <p className="tm-setting-desc">Follows your computer’s setting by default.</p>
-                </div>
-                <div className="tm-segmented" role="radiogroup" aria-label="Theme">
-                  {(["system", "light", "dark"] as NextThemePref[]).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      role="radio"
-                      aria-checked={appearance.themePref === mode}
-                      className={`tm-seg-btn ${appearance.themePref === mode ? "is-on" : ""}`}
-                      onClick={() => appearance.setThemePref(mode)}
-                    >
-                      {mode === "system" ? "System" : mode === "light" ? "Light" : "Dark"}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="tm-setting-row">
-                <div>
-                  <div className="tm-setting-label">Motion</div>
-                  <p className="tm-setting-desc">Subtle state transitions on messages, characters, and the window.</p>
-                </div>
-                <div className="tm-segmented" role="radiogroup" aria-label="Motion">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={appearance.motion}
-                    className={`tm-seg-btn ${appearance.motion ? "is-on" : ""}`}
-                    onClick={() => appearance.setMotion(true)}
-                  >
-                    On
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={!appearance.motion}
-                    className={`tm-seg-btn ${!appearance.motion ? "is-on" : ""}`}
-                    onClick={() => appearance.setMotion(false)}
-                  >
-                    Reduced
-                  </button>
-                </div>
-              </div>
-
-              <div className="tm-setting-row">
-                <div>
-                  <div className="tm-setting-label">Text size</div>
-                  <p className="tm-setting-desc">Base reading size across rooms and lists.</p>
-                </div>
-                <div className="tm-segmented" role="radiogroup" aria-label="Text size">
-                  {([14, 15, 16] as const).map((sz) => (
-                    <button
-                      key={sz}
-                      type="button"
-                      role="radio"
-                      aria-checked={appearance.textSize === sz}
-                      className={`tm-seg-btn ${appearance.textSize === sz ? "is-on" : ""}`}
-                      onClick={() => appearance.setTextSize(sz)}
-                    >
-                      {sz === 14 ? "Small" : sz === 15 ? "Default" : "Large"}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="tm-setting-row">
-                <div>
-                  <div className="tm-setting-label">Density</div>
-                  <p className="tm-setting-desc">Spacing in the rail and room headers.</p>
-                </div>
-                <div className="tm-segmented" role="radiogroup" aria-label="Density">
-                  {(["comfortable", "compact"] as const).map((d) => (
-                    <button
-                      key={d}
-                      type="button"
-                      role="radio"
-                      aria-checked={appearance.density === d}
-                      className={`tm-seg-btn ${appearance.density === d ? "is-on" : ""}`}
-                      onClick={() => appearance.setDensity(d)}
-                    >
-                      {d === "comfortable" ? "Comfortable" : "Compact"}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-    );
-  }
-
-  return (
-    <section className="tm-page" aria-label="Settings" data-testid="settings-page">
-      <header className="tm-page-head">
-        <div className="tm-page-head-inner">
-          <button
-            type="button"
-            className="tm-icon-btn tm-mobile-back"
-            aria-label="Back to bots"
-            onClick={onMobileBack}
-          >
-            <ArrowLeft size={18} strokeWidth={1.7} aria-hidden />
-          </button>
-          <div className="tm-page-titles">
             <h1>Settings</h1>
-            <p className="tm-page-sub">Engines, connections, devices, and appearance.</p>
+          </header>
+
+          <div className="tm-settings-nav-scroll">
+            <nav className="tm-settings-list" aria-label="Settings sections">
+              {SECTIONS.map((item) => {
+                const isCurrent = activeDef?.id === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`tm-settings-item ${isCurrent ? "is-current" : ""}`}
+                    aria-current={isCurrent ? "page" : undefined}
+                    onClick={() => go(`/settings/${item.id}`)}
+                    data-testid={`settings-nav-${item.id}`}
+                  >
+                    <div className="tm-settings-copy">
+                      <span className="tm-settings-title">{item.label}</span>
+                      <span className="tm-settings-desc">{item.description}</span>
+                    </div>
+                    <ChevronRight size={16} strokeWidth={1.6} className="tm-settings-chevron" aria-hidden />
+                  </button>
+                );
+              })}
+            </nav>
           </div>
         </div>
-      </header>
 
-      <div className="tm-page-scroll">
-        <div className="tm-page-column">
-          <nav className="tm-settings-list" aria-label="Settings sections">
-            {EXTERNAL_SECTIONS.slice(0, 5).map((item) => (
-              <a key={item.id} href={item.href} className="tm-settings-item">
-                <div className="tm-settings-copy">
-                  <span className="tm-settings-title">{item.label}</span>
-                  <span className="tm-settings-desc">{item.description}</span>
+        <div className="tm-settings-detail-pane" data-testid="settings-detail">
+          {activeDef && ActiveComponent && (
+            <>
+              <header className="tm-settings-detail-head">
+                <div className="tm-settings-detail-head-inner">
+                  <button
+                    type="button"
+                    className="tm-icon-btn tm-settings-section-back"
+                    aria-label="Back to Settings"
+                    onClick={() => go("/settings")}
+                    data-testid="settings-section-back"
+                  >
+                    <ArrowLeft size={18} strokeWidth={1.7} aria-hidden />
+                  </button>
+                  <div className="tm-settings-detail-titles">
+                    {isPhone ? <h1>{activeDef.label}</h1> : <h2>{activeDef.label}</h2>}
+                    <p className="tm-settings-detail-sub">{activeDef.description}</p>
+                  </div>
                 </div>
-                <ArrowUpRight size={16} strokeWidth={1.6} className="tm-settings-arrow" aria-hidden />
-              </a>
-            ))}
+              </header>
 
-            <button
-              type="button"
-              className="tm-settings-item"
-              onClick={() => go("/settings/appearance")}
-              data-testid="settings-appearance-link"
-            >
-              <div className="tm-settings-copy">
-                <span className="tm-settings-title">Appearance</span>
-                <span className="tm-settings-desc">
-                  Theme ({appearance.themePref}), motion, text size, and spacing.
-                </span>
+              <div className="tm-settings-detail-scroll">
+                <div className="tm-settings-detail-col">
+                  <Suspense fallback={<SectionLoading label={`Loading ${activeDef.label.toLowerCase()}…`} />}>
+                    <ActiveComponent />
+                  </Suspense>
+                </div>
               </div>
-              <ChevronRight size={16} strokeWidth={1.6} className="tm-settings-arrow" aria-hidden />
-            </button>
-
-            {EXTERNAL_SECTIONS.slice(5).map((item) => (
-              <a key={item.id} href={item.href} className="tm-settings-item">
-                <div className="tm-settings-copy">
-                  <span className="tm-settings-title">{item.label}</span>
-                  <span className="tm-settings-desc">{item.description}</span>
-                </div>
-                <ArrowUpRight size={16} strokeWidth={1.6} className="tm-settings-arrow" aria-hidden />
-              </a>
-            ))}
-          </nav>
+            </>
+          )}
         </div>
       </div>
     </section>

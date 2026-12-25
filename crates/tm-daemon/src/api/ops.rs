@@ -1839,6 +1839,8 @@ pub(crate) struct ComputerRoutineBody {
     bot_id: Option<String>,
     watch_path: Option<String>,
     watch: Option<crate::watch_engine::WatchSpec>,
+    #[serde(default)]
+    follow_up: Option<crate::checkins::FollowUpSpec>,
     webhook_token: Option<String>,
     #[serde(default)]
     mode: String,
@@ -1924,7 +1926,9 @@ pub(crate) async fn upsert_computer_routine(
     State(app): State<Arc<App>>,
     Json(body): Json<ComputerRoutineBody>,
 ) -> Reply {
-    let kind = if body.kind.trim().is_empty()
+    let kind = if body.kind.trim().is_empty() && body.follow_up.is_some() {
+        "follow_up".to_string()
+    } else if body.kind.trim().is_empty()
         && (body.delay_secs.is_some() || body.when.as_deref().is_some_and(|w| !w.trim().is_empty()))
     {
         "once".to_string()
@@ -1941,6 +1945,16 @@ pub(crate) async fn upsert_computer_routine(
         }
     } else if body.watch.is_some() {
         return Err(fail(StatusCode::BAD_REQUEST, "Choose Feed watch for these sources."));
+    }
+    if kind == "follow_up" {
+        if body.follow_up.is_none() {
+            return Err(fail(StatusCode::BAD_REQUEST, "Add follow_up details (`who`, `about`, `where`, `until`)."));
+        }
+        if let Some(id) = &body.bot_id && crate::bots::BotStore::global().get(id).is_none() {
+            return Err(fail(StatusCode::BAD_REQUEST, "Choose an available bot."));
+        }
+    } else if body.follow_up.is_some() {
+        return Err(fail(StatusCode::BAD_REQUEST, "Choose `follow_up` kind for follow-up details."));
     }
     let mut run_at_unix = None;
     let mut run_at = None;
@@ -1980,6 +1994,7 @@ pub(crate) async fn upsert_computer_routine(
         macro_name: body.macro_name,
         bot_id: body.bot_id.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
         watch: body.watch,
+        follow_up: body.follow_up,
         watch_path: body.watch_path.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
         webhook_token: body.webhook_token.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
         mode: if body.mode.trim().is_empty() { "virtual".into() } else { body.mode },

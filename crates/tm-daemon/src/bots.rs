@@ -774,6 +774,7 @@ pub fn cleanup_deleted_bot_resources(
         None => 0,
     };
     let notifications_removed = crate::notify::remove_for_bot(bot_id);
+    let _ = crate::checkins::CheckinStore::global().remove_held_for_bot(bot_id);
     DeletedBotCleanup {
         cards_closed,
         tasks_closed,

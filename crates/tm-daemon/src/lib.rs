@@ -28,6 +28,7 @@ pub mod bot_cards;
 pub mod bot_jobs;
 pub mod bot_threads;
 pub mod bots;
+pub mod checkins;
 pub mod checkpoints;
 pub mod chrome_extension;
 pub mod commons;

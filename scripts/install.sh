@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build Taskmaster and put `tm-daemon` and `tm-review` in a directory on your PATH.
+# Build Taskmaster, put its programs in a directory on your PATH, and install the desktop app for this person.
 #   scripts/install.sh [dir]        default: ~/.local/bin
 set -eu
 
@@ -48,8 +48,46 @@ case "$(uname -s)" in
     fi
     ;;
 esac
+# The desktop app. It shows the web files in ../lib/Taskmaster beside it, and falls back to a package in /usr/lib, so
+# without this an older package keeps showing its own screens.
+installed_desktop=
+if [ "$(uname -s)" = Linux ] && [ -f "$web/index.html" ] && command -v npx >/dev/null; then
+  if pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    cp target/release/tm-daemon "desktop/src-tauri/binaries/tm-daemon-$host"
+    npx --yes @tauri-apps/cli@2 icon assets/icon.png -o desktop/src-tauri/icons >/dev/null
+    (cd desktop/src-tauri && CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --features tauri/custom-protocol)
+    install -m 755 desktop/src-tauri/target/release/taskmaster-desktop "$dir/"
+    full="$(cd "$dir" && pwd)"
+    lib="$(dirname "$full")/lib/Taskmaster"
+    mkdir -p "$lib"
+    ln -sfn "$web" "$lib/web"
+    data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    mkdir -p "$data/applications" "$data/icons/hicolor/128x128/apps"
+    install -m 644 desktop/src-tauri/icons/128x128.png "$data/icons/hicolor/128x128/apps/taskmaster-desktop.png"
+    # The same file name as the package's entry, so this one is used in its place.
+    cat > "$data/applications/Taskmaster.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Taskmaster
+Comment=One master plans, cheap workers build in parallel, every page is checked before it is done.
+Exec="$full/taskmaster-desktop"
+Icon=taskmaster-desktop
+StartupWMClass=taskmaster-desktop
+Categories=Development;
+Terminal=false
+EOF
+    installed_desktop=1
+    echo "installed the desktop app in $full/taskmaster-desktop"
+  else
+    echo "warning: libwebkit2gtk-4.1-dev is not installed, so the desktop app was not updated; an older one keeps its old screens" >&2
+  fi
+fi
 case ":$PATH:" in
   *":$dir:"*) ;;
   *) echo "add $dir to your PATH to run them by name" ;;
 esac
-"$dir/tm-daemon" providers | grep -E '"(id|installed)"' | paste - - | sed 's/[",]//g; s/  */ /g'
+"$dir/tm-daemon" providers | grep -E '^    "(id|installed)"' | paste - - | sed 's/[",]//g; s/  */ /g'
+if [ -n "$installed_desktop" ] && pgrep -x taskmaster-desk >/dev/null 2>&1; then
+  echo "Taskmaster is open: quit it, also from the tray, and open it again to get this version"
+fi

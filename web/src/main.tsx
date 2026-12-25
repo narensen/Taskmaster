@@ -1,11 +1,13 @@
-import { setToken, tokenFromRedirect } from "./api";
 import { isNextRoute } from "./next/routes";
+
+const TOKEN_KEY = "taskmaster.token";
 
 // Account OAuth redirects back with `#token=...` (often on `/signed-in`).
 // Store it before choosing the shell so signing in always lands in the bot room.
-const handed = tokenFromRedirect();
+const handed = new URLSearchParams(window.location.hash.slice(1)).get("token");
 if (handed) {
-  setToken(handed);
+  localStorage.setItem(TOKEN_KEY, handed);
+  window.dispatchEvent(new Event("taskmaster-auth"));
   const back =
     window.location.pathname === "/signed-in"
       ? "/"

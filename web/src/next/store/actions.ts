@@ -1,0 +1,350 @@
+import {
+  api,
+  ApiError,
+  type Bot,
+  type BotCard,
+  type BotUpsertPayload,
+  type ComputerSession,
+} from "../../api";
+import { invalidateComputerSessions } from "../../query";
+import { indexSessionsByBot, normalizeBotId } from "./selectors";
+import { StoreCore } from "./storeCore";
+import type { ScreenFrame } from "./types";
+
+export class NextStore extends StoreCore {
+  async sendMessage(botId: string, rawText: string, attachmentIds?: string[]): Promise<boolean> {
+    const id = normalizeBotId(botId);
+    const text = rawText.trim();
+    if (!text) return false;
+
+    const state = this.getState();
+    const list = indexSessionsByBot(state.sessions).get(id) ?? [];
+    const running = [...list].reverse().find((s) => (state.sessionDetails[s.id]?.status ?? s.status) === "running");
+
+    // While the bot works, the same composer sends a steer.
+    if (running) return this.steerSession(running.id, text);
+
+    const bot = state.bots.find((b) => b.id === id);
+    const latest = list[list.length - 1];
+    this.setState((prev) => ({
+      ...prev,
+      pendingPromptByBot: { ...prev.pendingPromptByBot, [id]: text },
+    }));
+    try {
+      const started = await api.startComputerSession({
+        task: text,
+        bot_id: id,
+        harness: bot?.harness?.trim() || undefined,
+        model: bot?.model?.trim() || undefined,
+        parent_session_id: latest?.id,
+        attachments: attachmentIds?.length ? attachmentIds : undefined,
+      });
+      this.upsertSessionDetail(started);
+      invalidateComputerSessions();
+      void this.refreshLight();
+      return true;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not send message.", "error");
+      return false;
+    } finally {
+      this.setState((prev) => ({
+        ...prev,
+        pendingPromptByBot: { ...prev.pendingPromptByBot, [id]: null },
+      }));
+    }
+  }
+
+  async steerSession(sessionId: string, text: string): Promise<boolean> {
+    try {
+      await api.steerComputerSession(sessionId, text);
+      this.pushNotice("Sent to the running work.");
+      await this.fetchSessionDetail(sessionId);
+      return true;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not steer the running work.", "error");
+      return false;
+    }
+  }
+
+  async stopSession(sessionId: string): Promise<void> {
+    this.setBusy(`stop:${sessionId}`, true);
+    try {
+      await api.cancelComputerSession(sessionId);
+      await this.fetchSessionDetail(sessionId);
+      invalidateComputerSessions();
+      void this.refreshLight();
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not stop.", "error");
+    } finally {
+      this.setBusy(`stop:${sessionId}`, false);
+    }
+  }
+
+  async retrySession(botId: string, session: ComputerSession): Promise<void> {
+    this.setBusy(`retry:${session.id}`, true);
+    try {
+      if (session.status === "paused") {
+        const next = await api.resumeComputerSession(session.id);
+        this.upsertSessionDetail(next);
+      } else {
+        const id = normalizeBotId(botId);
+        const bot = this.getState().bots.find((b) => b.id === id);
+        const started = await api.startComputerSession({
+          task: session.task,
+          bot_id: id,
+          harness: bot?.harness?.trim() || undefined,
+          model: bot?.model?.trim() || undefined,
+          parent_session_id: session.parent_session_id ?? undefined,
+        });
+        this.upsertSessionDetail(started);
+      }
+      invalidateComputerSessions();
+      void this.refreshLight();
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not retry.", "error");
+    } finally {
+      this.setBusy(`retry:${session.id}`, false);
+    }
+  }
+
+  async answerHandoff(sessionId: string, handoffId: string, note?: string): Promise<boolean> {
+    const key = `handoff:${sessionId}`;
+    this.setBusy(key, true);
+    try {
+      const next = await api.resumeComputerSession(sessionId, note?.trim() || undefined, {
+        handoff_id: handoffId,
+      });
+      this.upsertSessionDetail(next);
+      invalidateComputerSessions();
+      await this.refreshLight();
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        await this.fetchSessionDetail(sessionId);
+        await this.refreshLight();
+      }
+      this.pushNotice(err instanceof Error ? err.message : "Could not send reply.", "error");
+      return false;
+    } finally {
+      this.setBusy(key, false);
+    }
+  }
+
+  async answerCard(
+    botId: string,
+    cardId: string,
+    body: { choice?: string[]; text?: string; skipped?: boolean; via?: string; action?: string },
+  ): Promise<boolean> {
+    const id = normalizeBotId(botId);
+    const key = `card:${id}:${cardId}`;
+    this.setBusy(key, true);
+    try {
+      const res = await api.answerBotCard(id, cardId, body);
+      if (res.card) this.mergeCard(res.card);
+      if (res.next_card) this.mergeCard(res.next_card);
+      await this.refreshBotWork(id);
+      if (res.routine) void this.refreshRoutines();
+      return true;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not save response.", "error");
+      return false;
+    } finally {
+      this.setBusy(key, false);
+    }
+  }
+
+  async sendDraftCard(botId: string, card: BotCard): Promise<boolean> {
+    const id = normalizeBotId(botId);
+    const key = `card:${id}:${card.id}`;
+    this.setBusy(key, true);
+    try {
+      const res = await api.sendBotDraftCard(id, card.id, {
+        via: "tap",
+        reviewed_payload: card.payload,
+      });
+      if (res.card) this.mergeCard(res.card);
+      await this.refreshBotWork(id);
+      this.pushNotice("Sent.");
+      return true;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not send draft.", "error");
+      return false;
+    } finally {
+      this.setBusy(key, false);
+    }
+  }
+
+  async createBot(payload: BotUpsertPayload): Promise<Bot | null> {
+    this.setBusy("bot:create", true);
+    try {
+      const res = await api.saveBot({
+        capabilities: ["web", "memory", "docs", "computer", "browser"],
+        ...payload,
+      });
+      await this.refreshBots();
+      return res.bot;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not create bot.", "error");
+      return null;
+    } finally {
+      this.setBusy("bot:create", false);
+    }
+  }
+
+  async updateBot(botId: string, patch: BotUpsertPayload): Promise<Bot | null> {
+    this.setBusy(`bot:${botId}`, true);
+    try {
+      const res = await api.updateBot(botId, patch);
+      await this.refreshBots();
+      return res.bot;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not save bot.", "error");
+      return null;
+    } finally {
+      this.setBusy(`bot:${botId}`, false);
+    }
+  }
+
+  async deleteBot(botId: string): Promise<boolean> {
+    this.setBusy(`bot:${botId}`, true);
+    try {
+      await api.deleteBot(botId);
+      await this.refreshBots();
+      return true;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not delete bot.", "error");
+      return false;
+    } finally {
+      this.setBusy(`bot:${botId}`, false);
+    }
+  }
+
+  async resetBot(botId: string): Promise<boolean> {
+    this.setBusy(`bot:${botId}`, true);
+    try {
+      await api.resetBot(botId);
+      await this.refreshBots();
+      this.pushNotice("Reset to defaults.");
+      return true;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not reset bot.", "error");
+      return false;
+    } finally {
+      this.setBusy(`bot:${botId}`, false);
+    }
+  }
+
+  async clearBotConversation(botId: string): Promise<void> {
+    const id = normalizeBotId(botId);
+    try {
+      await api.clearComputerSessions(id);
+      this.setState((prev) => {
+        const remaining = prev.sessions.filter((s) => normalizeBotId(s.bot_id) !== id);
+        const nextDetails: Record<string, ComputerSession> = {};
+        for (const [k, v] of Object.entries(prev.sessionDetails)) {
+          if (normalizeBotId(v.bot_id) !== id) nextDetails[k] = v;
+        }
+        return { ...prev, sessions: remaining, sessionDetails: nextDetails };
+      });
+      invalidateComputerSessions();
+      this.pushNotice("Conversation cleared.");
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not clear conversation.", "error");
+    }
+  }
+
+  async toggleRoutine(id: string, enabled: boolean): Promise<void> {
+    this.setBusy(`routine:${id}`, true);
+    try {
+      await api.toggleComputerRoutine(id, enabled);
+      await this.refreshRoutines();
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not update promise.", "error");
+    } finally {
+      this.setBusy(`routine:${id}`, false);
+    }
+  }
+
+  async runRoutineNow(id: string): Promise<string | null> {
+    this.setBusy(`routine:run:${id}`, true);
+    try {
+      const res = await api.runComputerRoutine(id);
+      await this.refreshRoutines();
+      invalidateComputerSessions();
+      void this.refreshLight();
+      this.pushNotice("Started.");
+      return res.session_id ?? null;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not run promise.", "error");
+      return null;
+    } finally {
+      this.setBusy(`routine:run:${id}`, false);
+    }
+  }
+
+  async deleteRoutine(id: string): Promise<void> {
+    this.setBusy(`routine:del:${id}`, true);
+    try {
+      await api.removeComputerRoutine(id);
+      await this.refreshRoutines();
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not delete promise.", "error");
+    } finally {
+      this.setBusy(`routine:del:${id}`, false);
+    }
+  }
+
+  closeWindow(botId: string, sessionId: string) {
+    const id = normalizeBotId(botId);
+    this.setState((prev) => ({
+      ...prev,
+      takingOver: false,
+      windowDismissedFor: { ...prev.windowDismissedFor, [id]: sessionId },
+      windowForcedFor: { ...prev.windowForcedFor, [id]: "" },
+    }));
+    this.stopScreenPolling();
+  }
+
+  reopenWindow(botId: string, sessionId: string) {
+    const id = normalizeBotId(botId);
+    this.setState((prev) => ({
+      ...prev,
+      windowDismissedFor: { ...prev.windowDismissedFor, [id]: "" },
+      windowForcedFor: { ...prev.windowForcedFor, [id]: sessionId },
+    }));
+  }
+
+  startTakeOver() {
+    this.setState({ takingOver: true });
+    this.startScreenPolling();
+  }
+
+  async handBack(session?: ComputerSession | null) {
+    this.setState({ takingOver: false });
+    this.stopScreenPolling();
+    if (!session) return;
+    if (session.status === "needs_human" && session.handoff?.id) {
+      await this.answerHandoff(session.id, session.handoff.id);
+    } else if (session.status === "running") {
+      await this.steerSession(session.id, "I've handed control back — continue from here.");
+    }
+  }
+
+  async sendScreenAction(body: Record<string, unknown>): Promise<void> {
+    try {
+      const res = await api.computerAct(body);
+      if (res.screen?.data) {
+        const frame: ScreenFrame = {
+          mime: res.screen.mime,
+          data: res.screen.data,
+          info: res.screen.info,
+          hash: res.screen.hash,
+        };
+        this.screenHash = frame.hash;
+        this.setState({ liveScreen: frame });
+      }
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Screen action failed.", "error");
+    }
+  }
+}

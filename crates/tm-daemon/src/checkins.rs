@@ -2994,6 +2994,7 @@ mod tests {
         assert_eq!(r["kind"], "follow_up");
         assert_eq!(r["bot_id"], "bot-custom");
         assert_eq!(r["schedule"], "*/30 * * * *");
+        assert_eq!(r["prompt"], "Look for a reply from Priya about Friday practice.");
         assert_eq!(r["follow_up"]["who"], "Priya");
         assert_eq!(r["follow_up"]["about"], "Friday practice");
         assert_eq!(r["follow_up"]["where"], "Gmail");

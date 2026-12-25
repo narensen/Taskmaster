@@ -1294,9 +1294,8 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         if item.name.trim().is_empty() {
             item.name = spec.default_routine_name();
         }
-        if item.prompt.trim().is_empty() {
-            item.prompt = crate::checkins::build_follow_up_prompt(spec, now, None);
-        }
+        // Shown to the person. The instructions for a look are built when it runs, never stored.
+        item.prompt = format!("Look for a reply from {} about {}.", spec.who, spec.about);
     } else if item.follow_up.is_some() {
         bail!("`follow_up` details are only valid when routine `kind` is `follow_up`");
     }
@@ -2983,6 +2982,17 @@ pub async fn trigger_webhook_routine(
     trigger_routine_inner(team, project, live, records, None, Some(token), payload).await
 }
 
+/// A follow-up has no session while it looks, so its own status says whether one is running.
+/// A look is stopped after three minutes; an older "running" was cut off by a restart.
+fn follow_up_look_running(r: &ComputerRoutine, now_unix: u64) -> bool {
+    r.kind == "follow_up"
+        && r.last_status.as_deref() == Some("running")
+        && r.last_run_at
+            .as_deref()
+            .and_then(crate::time::parse_rfc3339)
+            .is_some_and(|at| now_unix < at.saturating_add(240))
+}
+
 async fn trigger_routine_inner(
     team: &Arc<ComputerTeamManager>,
     project: &Path,
@@ -3019,6 +3029,9 @@ async fn trigger_routine_inner(
         {
             bail!("routine `{}` is already active (`{prev_id}`)", r.name);
         }
+        if follow_up_look_running(r, now.unix_secs) {
+            bail!("Already checking for that reply.");
+        }
         r.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
         r.run_count = r.run_count.saturating_add(1);
         r.last_status = Some("running".into());
@@ -3029,6 +3042,30 @@ async fn trigger_routine_inner(
         write_json_atomic(&path, &list)?;
         cloned
     };
+    if routine.kind == "follow_up" {
+        // A look takes minutes. Start it and answer, so closing the page cannot cut it short.
+        let (team, live, records) = (Arc::clone(team), Arc::clone(live), records.clone());
+        let (project, look) = (project.to_path_buf(), routine.clone());
+        tokio::spawn(async move {
+            let id = look.id.clone();
+            if let Err(err) = execute_claimed_routine_with_options(
+                team, project.clone(), live, records, look, None, true,
+            )
+            .await
+            {
+                handle_routine_failure_at(
+                    &path,
+                    &id,
+                    None,
+                    &format!("{err:#}"),
+                    local_clock_now().unix_secs,
+                    Some(&project),
+                );
+                crate::log::note(&format!("scheduler: follow-up `{id}` could not look: {err:#}"));
+            }
+        });
+        return Ok((routine, None));
+    }
     let sid = execute_claimed_routine_with_options(
         Arc::clone(team),
         project.to_path_buf(),
@@ -3823,6 +3860,24 @@ mod tests {
         // 2026-12-04 22:50 IST (+05:30) == 2026-12-04 17:20:00Z
         let unix_secs = crate::time::parse_rfc3339("2026-12-04T17:20:00Z").unwrap();
         WallClock::from_unix_offset(unix_secs, 5 * 3600 + 1800, "IST")
+    }
+
+    #[test]
+    fn a_second_look_waits_for_the_first_but_not_after_a_restart() {
+        let at = 1_798_223_586;
+        let mut r = ComputerRoutine {
+            kind: "follow_up".into(),
+            last_status: Some("running".into()),
+            last_run_at: Some(crate::time::rfc3339(at)),
+            ..Default::default()
+        };
+        assert!(follow_up_look_running(&r, at + 30));
+        assert!(!follow_up_look_running(&r, at + 600));
+        r.last_status = Some("silent".into());
+        assert!(!follow_up_look_running(&r, at + 30));
+        r.kind = "cron".into();
+        r.last_status = Some("running".into());
+        assert!(!follow_up_look_running(&r, at + 30));
     }
 
     #[test]

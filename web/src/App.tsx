@@ -338,6 +338,7 @@ const ROUTE_PRELOADS: Record<string, string> = {
   "/files": "files",
   "/knowledge": "knowledge",
   "/settings": "settings",
+  "/studio/settings": "settings",
 };
 
 /** Warm a screen only when the pointer or keyboard focus shows intent to open it. */
@@ -462,6 +463,7 @@ const PAGE_NAMES: Record<string, string> = {
   "/providers": "Models",
   "/skills": "Skills",
   "/settings": "Settings",
+  "/studio/settings": "Settings",
   "/connect": "Devices",
   "/connectors": "Connectors",
   "/phone": "Phone pairing",
@@ -1190,10 +1192,10 @@ function SideFooter({ path, onPick, showBots }: { path: string; onPick: () => vo
           )}
           <Tip label="Settings" keys={`${MOD} ,`}>
             <Link
-              to="/settings"
-              className={`side-foot-ico-btn ${path === "/settings" || path.startsWith("/settings/") ? "on" : ""}`}
+              to="/studio/settings"
+              className={`side-foot-ico-btn ${path === "/studio/settings" ? "on" : ""}`}
               aria-label="Settings"
-              aria-current={path === "/settings" || path.startsWith("/settings/") ? "page" : undefined}
+              aria-current={path === "/studio/settings" ? "page" : undefined}
               onMouseEnter={preloadSettingsPage}
               onFocus={preloadSettingsPage}
               onClick={onPick}
@@ -1546,7 +1548,7 @@ export function App() {
       }
       if (mod && k === ",") {
         e.preventDefault();
-        navigate("/settings");
+        navigate("/studio/settings");
         return;
       }
       if (mod && e.shiftKey && k === "e") {

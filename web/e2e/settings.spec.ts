@@ -1,7 +1,7 @@
 import { test, expect } from "./fixtures";
 
 test("the mid-tier checker is off by default and its switch is kept by the daemon", async ({ open, page, daemon }) => {
-  await open("/settings");
+  await open("/studio/settings");
   const toggle = page.getByTestId("checker-setting").getByRole("switch", { name: "Check finished pages with the mid model" });
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   await toggle.click();
@@ -16,7 +16,7 @@ test("the mid-tier checker is off by default and its switch is kept by the daemo
 });
 
 test("Code Mode is on by default and can be switched off", async ({ open, page }) => {
-  await open("/settings");
+  await open("/studio/settings");
   const toggle = page.getByTestId("code-mode-setting").getByRole("switch", { name: "Use Code Mode for workers" });
   await expect(toggle).toHaveAttribute("aria-checked", "true");
   await toggle.click();
@@ -28,7 +28,7 @@ test("Code Mode is on by default and can be switched off", async ({ open, page }
 });
 
 test("the model scorecard shows an empty state before any run", async ({ open, page }) => {
-  await open("/settings");
+  await open("/studio/settings");
   await page.getByTestId("settings-tab-operations").click();
   const card = page.getByTestId("model-scorecard");
   await expect(card).toBeVisible();
@@ -84,7 +84,7 @@ test("in the desktop app, Settings shows an available update with its notes and 
 });
 
 test("Help offers daemon updates in the browser", async ({ open, page }) => {
-  await open("/settings");
+  await open("/studio/settings");
   await expect(page.getByRole("heading", { name: "Mid-tier checker" })).toBeVisible();
   await page.getByRole("tab", { name: "Help" }).click();
   await expect(page.getByTestId("daemon-updates")).toBeVisible();
@@ -92,7 +92,7 @@ test("Help offers daemon updates in the browser", async ({ open, page }) => {
 });
 
 test("the master answering low-risk questions and the Labs suggestion are off by default and kept by the daemon", async ({ open, page, daemon }) => {
-  await open("/settings");
+  await open("/studio/settings");
   const read = async () =>
     (await (await fetch(`${daemon.url}/api/settings`, { headers: { authorization: `Bearer ${daemon.token}` } })).json()) as {
       approvals: { master_answers: boolean };
@@ -180,7 +180,7 @@ test("Settings keeps category changes from direct links and focuses search resul
 test("Settings puts controls within reach at desktop and phone widths", async ({ open, page }) => {
   for (const width of [1440, 390, 320]) {
     await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
-    await open("/settings");
+    await open("/studio/settings");
     for (const [tab, selector] of [["agents", ".role-line"], ["permissions", "#tool-approvals button"], ["computer", "#computer-use button"]] as const) {
       if (width < 800) await page.getByLabel("Settings category").selectOption(tab);
       else await page.getByTestId("settings-tab-" + tab).click();

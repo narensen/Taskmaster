@@ -13,6 +13,11 @@ if (handed) {
   window.history.replaceState(null, "", back);
 }
 
+// Links saved before the new shell name a tab of the old settings screen, which now lives in Studio.
+if (window.location.pathname === "/settings" && (new URLSearchParams(window.location.search).has("tab") || window.location.hash)) {
+  window.history.replaceState(null, "", `/studio/settings${window.location.search}${window.location.hash}`);
+}
+
 const root = document.getElementById("root")!;
 
 if (isNextRoute(window.location.pathname)) {

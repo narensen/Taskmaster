@@ -7541,6 +7541,7 @@ for line in sys.stdin:
     fn finish_time_follows_the_status() {
         let mgr = ComputerTeamManager::new_ephemeral();
         mgr.insert_test_running_session("t");
+        mgr.order.lock().unwrap().push("t".into());
         let seen = || mgr.list()[0].finished_at;
         mgr.update_session("t", |s| s.status = "done".into());
         let first = seen().expect("a finished turn has a finish time");

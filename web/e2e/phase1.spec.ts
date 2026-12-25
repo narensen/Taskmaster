@@ -29,7 +29,7 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
   );
 
   // Settings text-size picker scales root font-size independently of browser zoom.
-  await open("/settings");
+  await open("/studio/settings");
   await page.getByRole("tab", { name: "Appearance" }).click();
   const picker = page.getByTestId("font-scale-picker");
   await expect(picker).toBeVisible();
@@ -47,7 +47,7 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
   expect(new URL(page.url()).pathname).toBe("/knowledge");
 
   // Settings Personal Assistant & Bots toggle hides Bots & Routines from sidebar and restores them.
-  await open("/settings");
+  await open("/studio/settings");
   await page.getByRole("tab", { name: "Appearance" }).click();
   const botsToggle = page.getByTestId("toggle-bots-mode");
   await expect(botsToggle).toBeVisible();

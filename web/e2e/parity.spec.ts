@@ -114,7 +114,7 @@ test("Launch server launches/stops workspace dev server and sidebar layout has z
 }) => {
   test.setTimeout(60_000);
   // 1. Top-bar Launch server starts & stops a real project server cleanly
-  await open("/");
+  await open("/bots");
   const srvBtn = page.getByTestId("launch-server-btn");
   await expect(srvBtn).toBeVisible();
   await srvBtn.click();
@@ -170,7 +170,7 @@ test("Launch server launches/stops workspace dev server and sidebar layout has z
 
   // 3. Mobile 390x844 drawer fits cleanly inside viewport without horizontal overflow
   await page.setViewportSize({ width: 390, height: 844 });
-  await openFixture("/");
+  await openFixture("/bots");
   await page.getByRole("button", { name: "Menu" }).click();
   await expect(page.locator("aside.side.open")).toBeVisible();
   const mobileAudit = await page.evaluate(() => {
@@ -191,7 +191,7 @@ test("Finished run shows a summary and Launch server exposes Ship & release sect
   daemon,
 }) => {
   // Check Ship & release on the main daemon workspace before switching localStorage token via openFixture.
-  await open("/");
+  await open("/bots");
   const srvBtn = page.getByTestId("launch-server-btn");
   await expect(srvBtn).toBeVisible();
   await srvBtn.click();

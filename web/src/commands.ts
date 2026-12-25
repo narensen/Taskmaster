@@ -73,7 +73,7 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
     go("providers", "Models", "/providers"),
     { id: "connectors", label: "Connectors", group: "Go", hint: "Services and custom MCP servers", run: () => navigate("/connectors") },
     { id: "devices", label: "Devices", group: "Go", hint: "Phones, remote hosts, and outside agents", run: () => navigate("/connect") },
-    go("settings", "Settings", "/settings"),
+    go("settings", "Settings", "/studio/settings"),
     go("orb", "Voice Orb", "/orb"),
     { id: "clone", label: "Clone a repository", group: "Go", hint: "GitHub, GitLab, or any git address", run: requestClone },
     { id: "pair-device", label: "Pair a phone or another computer", group: "Devices", hint: "One-time link and QR code", run: () => navigate("/connect#pair") },

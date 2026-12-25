@@ -46,7 +46,7 @@ for (const theme of ["dark", "light"] as const) {
     test.skip(!shots, "set SHOTS=1");
     await themed(page, theme);
     await page.route("**/api/skills/search?*", async (route) => route.fulfill({ response: await route.fetch() }));
-    await open("/");
+    await open("/bots");
     const box = page.getByRole("textbox", { name: /Describe a new project/ });
     await box.click();
     await page.keyboard.type("A recipe box with tags and search. Follow $");

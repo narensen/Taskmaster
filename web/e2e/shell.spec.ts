@@ -4,7 +4,7 @@ import { test, expect, finishedRun, CHOSEN, lowContrast } from "./fixtures";
 // for you, pages at once, Command-K, the quick terminal and the files panel.
 
 test("the title bar shows the project, then where you are, on the app's own surface", async ({ open, page }) => {
-  await open("/settings");
+  await open("/studio/settings");
   const crumbs = page.getByRole("navigation", { name: "Where you are" });
   await expect(crumbs.getByRole("link", { name: "project" })).toBeVisible();
   await expect(crumbs.locator("[aria-current=page]")).toHaveText("Settings");
@@ -103,7 +103,7 @@ test("a provider and model are picked in place, and the first run saves them", a
 });
 
 test("Command-K finds a file and a command, and switches the theme", async ({ open, page }) => {
-  await open("/");
+  await open("/bots");
   await expect(page.getByRole("button", { name: /^Search Ctrl/ })).toBeVisible();
   await page.keyboard.press("Control+k");
   const palette = page.getByRole("dialog", { name: "Command palette" });
@@ -121,7 +121,7 @@ test("Command-K finds a file and a command, and switches the theme", async ({ op
 });
 
 test("Ctrl-J opens a shell in the project, and hiding it keeps the shell", async ({ open, page, daemon }) => {
-  await open("/");
+  await open("/bots");
   await page.locator(".main").click({ position: { x: 20, y: 20 } });
   await page.keyboard.press("Control+j");
   const drawer = page.getByRole("region", { name: "Terminal" });
@@ -149,7 +149,7 @@ test("the files panel opens a file in a tab with its path, and finds in it", asy
 });
 
 test("? opens the keyboard sheet", async ({ open, page }) => {
-  await open("/");
+  await open("/bots");
   await page.locator(".main").click({ position: { x: 20, y: 20 } });
   await page.keyboard.press("?");
   await expect(page.getByRole("dialog", { name: "Keyboard" })).toBeVisible();
@@ -339,7 +339,7 @@ test("Main destinations, pending decisions and keyboard-accessible phone navigat
 
   // The menu is the only drawer trigger.
   await page.setViewportSize({ width: 390, height: 844 });
-  await open("/");
+  await open("/bots");
   const bottomBar = page.getByRole("navigation", { name: "Quick navigation" });
   await expect(bottomBar).toBeVisible();
   await expect(bottomBar.getByRole("link", { name: "Routines" })).toBeVisible();

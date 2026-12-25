@@ -172,7 +172,7 @@ test("Settings Tools renders discovered agent MCPs without leaking secrets and C
 });
 
 test("Browser zoom and pinch gestures remain available", async ({ open, page }) => {
-  await open("/");
+  await open("/bots");
   const check = await page.evaluate(() => {
     const target = document.querySelector(".shell") ?? document.body;
     const ctrlWheel = new WheelEvent("wheel", { deltaY: -120, ctrlKey: true, cancelable: true, bubbles: true });
@@ -231,7 +231,7 @@ test("Launch renders monochrome pre-hydrate loader immediately without blank scr
 });
 
 test("Lazy route transition shows styled route loader while chunk loads", async ({ open, page }) => {
-  await open("/");
+  await open("/bots");
 
   let releaseSettings!: () => void;
   const chunkPaused = new Promise<void>((resolve) => {

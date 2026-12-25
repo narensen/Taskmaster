@@ -193,7 +193,7 @@ test("global popup notifies for Computer clarification questions and Computer pr
     return route.continue();
   });
 
-  await open("/");
+  await open("/bots");
   const popup = page.getByTestId("computer-handoff-popup");
   await expect(popup).toBeVisible({ timeout: 8000 });
   await expect(popup).toContainText("Which Alex should I message?");

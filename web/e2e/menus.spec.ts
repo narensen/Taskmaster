@@ -7,7 +7,7 @@ const ROLES = ["Master", "Mid", "Worker", "Reviewer", "Verifier"] as const;
 
 test("provider menus stay put, and each role can be chosen", async ({ openFixture, page, daemon }) => {
   test.setTimeout(60_000);
-  await openFixture("/settings");
+  await openFixture("/studio/settings");
   for (const role of ROLES) {
     const trigger = page.getByRole("button", { name: new RegExp(`^${role} provider`) });
     await trigger.scrollIntoViewIfNeeded();

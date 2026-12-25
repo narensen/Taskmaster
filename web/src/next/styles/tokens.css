@@ -51,6 +51,8 @@
 }
 
 :root[data-theme="dark"] {
+  /* Links and focus outside a room need the lighter tint to reach 4.5:1. */
+  --bot-accent-ink: #f28557;
   --bg: #111110;
   --rail-bg: #151513;
   --surface: #191917;

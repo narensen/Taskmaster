@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { ArrowLeft, ArrowUpRight, Pause, Play, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Pause, Play, Trash2, X } from "lucide-react";
+import type { Bot, ComputerRoutine, FollowUp } from "../../api";
 import { store, useStore } from "../store/clientStore";
-import { formatNextTime, humanizeSchedule } from "../store/humanize";
+import { followUpPlace, followUpTitle, followUpUntil, formatNextTime, humanizeSchedule } from "../store/humanize";
 import { go } from "../store/router";
 import { DEFAULT_BOT_ID, normalizeBotId, selectBotMap, selectBotName } from "../store/selectors";
 import { BotMark } from "../ui/BotMark";
@@ -15,6 +16,65 @@ function lastResultLabel(status?: string | null): string | null {
   if (s === "cancelled" || s === "stopped") return "Last: stopped";
   if (s === "running") return "Running now";
   return `Last: ${status}`;
+}
+
+function FollowUpRow({
+  routine,
+  followUp,
+  bot,
+  botName,
+  focused,
+}: {
+  routine: ComputerRoutine;
+  followUp: FollowUp;
+  bot: Bot | null;
+  botName: string;
+  focused: boolean;
+}) {
+  const busy = useStore((s) => Boolean(s.busyAction[`routine:del:${routine.id}`]));
+  const waiting = routine.enabled;
+  const paused = Boolean(routine.watch?.backoff?.paused_reason);
+  const who = followUp.who?.trim() || "a reply";
+  const until = followUpUntil(followUp);
+  const facts = waiting
+    ? [
+        followUpPlace(followUp),
+        paused ? "Paused after repeated failures" : routine.next_run_at && `Looks again ${formatNextTime(routine.next_run_at)}`,
+        until && `Stops ${until}`,
+      ]
+    : ["No longer looking"];
+  return (
+    <li
+      className={`tm-promise-row ${focused ? "is-focused" : ""} ${waiting ? "" : "is-paused"}`}
+      data-routine-id={routine.id}
+      data-testid={`promise-${routine.id}`}
+    >
+      <div className="tm-promise-main">
+        <div className="tm-promise-head">
+          <BotMark bot={bot} deleted={!bot} state={waiting && !paused ? "waiting" : "stopped"} size={20} />
+          <span className="tm-promise-name">{followUpTitle(followUp, !waiting)}</span>
+          <span className="tm-promise-owner">{botName}</span>
+        </div>
+        <ul className="tm-promise-meta is-facts tm-tabular">
+          {facts.filter(Boolean).map((fact) => <li key={String(fact)}>{fact}</li>)}
+        </ul>
+      </div>
+      <div className="tm-promise-actions">
+        <button
+          type="button"
+          className="tm-btn-text"
+          disabled={busy}
+          aria-label={waiting ? `Stop waiting for ${who}` : `Remove ${followUpTitle(followUp, true)}`}
+          onClick={async () => {
+            if ((await store.deleteRoutine(routine.id)) && waiting) store.pushNotice(`Stopped waiting for ${who}.`);
+          }}
+        >
+          <X size={13} aria-hidden />
+          <span>{waiting ? (busy ? "Stopping…" : "Stop waiting") : "Remove"}</span>
+        </button>
+      </div>
+    </li>
+  );
 }
 
 export function PromisesView({
@@ -56,6 +116,9 @@ export function PromisesView({
     [routines],
   );
 
+  const endedCount = useMemo(() => routines.filter((r) => r.follow_up && !r.enabled).length, [routines]);
+  const pausedCount = routines.length - activeCount - endedCount;
+
   const onCreate = async (e: FormEvent) => {
     e.preventDefault();
     const text = sentence.trim();
@@ -93,7 +156,7 @@ export function PromisesView({
             <p className="tm-page-sub">
               {routines.length === 0
                 ? "Follow-ups, routines and watches your bots keep."
-                : activeCount === routines.length ? `${activeCount} running.` : `${activeCount} running, ${routines.length - activeCount} paused.`}
+                : pausedCount === 0 ? `${activeCount} running.` : `${activeCount} running, ${pausedCount} paused.`}
             </p>
           </div>
         </div>
@@ -170,6 +233,10 @@ export function PromisesView({
                       : humanizeSchedule(r);
                 const lastText = lastResultLabel(r.last_status);
                 const isFocused = focusRoutineId === r.id;
+
+                if (r.follow_up) {
+                  return <FollowUpRow key={r.id} routine={r} followUp={r.follow_up} bot={bot} botName={botName} focused={isFocused} />;
+                }
 
                 return (
                   <li

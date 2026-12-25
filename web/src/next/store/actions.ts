@@ -5,6 +5,7 @@ import {
   type BotCard,
   type BotUpsertPayload,
   type ComputerSession,
+  type ComputerSessionSummary,
 } from "../../api";
 import { invalidateComputerSessions } from "../../query";
 import { indexSessionsByBot, normalizeBotId } from "./selectors";
@@ -61,7 +62,7 @@ export class NextStore extends StoreCore {
       await this.fetchSessionDetail(sessionId);
       return true;
     } catch (err) {
-      this.pushNotice(err instanceof Error ? err.message : "Could not steer the running work.", "error");
+      this.pushNotice(err instanceof Error ? err.message : "That note did not reach the running work. Send it again.", "error");
       return false;
     }
   }
@@ -80,7 +81,7 @@ export class NextStore extends StoreCore {
     }
   }
 
-  async retrySession(botId: string, session: ComputerSession): Promise<void> {
+  async retrySession(botId: string, session: ComputerSession | ComputerSessionSummary): Promise<void> {
     this.setBusy(`retry:${session.id}`, true);
     try {
       if (session.status === "paused") {

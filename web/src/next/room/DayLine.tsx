@@ -1,83 +1,115 @@
-import { useState } from "react";
-import type { DayMark } from "../store/types";
+import { useEffect, useMemo, useState } from "react";
+import type { Bot } from "../../api";
+import type { BotMoodState, DayMark } from "../store/types";
+import { BotMark } from "../ui/BotMark";
 
+const DAY_MS = 86_400_000;
+/** Label room as a share of the line, worked out for the narrowest phone. */
+const CHAR_SHARE = 1.8;
+const LABEL_GAP = 2;
+
+function startOfDay(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** Position on the line in percent, midnight to midnight. Later days sit at the far end. */
+function place(ms: number, dayStart: number): number {
+  return Math.min(98, Math.max(2, ((ms - dayStart) / DAY_MS) * 100));
+}
+
+/** A clock time for today, a day name for anything later. */
+function labelFor(mark: DayMark, dayStart: number): string {
+  const days = Math.floor((mark.atMs - dayStart) / DAY_MS);
+  if (days < 1) return mark.timeLabel;
+  return days === 1 ? "Tomorrow" : new Date(mark.atMs).toLocaleDateString(undefined, { weekday: "short" });
+}
+
+/**
+ * The bot's day as a line from midnight to midnight. The bot stands at the current time,
+ * with finished work behind it and promised work ahead.
+ */
 export function DayLine({
+  bot,
+  state,
   past,
   future,
   onSelectPast,
   onSelectFuture,
 }: {
+  bot: Bot | null;
+  state: BotMoodState;
   past: DayMark[];
   future: DayMark[];
   onSelectPast: (sessionId: string) => void;
   onSelectFuture: (routineId: string) => void;
 }) {
-  const [active, setActive] = useState<DayMark | null>(null);
+  const [active, setActive] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
-  if (past.length === 0 && future.length === 0) return null;
+  // One tick a minute for one mounted line. The marks are at most 20.
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(t);
+  }, []);
+
+  const dayStart = startOfDay(now);
+  const nowAt = place(now, dayStart);
+
+  const marks = useMemo(() => {
+    let taken = -LABEL_GAP;
+    return [...past, ...future].map((mark) => {
+      const at = place(mark.atMs, dayStart);
+      const label = labelFor(mark, dayStart);
+      const width = label.length * CHAR_SHARE;
+      const from = at > 88 ? at - width : at < 8 ? at : at - width / 2;
+      const fits = from - taken >= LABEL_GAP;
+      if (fits) taken = from + width;
+      return { mark, at, label: fits ? label : null };
+    });
+  }, [past, future, dayStart]);
 
   const choose = (mark: DayMark) => {
-    setActive(mark);
     if (mark.side === "past" && mark.sessionId) onSelectPast(mark.sessionId);
     else if (mark.side === "future" && mark.routineId) onSelectFuture(mark.routineId);
   };
 
+  const shown = marks.find(({ mark }) => mark.id === active);
+
   return (
-    <div
-      className="tm-dayline"
-      aria-label="Today’s work and upcoming promises"
-      data-testid="day-line"
-      onMouseLeave={() => setActive(null)}
-    >
-      <div className="tm-dayline-track">
-        <div className="tm-dayline-half is-past" role="group" aria-label="Finished today">
-          {past.map((mark) => (
-            <button
-              key={mark.id}
-              type="button"
-              className={`tm-day-mark is-${mark.status} ${active?.id === mark.id ? "is-active" : ""}`}
-              aria-label={`${mark.title}, ${mark.detail}`}
-              onMouseEnter={() => setActive(mark)}
-              onFocus={() => setActive(mark)}
-              onBlur={() => setActive((cur) => (cur?.id === mark.id ? null : cur))}
-              onClick={() => choose(mark)}
-            >
-              <span className="tm-day-dot" aria-hidden />
-              <span className="tm-day-time tm-tabular">{mark.timeLabel}</span>
-            </button>
-          ))}
-        </div>
-
-        <span className="tm-day-now" aria-hidden>
-          <span className="tm-day-now-tick" />
-          <span className="tm-day-now-label">Now</span>
+    <div className="tm-dayline" role="group" aria-label="Today’s work and upcoming promises" data-testid="day-line">
+      <div className="tm-dayline-track" onMouseLeave={() => setActive(null)}>
+        <span className="tm-dayline-lived" style={{ width: `${nowAt}%` }} aria-hidden />
+        {marks.map(({ mark, at, label }) => (
+          <button
+            key={mark.id}
+            type="button"
+            className={`tm-day-mark is-${mark.status}${at > 88 ? " is-end" : at < 8 ? " is-start" : ""}`}
+            style={{ left: `${at}%` }}
+            aria-label={`${mark.title}, ${mark.detail}`}
+            onMouseEnter={() => setActive(mark.id)}
+            onFocus={() => setActive(mark.id)}
+            onBlur={() => setActive(null)}
+            onClick={() => choose(mark)}
+          >
+            <span className="tm-day-dot" aria-hidden />
+            {label && !shown && <span className="tm-day-time tm-tabular">{label}</span>}
+          </button>
+        ))}
+        <span className="tm-day-now" style={{ left: `${nowAt}%` }} aria-hidden data-testid="day-now">
+          <BotMark bot={bot} state={state} size={40} />
         </span>
-
-        <div className="tm-dayline-half is-future" role="group" aria-label="Upcoming promises">
-          {future.map((mark) => (
-            <button
-              key={mark.id}
-              type="button"
-              className={`tm-day-mark is-scheduled ${active?.id === mark.id ? "is-active" : ""}`}
-              aria-label={`${mark.title}, ${mark.detail}`}
-              onMouseEnter={() => setActive(mark)}
-              onFocus={() => setActive(mark)}
-              onBlur={() => setActive((cur) => (cur?.id === mark.id ? null : cur))}
-              onClick={() => choose(mark)}
-            >
-              <span className="tm-day-dot" aria-hidden />
-              <span className="tm-day-time tm-tabular">{mark.timeLabel}</span>
-            </button>
-          ))}
-        </div>
+        {shown && (
+          <p
+            className={`tm-dayline-readout ${shown.at > 50 ? "is-right" : ""}`}
+            style={shown.at > 50 ? { right: `${100 - shown.at}%` } : { left: `${shown.at}%` }}
+          >
+            <span className="tm-dayline-readout-title">{shown.mark.title}</span>
+            <span>{shown.mark.detail}</span>
+          </p>
+        )}
       </div>
-
-      {active && (
-        <div className="tm-dayline-readout" role="status">
-          <span className="tm-dayline-readout-title">{active.title}</span>
-          <span className="tm-dayline-readout-meta">{active.detail}</span>
-        </div>
-      )}
     </div>
   );
 }

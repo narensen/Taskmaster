@@ -5,7 +5,7 @@
   z-index: 2;
   display: flex;
   flex-direction: column;
-  width: clamp(360px, 46%, 680px);
+  width: clamp(380px, 54%, 960px);
   flex-shrink: 0;
   height: 100%;
   background: var(--surface);
@@ -66,7 +66,6 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  justify-content: center;
   gap: 12px;
   padding: 16px;
   overflow: auto;
@@ -129,37 +128,26 @@
   background: var(--bg);
 }
 
+.tm-window-steps { list-style: none; margin: 4px 0 0; padding: 0; font-size: var(--text-sm); color: var(--muted); }
+.tm-window-steps li { padding: 7px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.tm-window-steps li:first-child { color: var(--ink); }
+
+/* On a phone it hangs under the day line, so the current turn and the composer stay in reach. */
 @media (max-width: 960px) {
   .tm-window {
-    position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    width: 100%;
-    height: auto;
-    max-height: 74vh;
-    border-left: 0;
-    border-top: 1px solid var(--rule-strong);
-    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
-    z-index: 40;
-    animation: tm-sheet-in var(--dur-mid) var(--ease-out);
+    position: absolute; left: 0; right: 0; top: calc(var(--head-h) + 76px); width: 100%; height: auto; max-height: 52vh;
+    border-left: 0; border-block: 1px solid var(--rule-strong); z-index: 20; animation-name: tm-sheet-in;
   }
-  .tm-window-stage {
-    justify-content: flex-start;
-    padding: 12px 16px max(16px, env(safe-area-inset-bottom));
-  }
-  .tm-window-frame img {
-    max-height: 44vh;
-  }
+  .tm-window-head { min-height: 0; padding: 6px 8px 6px 16px; border-bottom: 0; }
+  .tm-window-stage { padding: 0; gap: 0; }
+  .tm-window-frame { border-width: 1px 0 0; border-radius: 0; }
+  .tm-window-frame img { max-height: 34vh; }
+  .tm-window-steps, .tm-window:not(.is-takeover) .tm-window-caption { display: none; }
+  .tm-window-caption { padding: 8px 16px; }
+  .tm-room-layout.has-window .tm-room-scroll { padding-top: 46vh; }
 }
 
 @keyframes tm-sheet-in {
-  from {
-    opacity: 0;
-    transform: translateY(24px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+  from { opacity: 0; transform: translateY(-12px); }
+  to { opacity: 1; transform: translateY(0); }
 }

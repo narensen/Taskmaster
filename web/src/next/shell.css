@@ -60,8 +60,7 @@
   gap: 10px;
   padding: 8px 10px;
   border: 0;
-  border-left: 2px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: transparent;
   text-align: left;
   cursor: pointer;
@@ -69,8 +68,7 @@
 }
 .tm-rail-bot:hover { background: var(--surface-hover); }
 .tm-rail-bot.is-current {
-  background: var(--surface);
-  border-left-color: var(--rail-bot-accent, var(--bot-accent));
+  background: color-mix(in srgb, var(--rail-bot-accent, var(--bot-accent)) 13%, transparent);
 }
 
 .tm-rail-bot-copy {

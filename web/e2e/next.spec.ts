@@ -419,13 +419,38 @@ test("live window opens while working with a screen frame and closes with Escape
   const win = page.getByTestId("live-window");
   await expect(win).toBeVisible();
   await expect(page.getByTestId("composer-stop-btn")).toBeVisible();
-  await expect(page.getByTestId("composer-send-btn")).toContainText("Steer");
+  await expect(page.getByTestId("composer-send-btn")).toContainText("Add");
 
   await page.keyboard.press("Escape");
   await expect(win).toHaveCount(0);
   await expect(page.getByTestId("reopen-window-btn")).toBeVisible();
   await page.getByTestId("reopen-window-btn").click();
   await expect(win).toBeVisible();
+});
+
+test("on a phone the live view leaves the current work and the composer in view", async ({ openFixture, page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockBotApi(page, {
+    sessions: [
+      ...[1, 2, 3, 4].map((n) => makeSession({ id: `old-${n}`, created_at: NOW - 900 + n })),
+      makeSession({
+        id: "sess-work",
+        status: "running",
+        final_reply: "",
+        latest_screen: { mime: "image/svg+xml", data: SAMPLE_SCREEN_B64, info: "example.com" },
+      }),
+    ],
+  });
+  await openFixture("/");
+
+  await expect(page.getByTestId("live-window")).toBeVisible();
+  await expect(page.getByTestId("live-work")).toBeInViewport({ ratio: 1 });
+  const [view, work, line] = await Promise.all(
+    ["live-window", "live-work", "day-line"].map(async (id) => (await page.getByTestId(id).boundingBox())!),
+  );
+  expect(view!.y).toBeGreaterThanOrEqual(line!.y + line!.height - 1);
+  expect(work!.y).toBeGreaterThan(view!.y + view!.height);
+  await expect(page.getByTestId("composer-stop-btn")).toBeInViewport();
 });
 
 test("phone layout at 390 px has no horizontal scroll and opens bots list on back", async ({ openFixture, page }) => {

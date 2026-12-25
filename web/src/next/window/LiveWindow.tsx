@@ -1,7 +1,8 @@
-import { useState, type FormEvent, type MouseEvent } from "react";
+import { useMemo, useState, type FormEvent, type MouseEvent } from "react";
 import { CornerDownLeft, Hand, X } from "lucide-react";
 import type { ComputerSession } from "../../api";
 import { store, useStore } from "../store/clientStore";
+import { collectPlainSteps } from "../room/LiveWork";
 import type { ScreenFrame } from "../store/types";
 import "./window.css";
 
@@ -19,6 +20,9 @@ export function LiveWindow({
   const takingOver = useStore((s) => s.takingOver);
   const [typeText, setTypeText] = useState("");
   const [clickMark, setClickMark] = useState<{ x: number; y: number } | null>(null);
+
+  // Newest first, at most eight lines, rebuilt only when the session itself changes.
+  const steps = useMemo(() => collectPlainSteps(session).slice(-8).reverse(), [session]);
 
   const onImageClick = (e: MouseEvent<HTMLImageElement>) => {
     if (!takingOver) return;
@@ -113,6 +117,13 @@ export function LiveWindow({
             ? "Click anywhere on the view or type below. Choose Hand back when you’re done."
             : "Watching the bot work. Choose Take over to click or type directly."}
         </p>
+        {!takingOver && steps.length > 1 && (
+          <ol className="tm-window-steps" aria-label="Latest steps, newest first">
+            {steps.map((step, idx) => (
+              <li key={`${steps.length - idx}-${step}`}>{step}</li>
+            ))}
+          </ol>
+        )}
       </div>
 
       {takingOver && (

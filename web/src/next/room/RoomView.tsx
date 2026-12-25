@@ -14,7 +14,6 @@ import {
   selectNeeds,
 } from "../store/selectors";
 import { CardAsk } from "../ui/AskView";
-import { BotMark } from "../ui/BotMark";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { LiveWindow } from "../window/LiveWindow";
 import { BotMenu } from "./BotMenu";
@@ -89,7 +88,8 @@ export function RoomView({
   const [openPage, setOpenPage] = useState<BotPage | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const topSentinelRef = useRef<HTMLDivElement>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
+  const followRef = useRef(true);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const bot = useMemo(() => bots.find((b) => b.id === botId) ?? null, [bots, botId]);
@@ -196,8 +196,36 @@ export function RoomView({
       });
       return;
     }
-    bottomRef.current?.scrollIntoView({ block: "end" });
+    followRef.current = true;
+    const scroller = scrollRef.current;
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
   }, [botId, latestId, pendingPrompt, focusSessionId]);
+
+  // Follow a growing reply while the person is at the end, and leave them alone once they scroll up.
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    const column = columnRef.current;
+    if (!scroller || !column) return;
+    // Turns above settle to their real height after paint, so distance alone does not mean
+    // the person moved. Only going up does.
+    let last = scroller.scrollTop;
+    const onScroll = () => {
+      const top = scroller.scrollTop;
+      if (scroller.scrollHeight - top - scroller.clientHeight < 80) followRef.current = true;
+      else if (top < last) followRef.current = false;
+      last = top;
+    };
+    const observer = new ResizeObserver(() => {
+      if (followRef.current) scroller.scrollTop = scroller.scrollHeight;
+    });
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    observer.observe(scroller);
+    observer.observe(column);
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      observer.disconnect();
+    };
+  }, []);
 
   const jumpToSession = (sessionId: string) => {
     void store.ensureSessionLoaded(botId, sessionId).then(() => {
@@ -297,8 +325,6 @@ export function RoomView({
               <ArrowLeft size={18} strokeWidth={1.7} aria-hidden />
             </button>
 
-            <BotMark bot={bot} state={statusInfo.state} size={34} label={`${botName} (${statusInfo.state})`} />
-
             <div className="tm-room-id">
               <h1 className="tm-room-name">{botName}</h1>
               <LiveStatusLine
@@ -326,6 +352,8 @@ export function RoomView({
         </header>
 
         <DayLine
+          bot={bot}
+          state={statusInfo.state}
           past={dayLine.past}
           future={dayLine.future}
           onSelectPast={jumpToSession}
@@ -333,7 +361,7 @@ export function RoomView({
         />
 
         <div className="tm-room-scroll" ref={scrollRef}>
-          <div className="tm-room-column">
+          <div className="tm-room-column" ref={columnRef}>
             {openPage ? (
               <div className="tm-page-sheet" data-testid="saved-page-view">
                 <div className="tm-page-sheet-head">
@@ -352,7 +380,6 @@ export function RoomView({
               </div>
             ) : visibleSummaries.length === 0 && !pendingPrompt ? (
               <div className="tm-empty-room" data-testid="empty-room">
-                <BotMark bot={bot} state={statusInfo.state} size={48} />
                 <p className="tm-empty-greeting">
                   {bot?.greeting?.trim() || `Ask ${botName} to take something off your plate.`}
                 </p>
@@ -416,7 +443,6 @@ export function RoomView({
                   <CardAsk key={card.id} botId={botId} card={card} />
                 ))}
 
-                <div ref={bottomRef} />
               </div>
             )}
           </div>

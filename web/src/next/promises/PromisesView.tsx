@@ -93,7 +93,7 @@ export function PromisesView({
             <p className="tm-page-sub">
               {routines.length === 0
                 ? "Follow-ups, routines and watches your bots keep."
-                : `${activeCount} active of ${routines.length}.`}
+                : activeCount === routines.length ? `${activeCount} running.` : `${activeCount} running, ${routines.length - activeCount} paused.`}
             </p>
           </div>
         </div>
@@ -128,7 +128,7 @@ export function PromisesView({
                 </select>
               )}
               <button type="submit" className="tm-btn-accent" disabled={submitting || !sentence.trim()}>
-                {submitting ? "Sending…" : "Ask bot"}
+                {submitting ? "Sending…" : "Add"}
               </button>
             </div>
             {sentNote && (

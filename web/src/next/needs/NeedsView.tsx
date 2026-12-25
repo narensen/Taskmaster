@@ -97,8 +97,8 @@ export function NeedsView({ onMobileBack }: { onMobileBack: () => void }) {
                     {item.kind === "handoff" && (
                       <HandoffAsk sessionId={item.sessionId} handoff={item.handoff} />
                     )}
-                    {item.kind === "limit" && item.fullSession && (
-                      <LimitAsk botId={item.botId} session={item.fullSession} />
+                    {item.kind === "limit" && (
+                      <LimitAsk botId={item.botId} session={item.fullSession ?? item.session} />
                     )}
                     {item.kind === "card" && (
                       <CardAsk botId={item.botId} card={item.card} />

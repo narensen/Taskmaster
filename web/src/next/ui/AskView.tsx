@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Check } from "lucide-react";
-import type { BotCard, ComputerSession } from "../../api";
+import type { BotCard, ComputerSession, ComputerSessionSummary } from "../../api";
 import { store, useStore } from "../store/clientStore";
 import { formatLimitReset } from "../store/humanize";
 import { go } from "../store/router";
@@ -89,7 +89,7 @@ export function LimitAsk({
   session,
 }: {
   botId: string;
-  session: ComputerSession;
+  session: ComputerSession | ComputerSessionSummary;
 }) {
   const busy = useStore((s) => Boolean(s.busyAction[`retry:${session.id}`]));
   const reset = formatLimitReset(session.limit);

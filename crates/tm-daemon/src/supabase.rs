@@ -3408,6 +3408,7 @@ mod tests {
             origin: "user".into(),
             title: None,
             notices: Vec::new(),
+            finished_at: None,
             job: crate::bot_jobs::JobState {
                 milestones: vec![crate::bot_jobs::Milestone {
                     seq: 1,

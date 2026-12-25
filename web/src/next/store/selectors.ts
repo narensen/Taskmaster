@@ -73,7 +73,7 @@ export function selectNeeds(state: StoreState): NeedItem[] {
           fullSession: full,
         });
       }
-    } else if (status === "paused" && full?.limit) {
+    } else if (status === "paused" && (full?.limit ?? session.limit)) {
       const key = `limit:${session.id}`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -182,7 +182,7 @@ export function selectBotStatus(
   if (needsForBot.length > 0) {
     const limitNeed = needsForBot.find((n) => n.kind === "limit");
     if (limitNeed && limitNeed.kind === "limit") {
-      const reset = formatLimitReset(limitNeed.fullSession?.limit);
+      const reset = formatLimitReset(limitNeed.fullSession?.limit ?? limitNeed.session.limit);
       return {
         state: "waiting",
         line: reset ? `Paused until ${reset}` : "Waiting for you",
@@ -225,7 +225,7 @@ export function selectDayLine(
   const past: DayMark[] = [];
   for (const s of sessions) {
     if (s.status === "running" || s.status === "needs_human" || s.status === "paused") continue;
-    const ms = s.created_at * 1000;
+    const ms = (s.finished_at ?? s.created_at) * 1000;
     if (ms < startMs || ms > nowMs + 60_000) continue;
     const title = isNonUserSession(s)
       ? nonUserSessionLabel(s)

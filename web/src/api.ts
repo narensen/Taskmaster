@@ -4075,6 +4075,8 @@ export interface ComputerSessionSummary {
   origin?: "user" | "promise" | "bot" | string;
   title?: string | null;
   notices?: SessionNotice[];
+  finished_at?: number | null;
+  limit?: ComputerSession["limit"];
   task: string;
   harness: string;
   model: string | null;
@@ -4112,6 +4114,7 @@ export interface ComputerSession {
   bot_avatar?: string;
   origin?: "user" | "promise" | "bot" | string;
   title?: string | null;
+  finished_at?: number | null;
   notices?: SessionNotice[];
   task: string;
   harness: string;

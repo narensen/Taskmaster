@@ -728,6 +728,9 @@ pub struct ComputerSession {
     /// Plain sentences about what changed on the way, such as a move to another engine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<Notice>,
+    /// When it reached done, failed or cancelled. Empty while it can still move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -793,6 +796,11 @@ pub struct ComputerSessionSummary {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<Notice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    /// Only while paused, so a list alone can say when it may go on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<ComputerLimit>,
 }
 
 struct SteerLaunchCtx {
@@ -852,6 +860,22 @@ fn mark_scheduled(s: &mut ComputerSession) {
     }
 }
 
+/// Keep `finished_at` true to the status, whichever path changed it.
+fn stamp_finish(s: &mut ComputerSession, at: u64) {
+    if matches!(s.status.as_str(), "done" | "failed" | "cancelled") {
+        s.finished_at.get_or_insert(at);
+    } else {
+        s.finished_at = None;
+    }
+}
+
+/// The last thing an older saved session recorded, for one kept without a finish time.
+fn last_activity(s: &ComputerSession) -> u64 {
+    let step = s.steps.last().map_or(0, |x| x.ts);
+    let milestone = s.job.latest_milestone().map_or(0, |x| x.ts);
+    s.created_at.max(step).max(milestone)
+}
+
 fn strip_session_for_relay(s: &mut ComputerSession) {
     s.latest_screen = None;
     s.stream_text.clear();
@@ -879,6 +903,8 @@ impl ComputerTeamManager {
                 }
                 s.latest_screen = None;
                 mark_scheduled(&mut s);
+                let last = last_activity(&s);
+                stamp_finish(&mut s, last);
                 order.push(s.id.clone());
                 sessions.insert(s.id.clone(), s);
             }
@@ -933,10 +959,11 @@ impl ComputerTeamManager {
     fn persist_history(&self) {
         let Some(ref path) = self.history_path else { return };
         let order = self.order.lock().unwrap().clone();
-        let sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
         let mut list = Vec::with_capacity(order.len());
         for id in &order {
-            if let Some(s) = sessions.get(id) {
+            if let Some(s) = sessions.get_mut(id) {
+                stamp_finish(s, unix_now());
                 let mut clean = s.clone();
                 clean.latest_screen = None;
                 list.push(clean);
@@ -1098,6 +1125,8 @@ impl ComputerTeamManager {
                     origin: s.origin.clone(),
                     title: s.title.clone(),
                     notices: s.notices.clone(),
+                    finished_at: s.finished_at,
+                    limit: if s.status == "paused" { s.limit.clone() } else { None },
                 })
             })
             .collect()
@@ -1215,6 +1244,7 @@ impl ComputerTeamManager {
                             None => "Stopped before the first checkpoint.".into(),
                         };
                     }
+                    stamp_finish(session, ts);
                     cancelled_snapshot = Some(session.clone());
                 }
                 cancelled_any = true;
@@ -1770,6 +1800,7 @@ impl ComputerTeamManager {
     fn update_session(&self, id: &str, f: impl FnOnce(&mut ComputerSession)) {
         if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
             f(session);
+            stamp_finish(session, unix_now());
         }
     }
 
@@ -2194,6 +2225,7 @@ impl ComputerTeamManager {
             origin: origin.kind.into(),
             title: origin.title,
             notices,
+            finished_at: None,
         };
         crate::log::note(&format!(
             "computer {id}: start harness={} model={} parent={}",
@@ -6384,6 +6416,7 @@ impl ComputerTeamManager {
             origin: default_origin(),
             title: None,
             notices: Vec::new(),
+            finished_at: None,
             },
         );
     }
@@ -7026,6 +7059,7 @@ for line in sys.stdin:
             origin: default_origin(),
             title: None,
             notices: Vec::new(),
+            finished_at: None,
             };
             sessions.insert("s1".into(), make("s1", "bot-alpha", "Draft email", "Email ready"));
             sessions.insert("s2".into(), make("s2", "bot-beta", "Join call", "Joined call"));
@@ -7084,6 +7118,7 @@ for line in sys.stdin:
             origin: default_origin(),
             title: None,
             notices: Vec::new(),
+            finished_at: None,
             };
             sessions.insert("old".into(), make("old", "taskmaster-pa"));
             sessions.insert("writer".into(), make("writer", "writer"));
@@ -7418,6 +7453,7 @@ for line in sys.stdin:
             origin: default_origin(),
             title: None,
             notices: Vec::new(),
+            finished_at: None,
         };
         assert_eq!(compute_status_line(&s), "Paused: provider quota, retrying at in 2m");
     }
@@ -7501,6 +7537,20 @@ for line in sys.stdin:
             assert!(!is_pure_small_talk(work), "{work}");
         }
     }
+    #[test]
+    fn finish_time_follows_the_status() {
+        let mgr = ComputerTeamManager::new_ephemeral();
+        mgr.insert_test_running_session("t");
+        let seen = || mgr.list()[0].finished_at;
+        mgr.update_session("t", |s| s.status = "done".into());
+        let first = seen().expect("a finished turn has a finish time");
+        mgr.update_session("t", |s| s.finished_at = Some(first - 5));
+        mgr.update_session("t", |s| s.final_reply = "later edit".into());
+        assert_eq!(seen(), Some(first - 5), "a later edit must not move the finish time");
+        mgr.update_session("t", |s| s.status = "running".into());
+        assert_eq!(seen(), None, "a turn that goes on is not finished");
+    }
+
     #[test]
     fn each_bot_keeps_its_own_turns_and_old_scheduler_prompts_are_marked() {
         let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
@@ -7620,6 +7670,7 @@ for line in sys.stdin:
             origin: default_origin(),
             title: None,
             notices: Vec::new(),
+            finished_at: None,
         };
         let full_size = serde_json::to_string(&session).unwrap().len();
         let mut relay = session.clone();

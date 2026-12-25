@@ -156,8 +156,8 @@ export function Composer({
           value={draft}
           onChange={(e) => onDraftChange(e.target.value)}
           onKeyDown={onKeyDown}
-          aria-label={isRunning ? `Steer ${botName}` : `Message ${botName}`}
-          placeholder={isRunning ? `Steer ${botName} while it works…` : `Message ${botName}…`}
+          aria-label={isRunning ? `Add to what ${botName} is doing` : `Message ${botName}`}
+          placeholder={isRunning ? `Add something while ${botName} works…` : `Message ${botName}…`}
           disabled={sending}
           data-testid="composer-input"
         />
@@ -206,11 +206,11 @@ export function Composer({
               type="submit"
               className="tm-btn-accent tm-send-btn"
               disabled={sending || !draft.trim()}
-              aria-label={isRunning ? "Send steer" : "Send message"}
+              aria-label={isRunning ? "Add to the running work" : "Send message"}
               data-testid="composer-send-btn"
             >
               <ArrowUp size={15} strokeWidth={2} aria-hidden />
-              <span>{isRunning ? "Steer" : "Send"}</span>
+              <span>{isRunning ? "Add" : "Send"}</span>
             </button>
           </div>
         </div>

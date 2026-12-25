@@ -14,7 +14,7 @@ function ElapsedClock({ startUnix }: { startUnix: number }) {
   return <span className="tm-tabular">{formatElapsed(now - startUnix)}</span>;
 }
 
-function collectPlainSteps(turn: ComputerSession): string[] {
+export function collectPlainSteps(turn: ComputerSession): string[] {
   const lines: string[] = [];
   const push = (line: string) => {
     const clean = line.trim();
@@ -31,6 +31,7 @@ function collectPlainSteps(turn: ComputerSession): string[] {
 
 function estimateDurationSec(turn: ComputerSession): number | null {
   if (!turn.created_at) return null;
+  if (turn.finished_at && turn.finished_at > turn.created_at) return turn.finished_at - turn.created_at;
   const lastStepTs = turn.steps?.[turn.steps.length - 1]?.ts ?? 0;
   const lastMsTs = turn.job?.milestones?.[turn.job.milestones.length - 1]?.ts ?? 0;
   const end = Math.max(lastStepTs, lastMsTs);

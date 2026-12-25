@@ -96,7 +96,7 @@ export const TurnItem = memo(function TurnItem({
           <div className="tm-steers">
             {steers.map((st, idx) => (
               <div key={`${st.ts}-${idx}`} className="tm-steer-line">
-                <span className="tm-steer-text">Steered: “{st.text}”</span>
+                <span className="tm-steer-text">You added: {st.text}</span>
               </div>
             ))}
           </div>

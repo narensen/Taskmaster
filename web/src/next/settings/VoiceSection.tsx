@@ -204,7 +204,7 @@ export function VoiceSection() {
 
           {settings && (
             <>
-              <div className="tm-setting-row">
+              <div className="tm-setting-row is-switch-row">
                 <div className="tm-setting-copy">
                   <div className="tm-setting-label">Cloud dictation backup</div>
                   <p className="tm-setting-desc">
@@ -242,7 +242,7 @@ export function VoiceSection() {
                 </div>
               </div>
 
-              <div className="tm-setting-row">
+              <div className="tm-setting-row is-switch-row">
                 <div className="tm-setting-copy">
                   <div className="tm-setting-label">Send drafts by voice</div>
                   <p className="tm-setting-desc">
@@ -277,7 +277,7 @@ export function VoiceSection() {
           )}
 
           {settings && (
-            <div className="tm-setting-row">
+            <div className="tm-setting-row is-switch-row">
               <div className="tm-setting-copy">
                 <div className="tm-setting-label">Speak progress updates while working</div>
                 <p className="tm-setting-desc">Announce major checkpoints aloud during background work.</p>
@@ -294,7 +294,7 @@ export function VoiceSection() {
 
           {/* Frequency x cardinality: rendered once for B bots (typically <= 10); toggles update 1 bot. */}
           {bots.map((bot) => (
-            <div key={bot.id} className="tm-setting-row" data-testid={`voice-bot-speak-${bot.id}`}>
+            <div key={bot.id} className="tm-setting-row is-switch-row" data-testid={`voice-bot-speak-${bot.id}`}>
               <div className="tm-setting-copy">
                 <div className="tm-setting-label">Read {bot.name}’s replies aloud</div>
                 <p className="tm-setting-desc">Automatically speak finished replies from {bot.name}.</p>
@@ -308,7 +308,7 @@ export function VoiceSection() {
             </div>
           ))}
 
-          <div className="tm-setting-row">
+          <div className="tm-setting-row is-switch-row">
             <div className="tm-setting-copy">
               <div className="tm-setting-label">Chime when work finishes</div>
               <p className="tm-setting-desc">Play a quiet browser sound when a task completes.</p>
@@ -321,7 +321,7 @@ export function VoiceSection() {
             />
           </div>
 
-          <div className="tm-setting-row">
+          <div className="tm-setting-row is-switch-row">
             <div className="tm-setting-copy">
               <div className="tm-setting-label">Chime when a bot needs you</div>
               <p className="tm-setting-desc">Play a quiet sound when an approval or question is waiting.</p>

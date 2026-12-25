@@ -318,7 +318,7 @@ export function AdvancedSection() {
                 </p>
               )}
               <div className="tm-setting-group">
-                <div className="tm-setting-row">
+                <div className="tm-setting-row is-switch-row">
                   <div className="tm-setting-copy">
                     <div className="tm-setting-label">Allow commands inside sandbox</div>
                     <p className="tm-setting-desc">Let tasks run tests and checks inside an isolated sandbox.</p>
@@ -331,7 +331,7 @@ export function AdvancedSection() {
                     testId="advanced-sandbox-shell"
                   />
                 </div>
-                <div className="tm-setting-row">
+                <div className="tm-setting-row is-switch-row">
                   <div className="tm-setting-copy">
                     <div className="tm-setting-label">Allow package downloads</div>
                     <p className="tm-setting-desc">Permit downloads from standard package registries only.</p>

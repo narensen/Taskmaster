@@ -82,6 +82,7 @@ function ConnectionItem({
   const [confirmKind, setConfirmKind] = useState<"disconnect" | "remove" | null>(null);
   const [confirmWildcardBot, setConfirmWildcardBot] = useState<Bot | null>(null);
   const [botsOpen, setBotsOpen] = useState(false);
+  const [pendingGrants, setPendingGrants] = useState<Record<string, boolean>>({});
   const [signInUrl, setSignInUrl] = useState<string | null>(null);
   const [toolCount, setToolCount] = useState<number | null>(null);
 
@@ -173,6 +174,7 @@ function ConnectionItem({
         );
     setBusy(`bot:${bot.id}`);
     setRowError(null);
+    setPendingGrants((prev) => ({ ...prev, [bot.id]: enable }));
     try {
       await api.updateBot(bot.id, { custom_mcps: next, expected_custom_mcps: previous });
       await store.refreshBots();
@@ -180,6 +182,11 @@ function ConnectionItem({
     } catch {
       setRowError(`Couldn’t update access for ${bot.name}. Try again.`);
     } finally {
+      setPendingGrants((prev) => {
+        const copy = { ...prev };
+        delete copy[bot.id];
+        return copy;
+      });
       setBusy(null);
     }
   };
@@ -314,7 +321,10 @@ function ConnectionItem({
           <div className="tm-settings-field-label">Bots allowed to use {displayName}</div>
           <div className="tm-bot-access-list">
             {bots.map((bot) => {
-              const checked = botHasConnection(bot, server.name);
+              const checked =
+                bot.id in pendingGrants
+                  ? pendingGrants[bot.id]!
+                  : botHasConnection(bot, server.name);
               return (
                 <label key={bot.id} className="tm-check-label">
                   <input

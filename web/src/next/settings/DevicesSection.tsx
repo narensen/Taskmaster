@@ -368,7 +368,7 @@ export function DevicesSection() {
             />
           </label>
 
-          <div className="tm-settings-field" style={{ flex: "0 0 auto" }}>
+          <div className="tm-settings-field tm-settings-field-auto">
             <span className="tm-settings-field-label">Device type</span>
             <div className="tm-segmented" role="radiogroup" aria-label="Device type">
               {(["phone", "browser"] as const).map((opt) => (

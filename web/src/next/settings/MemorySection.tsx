@@ -337,7 +337,7 @@ export function MemorySection() {
               data-testid="memory-add-input"
             />
           </label>
-          <label className="tm-settings-field" style={{ flex: "0 1 180px" }} htmlFor="tm-memory-new-cat">
+          <label className="tm-settings-field tm-settings-field-compact" htmlFor="tm-memory-new-cat">
             <span>Group</span>
             <select
               id="tm-memory-new-cat"
@@ -425,7 +425,7 @@ export function MemorySection() {
             </button>
           </div>
         ) : (
-          <div className="tm-settings-section-body" data-testid="memory-groups">
+          <div className="tm-memory-groups" data-testid="memory-groups">
             {grouped.map((group) => (
               <div key={group.key} className="tm-settings-sub" data-testid={`memory-group-${group.key}`}>
                 <h3 className="tm-memory-group-title">{group.label}</h3>

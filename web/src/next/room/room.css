@@ -1,11 +1,16 @@
 /* Room layout, head, day line, transcript, live work, receipt, composer, menu. */
 
-.tm-room-layout { display: flex; height: 100%; min-width: 0; background: var(--room-bg); transition: background-color var(--dur-mid) var(--ease-out); }
-.tm-room { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; }
+.tm-room-layout { position: relative; display: flex; height: 100%; min-width: 0; background: var(--room-bg); isolation: isolate; }
+.tm-room-layout::before {
+  content: ""; position: absolute; inset: 0; background: var(--bot-accent);
+  opacity: var(--room-wash-opacity); pointer-events: none; z-index: 0;
+  transition: background-color var(--dur-mid) var(--ease-out);
+}
+.tm-room { position: relative; z-index: 1; flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; }
 .tm-room-column { width: 100%; max-width: calc(var(--measure) + 48px); margin: 0 auto; padding-inline: 24px; }
 
 /* Head */
-.tm-room-head { flex-shrink: 0; border-bottom: 1px solid var(--room-rule); background: var(--room-bg); }
+.tm-room-head { flex-shrink: 0; border-bottom: 1px solid var(--room-rule); }
 .tm-room-head-inner {
   width: 100%; max-width: calc(var(--measure) + 48px); margin: 0 auto;
   min-height: var(--head-h); padding: 10px 24px;
@@ -140,7 +145,7 @@
 .tm-page-sheet-summary { margin: 0 0 16px; color: var(--muted); font-size: var(--text-sm); }
 
 /* Composer */
-.tm-composer-dock { flex-shrink: 0; padding: 12px 0 max(16px, env(safe-area-inset-bottom)); border-top: 1px solid var(--room-rule); background: var(--room-bg); }
+.tm-composer-dock { flex-shrink: 0; padding: 12px 0 max(16px, env(safe-area-inset-bottom)); border-top: 1px solid var(--room-rule); }
 .tm-composer { display: flex; flex-direction: column; gap: 6px; }
 .tm-composer-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: var(--text-xs); color: var(--muted); }
 .tm-attached-item { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-secondary); }

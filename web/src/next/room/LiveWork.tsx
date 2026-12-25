@@ -109,13 +109,21 @@ export const LiveWork = memo(function LiveWork({ turn }: { turn: ComputerSession
     );
   }
 
-  // Collapsed receipt line once work has finished (only shown when steps or thought exist).
+  // Collapsed receipt line once work has settled or paused for input.
   if (stepCount === 0 && !hasRealThought) return null;
   const duration = estimateDurationSec(turn);
   const stepWord = stepCount === 1 ? "1 step" : `${stepCount} steps`;
-  const verb = turn.status === "cancelled" ? "Stopped" : turn.status === "failed" ? "Stopped" : "Done";
-  const receipt =
-    duration && stepCount > 0
+  const waiting = turn.status === "needs_human" || turn.status === "paused";
+  const verb = waiting
+    ? "Waiting after"
+    : turn.status === "cancelled" || turn.status === "failed"
+      ? "Stopped"
+      : "Done";
+  const receipt = waiting
+    ? stepCount > 0
+      ? `${verb} ${stepWord}`
+      : "Waiting for you"
+    : duration && stepCount > 0
       ? `${verb} in ${formatElapsed(duration)}, ${stepWord}`
       : duration
         ? `${verb} in ${formatElapsed(duration)}`

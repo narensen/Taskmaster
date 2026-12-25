@@ -51,6 +51,7 @@ export class StoreCore {
   private pollTimer: number | null = null;
   private screenTimer: number | null = null;
   private onVisible: (() => void) | null = null;
+  private activeRoomBotId: string | null = null;
   screenHash: string | undefined;
   private started = false;
 
@@ -165,6 +166,7 @@ export class StoreCore {
         computerCaps: capsRes,
       }));
       this.syncLiveSubscriptions(sessRes.sessions);
+      if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId);
     } catch (err) {
       this.setState({
         ready: true,
@@ -193,6 +195,7 @@ export class StoreCore {
           void this.fetchSessionDetail(s.id);
         }
       }
+      if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId);
     } catch {
       // Keep current state on background poll hiccup.
     }
@@ -230,6 +233,7 @@ export class StoreCore {
 
   async loadRoom(botId: string) {
     const id = normalizeBotId(botId);
+    this.activeRoomBotId = id;
     const count = this.state.loadedCountByBot[id] ?? PAGE_SIZE;
     if (!this.state.loadedCountByBot[id]) {
       this.setState((prev) => ({ ...prev, loadedCountByBot: { ...prev.loadedCountByBot, [id]: count } }));

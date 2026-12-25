@@ -27,6 +27,11 @@
 .tm-btn-accent:hover:not(:disabled) {
   opacity: 0.9;
 }
+.tm-btn-accent:disabled {
+  background: var(--surface-subtle);
+  color: var(--muted);
+  opacity: 1;
+}
 
 .tm-btn-subtle {
   padding: 7px 12px;

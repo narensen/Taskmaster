@@ -135,6 +135,13 @@
   .tm-promise-bar {
     flex-wrap: wrap;
   }
+  .tm-promise-bar .tm-input {
+    flex: 1 0 100%;
+  }
+  .tm-promise-bot-pick {
+    flex: 1;
+    max-width: none;
+  }
   .tm-promise-row {
     flex-direction: column;
     gap: 10px;

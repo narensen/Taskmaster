@@ -153,6 +153,10 @@ export function RoomView({
   }, [botId]);
 
   useEffect(() => {
+    if (botSessions.length > 0) void store.loadRoom(botId);
+  }, [botId, botSessions.length]);
+
+  useEffect(() => {
     if (!focusPageId) return;
     const hit = pages.find((p) => p.id === focusPageId);
     if (hit) setOpenPage(hit);

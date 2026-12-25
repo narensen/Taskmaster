@@ -18,6 +18,16 @@ function readThemePref(): NextThemePref {
 
 let currentThemePref: NextThemePref = typeof window !== "undefined" ? readThemePref() : "system";
 
+function resolveTheme(pref: NextThemePref, systemDark: boolean): "light" | "dark" {
+  return pref === "system" ? (systemDark ? "dark" : "light") : pref;
+}
+
+/** Apply initial theme synchronously before React's first paint to avoid light/dark flicker. */
+if (typeof document !== "undefined") {
+  const sysDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+  document.documentElement.dataset.theme = resolveTheme(currentThemePref, sysDark);
+}
+
 export function getNextThemePref(): NextThemePref {
   return currentThemePref;
 }

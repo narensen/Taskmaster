@@ -69,6 +69,7 @@ export const BotMark = memo(function BotMark({
   state = "rest",
   size = 32,
   label,
+  deleted = false,
 }: {
   bot?: Pick<Bot, "id" | "name" | "model_3d" | "avatar" | "colors"> | null;
   shape?: BotShape;
@@ -76,7 +77,25 @@ export const BotMark = memo(function BotMark({
   state?: BotMoodState;
   size?: number;
   label?: string;
+  deleted?: boolean;
 }) {
+  if (deleted) {
+    return (
+      <svg
+        className="tm-bot-mark is-stopped"
+        viewBox="0 0 24 24"
+        width={size}
+        height={size}
+        role={label ? "img" : undefined}
+        aria-label={label}
+        aria-hidden={label ? undefined : true}
+      >
+        <circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" strokeOpacity="0.4" strokeWidth="1.5" strokeDasharray="2.5 2.5" />
+        <line x1="8.5" y1="12" x2="10.8" y2="12" stroke="currentColor" strokeOpacity="0.5" strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="13.2" y1="12" x2="15.5" y2="12" stroke="currentColor" strokeOpacity="0.5" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
   const palette = botPalette(bot);
   const shape = shapeProp ?? palette.shape;
   const fill = colorProp ?? palette.body;

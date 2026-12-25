@@ -180,7 +180,7 @@ export function PromisesView({
                   >
                     <div className="tm-promise-main">
                       <div className="tm-promise-head">
-                        <BotMark bot={bot} state={active ? "asleep" : "stopped"} size={20} />
+                        <BotMark bot={bot} deleted={!bot} state={active ? "asleep" : "stopped"} size={20} />
                         <span className="tm-promise-name">{r.name || "Scheduled promise"}</span>
                         <span className="tm-promise-owner">{botName}</span>
                       </div>

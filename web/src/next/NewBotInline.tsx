@@ -96,8 +96,9 @@ export function NewBotInline({
         ))}
       </div>
 
-      <input
-        className="tm-input"
+      <textarea
+        className="tm-textarea"
+        rows={2}
         value={job}
         onChange={(e) => setJob(e.target.value)}
         placeholder="Job in one sentence"

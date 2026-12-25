@@ -1,7 +1,8 @@
-import { useMemo } from "react";
+import { useMemo, type CSSProperties } from "react";
 import { ArrowLeft, ArrowUpRight } from "lucide-react";
+import { useAppearance } from "../store/appearance";
 import { useStore } from "../store/clientStore";
-import { formatRelativeUnix } from "../store/humanize";
+import { botPalette, formatRelativeUnix } from "../store/humanize";
 import { go } from "../store/router";
 import { DEFAULT_BOT_ID, selectBotMap, selectBotName, selectNeeds } from "../store/selectors";
 import { CardAsk, HandoffAsk, LimitAsk } from "../ui/AskView";
@@ -9,6 +10,7 @@ import { BotMark } from "../ui/BotMark";
 import "./needs.css";
 
 export function NeedsView({ onMobileBack }: { onMobileBack: () => void }) {
+  const { resolvedTheme } = useAppearance();
   const ready = useStore((s) => s.ready);
   const bots = useStore((s) => s.bots);
   const needs = useStore(selectNeeds);
@@ -59,11 +61,22 @@ export function NeedsView({ onMobileBack }: { onMobileBack: () => void }) {
                 const bot = botMap.get(item.botId) ?? null;
                 const name = selectBotName(botMap, item.botId, ready);
                 const exists = Boolean(bot);
+                const pal = exists ? botPalette(bot) : null;
+                const rowStyle = pal
+                  ? ({
+                      "--bot-accent": pal.accent,
+                      "--bot-btn-bg": pal.buttonBg,
+                      "--bot-btn-ink": pal.onButton,
+                      "--bot-accent-ink": resolvedTheme === "dark" ? pal.accentDark : pal.accentLight,
+                    } as CSSProperties)
+                  : ({
+                      "--bot-accent-ink": "var(--muted)",
+                    } as CSSProperties);
                 return (
-                  <li key={item.key} className="tm-need-row" data-testid="need-item">
+                  <li key={item.key} className="tm-need-row" style={rowStyle} data-testid="need-item">
                     <div className="tm-need-meta">
                       <div className="tm-need-who">
-                        <BotMark bot={bot} state={exists ? "waiting" : "stopped"} size={22} />
+                        <BotMark bot={bot} deleted={!exists} state={exists ? "waiting" : "stopped"} size={22} />
                         <span className="tm-need-bot">{name}</span>
                         {item.createdAt > 0 && (
                           <span className="tm-need-time">{formatRelativeUnix(item.createdAt)}</span>

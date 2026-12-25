@@ -1,6 +1,8 @@
 /* The live window: side-by-side on desktop, slide-up sheet on phones. */
 
 .tm-window {
+  position: relative;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   width: clamp(360px, 46%, 680px);
@@ -134,12 +136,20 @@
     right: 0;
     bottom: 0;
     width: 100%;
-    height: min(76vh, 620px);
+    height: auto;
+    max-height: 74vh;
     border-left: 0;
     border-top: 1px solid var(--rule-strong);
     border-radius: var(--radius-lg) var(--radius-lg) 0 0;
     z-index: 40;
     animation: tm-sheet-in var(--dur-mid) var(--ease-out);
+  }
+  .tm-window-stage {
+    justify-content: flex-start;
+    padding: 12px 16px max(16px, env(safe-area-inset-bottom));
+  }
+  .tm-window-frame img {
+    max-height: 44vh;
   }
 }
 

@@ -159,26 +159,24 @@ export const TurnItem = memo(function TurnItem({
           <LimitAsk botId={botId} session={turn} />
         )}
 
-        {status === "failed" && (
-          limit && turn ? (
+        {status === "failed" && turn && (
+          limit ? (
             <LimitAsk botId={botId} session={turn} />
           ) : (
             <div className="tm-failure" role="status" data-testid="turn-failure">
               <div className="tm-failure-row">
                 <p className="tm-failure-text">
-                  {humanizeFailure({ limit, error: rawError, verification: turn?.verification ?? summary.verification })}
+                  {humanizeFailure({ limit, error: rawError, verification: turn.verification ?? summary.verification })}
                 </p>
-                {turn && (
-                  <button
-                    type="button"
-                    className="tm-btn-subtle"
-                    disabled={retrying}
-                    onClick={() => void store.retrySession(botId, turn)}
-                  >
-                    <RotateCcw size={13} strokeWidth={1.7} aria-hidden />
-                    <span>{retrying ? "Trying…" : "Try again"}</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="tm-btn-subtle"
+                  disabled={retrying}
+                  onClick={() => void store.retrySession(botId, turn)}
+                >
+                  <RotateCcw size={13} strokeWidth={1.7} aria-hidden />
+                  <span>{retrying ? "Trying…" : "Try again"}</span>
+                </button>
               </div>
               {rawError && (
                 <details className="tm-failure-details">

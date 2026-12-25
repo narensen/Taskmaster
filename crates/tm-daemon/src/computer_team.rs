@@ -244,7 +244,56 @@ impl ComputerSettings {
     }
 }
 
-/// Text-only conversation without tool, current data, or workspace requests.
+/// Text-only conversation without tool, current data, or workspace requests. Used when the
+/// person chose local-only chat: a weaker answer is their choice, sending it out is not.
+fn is_plain_conversation(task: &str) -> bool {
+    let trimmed = task.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains("```") {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if requests_action(&low)
+        || low.contains("http://")
+        || low.contains("https://")
+        || low.contains("www.")
+        || low.contains('/')
+        || low.contains('\\')
+        || low.contains(".com")
+        || low.contains(".in")
+        || low.contains(".org")
+        || low.contains(".io")
+        || low.contains(".rs")
+        || low.contains(".ts")
+        || low.contains(".py")
+    {
+        return false;
+    }
+    const TOOL_SIGNALS: &[&str] = &[
+        "open ", "click ", "browse", "search ", "google ", "find ", "look up", "lookup",
+        "check my", "my screen", "my tabs", "my email", "my gmail", "my calendar", "my inbox",
+        "linkedin", "github", "youtube", "gmail", "slack", "notion", "chrome", "browser",
+        "create ", "write ", "edit ", "build ", "fix ", "run ", "execute ", "install ",
+        "schedule ", "remind ", "watch ", "routine", "draft ", "send ", "reply ",
+        "read ", "file", "folder", "terminal", "command", "screenshot", "capture",
+        "remember ", "forget ", "patent", "research ", "analyze ", "analyse ",
+        "latest ", "today’s ", "current price", "weather", "live data", "real-time", "news ",
+        "debug", "implement", "refactor", "deploy", "commit ", "push ", "pull request",
+        "codebase", "repository", "my repo", "my project", "deep dive", "detailed report",
+        "benchmark", "audit ", "test ", "generate code", "generate an image", "my computer",
+        "check ", "inspect ", "review ", "download ", "upload ", "use the ", "call ",
+        "translate the file", "attached", "attachment", "continue the task", "resume ",
+        "stop ", "cancel ", "steer ", "make a ", "make me ", "generate a ", "turn on ", "turn off ",
+        "t3code", "mcp", "map out", "summarize the page", "bot ", "connector",
+    ];
+    if matches!(low.trim_end_matches(['.', '!']), "do it" | "do that" | "continue" | "proceed" | "go ahead" | "retry" | "try again" | "keep going" | "progress" | "status" | "go on")
+        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| matches!(word, "t3" | "code" | "coding" | "pdf" | "pptx" | "xlsx" | "docx" | "ssh" | "sql" | "bash" | "python" | "git" | "research" | "perf"))
+        || TOOL_SIGNALS.iter().any(|kw| low.contains(kw))
+    {
+        return false;
+    }
+    true
+}
+
 /// A greeting or a thank-you, and nothing else. The local model has no tools and little
 /// knowledge: given a real question it guesses, and given a request it pretends.
 pub(crate) fn is_pure_small_talk(task: &str) -> bool {
@@ -336,7 +385,9 @@ fn resolve_fast_ollama_model_blocking(preferred: &str) -> Option<String> {
 }
 
 pub(crate) fn local_conversation(task: &str, bot: &crate::bots::Bot, cfg: &ComputerSettings) -> bool {
-    cfg.fast_chat_enabled && !bot.is_t3_assistant() && is_pure_small_talk(task)
+    cfg.fast_chat_enabled
+        && !bot.is_t3_assistant()
+        && (is_pure_small_talk(task) || (!cfg.fast_chat_fallback && is_plain_conversation(task)))
 }
 
 // Ollama sends NDJSON. Only message.content is user-visible. Stop previewing
@@ -7523,6 +7574,17 @@ for line in sys.stdin:
         assert_eq!(text.as_deref(), Some("Hi there"));
         assert_eq!(chunks, ["Hi", " there"]);
         assert!(read_ollama_stream(data.lines().next().unwrap().as_bytes(), |_| true).is_none());
+    }
+
+    #[test]
+    fn local_only_chat_keeps_every_conversation_here() {
+        let bot = crate::bots::BotStore::global().list().into_iter().find(|b| !b.is_t3_assistant()).unwrap();
+        let mut cfg = ComputerSettings { fast_chat_enabled: true, fast_chat_fallback: false, ..Default::default() };
+        assert!(local_conversation("Tell me about tides.", &bot, &cfg));
+        assert!(!local_conversation("Open my mail and reply to Sam", &bot, &cfg));
+        cfg.fast_chat_fallback = true;
+        assert!(!local_conversation("Tell me about tides.", &bot, &cfg), "a real question deserves the better model");
+        assert!(local_conversation("hello", &bot, &cfg));
     }
 
     #[test]

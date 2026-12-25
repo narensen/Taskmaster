@@ -133,7 +133,7 @@ test("Chrome extension bridge connects over authenticated SSE, dispatches RPC, a
 });
 
 
-test("restoring the last project keeps Bots home and preserves explicit routes", async ({ page, open }) => {
+test("restoring the last project keeps the open page and preserves explicit routes", async ({ page, open }) => {
   const last = "/tmp/previous-taskmaster-project";
   await page.addInitScript((lastProject) => {
     localStorage.setItem("taskmaster.prefs", JSON.stringify({ lastProject, motion: false }));
@@ -145,11 +145,11 @@ test("restoring the last project keeps Bots home and preserves explicit routes",
   await page.addInitScript(() => {
     window.addEventListener("taskmaster-project-changed", () => document.body.dataset.restored = "yes");
   });
-  for (const path of ["/", "/settings", "/runs"]) {
+  for (const path of ["/bots", "/studio/settings", "/runs"]) {
     await open(path);
     await expect(page.locator("body")).toHaveAttribute("data-restored", "yes");
     expect(new URL(page.url()).pathname).toBe(path);
-    if (path === "/") {
+    if (path === "/bots") {
       await expect(page.getByTestId("bots-page")).toBeVisible();
       await expect(page.locator(".nav.destinations a[aria-current=page] .taskmaster-mark")).toBeVisible();
       await page.setViewportSize({ width: 390, height: 844 });

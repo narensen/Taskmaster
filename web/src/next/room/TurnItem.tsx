@@ -7,6 +7,7 @@ import {
   humanizeFailure,
   isNonUserSession,
   nonUserSessionLabel,
+  unconfirmedNote,
 } from "../store/humanize";
 import { CardAsk, HandoffAsk, LimitAsk } from "../ui/AskView";
 import { NextMarkdown } from "../ui/NextMarkdown";
@@ -39,6 +40,7 @@ export const TurnItem = memo(function TurnItem({
   const nonUser = isNonUserSession(turn ?? summary);
   const notices = turn?.notices ?? summary.notices ?? [];
   const steers = turn?.job?.steers ?? [];
+  const unconfirmed = status === "done" ? unconfirmedNote(turn?.verification ?? summary.verification) : null;
   const finalReply = turn?.final_reply ?? "";
   const handoff = turn?.handoff ?? summary.handoff ?? null;
   const limit = turn?.limit ?? null;
@@ -109,6 +111,7 @@ export const TurnItem = memo(function TurnItem({
         {finalReply && (
           <div className="tm-reply" data-testid="bot-reply">
             <NextMarkdown text={finalReply} />
+            {unconfirmed && <p className="tm-unconfirmed" data-testid="unconfirmed-note">{unconfirmed}</p>}
             <div className="tm-reply-foot">
               <button
                 type="button"

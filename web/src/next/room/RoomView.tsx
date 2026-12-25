@@ -189,6 +189,7 @@ export function RoomView({
   const latestId = visibleSummaries[visibleSummaries.length - 1]?.id ?? null;
   useEffect(() => {
     if (focusSessionId) {
+      followRef.current = false;
       void store.ensureSessionLoaded(botId, focusSessionId).then(() => {
         requestAnimationFrame(() => {
           document.querySelector(`[data-session-id="${CSS.escape(focusSessionId)}"]`)?.scrollIntoView({ block: "center" });
@@ -206,13 +207,17 @@ export function RoomView({
     const scroller = scrollRef.current;
     const column = columnRef.current;
     if (!scroller || !column) return;
-    // Turns above settle to their real height after paint, so distance alone does not mean
-    // the person moved. Only going up does.
+    // Turns above settle to their real height after paint, and the browser moves the scroll
+    // position for that by itself. Only going up right after real input is the person's doing.
     let last = scroller.scrollTop;
+    let touched = -Infinity;
+    const onInput = () => { touched = performance.now(); };
+    const inputs = ["wheel", "touchmove", "pointerdown", "keydown"] as const;
+    for (const name of inputs) scroller.addEventListener(name, onInput, { passive: true });
     const onScroll = () => {
       const top = scroller.scrollTop;
       if (scroller.scrollHeight - top - scroller.clientHeight < 80) followRef.current = true;
-      else if (top < last) followRef.current = false;
+      else if (top < last && performance.now() - touched < 1200) followRef.current = false;
       last = top;
     };
     const observer = new ResizeObserver(() => {
@@ -223,11 +228,13 @@ export function RoomView({
     observer.observe(column);
     return () => {
       scroller.removeEventListener("scroll", onScroll);
+      for (const name of inputs) scroller.removeEventListener(name, onInput);
       observer.disconnect();
     };
   }, []);
 
   const jumpToSession = (sessionId: string) => {
+    followRef.current = false;
     void store.ensureSessionLoaded(botId, sessionId).then(() => {
       requestAnimationFrame(() => {
         document.querySelector(`[data-session-id="${CSS.escape(sessionId)}"]`)?.scrollIntoView({

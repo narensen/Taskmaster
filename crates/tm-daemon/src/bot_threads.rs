@@ -253,6 +253,11 @@ pub fn next_engine(tried: &[String], now: u64) -> Option<String> {
 }
 
 fn pick(tried: &[String], ready: impl Fn(&str) -> bool) -> Option<String> {
+    // A bot on a local model, or on any engine outside this list, was put there on purpose.
+    // Its conversation must not leave for a cloud account because that engine failed.
+    if tried.iter().any(|t| !TAKEOVER.contains(&tm_harness::canonical_name(t))) {
+        return None;
+    }
     TAKEOVER
         .iter()
         .find(|name| !tried.iter().any(|t| tm_harness::canonical_name(t) == **name) && ready(name))
@@ -336,6 +341,13 @@ mod tests {
         assert_eq!(pick(&["claude-code".into(), "codex".into()], |_| true).as_deref(), Some("agy"));
         assert_eq!(pick(&["antigravity".into()], |n| n == "agy" || n == "grok").as_deref(), Some("grok"));
         assert_eq!(pick(&["claude".into(), "codex".into(), "agy".into(), "grok".into()], |_| true), None);
+    }
+
+    #[test]
+    fn a_bot_on_a_local_or_chosen_engine_never_moves_to_a_cloud_one() {
+        for own in ["ollama", "local-qwen", "openrouter", "opencode"] {
+            assert_eq!(pick(&[own.into()], |_| true), None, "{own}");
+        }
     }
 
     #[test]

@@ -2,7 +2,6 @@ import { themeRgb } from "./appearance";
 import { expect, test } from "./fixtures";
 
 const ROUTES = [
-  "/",
   "/inbox",
   "/bots",
   "/routines",
@@ -12,7 +11,7 @@ const ROUTES = [
   "/providers",
   "/connectors",
   "/connect",
-  "/settings",
+  "/studio/settings",
   "/phone",
   "/orb",
   "/not-a-real-route",

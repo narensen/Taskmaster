@@ -256,18 +256,12 @@ test("Real daemon bot completes two turns with context carryover and survives re
     const before = provider.requests.length;
     await input.fill("Open the calendar and check my meetings");
     await page.locator(".comp-send-btn").click();
-    const blocked = await waitForBotSession(daemon, botId, 3, "needs_human", 15_000, [turn1.id, turn2.id]);
+    const blocked = await waitForBotSession(daemon, botId, 3, "done", 15_000, [turn1.id, turn2.id]);
+    // One more try on its own, then the reply is kept and marked as not backed by any action.
     expect(provider.requests.length - before).toBe(2);
-    expect(blocked.final_reply).toBe("");
-    await expect(page.locator(".comp-handoff-card")).toContainText("No successful action");
-    await daemonJson(daemon, `/api/computer/sessions/${blocked.id}/resume`, {
-      method: "POST", body: JSON.stringify({ note: "Calendar is now available." }),
-    });
-    await expect(page.getByTestId("goal-result").last()).toContainText("Goal not verified", { timeout: 10_000 });
-    await page.getByRole("button", { name: "Continue with details" }).click();
-    await expect(input).toHaveValue(/Check the current state first/);
-    expect(provider.requests.length - before).toBe(3);
-    expect(JSON.stringify(provider.requests.at(-1)?.body.messages)).toContain("Calendar is now available.");
+    expect(blocked.final_reply).not.toBe("");
+    await open(`/bot/${encodeURIComponent(botId)}`);
+    await expect(page.getByTestId("unconfirmed-note")).toContainText("No action was recorded");
   } finally {
     if (botId) {
       await daemonJson(daemon, `/api/bots/${encodeURIComponent(botId)}/delete`, { method: "POST", body: "{}" }).catch(() => {});

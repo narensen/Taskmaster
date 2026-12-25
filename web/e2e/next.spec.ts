@@ -451,6 +451,14 @@ test("on a phone the live view leaves the current work and the composer in view"
   expect(view!.y).toBeGreaterThanOrEqual(line!.y + line!.height - 1);
   expect(work!.y).toBeGreaterThan(view!.y + view!.height);
   await expect(page.getByTestId("composer-stop-btn")).toBeInViewport();
+
+  // Once the person scrolls up to read, nothing pulls them back down.
+  await page.mouse.move(190, 600);
+  await page.mouse.wheel(0, -600);
+  await expect(page.getByTestId("live-work")).not.toBeInViewport();
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.waitForTimeout(300);
+  await expect(page.getByTestId("live-work")).not.toBeInViewport();
 });
 
 test("phone layout at 390 px has no horizontal scroll and opens bots list on back", async ({ openFixture, page }) => {

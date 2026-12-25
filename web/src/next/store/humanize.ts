@@ -259,6 +259,17 @@ export function humanizeStep(toolRaw: string, summaryRaw: string): string {
 }
 
 /** One calm, truthful sentence explaining why a run stopped; technical details stay in disclosure. */
+/** Said beside a finished reply when the record does not back it up. Null when there is nothing to warn about. */
+export function unconfirmedNote(verification?: ComputerSession["verification"] | null): string | null {
+  if (!verification || verification.verified) return null;
+  const note = verification.note;
+  if (note.startsWith("No successful action")) return "No action was recorded for this request. Check before relying on it.";
+  if (note.startsWith("No send or submit")) return "Sending was not confirmed. Check the destination before trying again.";
+  if (note.startsWith("The last action failed")) return "The last action did not go through. Check the result.";
+  if (note.startsWith("A tool was denied")) return "One step was not allowed, so this may be incomplete.";
+  return null;
+}
+
 export function humanizeFailure(session: Pick<ComputerSession, "limit" | "error" | "verification">): string {
   if (session.limit?.sentence?.trim()) return session.limit.sentence.trim();
   const raw = (session.error ?? "").trim();

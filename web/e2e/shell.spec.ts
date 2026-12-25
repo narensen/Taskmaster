@@ -161,7 +161,7 @@ for (const theme of ["dark", "light", "gold"] as const) {
       const p = JSON.parse(localStorage.getItem("taskmaster.prefs") ?? "{}");
       localStorage.setItem("taskmaster.prefs", JSON.stringify({ ...p, theme: t === "gold" ? "light" : t, lightFinish: t === "gold" ? "gold" : "plain", motion: false }));
     }, theme);
-    for (const path of ["/", "/bots", "/computer", "/runs/new", "/settings", "/files?path=README.md"]) {
+    for (const path of ["/", "/bots", "/computer", "/runs/new", "/studio/settings", "/files?path=README.md"]) {
       await open(path);
       await page.waitForTimeout(600);
       expect(await lowContrast(page), path).toEqual([]);
@@ -356,7 +356,7 @@ test("Main destinations, pending decisions and keyboard-accessible phone navigat
 test("navigation fits a small phone, keeps tools reachable and leaves no history tabs", async ({ openFixture, page, daemon }) => {
   await finishedRun(daemon.fixture!, "narrow-run", "Plan this small product quickly. A bookshop.");
   await page.setViewportSize({ width: 320, height: 680 });
-  for (const [path, title] of [["/runs", "Runs"], ["/settings", "Settings"], ["/runs/narrow-run", "narrow-run"]]) {
+  for (const [path, title] of [["/runs", "Runs"], ["/studio/settings", "Settings"], ["/runs/narrow-run", "narrow-run"]]) {
     await openFixture(path!);
     const header = page.getByRole("banner").first();
     await expect(header.getByText(title!, { exact: true })).toBeVisible();

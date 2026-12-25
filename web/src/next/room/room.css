@@ -101,6 +101,7 @@
 .tm-steers { display: flex; flex-direction: column; gap: 4px; }
 .tm-steer-line { font-size: var(--text-sm); color: var(--muted); }
 
+.tm-unconfirmed { margin: 10px 0 0; font-size: var(--text-sm); font-weight: 500; color: var(--danger); }
 .tm-reply-foot { margin-top: 4px; opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
 .tm-turn:hover .tm-reply-foot, .tm-turn:focus-within .tm-reply-foot { opacity: 1; }
 .tm-reply-copy { padding-left: 0; font-size: var(--text-xs); }

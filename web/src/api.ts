@@ -2235,10 +2235,18 @@ export interface RoutineHistoryEntry {
   summary?: string | null;
 }
 
+export interface FollowUpSpec {
+  who: string;
+  about: string;
+  where: string;
+  until: string;
+  until_unix?: number | null;
+}
+
 export interface ComputerRoutine {
   id: string;
   name: string;
-  kind: "cron" | "once" | "webhook" | "watch" | "feed" | string;
+  kind: "cron" | "once" | "webhook" | "watch" | "feed" | "follow_up" | string;
   schedule: string;
   run_at?: string | null;
   prompt: string;
@@ -2246,6 +2254,7 @@ export interface ComputerRoutine {
   bot_id?: string | null;
   watch_path?: string | null;
   watch?: FeedWatch;
+  follow_up?: FollowUpSpec | null;
   webhook_token?: string | null;
   mode: "virtual" | "host" | "keep" | string;
   harness?: string | null;
@@ -2291,6 +2300,10 @@ export interface ComputerSettings {
   fast_chat_enabled?: boolean;
   fast_chat_fallback?: boolean;
   fast_chat_model?: string;
+  checkins_enabled?: boolean;
+  checkin_time?: string;
+  checkin_quiet?: string;
+  checkin_daily_limit?: number;
 }
 
 export interface SavedMacro {
@@ -3575,7 +3588,7 @@ export const api = {
   upsertComputerRoutine: (body: {
     id?: string;
     name?: string;
-    kind?: "cron" | "once" | "webhook" | "watch" | "feed";
+    kind?: "cron" | "once" | "webhook" | "watch" | "feed" | "follow_up";
     schedule?: string;
     when?: string;
     delay_secs?: number;
@@ -3584,6 +3597,7 @@ export const api = {
     bot_id?: string;
     watch_path?: string;
     watch?: FeedWatch;
+    follow_up?: FollowUpSpec;
     mode?: "virtual" | "host" | "keep";
     harness?: string;
     model?: string;
@@ -4073,7 +4087,7 @@ export interface ComputerSessionSummary {
   bot_id?: string;
   bot_name?: string;
   bot_avatar?: string;
-  origin?: "user" | "promise" | "bot" | string;
+  origin?: "user" | "promise" | "bot" | "checkin" | string;
   title?: string | null;
   notices?: SessionNotice[];
   finished_at?: number | null;
@@ -4113,7 +4127,7 @@ export interface ComputerSession {
   bot_id?: string;
   bot_name?: string;
   bot_avatar?: string;
-  origin?: "user" | "promise" | "bot" | string;
+  origin?: "user" | "promise" | "bot" | "checkin" | string;
   title?: string | null;
   finished_at?: number | null;
   notices?: SessionNotice[];

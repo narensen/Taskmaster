@@ -28,9 +28,9 @@ Do not run `npx tsc` from the repository root. CI is `.github/workflows/ci.yml`:
 
 - Make small local commits. Do not push, and do not open a pull request, unless the person asks.
 - One writer per checkout. A second thread working on this repository at the same time gets its own git worktree, so two agents never edit the same files.
-- Dark mode stays monochrome. New UI uses `--ink`, `--muted`, and `--line`. Leave status colours and the diff panel alone.
-- Append new CSS. Do not rewrite `web/src/styles.css`.
-- The home composer stays centred. The sidebar name stays Taskmaster.
+- New UI goes in `web/src/next` and follows `docs/rebuild-plan.md`. It uses the tokens there and never imports `web/src/styles.css`.
+- `web/src/styles.css` serves the old screens only. Do not add to it; it is deleted with them.
+- The product name stays Taskmaster.
 - Show a tool result or a diff only when the harness sent it. Do not invent a thought the harness did not send.
 - A quota, rate limit, or sign-in stop is a typed limit: a sentence, a reset time when the reply has one, Switch, and Retry.
 - A note on a finished run is a follow-up. The master reads it before any worker.

@@ -23,7 +23,8 @@ const MAX_CLAIMS: usize = 12;
 const MAX_KEPT: usize = 64;
 /// Directory entries read in one check, over all folders.
 const MAX_ENTRIES: usize = 4000;
-const LOOK_BUDGET: Duration = Duration::from_millis(150);
+/// With the last look at the page (150 ms) and the spare below, a check stays under 300 ms.
+const LOOK_BUDGET: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1327,7 +1328,7 @@ pub async fn check(evidence: &std::sync::Arc<Evidence>, mut claims: Claims, owed
     }
     let (ev, mine) = (std::sync::Arc::clone(evidence), claims.clone());
     let job = tokio::task::spawn_blocking(move || look(&ev, &mine, &at, || (crate::scheduler::list_routines(), crate::scheduler::local_clock_now())));
-    let found = match tokio::time::timeout(LOOK_BUDGET + Duration::from_millis(100), job).await {
+    let found = match tokio::time::timeout(LOOK_BUDGET + Duration::from_millis(20), job).await {
         Ok(Ok(found)) => found,
         // A sleeping disk. Say so for each file and hold nobody up.
         _ => {

@@ -1229,7 +1229,7 @@ impl BrowserCdpTools {
             self.release_page(&target, page).await;
             view
         };
-        match tokio::time::timeout(Duration::from_millis(200), read).await {
+        match tokio::time::timeout(Duration::from_millis(150), read).await {
             Ok(Some(view)) => evidence.saw_again(press, &view),
             _ => evidence.could_not_look_again(),
         }

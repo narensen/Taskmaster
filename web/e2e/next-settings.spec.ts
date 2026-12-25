@@ -103,6 +103,10 @@ function defaultComputerSettings(): Record<string, unknown> {
     voice_cloud_fallback: true,
     voice_endpoint_ms: 800,
     voice_wake_word: "",
+    checkins_enabled: false,
+    checkin_time: "08:30",
+    checkin_quiet: "22:00-07:00",
+    checkin_daily_limit: 3,
   };
 }
 
@@ -767,7 +771,7 @@ test("desktop Settings shows the section list beside the open section with zero 
   expect(hasLegacyCss).toBe(false);
 
   // Check every section renders inside the shell without jargon.
-  const sections = ["engines", "connections", "devices", "voice", "memory", "appearance", "advanced"] as const;
+  const sections = ["engines", "connections", "devices", "voice", "check-ins", "memory", "appearance", "advanced"] as const;
   for (const id of sections) {
     await page.getByTestId(`settings-nav-${id}`).click();
     await expect(page).toHaveURL(new RegExp(`/settings/${id}$`));
@@ -1062,7 +1066,7 @@ test("Phone layout (390 px): separate list and section screens, working Back and
   await expect(page.getByTestId("settings-nav")).toBeVisible();
 
   // Every section fits 390px with zero horizontal overflow
-  for (const id of ["engines", "connections", "devices", "voice", "memory", "appearance", "advanced"] as const) {
+  for (const id of ["engines", "connections", "devices", "voice", "check-ins", "memory", "appearance", "advanced"] as const) {
     await page.getByTestId(`settings-nav-${id}`).click();
     await expect(page.getByTestId(`settings-${id}`)).toBeVisible();
     const overflow = await page.evaluate(
@@ -1078,7 +1082,7 @@ test("Every Settings section meets WCAG AA contrast in both light and dark theme
   page,
 }) => {
   await mockSettingsApi(page);
-  const sections = ["engines", "connections", "devices", "voice", "memory", "appearance", "advanced"] as const;
+  const sections = ["engines", "connections", "devices", "voice", "check-ins", "memory", "appearance", "advanced"] as const;
 
   for (const theme of ["light", "dark"] as const) {
     await page.addInitScript((t) => {
@@ -1108,6 +1112,7 @@ if (process.env.TM_SETTINGS_SHOTS === "1") {
       "connections",
       "devices",
       "voice",
+      "check-ins",
       "memory",
       "appearance",
       "advanced",
@@ -1177,3 +1182,87 @@ test("Engines: quick replies on this computer turn on with a model and stay on",
   await expect(toggle).toBeChecked();
   await expect(page.locator("#quick-replies-model")).toHaveValue("llama3.2:3b");
 });
+
+test("Check-ins: the switch, time, quiet hours and daily limit are saved and stay", async ({ openFixture, page }) => {
+  await mockSettingsApi(page);
+  const saves: Record<string, unknown>[] = [];
+  page.on("request", (r) => {
+    if (r.url().endsWith("/api/computer/settings") && r.method() === "POST") saves.push(r.postDataJSON() as Record<string, unknown>);
+  });
+  await openFixture("/settings/check-ins");
+  const toggle = page.getByTestId("checkins-switch");
+  await expect(toggle).not.toBeChecked();
+  await expect(page.getByLabel("Catch-up time")).toHaveCount(0);
+
+  await toggle.focus();
+  await page.keyboard.press("Space");
+  await expect(toggle).toBeChecked();
+  await page.getByLabel("Catch-up time").fill("07:45");
+  await page.keyboard.press("Enter");
+  await page.getByLabel("Quiet from").fill("21:30");
+  await page.getByLabel("Quiet until").fill("06:15");
+  await page.getByLabel("Quiet until").blur();
+  await page.getByLabel("Most messages a day").selectOption("5");
+  await expect.poll(() => saves.at(-1)).toMatchObject({
+    checkins_enabled: true, checkin_time: "07:45", checkin_quiet: "21:30-06:15", checkin_daily_limit: 5,
+    // Everything else goes back as it came.
+    voice_endpoint_ms: 800, strict_verification: true,
+  });
+
+  await page.reload();
+  await expect(toggle).toBeChecked();
+  await expect(page.getByLabel("Catch-up time")).toHaveValue("07:45");
+  await expect(page.getByLabel("Quiet from")).toHaveValue("21:30");
+  await expect(page.getByLabel("Quiet until")).toHaveValue("06:15");
+  await expect(page.getByLabel("Most messages a day")).toHaveValue("5");
+});
+
+test("Check-ins: an impossible quiet time is not saved, and a failed save goes back", async ({ openFixture, page }) => {
+  const state = await mockSettingsApi(page, { computerSettings: { checkins_enabled: true, checkin_quiet: "nonsense" } });
+  await openFixture("/settings/check-ins");
+  await expect(page.getByLabel("Quiet from")).toHaveValue("22:00");
+  await page.getByLabel("Quiet until").fill("22:00");
+  await page.getByLabel("Quiet until").blur();
+  await expect(page.getByTestId("section-error")).toContainText("different start and end");
+  expect(state.calls).not.toContain("POST /api/computer/settings");
+
+  await page.route("**/api/computer/settings", (route) =>
+    route.request().method() === "POST" ? route.fulfill({ status: 500, json: { error: "disk" } }) : route.fallback(),
+  );
+  await page.getByTestId("checkins-switch").click();
+  await expect(page.getByTestId("section-error")).toContainText("Couldn’t save that");
+  await expect(page.getByTestId("checkins-switch")).toBeChecked();
+});
+
+test("Check-ins: a daemon without them says so, and a failed load can be retried", async ({ openFixture, page }) => {
+  await mockSettingsApi(page, {
+    computerSettings: { checkins_enabled: undefined, checkin_time: undefined, checkin_quiet: undefined, checkin_daily_limit: undefined },
+  });
+  await openFixture("/settings/check-ins");
+  await expect(page.getByTestId("checkins-unavailable")).toBeVisible();
+  await expect(page.getByTestId("checkins-switch")).toHaveCount(0);
+
+  await page.route("**/api/computer/settings", (route) => route.fulfill({ status: 500, json: { error: "down" } }));
+  await page.reload();
+  await expect(page.getByTestId("section-error")).toBeVisible();
+  await page.unroute("**/api/computer/settings");
+  await page.route("**/api/computer/settings", (route) => route.fulfill({ json: { settings: defaultComputerSettings() } }));
+  await page.getByRole("button", { name: "Retry" }).click();
+  await expect(page.getByTestId("checkins-switch")).toBeVisible();
+});
+
+if (process.env.CHECK_SHOTS) {
+  test("pictures of Check-ins", async ({ openFixture, page }) => {
+    await mockSettingsApi(page, { computerSettings: { checkins_enabled: true } });
+    await openFixture("/settings/check-ins");
+    await expect(page.getByTestId("checkins-switch")).toBeChecked();
+    for (const [size, width, height] of [["desktop", 1360, 860], ["phone", 390, 844]] as const) {
+      await page.setViewportSize({ width, height });
+      for (const colorScheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme });
+        await page.waitForTimeout(350);
+        await page.screenshot({ path: `${process.env.CHECK_SHOTS}/check-ins-${size}-${colorScheme}.png` });
+      }
+    }
+  });
+}

@@ -70,6 +70,22 @@ function toSummary(full: ReturnType<typeof makeSession>) {
   };
 }
 
+/** The same moment in both themes, on a desktop and a phone, when a folder for pictures is given. */
+async function shoot(page: Page, name: string) {
+  const dir = process.env.CHECK_SHOTS;
+  if (!dir) return;
+  const before = page.viewportSize()!;
+  for (const [size, width, height] of [["desktop", 1360, 860], ["phone", 390, 844]] as const) {
+    await page.setViewportSize({ width, height });
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.waitForTimeout(350);
+      await page.screenshot({ path: `${dir}/${name}-${size}-${colorScheme}.png` });
+    }
+  }
+  await page.setViewportSize(before);
+}
+
 async function mockBotApi(
   page: Page,
   opts: {
@@ -659,4 +675,214 @@ test("a new bot can wear any of the twelve looks", async ({ openFixture, page })
   await page.getByTestId("new-bot-form").locator("input").first().fill("Inky");
   await page.getByTestId("new-bot-submit").click();
   await expect.poll(() => api.bots.find((b) => b.name === "Inky")?.model_3d).toBe("ink");
+});
+
+const VERIFIED = { verified: true, action_count: 2, mutating_actions: 1, typed_or_sent: false, post_action_screen: false, note: "" };
+const NO_SEND_NOTE = "No send or submit action was recorded.";
+
+test("a checked reply says so in one line that opens to what was looked at", async ({ openFixture, page }) => {
+  await mockBotApi(page, {
+    sessions: [makeSession({
+      task: "Put the March numbers in a budget sheet",
+      final_reply: "The March budget is ready, and I will remind you on Friday.",
+      verification: { ...VERIFIED, checked: [
+        { text: "budget.xlsx is in Documents, 14 KB.", state: "confirmed" },
+        { text: "The Friday reminder is set for 09:00.", state: "confirmed" },
+      ] },
+    })],
+  });
+  await openFixture("/");
+  const line = page.getByRole("button", { name: "Checked", exact: true });
+  await expect(line).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByTestId("checked-list")).toBeHidden();
+  await shoot(page, "checked-closed");
+
+  await line.focus();
+  await page.keyboard.press("Enter");
+  await expect(line).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByTestId("checked-list").getByRole("listitem")).toHaveText([
+    "Confirmedbudget.xlsx is in Documents, 14 KB.",
+    "ConfirmedThe Friday reminder is set for 09:00.",
+  ]);
+  expect(await lowContrast(page)).toEqual([]);
+  await shoot(page, "checked-open");
+});
+
+test("something missing is shown without a tap, and said only once", async ({ openFixture, page }) => {
+  await mockBotApi(page, {
+    sessions: [makeSession({
+      task: "Save the invoice and tell Priya it is paid",
+      final_reply: "I wrote to Priya. The invoice did not download, so that part is not done.",
+      verification: { ...VERIFIED, verified: false, note: NO_SEND_NOTE, checked: [
+        { text: "The notes are in Documents, 3 KB.", state: "confirmed" },
+        { text: "The message to Priya may not have arrived.", state: "unknown" },
+        { text: "invoice-march.pdf is not in Downloads.", state: "missing" },
+      ] },
+    })],
+  });
+  await openFixture("/");
+  const items = page.getByTestId("checked-list").getByRole("listitem");
+  await expect(items).toHaveText(["Missinginvoice-march.pdf is not in Downloads."]);
+  await expect(page.getByTestId("checked-line")).toHaveText("Checked, 1 missing, 1 unclear");
+  await expect(page.getByTestId("unconfirmed-note")).toHaveCount(0);
+  await shoot(page, "missing");
+  await page.getByTestId("checked-line").click();
+  await expect(items).toHaveCount(3);
+  await expect(items.nth(1)).toHaveText("UnclearThe message to Priya may not have arrived.");
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+  expect((await page.getByTestId("checked-line").boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await shoot(page, "missing-open");
+});
+
+test("what could not be told is neither a success nor a failure, and nothing checked adds no line", async ({ openFixture, page }) => {
+  const reply = (id: string, verification: unknown, n: number) =>
+    makeSession({ id, verification, created_at: NOW - 100 + n, final_reply: `Reply ${id}` });
+  await mockBotApi(page, {
+    sessions: [
+      reply("unknown", { ...VERIFIED, checked: [{ text: "The message to Priya may not have arrived.", state: "unknown" }] }, 1),
+      reply("newer-state", { ...VERIFIED, checked: [{ text: "The page changed.", state: "something-new" }] }, 2),
+      reply("absent", { ...VERIFIED, verified: false, note: NO_SEND_NOTE }, 3),
+      reply("empty", { ...VERIFIED, checked: [] }, 4),
+      reply("none", null, 5),
+    ],
+  });
+  await openFixture("/");
+  for (const id of ["unknown", "newer-state"]) {
+    const line = page.getByTestId(`turn-${id}`).getByTestId("checked-line");
+    await expect(line).toHaveText("Checked, 1 unclear");
+    await line.click();
+    await expect(page.getByTestId(`turn-${id}`).getByTestId("checked-list")).toContainText("Unclear");
+  }
+  for (const id of ["absent", "empty", "none"]) {
+    await expect(page.getByTestId(`turn-${id}`).getByTestId("bot-reply")).toBeVisible();
+    await expect(page.getByTestId(`turn-${id}`).getByTestId("checked-line")).toHaveCount(0);
+  }
+  // An older daemon still warns the old way.
+  await expect(page.getByTestId("turn-absent").getByTestId("unconfirmed-note")).toContainText("Sending was not confirmed");
+});
+
+const CATCH_UP = makeSession({
+  id: "sess-checkin",
+  origin: "checkin",
+  title: "Morning catch-up",
+  task: "",
+  steps: [],
+  created_at: NOW - 60,
+  final_reply: "Finished since yesterday: the March budget and the flight search.\nNeeds you: the Friday update is waiting for a yes.\nFailed: the build check, because GitHub asked for a sign-in.\nPromised today: the standup notes at 14:00.",
+});
+
+test("a catch-up reads as the bot speaking first", async ({ openFixture, page }) => {
+  await mockBotApi(page, {
+    sessions: [
+      makeSession({ id: "sess-failed", status: "failed", final_reply: "", error: "The page closed", created_at: NOW - 400 }),
+      CATCH_UP,
+      makeSession({ id: "sess-priya", origin: "promise", title: "Priya replied", task: "internal prompt", steps: [], created_at: NOW - 30, final_reply: "Priya says Friday at 18:00 works. Do you want me to draft an answer?" }),
+    ],
+  });
+  await openFixture("/");
+  const turn = page.getByTestId("turn-sess-checkin");
+  await expect(turn.getByTestId("bot-first")).toContainText("Morning catch-up");
+  await expect(turn.locator("time")).toHaveText(/\d\d:\d\d$/);
+  await expect(turn.getByTestId("bot-reply")).toContainText("Needs you: the Friday update");
+  // The person never wrote anything here, and nothing says otherwise.
+  await expect(turn.locator(".tm-user-turn")).toHaveCount(0);
+  await expect(page.locator(".tm-user-turn")).toHaveCount(1);
+  await expect(page.getByTestId("day-line").getByRole("button", { name: /catch-up/i })).toHaveCount(0);
+  await expect(page.getByTestId("turn-sess-priya").getByTestId("bot-first")).toContainText("Priya replied");
+  await expect(page.locator("body")).not.toContainText("Scheduled: Priya");
+  await expect(page.locator("body")).not.toContainText("internal prompt");
+  expect(await lowContrast(page)).toEqual([]);
+  await shoot(page, "catch-up");
+});
+
+test("a catch-up does not hide that the last job stopped", async ({ openFixture, page }) => {
+  await mockBotApi(page, {
+    sessions: [makeSession({ status: "failed", final_reply: "", error: "The page closed", created_at: NOW - 400 }), CATCH_UP],
+  });
+  await openFixture("/");
+  await expect(page.locator(".tm-room-status")).toHaveText("Stopped — needs a look");
+});
+
+test("a look that found nothing leaves no trace, and its signal is never shown", async ({ openFixture, page }) => {
+  await mockBotApi(page, {
+    sessions: [
+      makeSession({ id: "sess-kept" }),
+      makeSession({ id: "sess-silent", origin: "promise", title: "Waiting for Priya", final_reply: "NOTHING_NEW", created_at: NOW - 50 }),
+      makeSession({ id: "sess-chatty", origin: "promise", title: "Priya replied", final_reply: "Priya said yes.\n\n**NOTHING_NEW**", created_at: NOW - 40 }),
+      makeSession({ id: "sess-live", origin: "promise", title: "Waiting for Sam", status: "running", final_reply: "", stream_text: "NOTHING_N", steps: [], created_at: NOW - 5 }),
+    ],
+  });
+  await openFixture("/");
+  await expect(page.getByTestId("turn-sess-chatty")).toContainText("Priya said yes.");
+  await expect(page.getByTestId("turn-sess-live")).toBeVisible();
+  await expect(page.getByTestId("turn-sess-silent")).toHaveCount(0);
+  await expect(page.getByTestId("day-line").getByRole("button", { name: /Waiting for Priya/ })).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("NOTHING_N");
+});
+
+test("the talk screen shows a catch-up to read, and never takes one for an answer", async ({ openFixture, page }) => {
+  const { voice, sayAloud } = await mockVoice(page);
+  const api = await mockBotApi(page, { sessions: [CATCH_UP] });
+  await page.route("**/api/computer/sessions", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const asked = makeSession({ id: "sess-asked", task: "What is next", status: "running", final_reply: "", created_at: Math.floor(Date.now() / 1000) });
+    // The daily message lands while the person waits for their answer.
+    api.sessions.push(asked, { ...CATCH_UP, id: "sess-checkin-2", created_at: Math.floor(Date.now() / 1000) + 1 });
+    return route.fulfill({ json: asked });
+  });
+  await page.route("**/api/computer/sessions/sess-asked/stream*", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: `retry: 300\nevent: snapshot\ndata: ${JSON.stringify(api.sessions.find((s) => s.id === "sess-asked"))}\n\n`,
+    }),
+  );
+  await openFixture("/");
+  await page.getByTestId("talk-btn").click();
+  const talk = page.getByTestId("talk-view");
+  await expect(talk.getByTestId("talk-news")).toContainText("Morning catch-up");
+  await expect(talk.getByTestId("talk-news")).toContainText("the standup notes at 14:00");
+  await shoot(page, "talk");
+  await sayAloud("What is next");
+  await expect(talk.getByTestId("talk-news")).toHaveCount(0);
+  await expect(talk).toHaveAttribute("data-mood", "working");
+  await page.waitForTimeout(2600);
+  expect((await voice()).spoken.filter((t) => t !== "On it.")).toEqual([]);
+  const asked = api.sessions.find((s) => s.id === "sess-asked")!;
+  asked.status = "done";
+  asked.final_reply = "The standup is next.";
+  await expect.poll(async () => (await voice()).spoken.at(-1), { timeout: 15_000 }).toBe("The standup is next.");
+});
+
+test("Promises shows who a bot waits for, and Stop waiting ends it", async ({ openFixture, page }) => {
+  const base = { kind: "cron", schedule: "*/30 * * * *", bot_id: "taskmaster-pa", mode: "virtual", created_by: "agent", notify: true, run_count: 3, last_status: "done", last_run_id: "gone" };
+  const soon = new Date(Date.now() + 20 * 60_000).toISOString();
+  await mockBotApi(page, {
+    sessions: [makeSession()],
+    routines: [
+      { ...base, id: "f1", name: "follow_up_priya", prompt: "Look for a reply. Say NOTHING_NEW if there is none.", enabled: true, next_run_at: soon, follow_up: { who: "Priya", about: "Friday practice", where: "WhatsApp", until: new Date(Date.now() + 3 * 86_400_000).toISOString() } },
+      { ...base, id: "f2", name: "x", prompt: "Look.", enabled: true, follow_up: { who: "Sam" } },
+      { ...base, id: "f3", name: "y", prompt: "Look.", enabled: false, follow_up: { who: "the landlord", about: "the boiler", where: "Gmail", until: "2026-01-05" } },
+      { ...base, id: "r1", name: "Check the build", schedule: "weekdays", prompt: "Check CI and report failures.", enabled: true, next_run_at: soon },
+    ],
+  });
+  await openFixture("/");
+  await expect(page.locator(".tm-room-status")).toHaveText(/^Waiting for Priya, looks again (tomorrow )?at \d\d:\d\d$/);
+  await page.getByTestId("rail-promises").click();
+  const row = page.getByTestId("promise-f1");
+  await expect(row).toContainText("Waiting for Priya, about Friday practice");
+  await expect(row).toContainText("Looks in WhatsApp");
+  await expect(row).toContainText(/Stops .+ at \d\d:\d\d/);
+  await expect(row.getByRole("button")).toHaveCount(1);
+  await expect(page.getByTestId("promise-f2")).toContainText("Waiting for Sam");
+  await expect(page.getByTestId("promise-f3")).toContainText("Waited for the landlord, about the boiler");
+  await expect(page.getByTestId("promises-page")).toContainText("3 running.");
+  await expect(page.locator("body")).not.toContainText("NOTHING_NEW");
+  expect(await lowContrast(page)).toEqual([]);
+  await shoot(page, "promises");
+  await row.getByRole("button", { name: "Stop waiting for Priya" }).click();
+  await expect(row).toHaveCount(0);
+  await expect(page.getByText("Stopped waiting for Priya.")).toBeVisible();
+  await expect(page.getByTestId("promise-r1")).toBeVisible();
 });

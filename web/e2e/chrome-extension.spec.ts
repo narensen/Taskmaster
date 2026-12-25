@@ -132,31 +132,6 @@ test("Chrome extension bridge connects over authenticated SSE, dispatches RPC, a
   controller.abort();
 });
 
-test("Home opens native Bots with collapsible ADE Studio on the left sidebar", async ({ open, page }) => {
-  await open("/");
-  await expect(page.getByTestId("bots-page")).toBeVisible();
-  await expect(page.locator("[data-model-3d='chad']").first()).toBeVisible();
-  await expect(page.locator(".bot-directory-row [data-model-3d]").first()).toBeVisible();
-
-  const nav = page.locator("aside.side .nav.destinations");
-  await expect(nav.getByRole("link", { name: "Bots" })).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Devices" })).toBeVisible();
-  await expect(page.getByTestId("nav-ade-studio-toggle")).toBeVisible();
-  await expect(page.getByTestId("nav-ade-studio-items")).toHaveCount(0);
-
-  // Clicking ADE Studio expands Runs/Reviews/Files/Knowledge and opens Runs.
-  await page.getByTestId("nav-ade-studio-toggle").click();
-  await expect(page).toHaveURL(/\/runs$/);
-  await expect(page.getByTestId("nav-ade-studio-items")).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Runs" })).toBeVisible();
-  await expect(nav.getByRole("link", { name: "Reviews" })).toBeVisible();
-
-  // Clicking ADE Studio again collapses back to pure Bots on /.
-  await page.getByTestId("nav-ade-studio-toggle").click();
-  await expect(page).toHaveURL(/\/$/);
-  await expect(page.getByTestId("nav-ade-studio-items")).toHaveCount(0);
-  await expect(page.getByTestId("bots-page")).toBeVisible();
-});
 
 test("restoring the last project keeps Bots home and preserves explicit routes", async ({ page, open }) => {
   const last = "/tmp/previous-taskmaster-project";

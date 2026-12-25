@@ -1,7 +1,7 @@
 import { expect, test } from "./fixtures";
 
 test("Command palette surfaces bots, grouped navigation without redundant hints, and slash modes", async ({ open, page }) => {
-  await open("/");
+  await open("/bots");
   await expect(page.getByRole("button", { name: /^Search/ })).toBeVisible();
   await page.keyboard.press("Control+k");
 

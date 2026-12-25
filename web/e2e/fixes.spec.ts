@@ -4,7 +4,7 @@ test("Bot chat defaults to Computer Off (no desktop mode chrome until opted in) 
   open,
   page,
 }) => {
-  await open("/");
+  await open("/bots");
 
   // Bots is the landing page: the roster and its WebGL avatars are part of that screen.
   const rail = page.getByTestId("bot-roster-rail");

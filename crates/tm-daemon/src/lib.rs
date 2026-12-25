@@ -78,6 +78,7 @@ pub mod mesh;
 pub mod metrics;
 pub mod multi_repo;
 pub mod notify;
+pub mod outcome;
 pub mod owner_auth;
 pub mod plan_tools;
 pub mod policy;

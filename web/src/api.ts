@@ -4098,6 +4098,8 @@ export interface ComputerVerification {
   typed_or_sent: boolean;
   post_action_screen: boolean;
   note: string;
+  /** What was looked at after the run, one plain sentence each. Missing on older sessions. */
+  checked?: { text: string; state: "confirmed" | "missing" | "unknown" }[];
 }
 
 export interface UiPreviewCard {

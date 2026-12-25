@@ -23,6 +23,7 @@ use tm_dictionary::{Extension, Grant};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::commit_gate::{Commit, CommitGate, Refused};
+use crate::outcome::{PageView, Receipt};
 use crate::chrome_extension::{
     BrowserActionConfirmer, ChromeExtensionHub, enrich_challenge_handoff,
     sensitive_browser_action_reason,
@@ -1044,6 +1045,11 @@ fn presses(key: &str) -> bool {
     !low.contains("shift") && (low.ends_with("enter") || low.ends_with("return") || low == "space" || key == " ")
 }
 
+/// The browser stopped answering in the middle of a send. Not tried again by itself.
+fn half_pressed() -> anyhow::Error {
+    Refused("The browser stopped answering while the button was pressed. It may have gone through. Do not press it again. Look at the page and tell the person.".into()).into()
+}
+
 impl BrowserCdpTools {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -1169,23 +1175,90 @@ impl BrowserCdpTools {
         }
     }
 
-    async fn press_key(&self, agent_page: &str, page: &mut CdpPage, key: &str) -> anyhow::Result<()> {
+    /// Read the page for a receipt. `page` is the bot's own browser, without it the person's Chrome.
+    async fn view(&self, page: Option<&mut CdpPage>, tab: &Value, text: &str) -> Option<PageView> {
+        let js = crate::outcome::look_js(COLLECT_ROOTS_JS, text);
+        let read = async {
+            match page {
+                Some(page) => page.eval_json(&js).await.ok(),
+                None => self.extension.call("page.eval", json!({ "js": js, "tab_id": tab }), Some(1_000)).await.ok()?.get("value").cloned(),
+            }
+        };
+        serde_json::from_value(tokio::time::timeout(Duration::from_millis(500), read).await.ok()??).ok()
+    }
+
+    /// Note a send, payment or delete just before it is pressed. Nothing for any other press.
+    async fn pressing(&self, page: Option<&mut CdpPage>, tab: &Value, commit: Option<&Commit>) -> Option<(usize, String)> {
+        let evidence = &self.gate.as_ref()?.evidence;
+        let commit = commit.filter(|c| c.kind().is_some())?;
+        let text = crate::outcome::needle(commit);
+        let before = self.view(page, tab, &text).await;
+        Some((evidence.pressing(commit, before)?, text))
+    }
+
+    /// Wait up to a second for the page to show what became of the press. Reads only.
+    async fn receipt(&self, mut page: Option<&mut CdpPage>, tab: &Value, press: Option<(usize, String)>) -> Option<&'static str> {
+        let evidence = &self.gate.as_ref()?.evidence;
+        let (press, text) = press?;
+        let deadline = Instant::now() + Duration::from_millis(900);
+        let mut last = Receipt::Unknown;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            last = match self.view(page.as_deref_mut(), tab, &text).await {
+                Some(view) => evidence.saw(press, &view),
+                None => continue,
+            };
+            if matches!(last, Receipt::Confirmed | Receipt::Failed) {
+                break;
+            }
+        }
+        Some(last.hint())
+    }
+
+    /// One more read at the end of a run: a message that went out slowly, or an error that came late.
+    pub(crate) async fn look_again(&self) {
+        let Some(evidence) = self.gate.as_ref().map(|g| &g.evidence) else { return };
+        let Some((press, text)) = evidence.last_press() else { return };
+        let read = async {
+            if self.should_use_extension() {
+                return self.view(None, &Value::Null, &text).await;
+            }
+            let target = self.resolve_active_target_async().await.ok()?;
+            let mut page = self.acquire_page(&target, false).await.ok()?;
+            let view = self.view(Some(&mut page), &Value::Null, &text).await;
+            self.release_page(&target, page).await;
+            view
+        };
+        match tokio::time::timeout(Duration::from_millis(200), read).await {
+            Ok(Some(view)) => evidence.saw_again(press, &view),
+            _ => evidence.could_not_look_again(),
+        }
+    }
+
+    async fn press_key(&self, agent_page: &str, page: &mut CdpPage, key: &str) -> anyhow::Result<Option<&'static str>> {
+        let mut press = None;
         if self.gate.is_some() && presses(key) {
             let js = crate::commit_gate::enter_js(None);
             let before: Option<Commit> = serde_json::from_value(page.eval_json(&js).await?).ok();
             if self.ask_first(agent_page, before.clone()).await? && serde_json::from_value::<Commit>(page.eval_json(&js).await?).ok() != before {
                 return Err(Refused("The page changed while waiting for the person's yes. Nothing was sent. Look at the page again.".into()).into());
             }
+            press = self.pressing(Some(&mut *page), &Value::Null, before.as_ref()).await;
         }
-        page.dispatch_key(key).await?;
+        let done = page.dispatch_key(key).await;
         self.pressed();
-        Ok(())
+        if press.is_some() && done.is_err() {
+            return Err(half_pressed());
+        }
+        done?;
+        Ok(self.receipt(Some(page), &Value::Null, press).await)
     }
 
     /// The same question for the person's own Chrome, which answers over the extension.
-    async fn ask_first_in_chrome(&self, agent_page: &str, act: &str, hint: &str, args: &Value) -> anyhow::Result<()> {
+    /// Returns what the press will do, when it sends, pays or deletes.
+    async fn ask_first_in_chrome(&self, agent_page: &str, act: &str, hint: &str, args: &Value) -> anyhow::Result<Option<Commit>> {
         let Some(_) = &self.gate else {
-            return self.confirm_if_sensitive(agent_page, act, hint).await;
+            return self.confirm_if_sensitive(agent_page, act, hint).await.map(|_| None);
         };
         if let Some(url) = self.extension.active_tab_url() {
             let _ = self.extension.check_url_policy(&url)?;
@@ -1195,7 +1268,7 @@ impl BrowserCdpTools {
         let js = match act {
             "press" | "key" => {
                 if !presses(str_arg("key").unwrap_or("")) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 crate::commit_gate::enter_js(None)
             }
@@ -1210,9 +1283,9 @@ impl BrowserCdpTools {
             // Some sites forbid scripts. The button's name is still enough to ask.
             .unwrap_or_else(|| Commit::named(named.as_deref().unwrap_or(hint)));
         if commit.kind().is_some() {
-            return self.ask_first(agent_page, Some(commit)).await.map(|_| ());
+            return self.ask_first(agent_page, Some(commit.clone())).await.map(|_| Some(commit));
         }
-        self.confirm_if_sensitive(agent_page, act, hint).await
+        self.confirm_if_sensitive(agent_page, act, hint).await.map(|_| None)
     }
 
     fn remember_labels(&self, reply: &Value) {
@@ -1222,10 +1295,11 @@ impl BrowserCdpTools {
     }
 
     /// Desktop clicks and keys land on the same pages. At most 12 steps per call, one page read
-    /// for each that presses something.
-    pub(crate) async fn guard_desktop(&self, agent_page: &str, args: &Value) -> anyhow::Result<()> {
+    /// for each that presses something. Returns the last send, payment or delete among them.
+    pub(crate) async fn guard_desktop(&self, agent_page: &str, args: &Value) -> anyhow::Result<Option<(usize, String)>> {
+        let mut press = None;
         if self.gate.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let one = [args.clone()];
         let steps = args.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&one);
@@ -1267,10 +1341,26 @@ impl BrowserCdpTools {
             {
                 c.values.push(t.clone());
             }
-            self.ask_first(agent_page, commit).await?;
+            self.ask_first(agent_page, commit.clone()).await?;
+            if let Some((gate, commit)) = self.gate.as_ref().zip(commit.filter(|c| c.kind().is_some())) {
+                let text = crate::outcome::needle(&commit);
+                let before = if on_page { self.handle_eval_raw(&crate::outcome::look_js(COLLECT_ROOTS_JS, &text)).await.ok() } else { None };
+                press = gate.evidence.pressing(&commit, before.and_then(|v| serde_json::from_value(v).ok())).map(|id| (id, text));
+            }
         }
         self.pressed();
-        Ok(())
+        Ok(press)
+    }
+
+    /// What the page shows after a desktop click or key that [`Self::guard_desktop`] let through.
+    pub(crate) async fn desktop_receipt(&self, press: (usize, String)) {
+        if crate::virtual_desktop::active_virtual_display().is_none() || !is_cdp_reachable(self.port) {
+            return;
+        }
+        let Ok(target) = self.resolve_active_target_async().await else { return };
+        let Ok(mut page) = self.acquire_page(&target, false).await else { return };
+        self.receipt(Some(&mut page), &Value::Null, Some(press)).await;
+        self.release_page(&target, page).await;
     }
 
     async fn handle_eval_raw(&self, js: &str) -> anyhow::Result<Value> {
@@ -1492,11 +1582,21 @@ impl BrowserCdpTools {
         }
         let x = loc.get("x").and_then(Value::as_f64).unwrap_or(0.0);
         let y = loc.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-        page.dispatch_click(x, y).await?;
+        let press = self.pressing(Some(&mut *page), &Value::Null, commit_in(&loc).as_ref()).await;
+        let done = page.dispatch_click(x, y).await;
         self.pressed();
+        // The caller tries a failed click again. Never one that may have sent something.
+        if press.is_some() && done.is_err() {
+            return Err(half_pressed());
+        }
+        done?;
+        let receipt = self.receipt(Some(page), &Value::Null, press).await;
         crate::computer_use::mark_capture_stale();
         if let Some(map) = loc.as_object_mut() {
             map.remove("commit");
+            if let Some(hint) = receipt {
+                map.insert("receipt".into(), json!(hint));
+            }
         }
         Ok(loc)
     }
@@ -1581,17 +1681,22 @@ impl BrowserCdpTools {
 
         page.call("Input.insertText", json!({ "text": text_val })).await?;
 
+        let mut receipt = None;
         if submit {
             tokio::time::sleep(Duration::from_millis(45)).await;
-            self.press_key(agent_page, page, "Enter").await?;
+            receipt = self.press_key(agent_page, page, "Enter").await?;
         }
         crate::computer_use::mark_capture_stale();
-        Ok(json!({
+        let mut out = json!({
             "ok": true,
             "chars": text_val.chars().count(),
             "submitted": submit,
             "target": loc,
-        }))
+        });
+        if let Some(hint) = receipt {
+            out["receipt"] = json!(hint);
+        }
+        Ok(out)
     }
 
     async fn maybe_dom_after(page: &mut CdpPage, args: &Value, default_dom: bool) -> anyhow::Result<Option<Value>> {
@@ -1653,9 +1758,14 @@ impl BrowserCdpTools {
                 .or_else(|| args.get("selector"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            self.ask_first_in_chrome(grant_page, "click", hint, args).await?;
-            let res = self.extension.call("page.click", args.clone(), None).await?;
+            let commit = self.ask_first_in_chrome(grant_page, "click", hint, args).await?;
+            let tab = args.get("tab_id").cloned().unwrap_or(Value::Null);
+            let press = self.pressing(None, &tab, commit.as_ref()).await;
+            let mut res = self.extension.call("page.click", args.clone(), None).await?;
             self.pressed();
+            if let Some(hint) = self.receipt(None, &tab, press).await {
+                res["receipt"] = json!(hint);
+            }
             self.remember_labels(&res);
             return Ok(enrich_challenge_handoff(res));
         }
@@ -1699,14 +1809,20 @@ impl BrowserCdpTools {
                 .or_else(|| args.get("selector"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let tab = args.get("tab_id").cloned().unwrap_or(Value::Null);
+            let mut press = None;
             if submit {
-                self.ask_first_in_chrome(grant_page, "fill", hint, args).await?;
+                let commit = self.ask_first_in_chrome(grant_page, "fill", hint, args).await?;
+                press = self.pressing(None, &tab, commit.as_ref()).await;
             } else if let Some(url) = self.extension.active_tab_url() {
                 let _ = self.extension.check_url_policy(&url)?;
             }
-            let res = self.extension.call("page.fill", args.clone(), None).await?;
+            let mut res = self.extension.call("page.fill", args.clone(), None).await?;
             if submit {
                 self.pressed();
+            }
+            if let Some(hint) = self.receipt(None, &tab, press).await {
+                res["receipt"] = json!(hint);
             }
             self.remember_labels(&res);
             return Ok(enrich_challenge_handoff(res));
@@ -1766,9 +1882,16 @@ impl BrowserCdpTools {
                         results.extend(done["results"].as_array().cloned().unwrap_or_default());
                     }
                     let hint = ["text", "label", "selector"].iter().filter(|k| **k != "text" || act == "click").find_map(|k| step.get(*k).and_then(Value::as_str)).unwrap_or("");
-                    self.ask_first_in_chrome(grant_page, &act, hint, step).await?;
-                    let done = self.extension.call("page.batch", json!({ "steps": [step], "dom_after": false }), Some(25_000)).await?;
+                    let commit = self.ask_first_in_chrome(grant_page, &act, hint, step).await?;
+                    let tab = step.get("tab_id").cloned().unwrap_or(Value::Null);
+                    let press = self.pressing(None, &tab, commit.as_ref()).await;
+                    let mut done = self.extension.call("page.batch", json!({ "steps": [step], "dom_after": false }), Some(25_000)).await?;
                     self.pressed();
+                    if let Some(hint) = self.receipt(None, &tab, press).await
+                        && let Some(first) = done.pointer_mut("/results/0").and_then(Value::as_object_mut)
+                    {
+                        first.insert("receipt".into(), json!(hint));
+                    }
                     results.extend(done["results"].as_array().cloned().unwrap_or_default());
                 } else {
                     pending.push(step.clone());
@@ -1890,9 +2013,13 @@ impl BrowserCdpTools {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .with_context(|| format!("step {i} press requires `key`"))?;
-                    self.press_key(grant_page, p, key).await?;
+                    let receipt = self.press_key(grant_page, p, key).await?;
                     crate::computer_use::mark_capture_stale();
-                    results.push(json!({ "step": i, "action": "press", "key": key }));
+                    let mut done = json!({ "step": i, "action": "press", "key": key });
+                    if let Some(hint) = receipt {
+                        done["receipt"] = json!(hint);
+                    }
+                    results.push(done);
                 }
                 "scroll" => {
                     let p = page.as_mut().context("no active browser tab")?;
@@ -3089,6 +3216,8 @@ impl Extension for BrowserCdpTools {
             map.entry("dom_after").or_insert(json!(true));
         }
         let args = &args;
+        let presses = || self.gate.as_ref().map_or(0, |g| g.evidence.press_count());
+        let before = presses();
         let res = match stripped {
             "browser_dom" => self.handle_dom(args).await,
             "browser_click" | "browser_cdp_click" => self.handle_click(&grant.page, args).await,
@@ -3106,6 +3235,10 @@ impl Extension for BrowserCdpTools {
         };
         Some(match res {
             Ok(val) => mcp_ok(&val.to_string()),
+            // The error came from something after the press. Without this it reads as "not sent".
+            Err(err) if presses() > before && !err.is::<Refused>() => {
+                mcp_err(&format!("{err:#}\nA send, payment or delete was already pressed in this call. Do not press it again. Look at the page first."))
+            }
             Err(err) => mcp_err(&format!("{err:#}")),
         })
     }
@@ -3316,5 +3449,60 @@ mod tests {
         assert_eq!(denied_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let _guard = responder.await.unwrap();
+    }
+
+    /// Four sites in a real Chrome: one sends, one says so in a notice, one does nothing, one fails.
+    /// `cargo test -p tm-daemon --lib receipts_in_a_real_browser -- --ignored`
+    #[tokio::test]
+    #[ignore = "starts Chrome"]
+    async fn receipts_in_a_real_browser() {
+        use crate::outcome::State;
+        let Some(chrome) = crate::computer_platform::find_chrome_binary() else { return };
+        let dir = std::env::temp_dir().join(format!("tm-receipts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut child = std::process::Command::new(chrome)
+            .args(["--headless=new", "--no-first-run", "--remote-allow-origins=*", &format!("--remote-debugging-port={port}"), &format!("--user-data-dir={}", dir.display()), "about:blank"])
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        for _ in 0..100 {
+            if is_cdp_reachable(port) { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let html = |body: &str| format!("<body><div id=log><p>Earlier line</p></div><textarea id=t aria-label=Message></textarea><button id=b onclick=\"window.n=(window.n||0)+1;{body}\">Send</button><div id=note role=status></div>");
+        let mut seen = Vec::new();
+        for (script, enter) in [
+            ("const p=document.createElement('p');p.textContent=t.value;log.append(p);t.value=''", false),
+            ("setTimeout(()=>{note.textContent='Your message has been sent';t.value=''},300)", false),
+            ("", false),
+            ("note.textContent='Message could not be sent'", false),
+            ("", true),
+        ] {
+            let asker: crate::commit_gate::Asker = Arc::new(|_, _| Box::pin(async { None }));
+            let gate = CommitGate::new("", true, "autonomous", asker);
+            let mut tools = Arc::into_inner(BrowserCdpTools::with_port(port)).unwrap();
+            tools.gate = Some(Arc::clone(&gate));
+            let target = open_target_http(port, "about:blank").unwrap();
+            *tools.active_tab_id.lock().unwrap() = Some(target.id.clone());
+            let page = serde_json::to_string(&html(script)).unwrap();
+            tools.handle_eval_raw(&format!("document.write({page}),document.close(),1")).await.unwrap();
+            let words = json!({ "selector": "#t", "text": "Practice starts at six tomorrow", "submit": enter });
+            tools.handle_fill("main", &words).await.unwrap();
+            if !enter {
+                let out = tools.handle_click("main", &json!({ "selector": "#b" })).await.unwrap();
+                assert!(out["clicked"]["receipt"].is_string(), "{out}");
+                assert_eq!(tools.handle_eval_raw("window.n").await.unwrap(), 1, "pressed once");
+            }
+            let begun = Instant::now();
+            tools.look_again().await;
+            assert!(begun.elapsed() < Duration::from_millis(300), "{:?}", begun.elapsed());
+            assert_eq!(gate.evidence.press_count(), 1);
+            seen.push(gate.evidence.press_findings()[0].state);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Enter in a text box only starts a new line here, so nothing was sent.
+        assert_eq!(seen[..4], [State::Confirmed, State::Confirmed, State::Missing, State::Missing]);
+        assert_ne!(seen[4], State::Confirmed);
     }
 }

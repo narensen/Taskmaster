@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use serde::Deserialize;
 
+use crate::outcome::Evidence;
+
 /// What a press would do, read from the page. Built by [`COMMIT_JS`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -59,7 +61,7 @@ impl std::fmt::Display for Refused {
 }
 impl std::error::Error for Refused {}
 
-fn words(text: &str) -> String {
+pub(crate) fn words(text: &str) -> String {
     let mut out = String::from(" ");
     for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
         out.push_str(&word.to_lowercase());
@@ -140,16 +142,22 @@ pub struct CommitGate {
     mode: String,
     asker: Asker,
     seen: Mutex<Seen>,
+    /// Every press that goes through is written here, with what the page showed after it.
+    pub(crate) evidence: Arc<Evidence>,
 }
 
 impl CommitGate {
     pub fn new(task: &str, from_person: bool, mode: &str, asker: Asker) -> Arc<Self> {
+        Self::recording(task, from_person, mode, asker, Arc::default())
+    }
+
+    pub fn recording(task: &str, from_person: bool, mode: &str, asker: Asker, evidence: Arc<Evidence>) -> Arc<Self> {
         let said = words(task);
         let hold = ["draft", "check with me", "before you send", "before sending", "ask me", "ask first", "confirm", "don t send", "do not send", "show me"]
             .iter()
             .any(|p| said.contains(&format!(" {p} ")));
         let dictated = if from_person && !hold { said } else { String::new() };
-        Arc::new(Self { dictated, mode: mode.to_string(), asker, seen: Mutex::default() })
+        Arc::new(Self { dictated, mode: mode.to_string(), asker, seen: Mutex::default(), evidence })
     }
 
     /// The person said yes to a question the bot asked by itself.

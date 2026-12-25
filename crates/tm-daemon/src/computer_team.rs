@@ -715,6 +715,9 @@ pub struct ComputerVerification {
     pub typed_or_sent: bool,
     pub post_action_screen: bool,
     pub note: String,
+    /// What was looked at after the run, one plain sentence each. At most six.
+    #[serde(default)]
+    pub checked: Vec<crate::outcome::Checked>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2510,12 +2513,14 @@ impl ComputerTeamManager {
     ) -> Result<()> {
         let (mut engine, mut model, mut handover) = (harness_id, model, String::new());
         let mut tried = Vec::new();
+        // One record for the whole job: a second engine must not forget what the first one sent.
+        let evidence = Arc::new(crate::outcome::Evidence::default());
         loop {
             tried.push(engine.clone());
             let attempt = self
                 .drive_session(
                     session_id, bot.clone(), task.clone(), history_ctx.clone(), attachments.clone(), engine, model.take(),
-                    project.clone(), live.clone(), records.clone(), chain_depth, local, &tried, &handover,
+                    project.clone(), live.clone(), records.clone(), chain_depth, local, &tried, &handover, &evidence,
                 )
                 .await?;
             match attempt {
@@ -2559,6 +2564,7 @@ impl ComputerTeamManager {
         local: bool,
         tried: &[String],
         handover: &str,
+        evidence: &Arc<crate::outcome::Evidence>,
     ) -> Result<Attempt> {
         let mut bot = bot;
         // Scope only this turn. A T3 request must not fall back to screen,
@@ -2728,9 +2734,10 @@ impl ComputerTeamManager {
         };
         // A second engine cannot know what the first already sent, so it asks.
         let from_person = tried.len() <= 1 && self.get(session_id).is_some_and(|s| s.origin == default_origin());
-        let commit_gate = crate::commit_gate::CommitGate::new(&task, from_person, &comp_settings.approval_mode, commit_asker);
+        let commit_gate = crate::commit_gate::CommitGate::recording(&task, from_person, &comp_settings.approval_mode, commit_asker, Arc::clone(evidence));
         let browser_cdp_tools = BrowserCdpTools::for_bot(browser_confirmer, Arc::clone(&commit_gate));
         let gated_browser = Arc::clone(&browser_cdp_tools);
+        let checking_browser = Arc::clone(&browser_cdp_tools);
         let meet_tools = crate::meet::MeetTools::new(Arc::clone(&browser_cdp_tools), live.clone(), project.clone());
         let terminal_cfg = if terminal_enabled {
             let mgr_term = Arc::clone(self);
@@ -3378,6 +3385,13 @@ impl ComputerTeamManager {
         let mut continuation = String::new();
         let mut recovery = 0;
         let mut checked = None;
+        let mut owed = None;
+        let mut findings = Vec::new();
+        let places = crate::outcome::Places {
+            home: crate::computer_platform::home_dir(),
+            work: scratch.clone(),
+            started: self.get(session_id).map_or_else(unix_now, |s| s.created_at),
+        };
         // One autonomous recovery, then one recheck with the human's answer.
         // Provider limits keep their separate retry policy.
         let (run_res, reply_text, denied_tools) = loop {
@@ -3473,7 +3487,8 @@ impl ComputerTeamManager {
                 bot_threads::rest(harness.id(), unix_now() + rest);
                 // A message may already have gone out. Only a person can tell, so do not try again.
                 let may_have_sent = requests_delivery(&snapshot.task.to_ascii_lowercase())
-                    && compute_verification(&snapshot.task, &snapshot.steps).mutating_actions > 0;
+                    && compute_verification(&snapshot.task, &snapshot.steps).mutating_actions > 0
+                    || evidence.pressed();
                 if !may_have_sent && let Some(next) = bot_threads::next_engine(tried, unix_now()) {
                     let text = format!("{why} Continuing with {}.", bot_threads::display_name(&next));
                     crate::log::note(&format!(
@@ -3495,6 +3510,8 @@ impl ComputerTeamManager {
                     && quota_cfg.auto_retry
                     && quota_attempt < quota_cfg.max_retries
                     && after_secs <= 30
+                    // The retry sends the request again from the start.
+                    && !evidence.pressed()
                 {
                     quota_attempt += 1;
                     let typed = ComputerLimit::from_reported_with_retry(&reported, Some(retry_at_unix), "retryable");
@@ -3535,13 +3552,19 @@ impl ComputerTeamManager {
                     check.verified = false;
                     check.note = "The bot reported that it could not confirm completion.".into();
                 }
+                // Look at the result itself. Nothing was touched and nothing is claimed: nothing is read.
+                let claims = evidence.claims(&snapshot.task, &attempt_reply, &snapshot.steps, &places.home);
+                let says_sent = claims.says_sent();
+                checking_browser.look_again().await;
+                findings = crate::outcome::check(evidence, claims, &mut owed, places.clone()).await;
+                apply_findings(&mut check, &findings, compute_verification(&snapshot.task, &snapshot.steps).verified);
+                let gap = crate::outcome::gap(&findings);
                 // Only a gap in the work itself is worth another turn, not a missing note about it.
-                let blocked = !check.verified && !compute_verification(&snapshot.task, &snapshot.steps).verified && comp_settings.strict_verification
+                let blocked = gap.is_some() || !check.verified && !compute_verification(&snapshot.task, &snapshot.steps).verified && comp_settings.strict_verification
                     || attempt_reply.trim().is_empty() || summary.denied > 0 || !attempt_denied.is_empty();
                 checked = Some(check.clone());
                 // Never run a possible delivery again because its receipt is missing.
-                let may_have_sent = snapshot.steps.iter().any(|step| normalize_tool_name(&step.tool) == "t3_code_prompt")
-                    || (requests_delivery(&snapshot.task.to_ascii_lowercase()) && check.action_count > 0);
+                let may_have_sent = says_sent || may_have_sent(&snapshot.task, &snapshot.steps, evidence);
                 if blocked && !may_have_sent && recovery == 0 && snapshot.status == "running" {
                     self.update_session(session_id, |s| s.verification = Some(check.clone()));
                     self.reset_stream_text(session_id);
@@ -3550,12 +3573,31 @@ impl ComputerTeamManager {
                     let trace = snapshot.steps.iter().rev().take(12).rev()
                         .map(|st| format!("{} ({})", normalize_tool_name(&st.tool), if st.ok && st.result_received { "returned" } else { "unconfirmed" }))
                         .collect::<Vec<_>>().join(", ");
+                    if let Some(gap) = gap {
+                        continuation = format!("\n\nContinue this same run. The result was checked and this is missing: {gap}\nLook at the current state first, then finish only that. Do not send, submit, pay for or delete anything. If the person changed it themselves, leave it. If it cannot be done, say plainly what is done and what is not. Then repeat your answer in full.");
+                        continue;
+                    }
                     continuation = format!("\n\nContinue this same run. Verification gap: {} Recent tools: {trace}. Prior reply (unverified): {}\nInspect current state first. Do not restart or repeat side effects. Complete only missing authorized work. If the work is already complete, repeat your answer in full. If something cannot be done, say plainly what is done, what is not, and the one thing you need.", check.note, attempt_reply.chars().take(1500).collect::<String>());
                     continue;
                 }
             }
             break (attempt_res, attempt_reply, attempt_denied);
         };
+
+        // It broke off after a send. The person still needs to know what became of it.
+        if run_res.is_err() && evidence.pressed() {
+            checking_browser.look_again().await;
+            let seen = evidence.press_findings();
+            self.update_session(session_id, |s| {
+                let mut ver = goal_check(&s.task, &s.steps);
+                apply_findings(&mut ver, &seen, false);
+                if ver.verified {
+                    ver.verified = false;
+                    ver.note = "The run stopped before completion.".into();
+                }
+                s.verification = Some(ver);
+            });
+        }
 
         if run_res.as_ref().is_ok_and(|summary| summary.ok) && let Some(agent) = live_agent.take() {
             self.threads.keep_warm(&bot.id, harness.id(), agent, Arc::clone(&desk));
@@ -3637,7 +3679,11 @@ impl ComputerTeamManager {
                         }
                     }
                 } else if summary.ok && !reply_text.trim().is_empty() {
-                    let trimmed = reply_text.trim().to_string();
+                    let mut trimmed = reply_text.trim().to_string();
+                    if let Some(more) = crate::outcome::correction(&trimmed, &findings) {
+                        trimmed.push_str("\n\n");
+                        trimmed.push_str(&more);
+                    }
                     self.update_session(session_id, |s| {
                         let ver = checked.unwrap_or_else(|| goal_check(&s.task, &s.steps));
                         // The check is a guess from tool names. It is shown beside the reply
@@ -4226,13 +4272,22 @@ impl Extension for SteerAware {
                 return Some(mcp_err("T3 Code request denied. Do not retry."));
             }
         }
+        let mut press = None;
         if let Some((browser, _)) = &self.guard
             && tool == "computer_act"
-            && let Err(err) = browser.guard_desktop(&grant.page, args).await
         {
-            return Some(mcp_err(&format!("{err:#}")));
+            match browser.guard_desktop(&grant.page, args).await {
+                Ok(found) => press = found,
+                Err(err) => return Some(mcp_err(&format!("{err:#}"))),
+            }
         }
         let mut out = self.inner.call(grant, name, args).await?;
+        if let Some((browser, gate)) = &self.guard {
+            gate.evidence.note(tool, args, &out);
+            if let Some(press) = press {
+                browser.desktop_receipt(press).await;
+            }
+        }
         if let Some((_, gate)) = &self.guard
             && tool == "request_human_intervention"
             && let Some(answer) = out.pointer("/content/0/text").and_then(Value::as_str).and_then(|t| serde_json::from_str::<Value>(t).ok())
@@ -5025,7 +5080,7 @@ fn resolve_handoff_agent(mgr: &ComputerTeamManager, sid: &str, agent_page: &str)
     }
 }
 
-fn normalize_tool_name(name: &str) -> &str {
+pub(crate) fn normalize_tool_name(name: &str) -> &str {
     let stripped = tm_dictionary::strip_dict_prefix(name);
     stripped
         .strip_prefix("mcp__taskmaster__")
@@ -5856,6 +5911,30 @@ fn goal_check(task: &str, steps: &[ComputerStep]) -> ComputerVerification {
     check
 }
 
+/// Another turn could send, pay or delete a second time. Wide on purpose: a job that is left
+/// unfinished can be asked for again, a message that went out twice cannot be taken back.
+fn may_have_sent(task: &str, steps: &[ComputerStep], evidence: &crate::outcome::Evidence) -> bool {
+    evidence.may_have_left()
+        || steps.iter().any(|step| normalize_tool_name(&step.tool) == "t3_code_prompt")
+        || (requests_delivery(&task.to_ascii_lowercase()) && compute_verification(task, steps).action_count > 0)
+}
+
+/// Put what was seen into the check. Seeing the result beats a guess from tool names, but it does
+/// not make up for a denied tool or an empty reply.
+fn apply_findings(check: &mut ComputerVerification, findings: &[crate::outcome::Finding], trace_ok: bool) {
+    use crate::outcome::State;
+    check.checked = crate::outcome::checked(findings);
+    // Missing first, then unknown: neither may read as done.
+    let Some(first) = check.checked.first() else { return };
+    if first.state != State::Confirmed {
+        check.verified = false;
+        check.note = first.text.clone();
+    } else if trace_ok && check.note.starts_with("The bot hasn’t reported") {
+        check.verified = true;
+        check.note = first.text.clone();
+    }
+}
+
 /// Deterministic post-run audit so an agent cannot silently claim it sent a message or
 /// finished an action when it only opened a page or never verified the screen afterwards.
 fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerification {
@@ -6052,7 +6131,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
         None
     };
     if let Some(note) = missing {
-        return ComputerVerification { verified: false, action_count, mutating_actions, typed_or_sent, post_action_screen, note: note.into() };
+        return ComputerVerification { verified: false, action_count, mutating_actions, typed_or_sent, post_action_screen, note: note.into(), checked: Vec::new() };
     }
     if mutating_actions > 0 && !post_action_screen {
         return ComputerVerification {
@@ -6062,6 +6141,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             typed_or_sent,
             post_action_screen,
             note: "The final state was not checked after the last action. Inspect the screen or page.".into(),
+            checked: Vec::new(),
         };
     }
     let note = if mutating_actions > 0 {
@@ -6078,6 +6158,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
         typed_or_sent,
         post_action_screen,
         note,
+        checked: Vec::new(),
     }
 }
 
@@ -6671,6 +6752,48 @@ mod tests {
         assert!(result_looks_failed("Chrome CDP not reachable on 127.0.0.1:9222"));
         assert!(result_looks_failed("Element not found in active tab (`Supabase`)."));
         assert!(!result_looks_failed("{\"ok\":true,\"clicked\":{\"found\":true}}"));
+    }
+
+    #[test]
+    fn a_missing_receipt_never_causes_a_second_attempt() {
+        use crate::commit_gate::Commit;
+        use crate::outcome::{Evidence, PageView, checked, gap};
+        let step = |tool: &str, summary: &str| ComputerStep {
+            result_received: true, seq: 1, ts: 0, agent: "Main Agent".into(),
+            tool: tool.into(), summary: summary.into(), ok: true,
+        };
+        // Not worded as a delivery, so only the evidence can stop the second attempt.
+        let task = "Let Priya know practice is at six";
+        let steps = [step("browser_click", "browser_click #4 [+dom]")];
+        let send = Commit { values: vec!["Practice is at six tomorrow".into()], page: "https://chat.example.com/priya".into(), ..Commit::named("Send") };
+        let page = |boxed: bool, alerts: &[&str]| PageView {
+            url: "https://chat.example.com/priya".into(), boxed, alerts: alerts.iter().map(|a| a.to_string()).collect(), ..PageView::default()
+        };
+        assert!(!may_have_sent(task, &steps, &Evidence::default()));
+        for (after, state) in [(page(false, &[]), "unknown"), (page(true, &[]), "missing"), (page(true, &["Message could not be sent"]), "missing")] {
+            let evidence = Evidence::default();
+            let press = evidence.pressing(&send, Some(page(true, &[]))).unwrap();
+            evidence.saw(press, &after);
+            let findings = evidence.press_findings();
+            let mut check = goal_check(task, &steps);
+            apply_findings(&mut check, &findings, true);
+            assert!(!check.verified);
+            assert_eq!(json!(checked(&findings))[0]["state"], state);
+            assert_eq!(gap(&findings), None, "a send is never something to finish");
+            assert!(may_have_sent(task, &steps, &evidence), "no further turn after a press");
+        }
+        // The press alone counts, before anything was seen of the page.
+        let evidence = Evidence::default();
+        evidence.pressing(&send, None);
+        assert!(may_have_sent(task, &steps, &evidence));
+    }
+
+    #[test]
+    fn an_older_session_without_checked_still_loads() {
+        let old: ComputerVerification = serde_json::from_value(json!({
+            "verified": true, "action_count": 1, "mutating_actions": 1, "typed_or_sent": false, "post_action_screen": true, "note": "ok"
+        })).unwrap();
+        assert!(old.checked.is_empty());
     }
 
     #[test]

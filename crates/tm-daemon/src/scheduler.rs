@@ -35,8 +35,6 @@ const TICK_SECS: u64 = 10;
 pub const RETRY_DELAY_SECS: u64 = 120;
 /// Maximum lateness for running a missed one-shot promise after sleep or shutdown (6 hours).
 pub const MAX_ONESHOT_LATE_SECS: u64 = 6 * 3600;
-/// Session origin tag for scheduled promises (matches `docs/rebuild-plan.md`).
-pub const PROMISE_SESSION_ORIGIN: &str = "promise";
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
@@ -67,49 +65,10 @@ pub fn resolve_routine_provider(raw: &str) -> Result<String> {
     Ok(canonical)
 }
 
-/// Compute the `(origin, title)` metadata passed to `start_for_bot_from` for a routine session.
-pub fn routine_session_meta(routine: &ComputerRoutine) -> (&'static str, String) {
+/// The name a scheduled turn carries in the conversation, in place of its internal prompt.
+fn routine_title(routine: &ComputerRoutine) -> String {
     let clean = routine.name.trim();
-    let title = if clean.is_empty() {
-        "Scheduled promise".to_string()
-    } else {
-        clean.chars().take(120).collect()
-    };
-    (PROMISE_SESSION_ORIGIN, title)
-}
-
-/// Single place in `scheduler.rs` that starts a Computer session for a scheduled run.
-/// Once `ComputerTeamManager::start_for_bot_from(origin, title, ...)` merges from the engine
-/// branch, replace the `team.start_for_bot(...)` call below with a one-line call to
-/// `team.start_for_bot_from(origin, Some(title), ...)`.
-#[allow(clippy::too_many_arguments)]
-fn start_scheduled_session(
-    team: &Arc<ComputerTeamManager>,
-    origin: &str,
-    title: String,
-    prompt: String,
-    harness_id: String,
-    model: Option<String>,
-    parent_session_id: Option<String>,
-    project: PathBuf,
-    live: Arc<Live>,
-    records: Records,
-    chain_depth: u32,
-    bot_id: Option<String>,
-) -> Result<crate::computer_team::ComputerSession> {
-    let _ = (origin, title);
-    team.start_for_bot(
-        prompt,
-        harness_id,
-        model,
-        parent_session_id,
-        Vec::new(),
-        project,
-        live,
-        records,
-        chain_depth,
-        bot_id,
-    )
+    if clean.is_empty() { "Scheduled promise".to_string() } else { clean.chars().take(120).collect() }
 }
 
 static SCHEDULE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -2025,15 +1984,15 @@ pub fn claim_due_routines_with_digest_at(
                                 r.name, r.schedule
                             );
                             let route = routine_notify_route(r, r.last_run_id.as_deref());
-                            missed_notices.push((
+                            missed_notices.push(MissedNotice {
                                 title,
                                 detail,
                                 route,
-                                r.notify,
-                                r.id.clone(),
-                                r.name.clone(),
-                                r.bot_id.clone(),
-                            ));
+                                send_os: r.notify,
+                                routine_id: r.id.clone(),
+                                routine_name: r.name.clone(),
+                                bot_id: r.bot_id.clone(),
+                            });
                         }
                         false
                     } else {
@@ -2561,15 +2520,13 @@ async fn execute_claimed_routine_with_options(
         routine.model.clone().or_else(|| crate::computer_team::resolve_default_model(None)),
     )
     .await;
-    let (origin, title) = routine_session_meta(&routine);
-    let session = match start_scheduled_session(
-        &team,
-        origin,
-        title,
+    let session = match team.start_for_bot_from(
+        crate::computer_team::Origin::promise(routine_title(&routine)),
         full_prompt,
         harness_id,
         model,
         routine.parent_session_id.clone(),
+        Vec::new(),
         project.clone(),
         live,
         records,
@@ -2915,15 +2872,14 @@ pub async fn relay_computer_routine(
          The user confirmed they completed their action after this routine. Review prior steps/context and proceed with any remaining follow-up steps or confirm clearly.",
         routine.name, routine.prompt
     );
-    let (_, title) = routine_session_meta(&routine);
-    let session = start_scheduled_session(
-        team,
-        "user",
-        title,
+    let title = routine_title(&routine);
+    let session = team.start_for_bot_from(
+        crate::computer_team::Origin::promise(title),
         follow_prompt,
         harness_id,
         model,
         parent_sid,
+        Vec::new(),
         project.to_path_buf(),
         Arc::clone(live),
         records.clone(),
@@ -4099,18 +4055,14 @@ mod tests {
     }
 
     #[test]
-    fn routine_session_meta_sets_promise_origin_and_title() {
+    fn a_scheduled_turn_is_named_after_its_promise() {
         let r = ComputerRoutine {
             name: "Morning briefing".into(),
             ..Default::default()
         };
-        let (origin, title) = routine_session_meta(&r);
-        assert_eq!(origin, "promise");
-        assert_eq!(title, "Morning briefing");
+        assert_eq!(routine_title(&r), "Morning briefing");
 
         let blank = ComputerRoutine::default();
-        let (origin2, title2) = routine_session_meta(&blank);
-        assert_eq!(origin2, "promise");
-        assert_eq!(title2, "Scheduled promise");
+        assert_eq!(routine_title(&blank), "Scheduled promise");
     }
 }

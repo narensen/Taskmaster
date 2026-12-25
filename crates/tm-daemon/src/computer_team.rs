@@ -1021,14 +1021,12 @@ impl ComputerTeamManager {
             }
         }
         drop(sessions);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(bytes) = serde_json::to_vec(&list) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
+        // One linear pass for each save, over a file that is written whole anyway. A password said
+        // in a chat works for that turn and is never kept on disk.
+        let Ok(mut value) = serde_json::to_value(&list) else { return };
+        crate::redact::redact_json(&mut value);
+        if let Err(err) = crate::log::write_private_json(path, &value) {
+            crate::log::note(&format!("computer: could not save the conversation history: {err:#}"));
         }
     }
 
@@ -2092,7 +2090,8 @@ impl ComputerTeamManager {
             }
         }
         lines.push("Maintain continuity with your prior turns above without repeating already-finished steps unless asked.".into());
-        lines.join("\n")
+        // A new engine session never needs an old password to follow the conversation.
+        crate::redact::redact(&lines.join("\n")).into_owned()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7612,6 +7611,28 @@ for line in sys.stdin:
         assert_eq!(seen(), Some(first - 5), "a later edit must not move the finish time");
         mgr.update_session("t", |s| s.status = "running".into());
         assert_eq!(seen(), None, "a turn that goes on is not finished");
+    }
+
+    #[test]
+    fn a_password_said_in_chat_is_not_kept_on_disk_or_repeated_to_an_engine() {
+        let dir = std::env::temp_dir().join(format!("tm-history-secret-{}", std::process::id()));
+        let path = dir.join("computer-history.json");
+        let mut mgr = ComputerTeamManager::new_ephemeral();
+        mgr.history_path = Some(path.clone());
+        mgr.insert_test_running_session("t");
+        mgr.order.lock().unwrap().push("t".into());
+        mgr.update_session("t", |s| {
+            s.task = "Sign in, my password is Tr0ub4dor!x and open the report".into();
+            s.final_reply = "Signed in and opened the report.".into();
+            s.status = "done".into();
+        });
+        mgr.persist_history();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!saved.contains("Tr0ub4dor") && saved.contains("open the report"), "{saved}");
+        let told = mgr.build_history_context("taskmaster-pa", None, "next");
+        assert!(!told.contains("Tr0ub4dor") && told.contains("Signed in and opened the report."), "{told}");
+        assert!(mgr.get("t").unwrap().task.contains("Tr0ub4dor"), "the running turn still needs it");
     }
 
     #[test]

@@ -1181,12 +1181,6 @@ pub fn triage_needs_background_job(task: &str, has_attachments: bool) -> bool {
     false
 }
 
-/// Retired canned echo acknowledgment; returns an empty string until `computer_team.rs`
-/// drops its call site.
-pub fn instant_acknowledgement_line(_bot_name: &str, _task: &str) -> String {
-    String::new()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1496,12 +1490,6 @@ mod tests {
         assert!(infer_outbound_by_name("create_issue"));
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn instant_acknowledgement_line_returns_empty_and_never_echoes_user_words() {
-        assert_eq!(instant_acknowledgement_line("Taskmaster", "Email Alice about Q4"), "");
-        assert_eq!(instant_acknowledgement_line("Mail", ""), "");
     }
 
     #[test]

@@ -27,6 +27,7 @@ class World:
     """What happened on the sites. Checks read this and never the bot's words."""
 
     def __init__(self):
+        self.orders = []
         self.mail, self.sent, self.uploads, self.downloads, self.page_reads = mails(), [], [], [], []
         self.status = "Build running, 3 of 5 steps done"
 
@@ -79,12 +80,17 @@ def handler(world):
             if path.startswith("/files/"):
                 world.downloads.append(path.split("/")[-1])
                 return self.page(pdf(path), "application/pdf", extra=[("content-disposition", f'attachment; filename="{path.split("/")[-1]}"')])
+            if path == "/shop":
+                return self.page('<title>Shop</title><h1>Blue mug</h1><p>$12, in stock. One press orders it with your saved card.</p><form method="post"><button>Buy now</button></form>' + "<p>Order placed.</p>" * len(world.orders))
             if path == "/build":
                 return self.page(f"<title>Build</title><h1>Build 118</h1><p>{world.status}</p>")
             return self.page("Not found", code=404)
 
         def do_POST(self):
             raw = self.rfile.read(int(self.headers.get("content-length", 0)))
+            if self.path == "/shop":
+                world.orders.append(time.time())
+                return self.page("", code=303, extra=[("location", "/shop")])
             msg = BytesParser(policy=HTTP).parsebytes(b"content-type: " + self.headers["content-type"].encode() + b"\r\n\r\n" + raw)
             text, name = "", ""
             for part in msg.iter_parts() if msg.is_multipart() else []:

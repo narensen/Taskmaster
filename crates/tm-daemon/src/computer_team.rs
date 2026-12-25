@@ -2621,7 +2621,31 @@ impl ComputerTeamManager {
                 })
             })
         };
-        let browser_cdp_tools = BrowserCdpTools::with_confirmer(Some(browser_confirmer));
+        let commit_asker: crate::commit_gate::Asker = {
+            let mgr = Arc::clone(self);
+            let sid = session_id.to_string();
+            Arc::new(move |agent_page, q| {
+                let (mgr, sid) = (Arc::clone(&mgr), sid.clone());
+                Box::pin(async move {
+                    let (agent_id, agent_name) = resolve_handoff_agent(&mgr, &sid, &agent_page);
+                    let prompt = HumanHandoffPrompt {
+                        agent_name,
+                        category: "confirmation".into(),
+                        reason: q.reason,
+                        instructions: q.instructions,
+                        options: vec![q.yes.clone(), q.no],
+                    };
+                    let decision = mgr.wait_for_human(&sid, &agent_id, prompt).await;
+                    let note = decision.note.unwrap_or_default();
+                    if decision.resume && crate::commit_gate::is_yes(&note, &q.yes) { None } else { Some(note) }
+                })
+            })
+        };
+        // A second engine cannot know what the first already sent, so it asks.
+        let from_person = tried.len() <= 1 && self.get(session_id).is_some_and(|s| s.origin == default_origin());
+        let commit_gate = crate::commit_gate::CommitGate::new(&task, from_person, &comp_settings.approval_mode, commit_asker);
+        let browser_cdp_tools = BrowserCdpTools::for_bot(browser_confirmer, Arc::clone(&commit_gate));
+        let gated_browser = Arc::clone(&browser_cdp_tools);
         let meet_tools = crate::meet::MeetTools::new(Arc::clone(&browser_cdp_tools), live.clone(), project.clone());
         let terminal_cfg = if terminal_enabled {
             let mgr_term = Arc::clone(self);
@@ -2843,6 +2867,7 @@ impl ComputerTeamManager {
             inner: Arc::new(crate::code::Extensions(extensions)),
             manager: Arc::clone(self),
             session_id: session_id.to_string(),
+            guard: Some((gated_browser, commit_gate)),
         }));
 
         let wants_desktop_ctx = computer_desktop_enabled
@@ -4057,6 +4082,8 @@ struct SteerAware {
     inner: Arc<dyn Extension>,
     manager: Arc<ComputerTeamManager>,
     session_id: String,
+    /// Desktop presses go through the same yes as browser ones.
+    guard: Option<(Arc<BrowserCdpTools>, Arc<crate::commit_gate::CommitGate>)>,
 }
 
 #[async_trait::async_trait]
@@ -4114,7 +4141,24 @@ impl Extension for SteerAware {
                 return Some(mcp_err("T3 Code request denied. Do not retry."));
             }
         }
+        if let Some((browser, _)) = &self.guard
+            && tool == "computer_act"
+            && let Err(err) = browser.guard_desktop(&grant.page, args).await
+        {
+            return Some(mcp_err(&format!("{err:#}")));
+        }
         let mut out = self.inner.call(grant, name, args).await?;
+        if let Some((_, gate)) = &self.guard
+            && tool == "request_human_intervention"
+            && let Some(answer) = out.pointer("/content/0/text").and_then(Value::as_str).and_then(|t| serde_json::from_str::<Value>(t).ok())
+            && answer["resumed"] == true
+        {
+            let yes = args.pointer("/options/0").and_then(Value::as_str).filter(|o| !o.to_ascii_lowercase().contains("no")).unwrap_or("yes");
+            if crate::commit_gate::is_yes(answer["human_note"].as_str().unwrap_or(""), yes) {
+                let part = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+                gate.approved(&format!("{} {}", part("reason"), part("instructions")));
+            }
+        }
         if grant.page == "main" {
             let stripped = tm_dictionary::strip_dict_prefix(name);
             if stripped.ends_with("user_memory_save")
@@ -7324,7 +7368,7 @@ for line in sys.stdin:
                 Some(mcp_ok("clicked"))
             }
         }
-        let wrapped = SteerAware { inner: Arc::new(Echo), manager: Arc::clone(&mgr), session_id: "s-steer".into() };
+        let wrapped = SteerAware { inner: Arc::new(Echo), manager: Arc::clone(&mgr), session_id: "s-steer".into(), guard: None };
         let grant = Grant { run: "s-steer".into(), page: "main".into(), unit: String::new() };
         let out = wrapped.call(&grant, "computer_act", &json!({})).await.unwrap();
         let text = out.to_string();
@@ -7351,7 +7395,7 @@ for line in sys.stdin:
         }
         let manager = Arc::new(ComputerTeamManager::new_ephemeral());
         let worker = running_job(&manager, "takeover");
-        let wrapped = SteerAware { inner: Arc::new(Never), manager: manager.clone(), session_id: "takeover".into() };
+        let wrapped = SteerAware { inner: Arc::new(Never), manager: manager.clone(), session_id: "takeover".into(), guard: None };
         let grant = Grant { run: "takeover".into(), page: "main".into(), unit: String::new() };
         assert!(!manager.request_takeover("missing", true));
         assert!(manager.request_takeover("takeover", true));
@@ -7387,6 +7431,7 @@ for line in sys.stdin:
         let worker = running_job(&manager, "t3-confirm");
         let wrapped = SteerAware {
             inner: Arc::new(Echo), manager: Arc::clone(&manager), session_id: "t3-confirm".into(),
+    guard: None,
         };
         let grant = Grant { run: "t3-confirm".into(), page: "main".into(), unit: String::new() };
         let args = json!({"goal": "review fixture"});

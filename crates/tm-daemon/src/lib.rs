@@ -35,6 +35,7 @@ pub mod cred_proxy;
 pub mod computer_access;
 pub mod computer_logs;
 pub mod computer_platform;
+pub mod commit_gate;
 pub mod computer_team;
 pub mod computer_use;
 pub mod preview_codec;

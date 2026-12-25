@@ -1295,6 +1295,7 @@ pub(crate) async fn run_saved_macro(
             .with_context(|| format!("macro `{name}` failed"))?;
         Ok(json!({ "ok": true, "macro": mac.name, "kind": "browser_batch", "result": val }))
     } else {
+        cdp.guard_desktop("macro", &json!({ "steps": resolved })).await?;
         let msg = tokio::task::spawn_blocking(move || {
             crate::computer_use::execute_action("batch", &json!({ "steps": resolved, "coord_space": "normalized" }))
         })

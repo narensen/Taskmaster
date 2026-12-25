@@ -10,6 +10,7 @@
 //! - `browser_eval`: run JavaScript in the active tab and return JSON.
 //! - `browser_tabs`: list, switch, open, navigate, or close tabs in Virtual Chrome.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 use tm_dictionary::{Extension, Grant};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::commit_gate::{Commit, CommitGate, Refused};
 use crate::chrome_extension::{
     BrowserActionConfirmer, ChromeExtensionHub, enrich_challenge_handoff,
     sensitive_browser_action_reason,
@@ -366,10 +368,6 @@ impl CdpPage {
         )
         .await?;
         Ok(())
-    }
-
-    async fn dispatch_enter(&mut self) -> anyhow::Result<()> {
-        self.dispatch_key("Enter").await
     }
 
     async fn dispatch_key(&mut self, combo: &str) -> anyhow::Result<()> {
@@ -720,8 +718,9 @@ __COLLECT_ROOTS__
 /// JavaScript to locate one element by `idx`, CSS `selector`, or visible `text`/`label`
 /// across main document, open shadow roots, and same-origin iframes, scroll it into view,
 /// focus it, and return its exact top-level viewport click coordinates.
-const LOCATE_ELEMENT_JS: &str = r#"(function(idx, selector, textQuery, editableOnly) {
+const LOCATE_ELEMENT_JS: &str = r#"(function(idx, selector, textQuery, editableOnly, enterText) {
 __COLLECT_ROOTS__
+__COMMIT__
   const roots = collectRoots();
   function frameOffset(doc) {
     let ox = 0, oy = 0, d = doc;
@@ -809,6 +808,7 @@ __COLLECT_ROOTS__
   try { el.focus({ preventScroll: true }); } catch (e) {}
   return {
     found: true,
+    commit: commitOf(el, enterText !== null, enterText),
     tag: el.tagName.toLowerCase(),
     type: el.getAttribute('type') || '',
     editable: Boolean(el.isContentEditable || ['INPUT', 'TEXTAREA'].includes(el.tagName)),
@@ -980,14 +980,16 @@ fn render_locate_js(
     selector: Option<&str>,
     text_query: Option<&str>,
     editable_only: bool,
+    enter_text: Option<&str>,
 ) -> anyhow::Result<String> {
-    let body = LOCATE_ELEMENT_JS.replace("__COLLECT_ROOTS__", COLLECT_ROOTS_JS);
+    let body = LOCATE_ELEMENT_JS.replace("__COLLECT_ROOTS__", COLLECT_ROOTS_JS).replace("__COMMIT__", crate::commit_gate::COMMIT_JS);
     Ok(format!(
-        "({body})({}, {}, {}, {})",
+        "({body})({}, {}, {}, {}, {})",
         serde_json::to_string(&idx)?,
         serde_json::to_string(&selector)?,
         serde_json::to_string(&text_query)?,
-        editable_only
+        editable_only,
+        serde_json::to_string(&enter_text)?
     ))
 }
 
@@ -1025,6 +1027,21 @@ pub struct BrowserCdpTools {
     coding_run_enabled: bool,
     extension: Arc<ChromeExtensionHub>,
     confirmer: Option<BrowserActionConfirmer>,
+    /// The yes before a send, a payment or a delete. Only a bot's session has one.
+    gate: Option<Arc<CommitGate>>,
+    /// Element names from the last page the person's Chrome returned, by index.
+    ext_labels: Mutex<HashMap<u64, String>>,
+}
+
+
+fn commit_in(located: &Value) -> Option<Commit> {
+    serde_json::from_value(located.get("commit")?.clone()).ok()
+}
+
+/// Keys that press a button or send a message. Shift+Enter is a new line.
+fn presses(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    !low.contains("shift") && (low.ends_with("enter") || low.ends_with("return") || low == "space" || key == " ")
 }
 
 impl BrowserCdpTools {
@@ -1037,10 +1054,12 @@ impl BrowserCdpTools {
             coding_run_enabled: false,
             extension: ChromeExtensionHub::global(),
             confirmer: None,
+            gate: None,
+            ext_labels: Mutex::default(),
         })
     }
 
-    pub fn with_confirmer(confirmer: Option<BrowserActionConfirmer>) -> Arc<Self> {
+    pub fn for_bot(confirmer: BrowserActionConfirmer, gate: Arc<CommitGate>) -> Arc<Self> {
         Arc::new(Self {
             port: VIRTUAL_CDP_PORT,
             active_tab_id: Mutex::new(None),
@@ -1048,7 +1067,9 @@ impl BrowserCdpTools {
             recording: Mutex::new(None),
             coding_run_enabled: false,
             extension: ChromeExtensionHub::global(),
-            confirmer,
+            confirmer: Some(confirmer),
+            gate: Some(gate),
+            ext_labels: Mutex::default(),
         })
     }
 
@@ -1061,6 +1082,8 @@ impl BrowserCdpTools {
             coding_run_enabled: enabled,
             extension: ChromeExtensionHub::global(),
             confirmer: None,
+            gate: None,
+            ext_labels: Mutex::default(),
         })
     }
 
@@ -1073,6 +1096,8 @@ impl BrowserCdpTools {
             coding_run_enabled: false,
             extension: ChromeExtensionHub::in_memory(),
             confirmer: None,
+            gate: None,
+            ext_labels: Mutex::default(),
         })
     }
 
@@ -1089,6 +1114,8 @@ impl BrowserCdpTools {
             coding_run_enabled: false,
             extension,
             confirmer,
+            gate: None,
+            ext_labels: Mutex::default(),
         })
     }
 
@@ -1126,6 +1153,135 @@ impl BrowserCdpTools {
             bail!("User declined sensitive browser action ({reason})");
         }
         Ok(())
+    }
+
+    /// True when the person was asked and said yes; false when there was nothing to ask.
+    async fn ask_first(&self, agent_page: &str, commit: Option<Commit>) -> anyhow::Result<bool> {
+        match (&self.gate, commit) {
+            (Some(gate), Some(commit)) => gate.check(agent_page, &commit).await,
+            _ => Ok(false),
+        }
+    }
+
+    fn pressed(&self) {
+        if let Some(gate) = &self.gate {
+            gate.done();
+        }
+    }
+
+    async fn press_key(&self, agent_page: &str, page: &mut CdpPage, key: &str) -> anyhow::Result<()> {
+        if self.gate.is_some() && presses(key) {
+            let js = crate::commit_gate::enter_js(None);
+            let before: Option<Commit> = serde_json::from_value(page.eval_json(&js).await?).ok();
+            if self.ask_first(agent_page, before.clone()).await? && serde_json::from_value::<Commit>(page.eval_json(&js).await?).ok() != before {
+                return Err(Refused("The page changed while waiting for the person's yes. Nothing was sent. Look at the page again.".into()).into());
+            }
+        }
+        page.dispatch_key(key).await?;
+        self.pressed();
+        Ok(())
+    }
+
+    /// The same question for the person's own Chrome, which answers over the extension.
+    async fn ask_first_in_chrome(&self, agent_page: &str, act: &str, hint: &str, args: &Value) -> anyhow::Result<()> {
+        let Some(_) = &self.gate else {
+            return self.confirm_if_sensitive(agent_page, act, hint).await;
+        };
+        if let Some(url) = self.extension.active_tab_url() {
+            let _ = self.extension.check_url_policy(&url)?;
+        }
+        let str_arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let named = args.get("idx").and_then(Value::as_u64).and_then(|i| self.ext_labels.lock().unwrap().get(&i).cloned());
+        let js = match act {
+            "press" | "key" => {
+                if !presses(str_arg("key").unwrap_or("")) {
+                    return Ok(());
+                }
+                crate::commit_gate::enter_js(None)
+            }
+            "fill" if str_arg("selector").is_none() && str_arg("label").is_none() && named.is_none() => crate::commit_gate::enter_js(str_arg("text")),
+            "fill" => render_locate_js(None, str_arg("selector"), str_arg("label").or(named.as_deref()), true, Some(str_arg("text").unwrap_or("")))?,
+            _ => render_locate_js(None, str_arg("selector"), str_arg("text").or(named.as_deref()), false, None)?,
+        };
+        let seen = self.extension.call("page.eval", json!({ "js": js, "tab_id": args.get("tab_id") }), Some(5_000)).await.ok();
+        let commit = seen
+            .and_then(|v| v.get("value").cloned())
+            .and_then(|v| commit_in(&v).or_else(|| serde_json::from_value(v).ok()))
+            // Some sites forbid scripts. The button's name is still enough to ask.
+            .unwrap_or_else(|| Commit::named(named.as_deref().unwrap_or(hint)));
+        if commit.kind().is_some() {
+            return self.ask_first(agent_page, Some(commit)).await.map(|_| ());
+        }
+        self.confirm_if_sensitive(agent_page, act, hint).await
+    }
+
+    fn remember_labels(&self, reply: &Value) {
+        let Some(list) = reply.get("elements").or_else(|| reply.pointer("/dom/elements")).and_then(Value::as_array) else { return };
+        *self.ext_labels.lock().unwrap() =
+            list.iter().filter_map(|e| Some((e.get("idx")?.as_u64()?, e.get("label")?.as_str()?.to_string()))).collect();
+    }
+
+    /// Desktop clicks and keys land on the same pages. At most 12 steps per call, one page read
+    /// for each that presses something.
+    pub(crate) async fn guard_desktop(&self, agent_page: &str, args: &Value) -> anyhow::Result<()> {
+        if self.gate.is_none() {
+            return Ok(());
+        }
+        let one = [args.clone()];
+        let steps = args.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&one);
+        let mut typed: Option<String> = None;
+        for step in steps {
+            let text = step.get("text").and_then(Value::as_str);
+            let js = match step.get("action").and_then(Value::as_str).unwrap_or("") {
+                "click" => {
+                    let at = |k: &str| step.get(k).and_then(Value::as_f64);
+                    let corner = |i: usize| step.get("box").and_then(|b| b.get(i)).and_then(Value::as_f64);
+                    let x = at("x").or_else(|| Some((corner(0)? + corner(2)?) / 2.0));
+                    let y = at("y").or_else(|| Some((corner(1)? + corner(3)?) / 2.0));
+                    let pixels = step.get("coord_space").or_else(|| args.get("coord_space")).and_then(Value::as_str) == Some("pixels")
+                        || step.get("normalized").and_then(Value::as_bool) == Some(false);
+                    match (x, y) {
+                        (Some(x), Some(y)) => crate::commit_gate::point_js(x, y, !pixels),
+                        _ => continue,
+                    }
+                }
+                "click_text" => render_locate_js(None, None, text, false, None)?,
+                "type" => {
+                    typed = text.map(str::to_string);
+                    if step.get("press_enter").and_then(Value::as_bool) != Some(true) {
+                        continue;
+                    }
+                    crate::commit_gate::enter_js(text)
+                }
+                "press" if presses(step.get("key").and_then(Value::as_str).unwrap_or("")) => crate::commit_gate::enter_js(typed.as_deref()),
+                _ => continue,
+            };
+            let on_page = crate::virtual_desktop::active_virtual_display().is_some() && is_cdp_reachable(self.port);
+            let seen = if on_page { self.handle_eval_raw(&js).await.ok() } else { None };
+            let mut commit = seen.and_then(|v| commit_in(&v).or_else(|| serde_json::from_value(v).ok()));
+            if commit.is_none() && step.get("action").and_then(Value::as_str) == Some("click_text") {
+                commit = text.map(Commit::named);
+            }
+            if let (Some(c), Some(t)) = (commit.as_mut(), &typed)
+                && !c.values.contains(t)
+            {
+                c.values.push(t.clone());
+            }
+            self.ask_first(agent_page, commit).await?;
+        }
+        self.pressed();
+        Ok(())
+    }
+
+    async fn handle_eval_raw(&self, js: &str) -> anyhow::Result<Value> {
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        if page.eval_json("1").await.is_err() {
+            page = self.acquire_page(&target, true).await?;
+        }
+        let val = page.eval_json(js).await;
+        self.release_page(&target, page).await;
+        val
     }
 
     async fn invalidate_pool(&self) {
@@ -1228,7 +1384,8 @@ impl BrowserCdpTools {
         self.ensure_virtual_chrome(None).await?;
         let target = self.resolve_active_target_async().await?;
         let mut page = self.acquire_page(&target, false).await?;
-        let res = Self::exec_fill_on_page(
+        let res = self.exec_fill_on_page(
+            "main",
             &mut page,
             &target.title,
             &json!({
@@ -1303,7 +1460,7 @@ impl BrowserCdpTools {
         page.eval_json(&expr).await
     }
 
-    async fn exec_click_on_page(page: &mut CdpPage, tab_title: &str, args: &Value) -> anyhow::Result<Value> {
+    async fn exec_click_on_page(&self, agent_page: &str, page: &mut CdpPage, tab_title: &str, args: &Value) -> anyhow::Result<Value> {
         let idx = args.get("idx").and_then(Value::as_u64);
         let selector = args
             .get("selector")
@@ -1318,8 +1475,16 @@ impl BrowserCdpTools {
         if idx.is_none() && selector.is_none() && text.is_none() {
             bail!("browser_click requires one of `idx`, `selector`, or `text`.");
         }
-        let expr = render_locate_js(idx, selector, text, false)?;
-        let loc = page.eval_json(&expr).await?;
+        let expr = render_locate_js(idx, selector, text, false, None)?;
+        let mut loc = page.eval_json(&expr).await?;
+        if self.ask_first(agent_page, commit_in(&loc)).await? {
+            // The person may have taken a while, or used the page: press only what they agreed to.
+            let now = page.eval_json(&expr).await?;
+            if commit_in(&now) != commit_in(&loc) {
+                return Err(Refused("The page changed while waiting for the person's yes. Nothing was pressed. Look at the page again.".into()).into());
+            }
+            loc = now;
+        }
         if loc.get("found").and_then(Value::as_bool) != Some(true) {
             bail!(
                 "Element not found in active tab (`{tab_title}`). Call `browser_dom` to see live visible elements."
@@ -1328,11 +1493,15 @@ impl BrowserCdpTools {
         let x = loc.get("x").and_then(Value::as_f64).unwrap_or(0.0);
         let y = loc.get("y").and_then(Value::as_f64).unwrap_or(0.0);
         page.dispatch_click(x, y).await?;
+        self.pressed();
         crate::computer_use::mark_capture_stale();
+        if let Some(map) = loc.as_object_mut() {
+            map.remove("commit");
+        }
         Ok(loc)
     }
 
-    async fn exec_fill_on_page(page: &mut CdpPage, tab_title: &str, args: &Value) -> anyhow::Result<Value> {
+    async fn exec_fill_on_page(&self, agent_page: &str, page: &mut CdpPage, tab_title: &str, args: &Value) -> anyhow::Result<Value> {
         let text_val = args
             .get("text")
             .and_then(Value::as_str)
@@ -1357,8 +1526,8 @@ impl BrowserCdpTools {
             .unwrap_or(false);
 
         let loc = if idx.is_some() || selector.is_some() || label.is_some() {
-            let expr = render_locate_js(idx, selector, label, true)?;
-            let found = page.eval_json(&expr).await?;
+            let expr = render_locate_js(idx, selector, label, true, None)?;
+            let mut found = page.eval_json(&expr).await?;
             if found.get("found").and_then(Value::as_bool) != Some(true) {
                 bail!(
                     "Input element not found in active tab (`{tab_title}`). Call `browser_dom` to inspect inputs."
@@ -1367,6 +1536,9 @@ impl BrowserCdpTools {
             let x = found.get("x").and_then(Value::as_f64).unwrap_or(0.0);
             let y = found.get("y").and_then(Value::as_f64).unwrap_or(0.0);
             page.dispatch_click(x, y).await?;
+            if let Some(map) = found.as_object_mut() {
+                map.remove("commit");
+            }
             found
         } else {
             json!({ "focused": "activeElement" })
@@ -1411,7 +1583,7 @@ impl BrowserCdpTools {
 
         if submit {
             tokio::time::sleep(Duration::from_millis(45)).await;
-            page.dispatch_enter().await?;
+            self.press_key(agent_page, page, "Enter").await?;
         }
         crate::computer_use::mark_capture_stale();
         Ok(json!({
@@ -1449,6 +1621,7 @@ impl BrowserCdpTools {
                 let _ = self.extension.check_url_policy(&url)?;
             }
             let res = self.extension.call("page.dom", args.clone(), None).await?;
+            self.remember_labels(&res);
             return Ok(enrich_challenge_handoff(json!({
                 "backend": "chrome_extension",
                 "dom": res,
@@ -1480,17 +1653,19 @@ impl BrowserCdpTools {
                 .or_else(|| args.get("selector"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            self.confirm_if_sensitive(grant_page, "click", hint).await?;
+            self.ask_first_in_chrome(grant_page, "click", hint, args).await?;
             let res = self.extension.call("page.click", args.clone(), None).await?;
+            self.pressed();
+            self.remember_labels(&res);
             return Ok(enrich_challenge_handoff(res));
         }
         let target = self.resolve_active_target_async().await?;
         let mut page = self.acquire_page(&target, false).await?;
-        let loc = match Self::exec_click_on_page(&mut page, &target.title, args).await {
+        let loc = match self.exec_click_on_page(grant_page, &mut page, &target.title, args).await {
             Ok(l) => l,
-            Err(first_err) if !first_err.to_string().contains("Element not found") => {
+            Err(first_err) if !first_err.is::<Refused>() && !first_err.to_string().contains("Element not found") => {
                 page = self.acquire_page(&target, true).await?;
-                Self::exec_click_on_page(&mut page, &target.title, args).await?
+                self.exec_click_on_page(grant_page, &mut page, &target.title, args).await?
             }
             Err(e) => {
                 self.release_page(&target, page).await;
@@ -1525,20 +1700,24 @@ impl BrowserCdpTools {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if submit {
-                self.confirm_if_sensitive(grant_page, "fill+submit", hint).await?;
+                self.ask_first_in_chrome(grant_page, "fill", hint, args).await?;
             } else if let Some(url) = self.extension.active_tab_url() {
                 let _ = self.extension.check_url_policy(&url)?;
             }
             let res = self.extension.call("page.fill", args.clone(), None).await?;
+            if submit {
+                self.pressed();
+            }
+            self.remember_labels(&res);
             return Ok(enrich_challenge_handoff(res));
         }
         let target = self.resolve_active_target_async().await?;
         let mut page = self.acquire_page(&target, false).await?;
-        let mut out = match Self::exec_fill_on_page(&mut page, &target.title, args).await {
+        let mut out = match self.exec_fill_on_page(grant_page, &mut page, &target.title, args).await {
             Ok(res) => res,
-            Err(first_err) if !first_err.to_string().contains("Input element not found") => {
+            Err(first_err) if !first_err.is::<Refused>() && !first_err.to_string().contains("Input element not found") => {
                 page = self.acquire_page(&target, true).await?;
-                Self::exec_fill_on_page(&mut page, &target.title, args).await?
+                self.exec_fill_on_page(grant_page, &mut page, &target.title, args).await?
             }
             Err(e) => {
                 self.release_page(&target, page).await;
@@ -1573,15 +1752,43 @@ impl BrowserCdpTools {
                 {
                     let _ = self.extension.check_url_policy(u)?;
                 }
-                if act == "click" {
-                    let hint = step.get("text").or_else(|| step.get("selector")).and_then(Value::as_str).unwrap_or("");
-                    self.confirm_if_sensitive(grant_page, "click", hint).await?;
-                } else if act == "fill" && step.get("submit").and_then(Value::as_bool) == Some(true) {
-                    let hint = step.get("label").or_else(|| step.get("selector")).and_then(Value::as_str).unwrap_or("");
-                    self.confirm_if_sensitive(grant_page, "fill+submit", hint).await?;
+            }
+            // Up to 12 steps. Each press is read off the page as it is by then, so the steps
+            // before it run first.
+            let mut pending: Vec<Value> = Vec::new();
+            let mut results: Vec<Value> = Vec::new();
+            for step in steps {
+                let act = step.get("action").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+                let submits = act == "fill" && ["submit", "press_enter"].iter().any(|k| step.get(*k).and_then(Value::as_bool) == Some(true));
+                if self.gate.is_some() && (submits || matches!(act.as_str(), "click" | "press" | "key")) {
+                    if !pending.is_empty() {
+                        let done = self.extension.call("page.batch", json!({ "steps": std::mem::take(&mut pending), "dom_after": false }), Some(25_000)).await?;
+                        results.extend(done["results"].as_array().cloned().unwrap_or_default());
+                    }
+                    let hint = ["text", "label", "selector"].iter().filter(|k| **k != "text" || act == "click").find_map(|k| step.get(*k).and_then(Value::as_str)).unwrap_or("");
+                    self.ask_first_in_chrome(grant_page, &act, hint, step).await?;
+                    let done = self.extension.call("page.batch", json!({ "steps": [step], "dom_after": false }), Some(25_000)).await?;
+                    self.pressed();
+                    results.extend(done["results"].as_array().cloned().unwrap_or_default());
+                } else {
+                    pending.push(step.clone());
                 }
             }
-            let res = self.extension.call("page.batch", args.clone(), Some(25_000)).await?;
+            let mut last = args.clone();
+            // The extension refuses an empty batch; a short wait still returns the page.
+            last["steps"] = if pending.is_empty() { json!([{ "action": "wait", "ms": 10 }]) } else { json!(pending) };
+            let mut res = self.extension.call("page.batch", last, Some(25_000)).await?;
+            if !pending.is_empty() {
+                results.extend(res["results"].as_array().cloned().unwrap_or_default());
+            }
+            if !results.is_empty() {
+                for (i, r) in results.iter_mut().enumerate() {
+                    r["step"] = json!(i);
+                }
+                res["steps_executed"] = json!(results.len());
+                res["results"] = json!(results);
+            }
+            self.remember_labels(&res);
             return Ok(enrich_challenge_handoff(res));
         }
 
@@ -1666,13 +1873,13 @@ impl BrowserCdpTools {
                 "click" => {
                     let t = target.as_ref().context("no active browser tab")?;
                     let p = page.as_mut().unwrap();
-                    let loc = Self::exec_click_on_page(p, &t.title, step).await?;
+                    let loc = self.exec_click_on_page(grant_page, p, &t.title, step).await?;
                     results.push(json!({ "step": i, "action": "click", "clicked": loc }));
                 }
                 "fill" => {
                     let t = target.as_ref().context("no active browser tab")?;
                     let p = page.as_mut().unwrap();
-                    let res = Self::exec_fill_on_page(p, &t.title, step).await?;
+                    let res = self.exec_fill_on_page(grant_page, p, &t.title, step).await?;
                     results.push(json!({ "step": i, "action": "fill", "result": res }));
                 }
                 "press" | "key" => {
@@ -1683,7 +1890,7 @@ impl BrowserCdpTools {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .with_context(|| format!("step {i} press requires `key`"))?;
-                    p.dispatch_key(key).await?;
+                    self.press_key(grant_page, p, key).await?;
                     crate::computer_use::mark_capture_stale();
                     results.push(json!({ "step": i, "action": "press", "key": key }));
                 }
@@ -1767,6 +1974,10 @@ impl BrowserCdpTools {
     }
 
     async fn handle_eval(&self, args: &Value) -> anyhow::Result<Value> {
+        let script = args.get("js").or_else(|| args.get("expression")).and_then(Value::as_str).unwrap_or("");
+        if self.gate.is_some() && crate::commit_gate::script_acts(script) {
+            bail!("browser_eval only reads pages. Press with browser_click, type with browser_fill, or use browser_batch.");
+        }
         if self.should_use_extension() {
             if let Some(url) = self.extension.active_tab_url() {
                 let _ = self.extension.check_url_policy(&url)?;
@@ -1949,7 +2160,7 @@ impl BrowserCdpTools {
         Ok(out)
     }
 
-    async fn handle_download(&self, args: &Value) -> anyhow::Result<Value> {
+    async fn handle_download(&self, grant_page: &str, args: &Value) -> anyhow::Result<Value> {
         let save_dir = resolve_download_dir(args.get("save_dir").and_then(Value::as_str))?;
         let action = args
             .get("action")
@@ -2040,7 +2251,7 @@ impl BrowserCdpTools {
                 || args.get("selector").is_some()
                 || args.get("text").is_some()
             {
-                Self::exec_click_on_page(&mut page, &target.title, args).await?;
+                self.exec_click_on_page(grant_page, &mut page, &target.title, args).await?;
             } else {
                 self.release_page(&target, page).await;
                 bail!("browser_download(action='trigger') requires `url`, `idx`, `selector`, or `text`");
@@ -2886,7 +3097,7 @@ impl Extension for BrowserCdpTools {
             "browser_eval" => self.handle_eval(args).await,
             "browser_tabs" => self.tabs_with_page(args).await,
             "browser_upload" => self.handle_upload(args).await,
-            "browser_download" => self.handle_download(args).await,
+            "browser_download" => self.handle_download(&grant.page, args).await,
             "browser_extract" => self.handle_extract(args).await,
             "browser_record" => self.handle_record(args).await,
             "browser_screenshot" => self.handle_screenshot(args).await,
@@ -2935,6 +3146,8 @@ mod tests {
             coding_run_enabled: true,
             extension: ChromeExtensionHub::in_memory(),
             confirmer: None,
+            gate: None,
+            ext_labels: Mutex::default(),
         });
 
         let planner = Grant { run: "r".into(), page: "master".into(), unit: String::new() };
@@ -2999,7 +3212,7 @@ mod tests {
         assert!(dom_js.contains("contentDocument"));
         assert!(!dom_js.contains("__COLLECT_ROOTS__"));
 
-        let loc_js = render_locate_js(Some(3), None, None, false).unwrap();
+        let loc_js = render_locate_js(Some(3), None, None, false, None).unwrap();
         assert!(loc_js.contains("frameOffset"));
         assert!(!loc_js.contains("__COLLECT_ROOTS__"));
 

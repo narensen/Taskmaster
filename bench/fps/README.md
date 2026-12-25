@@ -4,11 +4,15 @@
 
 A frame has 5 ms. Read `fps`, `p95`, `worst` and `cpu` (the web process's share of one core) for each scene.
 
+`--cpu` paints on the processor, as the app does after its web view crashed. `--cap60` leaves out the app's vblank stand-in and shows WebKit's own 60 Hz timer.
+
 | Baseline, 26 Dec 2026 | fps | p50 | p95 | worst | cpu |
 | --- | --- | --- | --- | --- | --- |
-| idle | 200 | 5 | 6 | 6 | 22 |
-| scroll | 100 | 9 | 16 | 39 | 126 |
-| type | 177 | 5 | 10 | 24 | 88 |
-| stream | 117 | 8 | 14 | 43 | 134 |
-| stream+scroll | 102 | 9 | 19 | 25 | 139 |
-| talk | 112 | 9 | 10 | 24 | 124 |
+| idle | 200 | 5 | 5 | 7 | 20 |
+| scroll | 133 | 7 | 11 | 49 | 110 |
+| type | 181 | 5 | 10 | 23 | 56 |
+| stream | 134 | 7 | 11 | 50 | 115 |
+| stream+scroll | 115 | 8 | 16 | 26 | 119 |
+| talk | 141 | 7 | 9 | 21 | 113 |
+
+Before that day every scene ran at 62 or less.

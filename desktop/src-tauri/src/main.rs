@@ -12,6 +12,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod vblank;
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -196,6 +199,7 @@ fn lock_webview_zoom(win: &tauri::WebviewWindow) {
             use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
             let inner = wv.inner();
             inner.set_zoom_level(1.0);
+            follow_screen_rate(&inner);
             inner.connect_zoom_level_notify(|view| {
                 if (view.zoom_level() - 1.0).abs() > 0.001 {
                     view.set_zoom_level(1.0);
@@ -209,6 +213,8 @@ fn lock_webview_zoom(win: &tauri::WebviewWindow) {
             let last = std::cell::Cell::new(None::<std::time::Instant>);
             inner.connect_web_process_terminated(move |view, why| {
                 eprintln!("the web view stopped ({why:?})");
+                // The next web process inherits this.
+                let _ = webkit2gtk::glib::setenv("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1", true);
                 let now = std::time::Instant::now();
                 if last.replace(Some(now)).is_none_or(|t| now.duration_since(t).as_secs() > 5) {
                     view.reload();
@@ -235,6 +241,28 @@ fn lock_webview_zoom(win: &tauri::WebviewWindow) {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = win;
+}
+
+/// Paces the pages at the rate of the screen the window is on, also after it moves to another one.
+#[cfg(target_os = "linux")]
+fn follow_screen_rate(view: &webkit2gtk::WebView) {
+    use gtk::prelude::*;
+    let read = |w: &gtk::Widget| {
+        if let Some(win) = w.window()
+            && let Some(screen) = win.display().monitor_at_window(&win)
+        {
+            vblank::set_rate(screen.refresh_rate());
+        }
+    };
+    let widget: &gtk::Widget = view.upcast_ref();
+    read(widget);
+    widget.connect_realize(read);
+    if let Some(top) = widget.toplevel() {
+        top.connect_configure_event(move |w, _| {
+            read(w);
+            false
+        });
+    }
 }
 
 fn open_route_in_main(app: &tauri::AppHandle, route: &str) -> Result<(), String> {
@@ -269,11 +297,12 @@ fn main() {
     // SAFETY: called once at startup before any threads or GTK are initialized.
     unsafe {
         std::env::remove_var("NO_AT_BRIDGE");
-        // WebKit's Skia painting threads crash inside NVIDIA's EGL library, which leaves the window
-        // blank. Paint on the processor there. Set the variable to 0 to try the graphics card.
+        // WebKit's Skia worker threads crash inside NVIDIA's EGL library, which leaves the window blank.
+        // Without them WebKit still paints on the graphics card, from its own thread. After a crash the
+        // app paints on the processor instead: slower, but it does not touch that library.
         #[cfg(target_os = "linux")]
-        if std::path::Path::new("/proc/driver/nvidia/version").exists() && std::env::var_os("WEBKIT_SKIA_ENABLE_CPU_RENDERING").is_none() {
-            std::env::set_var("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1");
+        if std::path::Path::new("/proc/driver/nvidia/version").exists() && std::env::var_os("WEBKIT_SKIA_GPU_PAINTING_THREADS").is_none() {
+            std::env::set_var("WEBKIT_SKIA_GPU_PAINTING_THREADS", "0");
         }
     }
 

@@ -19,6 +19,8 @@ tm-launcher = { path = "../../crates/tm-launcher" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "2"
+gtk = "0.18"
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

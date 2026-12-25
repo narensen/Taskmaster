@@ -2,7 +2,7 @@
 """Frames a second of the built app in the desktop's own web view, on a hidden screen drawn by the real graphics card.
 
     npm run build --prefix web && python3 bench/fps/run.py            # 2560x1440 at 200 Hz, about 45 s
-    python3 bench/fps/run.py --gpu                                    # let WebKit paint on the card (NVIDIA may crash)
+    python3 bench/fps/run.py --cpu                                    # as after a crash of the web view
     python3 bench/fps/run.py --json out.json
 
 A frame has 5 ms at 200 Hz. `slow` counts frames that took longer than 17 ms. `cpu` is the web process's share of one core."""
@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 ap = argparse.ArgumentParser()
 ap.add_argument("--dist", default=str(HERE.parents[1] / "web/dist"))
 ap.add_argument("--size", default="2560x1440"); ap.add_argument("--hz", type=int, default=200)
-ap.add_argument("--cap60", action="store_true", help="WebKit's own 60 Hz timer, without the desktop app's vblank stand-in"); ap.add_argument("--gpu", action="store_true"); ap.add_argument("--json"); ap.add_argument("--shot"); ap.add_argument("--inside", action="store_true")
+ap.add_argument("--cap60", action="store_true", help="WebKit's own 60 Hz timer, without the desktop app's vblank stand-in"); ap.add_argument("--cpu", action="store_true", help="paint on the processor, as after a crash"); ap.add_argument("--gpu", action="store_true", help=argparse.SUPPRESS); ap.add_argument("--json"); ap.add_argument("--shot"); ap.add_argument("--inside", action="store_true")
 a = ap.parse_args()
 
 
@@ -30,7 +30,7 @@ def outside():
     home = tempfile.mkdtemp(prefix="tm-fps-"); run = Path(home, "run"); run.mkdir(mode=0o700)
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
     env.update(HOME=home, XDG_RUNTIME_DIR=str(run), XDG_CONFIG_HOME=home + "/c", XDG_DATA_HOME=home + "/d", XDG_CACHE_HOME=home + "/k", GSETTINGS_BACKEND="memory", NO_AT_BRIDGE="1",
-               WEBKIT_SKIA_ENABLE_CPU_RENDERING="0" if a.gpu else "1")
+               WEBKIT_SKIA_ENABLE_CPU_RENDERING="1" if a.cpu else "0", WEBKIT_SKIA_GPU_PAINTING_THREADS="0")
     if not a.cap60:
         subprocess.run(["cc", "-shared", "-fPIC", "-o", home + "/vblank.so", str(HERE / "vblank.c"), "-ldl"], check=True)
         env["TM_FPS_HZ"] = str(a.hz)

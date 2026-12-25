@@ -13,12 +13,13 @@
     <title>Taskmaster</title>
     <script>
       try {
+        var nextTheme = localStorage.getItem("taskmaster.next.theme");
         var raw = localStorage.getItem("taskmaster.prefs");
-        if (raw) {
-          var prefs = JSON.parse(raw);
-          if (prefs && prefs.theme === "light") document.documentElement.classList.add("tm-boot-light");
-          if (prefs && prefs.motion === false) document.documentElement.classList.add("tm-boot-static");
-        }
+        var prefs = raw ? JSON.parse(raw) : null;
+        var sysLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+        var isLight = nextTheme === "light" || (nextTheme !== "dark" && ((!nextTheme && sysLight) || (prefs && prefs.theme === "light")));
+        if (isLight) document.documentElement.classList.add("tm-boot-light");
+        if (prefs && prefs.motion === false) document.documentElement.classList.add("tm-boot-static");
       } catch (e) {}
     </script>
     <style>

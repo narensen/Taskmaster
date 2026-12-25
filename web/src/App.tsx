@@ -429,7 +429,7 @@ function Screen({ path }: { path: string }) {
   if ((params = match(path, "/races/:id"))) return <RacePage key={params.id} id={params.id!} />;
   if (path === "/providers") return <Providers />;
   if (path === "/skills") return <Knowledge initialTab="skills" />;
-  if (path === "/settings") return <SettingsPage />;
+  if (path === "/settings" || path === "/studio/settings") return <SettingsPage />;
   if (path === "/connectors") return <ConnectorsPage />;
   if (path === "/connect") return <ConnectPage />;
   return (

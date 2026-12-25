@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent } from "react";
-import { ArrowLeft, Monitor, X } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent } from "react";
+import { ArrowLeft, AudioLines, Monitor, X } from "lucide-react";
 import type { BotPage, ComputerSession } from "../../api";
 import { welcomeCards } from "../../components/botWelcome";
 import { store, useStore } from "../store/clientStore";
@@ -21,6 +21,8 @@ import { Composer } from "./Composer";
 import { DayLine } from "./DayLine";
 import { TurnItem } from "./TurnItem";
 import "./room.css";
+
+const TalkView = lazy(() => import("../talk/TalkView"));
 
 function usesScreen(session: ComputerSession): boolean {
   return session.steps.some((s) => /browser_|computer_(act|screen|inspect|macro)/.test(s.tool));
@@ -89,6 +91,8 @@ export function RoomView({
   const allNeeds = useStore(selectNeeds);
 
   const [draft, setDraft] = useState("");
+  const [talking, setTalking] = useState(false);
+  const endTalk = useCallback(() => setTalking(false), []);
   const [openPage, setOpenPage] = useState<BotPage | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const topSentinelRef = useRef<HTMLDivElement>(null);
@@ -165,6 +169,7 @@ export function RoomView({
   useEffect(() => {
     void store.loadRoom(botId);
     setOpenPage(null);
+    setTalking(false);
   }, [botId]);
 
   useEffect(() => {
@@ -334,6 +339,11 @@ export function RoomView({
       data-testid="bot-room"
       data-bot-id={botId}
     >
+      {talking && (
+        <Suspense fallback={null}>
+          <TalkView bot={bot} botId={botId} botName={botName} onClose={endTalk} />
+        </Suspense>
+      )}
       <section className="tm-room" aria-label={`${botName} conversation`}>
         <header className="tm-room-head">
           <div className="tm-room-head-inner">
@@ -368,6 +378,16 @@ export function RoomView({
                   <span>Show window</span>
                 </button>
               )}
+              <button
+                type="button"
+                className="tm-btn-subtle"
+                aria-label={`Talk to ${botName}`}
+                onClick={() => setTalking(true)}
+                data-testid="talk-btn"
+              >
+                <AudioLines size={15} strokeWidth={1.7} aria-hidden />
+                <span>Talk</span>
+              </button>
               {bot && <BotMenu bot={bot} pages={pages} onOpenPage={setOpenPage} />}
             </div>
           </div>

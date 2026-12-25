@@ -1,0 +1,250 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { X } from "lucide-react";
+import { api, type Bot } from "../../api";
+import { VoiceController, type VoicePhase } from "../../voice";
+import { store, useStore } from "../store/clientStore";
+import { humanizeFailure, humanizeStep } from "../store/humanize";
+import { indexSessionsByBot } from "../store/selectors";
+import type { BotMoodState } from "../store/types";
+import { HandoffAsk } from "../ui/AskView";
+import { BotMark } from "../ui/BotMark";
+import "./talk.css";
+
+/** Said when the answer is taking a while, once for each thing asked. */
+const ACK_AFTER_MS = 2200;
+const SPOKEN_LIMIT = 420;
+const POINTS = 48;
+
+/** The spoken part of a reply: whole sentences up to a limit. The rest is in the chat. */
+export function spokenPart(reply: string): string {
+  const text = reply.trim();
+  if (text.length <= SPOKEN_LIMIT) return text;
+  const cut = text.slice(0, SPOKEN_LIMIT);
+  const end = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("! "), cut.lastIndexOf("? "), cut.lastIndexOf("\n"));
+  return `${cut.slice(0, end > 80 ? end + 1 : SPOKEN_LIMIT).trim()} The rest is in the chat.`;
+}
+
+export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | null; botId: string; botName: string; onClose: () => void }) {
+  const sessions = useStore((s) => s.sessions);
+  const details = useStore((s) => s.sessionDetails);
+  const [phase, setPhase] = useState<VoicePhase>("idle");
+  const [heard, setHeard] = useState("");
+  const [interim, setInterim] = useState("");
+  const [saying, setSaying] = useState("");
+  const [problem, setProblem] = useState("");
+  const [asked, setAsked] = useState(false);
+  const [slowEars, setSlowEars] = useState(false);
+  const voice = useRef<VoiceController | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const pause = useRef<number | undefined>(undefined);
+  const stage = useRef<HTMLButtonElement>(null);
+  const wave = useRef<SVGPathElement>(null);
+  const level = useRef(0);
+  const awaiting = useRef<{ before: string | null } | null>(null);
+  const alive = useRef(true);
+
+  const latest = useMemo(() => {
+    const list = indexSessionsByBot(sessions).get(botId) ?? [];
+    return list[list.length - 1] ?? null;
+  }, [sessions, botId]);
+  const session = latest ? details[latest.id] : undefined;
+  const status = session?.status ?? latest?.status;
+  const latestId = useRef<string | null>(null);
+  latestId.current = latest?.id ?? null;
+  const busy = useRef(false);
+  busy.current = status === "running";
+
+  const listen = useCallback(async () => {
+    if (!alive.current || !voice.current) return;
+    setInterim("");
+    await voice.current.startListening({ autoVad: true, vadEndpointMs: pause.current });
+  }, []);
+
+  const say = useCallback(async (text: string, then: "listen" | "wait") => {
+    if (!alive.current || !voice.current) return;
+    setSaying(text);
+    await voice.current.speak(text, { botId, bargeInMonitor: then === "listen" });
+    // Talking over the bot starts the microphone by itself. Only an undisturbed ending needs it.
+    if (alive.current && then === "listen" && voice.current.getPhase() === "idle") await listen();
+  }, [botId, listen]);
+
+  const onHeard = useCallback(async (raw: string) => {
+    if (!alive.current) return;
+    const text = raw.trim();
+    setInterim("");
+    if (!text) return void listen();
+    setProblem("");
+    setHeard(text);
+    setSaying("");
+    if (/^(stop|cancel)( it| that)?[.!]?$/i.test(text) && busy.current && latestId.current) {
+      awaiting.current = null;
+      setAsked(false);
+      await store.stopSession(latestId.current);
+      return void say("Stopped.", "listen");
+    }
+    awaiting.current = { before: busy.current ? null : latestId.current };
+    setAsked(true);
+    if (!(await store.sendMessage(botId, text))) {
+      awaiting.current = null;
+      setAsked(false);
+      setProblem("That didn’t reach your computer. Tap to try again.");
+    }
+  }, [botId, listen, say]);
+
+  const heardRef = useRef(onHeard);
+  heardRef.current = onHeard;
+
+  useEffect(() => {
+    alive.current = true;
+    const vc = new VoiceController({
+      onPhase: setPhase,
+      onInterim: setInterim,
+      onLevel: (n) => { level.current = n; },
+      onTranscript: (text) => void heardRef.current(text),
+      onError: (message) => setProblem(message),
+    });
+    voice.current = vc;
+    const opener = document.activeElement as HTMLElement | null;
+    const el = dialog.current;
+    if (el && !el.open) el.showModal();
+    void api.voiceWarm().catch(() => {});
+    void api.computerSettings()
+      .then((s) => {
+        pause.current = s.voice_endpoint_ms;
+        if (pause.current) vc.setVadEndpointMs(pause.current);
+      })
+      .catch(() => {});
+    void vc.startListening({ autoVad: true });
+    return () => {
+      alive.current = false;
+      vc.dispose();
+      voice.current = null;
+      el?.close();
+      opener?.focus?.();
+    };
+  }, []);
+
+  // The turn that was asked for has ended, or needs the person.
+  useEffect(() => {
+    const waiting = awaiting.current;
+    if (!waiting || !session || session.id === waiting.before) return;
+    if (session.status === "running") return;
+    if (session.status === "needs_human") {
+      setAsked(false);
+      if (session.handoff && saying !== session.handoff.reason) void say(session.handoff.reason, "wait");
+      return;
+    }
+    awaiting.current = null;
+    setAsked(false);
+    const reply = session.final_reply?.trim();
+    void say(reply ? spokenPart(reply) : humanizeFailure(session), "listen");
+  }, [session, saying, say]);
+
+  // One short word while the work goes on, so silence never feels like a dropped call.
+  useEffect(() => {
+    if (!asked) return;
+    const t = window.setTimeout(() => {
+      if (awaiting.current && voice.current?.getPhase() === "idle") void say("On it.", "wait");
+    }, ACK_AFTER_MS);
+    return () => window.clearTimeout(t);
+  }, [asked, say]);
+
+  // Speech answers in a fraction of a second once loaded, so a long wait is the model arriving.
+  useEffect(() => {
+    setSlowEars(false);
+    if (phase !== "processing") return;
+    const t = window.setTimeout(() => setSlowEars(true), 3000);
+    return () => window.clearTimeout(t);
+  }, [phase]);
+
+  // One path of 48 points, once a frame, only while this screen is open.
+  useEffect(() => {
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.motion === "reduced";
+    let frame = 0;
+    let eased = 0;
+    const tick = (t: number) => {
+      eased += (level.current - eased) * 0.22;
+      stage.current?.style.setProperty("--level", eased.toFixed(3));
+      if (!still && wave.current) {
+        let d = "";
+        for (let i = 0; i <= POINTS; i++) {
+          const x = i / POINTS;
+          const away = Math.abs(x - 0.5) * 2;
+          // Flat under the bot's feet, strongest beside it, calm at the edges.
+          const reach = Math.sin(Math.PI * Math.min(1, Math.max(0, (away - 0.1) / 0.8)));
+          const y = 40 + Math.sin(away * 26 - t / 130) * reach * eased * 34;
+          d += `${i ? "L" : "M"}${(x * 1000).toFixed(1)} ${y.toFixed(2)}`;
+        }
+        wave.current.setAttribute("d", d);
+      }
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  const working = asked && status === "running";
+  const needs = session?.status === "needs_human" && session.handoff ? session.handoff : null;
+  const mood: BotMoodState =
+    phase === "speaking" ? "speaking" : phase === "listening" ? "listening" : needs ? "waiting" : working || phase === "processing" ? "working" : "rest";
+  const step = working ? session?.steps[session.steps.length - 1] : undefined;
+  const line = needs
+    ? "Needs your answer"
+    : phase === "listening"
+      ? "Listening"
+      : phase === "speaking"
+        ? "Tap to interrupt"
+        : phase === "processing"
+          ? slowEars ? "Loading speech. The first time can take a minute" : "Got it"
+          : working
+            ? step ? humanizeStep(step.tool, step.summary) : "Thinking"
+            : problem ? "Tap to try again" : "Tap to talk";
+
+  const tap = () => {
+    // Approvals are tapped below. Speaking never answers one.
+    if (needs) return;
+    setProblem("");
+    if (phase === "listening") void voice.current?.stopListening();
+    else void listen();
+  };
+
+  return (
+    <dialog
+      className="tm-talk"
+      aria-label={`Talk to ${botName}`}
+      ref={dialog}
+      data-testid="talk-view"
+      data-mood={mood}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <button type="button" className="tm-icon-btn tm-talk-close" aria-label="End conversation" title="End conversation" onClick={onClose}>
+        <X size={20} strokeWidth={1.7} aria-hidden />
+      </button>
+
+      <div className="tm-talk-heard">{interim || heard}</div>
+
+      <div className="tm-talk-ground">
+        <button type="button" className="tm-talk-bot" onClick={tap} aria-label={line} ref={stage}>
+          <BotMark bot={bot} state={mood} size={220} />
+        </button>
+        <svg className="tm-talk-line" viewBox="0 0 1000 80" preserveAspectRatio="none" aria-hidden>
+          <path ref={wave} d="M0 40L1000 40" vectorEffect="non-scaling-stroke" />
+        </svg>
+      </div>
+
+      <div className="tm-talk-foot">
+        <p className="tm-talk-state" role="status">{line}</p>
+        {needs ? (
+          <div className="tm-talk-ask">
+            <HandoffAsk sessionId={session!.id} handoff={needs} onResolved={() => setAsked(true)} />
+          </div>
+        ) : (
+          <p className="tm-talk-saying" aria-live="polite">{problem || saying}</p>
+        )}
+      </div>
+    </dialog>
+  );
+}

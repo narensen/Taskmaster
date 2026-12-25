@@ -520,3 +520,143 @@ test("new shell meets WCAG AA contrast in both light and dark themes", async ({ 
     expect(await lowContrast(page), `room (${theme})`).toEqual([]);
   }
 });
+
+/** A pretend microphone and speaker: `heard` is what the person says next, `spoken` is what was read aloud. */
+async function mockVoice(page: Page) {
+  await page.route("**/api/voice/**", (route) => route.fulfill({ json: { ready: true, model: null } }));
+  await page.route("**/api/computer/voice/**", (route) => route.fulfill({ status: 503, json: { error: "off" } }));
+  await page.addInitScript(() => {
+    const w = window as unknown as Record<string, unknown>;
+    const state = { heard: "", spoken: [] as string[], open: 0 };
+    w.__voice = state;
+    class Recognition {
+      onresult: ((e: unknown) => void) | null = null;
+      onend: (() => void) | null = null;
+      start() { state.open += 1; }
+      stop() {
+        state.open -= 1;
+        this.onresult?.({ results: [Object.assign([{ transcript: state.heard }], { isFinal: true })] });
+        this.onend?.();
+      }
+      abort() { state.open -= 1; }
+    }
+    w.SpeechRecognition = w.webkitSpeechRecognition = Recognition;
+    navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("none", "NotFoundError"));
+    Object.defineProperty(window, "speechSynthesis", {
+      value: {
+        cancel() {},
+        resume() {},
+        speak(u: SpeechSynthesisUtterance) {
+          state.spoken.push(u.text);
+          setTimeout(() => u.onend?.(new Event("end") as SpeechSynthesisEvent), 60);
+        },
+      },
+    });
+  });
+  const voice = () => page.evaluate(() => (window as unknown as { __voice: { spoken: string[]; open: number } }).__voice);
+  return {
+    voice,
+    async sayAloud(text: string) {
+      await expect(page.getByTestId("talk-view")).toHaveAttribute("data-mood", "listening");
+      await page.evaluate((t) => { (window as unknown as { __voice: { heard: string } }).__voice.heard = t; }, text);
+      await page.locator(".tm-talk-bot").click();
+    },
+  };
+}
+
+test("talking to a bot: it listens, answers aloud, and listens again until closed", async ({ openFixture, page }) => {
+  const { voice, sayAloud } = await mockVoice(page);
+  await mockBotApi(page, { sessions: [] });
+  await openFixture("/");
+  await page.getByTestId("talk-btn").click();
+  const talk = page.getByTestId("talk-view");
+  await sayAloud("What is on my calendar");
+  await expect(talk.locator(".tm-talk-heard")).toHaveText("What is on my calendar");
+  await expect(talk.locator(".tm-talk-saying")).toContainText("Got it — handled");
+  await expect.poll(async () => (await voice()).spoken.join(" ")).toContain("handled");
+  await expect(talk).toHaveAttribute("data-mood", "listening");
+  if (process.env.TALK_SHOTS) await page.screenshot({ path: `${process.env.TALK_SHOTS}/talk.png` });
+
+  await page.keyboard.press("Escape");
+  await expect(talk).toHaveCount(0);
+  expect((await voice()).open).toBe(0);
+  await expect(page.getByTestId("talk-btn")).toBeFocused();
+  await expect(page.locator(".tm-user-text")).toHaveText("What is on my calendar");
+});
+
+test("talking never approves anything: a question is read aloud and needs a tap", async ({ openFixture, page }) => {
+  const { voice, sayAloud } = await mockVoice(page);
+  const api = await mockBotApi(page, { sessions: [] });
+  await page.route("**/api/computer/sessions", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const ask = makeSession({
+      id: "sess-voice-ask", task: "Send the update", status: "needs_human", final_reply: "", created_at: Math.floor(Date.now() / 1000),
+      handoff: { id: "ho-9", agent_name: "Taskmaster", category: "confirmation", reason: "Send the Friday update to the team?", instructions: "Nothing is sent until you say yes.", options: ["Yes, send it", "Hold off"] },
+    });
+    api.sessions.push(ask);
+    return route.fulfill({ json: ask });
+  });
+  await openFixture("/");
+  await page.getByTestId("talk-btn").click();
+  await sayAloud("Send the update");
+  const talk = page.getByTestId("talk-view");
+  await expect(talk).toHaveAttribute("data-mood", "waiting");
+  expect((await voice()).spoken).toEqual(["Send the Friday update to the team?"]);
+  await page.locator(".tm-talk-bot").click();
+  await expect(talk).toHaveAttribute("data-mood", "waiting");
+  expect((await voice()).open).toBe(0);
+  if (process.env.TALK_SHOTS) await page.screenshot({ path: `${process.env.TALK_SHOTS}/ask.png` });
+  await talk.getByRole("button", { name: "Yes, send it" }).click();
+  await expect.poll(async () => (await voice()).spoken.join(" ")).toContain("sent the update");
+  await expect(talk).toHaveAttribute("data-mood", "listening");
+});
+
+test("saying stop ends the work in progress", async ({ openFixture, page }) => {
+  const { voice, sayAloud } = await mockVoice(page);
+  const api = await mockBotApi(page, { sessions: [makeSession({ id: "sess-busy", status: "running", final_reply: "" })] });
+  await openFixture("/");
+  await page.getByTestId("talk-btn").click();
+  await sayAloud("Stop");
+  await expect.poll(async () => (await voice()).spoken).toEqual(["Stopped."]);
+  expect(api.sessions[0]!.status).toBe("cancelled");
+  expect(api.sessions).toHaveLength(1);
+});
+
+test("closing while the microphone prompt is open leaves no microphone on", async ({ openFixture, page }) => {
+  await mockVoice(page);
+  await mockBotApi(page, { sessions: [] });
+  await openFixture("/");
+  await page.evaluate(() => {
+    const w = window as unknown as { __grant: () => void; __live: () => string[] };
+    const tracks: MediaStreamTrack[] = [];
+    navigator.mediaDevices.getUserMedia = () =>
+      new Promise((resolve) => {
+        const before = w.__grant;
+        w.__grant = () => {
+          before?.();
+          const stream = new AudioContext().createMediaStreamDestination().stream;
+          tracks.push(...stream.getTracks());
+          resolve(stream);
+        };
+      });
+    w.__live = () => tracks.map((t) => t.readyState);
+  });
+  await page.getByTestId("talk-btn").click();
+  await expect(page.getByTestId("talk-view")).toBeVisible();
+  await page.getByRole("button", { name: "End conversation" }).click();
+  await page.evaluate(() => (window as unknown as { __grant: () => void }).__grant());
+  await expect.poll(() => page.evaluate(() => [...new Set((window as unknown as { __live: () => string[] }).__live())])).toEqual(["ended"]);
+});
+
+test("a new bot can wear any of the twelve looks", async ({ openFixture, page }) => {
+  const api = await mockBotApi(page, { sessions: [] });
+  await openFixture("/");
+  await page.getByRole("button", { name: "New bot" }).first().click();
+  const looks = page.getByRole("radiogroup", { name: "Choose a look" }).getByRole("radio");
+  await expect(looks).toHaveCount(12);
+  await page.getByRole("radio", { name: "Octopus" }).click();
+  if (process.env.TALK_SHOTS) await page.screenshot({ path: `${process.env.TALK_SHOTS}/picker.png` });
+  await page.getByTestId("new-bot-form").locator("input").first().fill("Inky");
+  await page.getByTestId("new-bot-submit").click();
+  await expect.poll(() => api.bots.find((b) => b.name === "Inky")?.model_3d).toBe("ink");
+});

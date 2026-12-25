@@ -259,6 +259,8 @@ export class VoiceController {
   private activeAudioUrl: string | null = null;
   private fallbackSpeechTimer: number | null = null;
   private playbackSeq = 0;
+  /** Moves on with every start and stop, so a slow permission prompt cannot open a closed microphone. */
+  private listenSeq = 0;
   private bargeInStream: MediaStream | null = null;
   private bargeInRaf: number | null = null;
   private bargeInHotFrames = 0;
@@ -791,6 +793,7 @@ export class VoiceController {
     void maybePromptLocalVoiceInstall();
     this.stopSpeaking();
     await this.abortListening();
+    const seq = this.listenSeq;
 
     this.continuousVad = Boolean(opts?.autoVad);
     // Automatic silence detection is ON by default so users don't have to manually press Stop after speaking.
@@ -829,6 +832,7 @@ export class VoiceController {
         });
       }
     } catch (err) {
+      if (seq !== this.listenSeq) return;
       if (!SR) {
         const raw = err instanceof Error ? err.message : "Microphone access unavailable";
         const isDenied =
@@ -842,6 +846,11 @@ export class VoiceController {
         this.setPhase("idle");
         return;
       }
+    }
+
+    if (seq !== this.listenSeq) {
+      stream?.getTracks().forEach((t) => t.stop());
+      return;
     }
 
     this.micStream = stream;
@@ -1203,6 +1212,7 @@ export class VoiceController {
   }
 
   async abortListening() {
+    this.listenSeq += 1;
     this.continuousVad = false;
     this.stopMeter();
     this.teardownCaptureNodes();

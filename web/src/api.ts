@@ -3797,6 +3797,7 @@ export const api = {
     ).then((r) => r.cleanup),
 
   discoverHosts: () => call<{ hosts: DiscoveredHost[] }>("GET", "/api/hosts/discover").then((r) => r.hosts),
+  voiceWarm: () => call<{ model: string | null }>("POST", "/api/voice/warm", undefined, 45_000),
   voiceStatus: () => call<{ voice: VoiceStatusView }>("GET", "/api/voice/status", undefined, 15_000).then((r) => r.voice),
   installLocalVoice: () =>
     call<{ install: VoiceInstallStatusView }>("POST", "/api/voice/install", undefined, 15_000).then((r) => r.install),

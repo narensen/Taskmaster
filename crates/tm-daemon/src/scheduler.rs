@@ -1698,6 +1698,16 @@ pub fn handle_routine_failure_at(
     action
 }
 
+struct MissedNotice {
+    title: String,
+    detail: String,
+    route: Option<String>,
+    send_os: bool,
+    routine_id: String,
+    routine_name: String,
+    bot_id: Option<String>,
+}
+
 /// On daemon startup, recover any routines left `"running"` when the previous daemon shut down.
 /// Unfinished one-shots under 6 hours late are queued to run immediately once; older ones are reported missed.
 pub fn recover_interrupted_routines_at(
@@ -1705,7 +1715,7 @@ pub fn recover_interrupted_routines_at(
     now: &WallClock,
     project: Option<&Path>,
 ) -> usize {
-    let mut missed_notices: Vec<(String, String, Option<String>, bool, String, String, Option<String>)> = Vec::new();
+    let mut missed_notices: Vec<MissedNotice> = Vec::new();
     let recovered = {
         let _g = routine_lock().lock().unwrap();
         let mut list = read_routines_locked(path);
@@ -1736,15 +1746,15 @@ pub fn recover_interrupted_routines_at(
                     let title = format!("Missed promise: \"{}\"", r.name);
                     let detail = format!("\"{}\" was not done because {reason}.", r.name);
                     let route = routine_notify_route(r, r.last_run_id.as_deref());
-                    missed_notices.push((
+                    missed_notices.push(MissedNotice {
                         title,
                         detail,
                         route,
-                        r.notify,
-                        r.id.clone(),
-                        r.name.clone(),
-                        r.bot_id.clone(),
-                    ));
+                        send_os: r.notify,
+                        routine_id: r.id.clone(),
+                        routine_name: r.name.clone(),
+                        bot_id: r.bot_id.clone(),
+                    });
                 }
             } else if r.kind != "once" {
                 r.last_status = Some("interrupted".into());
@@ -1755,9 +1765,24 @@ pub fn recover_interrupted_routines_at(
         }
         count
     };
-    for (title, detail, route, send_os, rid, rname, rbot) in missed_notices {
-        record_routine_history(&rid, &rname, "once", rbot.as_deref(), "missed", None, Some(detail.clone()));
-        crate::notify::notify_once(project, "promise_missed", &title, &detail, route.as_deref(), send_os);
+    for m in missed_notices {
+        record_routine_history(
+            &m.routine_id,
+            &m.routine_name,
+            "once",
+            m.bot_id.as_deref(),
+            "missed",
+            None,
+            Some(m.detail.clone()),
+        );
+        crate::notify::notify_once(
+            project,
+            "promise_missed",
+            &m.title,
+            &m.detail,
+            m.route.as_deref(),
+            m.send_os,
+        );
     }
     recovered
 }
@@ -1888,7 +1913,7 @@ pub fn claim_due_routines_with_digest_at(
     host_busy: bool,
     has_pending_digest: impl Fn(&str) -> bool,
 ) -> Vec<ComputerRoutine> {
-    let mut missed_notices: Vec<(String, String, Option<String>, bool, String, String, Option<String>)> = Vec::new();
+    let mut missed_notices: Vec<MissedNotice> = Vec::new();
     let claimed = {
         let _g = routine_lock().lock().unwrap();
         let mut list = read_routines_locked(path);
@@ -1936,15 +1961,15 @@ pub fn claim_due_routines_with_digest_at(
                             r.name, r.schedule
                         );
                         let route = routine_notify_route(r, r.last_run_id.as_deref());
-                        missed_notices.push((
+                        missed_notices.push(MissedNotice {
                             title,
                             detail,
                             route,
-                            r.notify,
-                            r.id.clone(),
-                            r.name.clone(),
-                            r.bot_id.clone(),
-                        ));
+                            send_os: r.notify,
+                            routine_id: r.id.clone(),
+                            routine_name: r.name.clone(),
+                            bot_id: r.bot_id.clone(),
+                        });
                     }
                     continue;
                 }
@@ -2100,9 +2125,24 @@ pub fn claim_due_routines_with_digest_at(
         claimed
     };
 
-    for (title, detail, route, send_os, rid, rname, rbot) in missed_notices {
-        record_routine_history(&rid, &rname, "once", rbot.as_deref(), "missed", None, Some(detail.clone()));
-        crate::notify::notify_once(None, "promise_missed", &title, &detail, route.as_deref(), send_os);
+    for m in missed_notices {
+        record_routine_history(
+            &m.routine_id,
+            &m.routine_name,
+            "once",
+            m.bot_id.as_deref(),
+            "missed",
+            None,
+            Some(m.detail.clone()),
+        );
+        crate::notify::notify_once(
+            None,
+            "promise_missed",
+            &m.title,
+            &m.detail,
+            m.route.as_deref(),
+            m.send_os,
+        );
     }
     claimed
 }

@@ -15,7 +15,7 @@ SIGN_IN = {"agy": [".gemini", ".config/antigravity"], "claude": [".claude", ".cl
 
 
 class Daemon:
-    def __init__(self, binary, engine, broken, web=None):
+    def __init__(self, binary, engine, broken, web=None, extra_env=None):
         self.root = Path(tempfile.mkdtemp(prefix="tm-real-"))
         self.home, real = self.root / "home", Path.home()
         bins = self.home / ".local/bin"
@@ -36,7 +36,7 @@ class Daemon:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         self.base, self.token = f"http://127.0.0.1:{port}", ""
-        env = {"HOME": str(self.home), "PATH": f"{bins}:/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": str(self.root)}
+        env = {"HOME": str(self.home), "PATH": f"{bins}:/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": str(self.root), **(extra_env or {})}
         self.out = self.root / "daemon.out"
         self.proc = subprocess.Popen([binary, "serve", project, "--bind", f"127.0.0.1:{port}", "--commons", self.root / "commons", "--dictionary",
                                       self.root / "dictionary", *(["--web", web] if web else [])], env=env, stdout=self.out.open("w"), stderr=subprocess.STDOUT, start_new_session=True)

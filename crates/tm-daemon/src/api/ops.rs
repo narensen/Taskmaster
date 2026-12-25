@@ -4186,6 +4186,13 @@ pub(super) async fn voice_status() -> Reply {
     ok(json!({ "voice": voice }))
 }
 
+/// `POST /api/voice/warm`: someone opened the talk screen. Load speech and the local model now.
+pub(super) async fn voice_warm() -> Reply {
+    crate::voice::warm_resident_background();
+    let model = tokio::task::spawn_blocking(crate::computer_team::warm_local_model_blocking).await.ok().flatten();
+    ok(json!({ "model": model }))
+}
+
 /// `POST /api/voice/install` — install faster-whisper + kokoro-onnx into ~/.taskmaster/voice-venv in the background.
 pub(super) async fn voice_install() -> Reply {
     let install = crate::voice::start_local_install();

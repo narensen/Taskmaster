@@ -1157,3 +1157,23 @@ if (process.env.TM_SETTINGS_SHOTS === "1") {
     }
   });
 }
+
+test("Engines: quick replies on this computer turn on with a model and stay on", async ({ openFixture, page }) => {
+  await mockSettingsApi(page);
+  await page.route("**/api/native-providers*", (route) =>
+    route.fulfill({ json: { providers: [{ id: "ollama", local_models: ["qwen3.5:4b", "llama3.2:3b"] }] } }),
+  );
+  await openFixture("/settings/engines");
+  const toggle = page.getByTestId("quick-replies-switch");
+  await expect(toggle).not.toBeChecked();
+  const [saved] = await Promise.all([
+    page.waitForRequest((r) => r.url().endsWith("/api/computer/settings") && r.method() === "POST"),
+    toggle.click(),
+  ]);
+  // The bot's own engine stays behind it, so work never lands on the small model alone.
+  expect(saved.postDataJSON()).toMatchObject({ fast_chat_enabled: true, fast_chat_fallback: true });
+  await page.locator("#quick-replies-model").selectOption("llama3.2:3b");
+  await page.reload();
+  await expect(toggle).toBeChecked();
+  await expect(page.locator("#quick-replies-model")).toHaveValue("llama3.2:3b");
+});

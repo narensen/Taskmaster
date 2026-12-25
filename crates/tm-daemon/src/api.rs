@@ -955,6 +955,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/ops/pressure", get(ops::host_pressure))
         .route("/api/voice/status", get(ops::voice_status))
         .route("/api/voice/install", post(ops::voice_install))
+        .route("/api/voice/warm", post(ops::voice_warm))
         .route("/api/dexter/status", get(ops::dexter_status))
         .route("/api/dexter/install", post(ops::dexter_install))
         .route("/api/dexter/start", post(ops::dexter_start))

@@ -360,6 +360,7 @@ fn resolve_fast_ollama_model_blocking(preferred: &str) -> Option<String> {
     }
     // Prefer compact, fast general chat models (1B-4B) over heavy 7B+ coding models.
     const PREFERRED_SMALL: &[&str] = &[
+        "qwen3.5:4b",
         "llama3.2:3b",
         "qwen3:4b",
         "qwen2.5:3b",
@@ -382,6 +383,78 @@ fn resolve_fast_ollama_model_blocking(preferred: &str) -> Option<String> {
                 && !l.contains("coder")
         })
         .cloned()
+}
+
+/// Small models that tell talk from work well enough, best first (`bench/local-chat`). Others
+/// still answer a plain greeting; they do not get to decide what counts as talk.
+const TRUSTED_LOCAL: &[&str] = &["qwen3.5:4b"];
+
+fn trusted_local(model: &str) -> bool {
+    let low = model.to_ascii_lowercase();
+    TRUSTED_LOCAL.iter().any(|m| low.starts_with(m))
+}
+
+/// Short talk the local model may be asked about. A question from the bot rules it out: "ok" is
+/// then an answer to something, and belongs to the engine that asked. So are a few words said
+/// right after work ("nothing happened"), which only the engine that did it can place.
+fn maybe_talk(task: &str, last_reply: &str, after_work: bool, bot: &crate::bots::Bot, cfg: &ComputerSettings) -> bool {
+    let tail: String = last_reply.chars().rev().take(240).collect();
+    cfg.fast_chat_enabled
+        && cfg.fast_chat_fallback
+        && !bot.is_t3_assistant()
+        && task.chars().count() <= 200
+        && !task.contains(['\n', '@'])
+        && !tail.contains('?')
+        && !(after_work && task.split_whitespace().count() <= 4)
+        && is_plain_conversation(task)
+}
+
+fn answered_locally(s: &ComputerSession) -> bool {
+    s.model.as_deref().is_some_and(|m| m.starts_with("ollama/"))
+}
+
+/// Ask the local model whether the words alone are enough to answer. Anything unclear, slow or
+/// missing is work.
+fn local_says_talk_blocking(task: &str, preferred: &str) -> bool {
+    let Some(model) = resolve_fast_ollama_model_blocking(preferred).filter(|m| trusted_local(m)) else { return false };
+    let _gpu = reserve_chat_gpu(&LOCAL_GPU, &CHAT_REQUESTED);
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(4)).build();
+    let payload = json!({
+        "model": model, "stream": false, "think": false, "keep_alive": "10m",
+        // Qwen ships with a penalty on repeated words, which here punishes the right answer.
+        "options": { "temperature": 0, "presence_penalty": 0, "num_predict": 4, "num_ctx": 4096 },
+        "messages": triage_messages(task)
+    });
+    agent.post(&format!("{}/api/chat", ollama_base_url())).send_json(payload).ok()
+        .and_then(|r| r.into_json::<Value>().ok())
+        .is_some_and(|v| v["message"]["content"].as_str().is_some_and(|said| said.trim().eq_ignore_ascii_case("talk")))
+}
+
+/// The instruction, then each "message -> label" line of the file as a turn already answered.
+/// Examples given as turns sort far better than the same examples written in the instruction.
+fn triage_messages(task: &str) -> Vec<Value> {
+    let file = include_str!("local_triage.txt");
+    let system: Vec<&str> = file.lines().filter(|l| !l.contains(" -> ")).collect();
+    let mut messages = vec![json!({ "role": "system", "content": system.join("\n").trim() })];
+    for (said, kind) in file.lines().filter_map(|l| l.split_once(" -> ")) {
+        messages.push(json!({ "role": "user", "content": said }));
+        messages.push(json!({ "role": "assistant", "content": kind }));
+    }
+    messages.push(json!({ "role": "user", "content": task }));
+    messages
+}
+
+/// Load the local model before it is needed: the first reply otherwise waits seconds for it.
+pub(crate) fn warm_local_model_blocking() -> Option<String> {
+    let cfg = load_computer_settings();
+    if !cfg.fast_chat_enabled {
+        return None;
+    }
+    let model = resolve_fast_ollama_model_blocking(&cfg.fast_chat_model)?;
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(40)).build();
+    let body = json!({ "model": model, "keep_alive": "10m", "options": { "num_ctx": 4096 } });
+    agent.post(&format!("{}/api/generate", ollama_base_url())).send_json(body).ok()?;
+    Some(model)
 }
 
 pub(crate) fn local_conversation(task: &str, bot: &crate::bots::Bot, cfg: &ComputerSettings) -> bool {
@@ -2313,6 +2386,14 @@ impl ComputerTeamManager {
         let history_ctx = if open_t3 { String::new() } else {
             self.build_history_context(&bot.id, parent_session_id.as_deref(), &id)
         };
+        let ask_local = !local && !needs_job && !open_t3 && chain_depth == 0 && attachments.is_empty() && session.origin == default_origin() && {
+            // Only the engine's own last turn can leave a question or work behind. The local model's
+            // small talk may end in a question of its own.
+            let last = parent_session_id.as_deref().and_then(|pid| self.get(pid)).filter(|s| !answered_locally(s));
+            let after_work = last.as_ref().is_some_and(|s| !s.steps.is_empty() || s.status != "done");
+            let said = last.map(|s| s.final_reply).unwrap_or_default();
+            maybe_talk(&task, &said, after_work, &bot, &load_computer_settings())
+        };
         let mgr = Arc::clone(self);
         let run_id = id.clone();
         let is_virtual = crate::virtual_desktop::active_virtual_display().is_some();
@@ -2332,6 +2413,10 @@ impl ComputerTeamManager {
         // GUI actions. Instead `spawn_agent_event_collector` starts it lazily only when a Host
         // desktop GUI tool (`computer_screen`/`computer_act`/`computer_inspect_point`/`computer_macro`) runs.
         let join = tokio::spawn(async move {
+            let local = local || (ask_local && {
+                let said = task.clone();
+                tokio::task::spawn_blocking(move || local_says_talk_blocking(&said, &load_computer_settings().fast_chat_model)).await.unwrap_or(false)
+            });
             let outcome = if open_t3 {
                 mgr.open_t3_workspace(&run_id, bot.has_capability("code")).await
             } else {
@@ -2498,7 +2583,7 @@ impl ComputerTeamManager {
             let memory = if bot.has_capability("memory") {
                 crate::user_memory::UserMemoryStore::global().render_prompt_block(8).chars().take(1200).collect()
             } else { String::new() };
-            let sys = format!("{bot_bio} Answer naturally and directly. You have no tools in this conversation. Never claim you performed an action or accessed live data. {memory}");
+            let sys = format!("{bot_bio} You are talking with someone you know. Reply warmly in one to three short natural sentences, plain words, no lists or headings, unless they ask for more. You cannot do anything in this reply: never say you did, are doing or will do something, and never invent facts, plans or messages. {memory}");
             let tail: String = history_ctx.chars().rev().take(3200).collect::<String>().chars().rev().collect();
             let prompt = format!("{tail}\nUser: {task}");
             let mut started = false;
@@ -7656,6 +7741,18 @@ for line in sys.stdin:
         cfg.fast_chat_fallback = true;
         assert!(!local_conversation("Tell me about tides.", &bot, &cfg), "a real question deserves the better model");
         assert!(local_conversation("hello", &bot, &cfg));
+        assert!(maybe_talk("i finished my exams!", "Good luck today.", false, &bot, &cfg));
+        assert!(!maybe_talk("ok cool", "Shall I book the table for two?", false, &bot, &cfg), "an answer to the bot's question is not small talk");
+        assert!(!maybe_talk("nothing happened", "Sent the file.", true, &bot, &cfg), "a few words after work are about the work");
+        assert!(maybe_talk("nothing happened", "Good morning.", false, &bot, &cfg));
+        let sorted = triage_messages("hi there");
+        assert!(sorted.len() > 10 && sorted[1]["role"] == "user" && sorted[2]["role"] == "assistant");
+        assert!(!sorted[0]["content"].as_str().unwrap().contains(" -> "));
+        assert_eq!(sorted.last().unwrap()["content"], "hi there");
+        assert!(!maybe_talk("check my mail", "", false, &bot, &cfg));
+        cfg.fast_chat_fallback = false;
+        assert!(!maybe_talk("i finished my exams!", "", false, &bot, &cfg), "local-only chat never asks whether to use a provider");
+        assert!(trusted_local("qwen3.5:4b-q4_K_M") && !trusted_local("llama3.2:3b"));
     }
 
     #[test]

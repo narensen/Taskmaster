@@ -11,6 +11,7 @@ import {
 } from "../../api";
 import { ProviderLogo, providerName } from "../../providers/logos";
 import { store } from "../store/clientStore";
+import { QuickReplies } from "./QuickReplies";
 import {
   CopyAction,
   SectionEmpty,
@@ -675,6 +676,8 @@ export function EnginesSection() {
           </div>
         )}
       </SettingSubsection>
+
+      <QuickReplies />
 
       {notInstalled.length > 0 && (
         <SettingSubsection

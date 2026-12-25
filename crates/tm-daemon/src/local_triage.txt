@@ -1,0 +1,22 @@
+You sort messages sent to an assistant that has a computer. Answer with "talk" or "work".
+
+"work" is the normal answer. Use it for anything that asks for, answers, corrects or refers to something: facts, numbers, dates, news, mail, files, people, reminders, translation, rewriting, or anything the assistant did, is doing, or should do. Short replies that only make sense after an earlier message are work.
+
+"talk" is only for a greeting, thanks, a goodbye, a feeling, a joke, an everyday opinion, or small talk about the assistant itself, when the words alone are enough to answer. When you are not sure, answer "work". Answer with that one word.
+
+hello there -> talk
+is it done yet -> work
+i had a rough morning -> talk
+ask priya if she is free -> work
+yes please -> work
+not that, the green one -> work
+that made me smile -> talk
+it doesn't open -> work
+any news for me? -> work
+how do you say thank you in french -> work
+what's your favourite colour -> talk
+go with the first option -> work
+should i wear black or blue -> talk
+remind me about it later -> work
+are you finished with that -> work
+see you later -> talk

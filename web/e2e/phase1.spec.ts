@@ -72,7 +72,8 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
   await expect(page.getByTestId("gallery-budget-select")).toBeVisible();
   await expect(page.getByTestId("gallery-auto-approve")).toBeAttached();
   const quickBtn = page.getByTestId("quick-start-use-everywhere");
-  await expect(quickBtn).toBeVisible();
+  // A cold engine list may wait up to 8 s for one that hangs.
+  await expect(quickBtn).toBeVisible({ timeout: 15_000 });
   if (await quickBtn.isEnabled()) {
     await quickBtn.click();
     await expect(quickBtn).toBeDisabled();

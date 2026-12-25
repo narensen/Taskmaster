@@ -68,5 +68,5 @@ and a true receipt when it did work.
 ## Working together
 
 Each package has its own worktree and stays in its own files where it can. Share the build folder:
-`CARGO_TARGET_DIR=/home/naren/Documents/Taskmaster/target/fast CARGO_PROFILE_DEV_DEBUG=0`. The disk is nearly full, so never create
+`CARGO_TARGET_DIR=<main checkout>/target/fast CARGO_PROFILE_DEV_DEBUG=0`. The disk is nearly full, so never create
 another target folder. Small local commits. No push, no pull request.

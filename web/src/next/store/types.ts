@@ -19,6 +19,8 @@ export interface ScreenFrame {
   data: string;
   info: string;
   hash?: string;
+  /** The job it was seen in. A frame is never shown for another one. */
+  sessionId?: string;
 }
 
 export interface StreamSlice {

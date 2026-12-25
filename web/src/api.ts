@@ -2679,7 +2679,7 @@ export const api = {
       "/api/computer/wayland/connect",
       {},
     ),
-  computerScreen: (opts?: { compact?: boolean; full?: boolean; since_hash?: string }) =>
+  computerScreen: (opts?: { compact?: boolean; full?: boolean; since_hash?: string; watch?: boolean }) =>
     call<{ mime: string; data?: string; info: string; hash?: string; unchanged?: boolean }>(
       "POST",
       "/api/computer/screen",

@@ -810,6 +810,8 @@ pub(crate) struct ScreenPreviewBody {
     compact: bool,
     full: bool,
     since_hash: Option<String>,
+    /// Only looking: must not change what the working bot believes about the screen.
+    watch: bool,
 }
 
 impl ScreenPreviewBody {
@@ -832,7 +834,10 @@ pub(crate) async fn computer_screen(
         return ok(json!({ "mime": "image/png", "data": data, "info": info }));
     }
     let since = req.since_hash;
-    let preview = tokio::task::spawn_blocking(move || crate::computer_use::capture_screen_preview(since.as_deref()))
+    let watch = req.watch;
+    let preview = tokio::task::spawn_blocking(move || {
+        if watch { crate::computer_use::watch_frame(since.as_deref()) } else { crate::computer_use::capture_screen_preview(since.as_deref()) }
+    })
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;

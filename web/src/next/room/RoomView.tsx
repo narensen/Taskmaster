@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent } from "react";
 import { ArrowLeft, Monitor, X } from "lucide-react";
-import type { BotPage } from "../../api";
+import type { BotPage, ComputerSession } from "../../api";
 import { welcomeCards } from "../../components/botWelcome";
 import { store, useStore } from "../store/clientStore";
 import { botPalette } from "../store/humanize";
@@ -21,6 +21,10 @@ import { Composer } from "./Composer";
 import { DayLine } from "./DayLine";
 import { TurnItem } from "./TurnItem";
 import "./room.css";
+
+function usesScreen(session: ComputerSession): boolean {
+  return session.steps.some((s) => /browser_|computer_(act|screen|inspect|macro)/.test(s.tool));
+}
 
 const EMPTY_PAGES: BotPage[] = [];
 
@@ -132,11 +136,22 @@ export function RoomView({
     return sessionDetails[candidate.id] ?? null;
   }, [botSessions, sessionDetails]);
 
-  const windowFrame = activeWindowSession?.latest_screen ?? (activeWindowSession ? liveScreen : null);
+  const windowFrame = activeWindowSession && liveScreen?.sessionId === activeWindowSession.id ? liveScreen : null;
   const hasWindowFrame = Boolean(activeWindowSession && windowFrame);
   const windowOpen = Boolean(
     hasWindowFrame && activeWindowSession && windowDismissed !== activeWindowSession.id,
   );
+
+  // Look over the bot's shoulder only while it uses a browser or its screen, and only if the view is wanted.
+  const watchId =
+    activeWindowSession && windowDismissed !== activeWindowSession.id && usesScreen(activeWindowSession)
+      ? activeWindowSession.id
+      : null;
+  useEffect(() => {
+    if (!watchId) return;
+    store.startScreenPolling(watchId);
+    return () => store.stopScreenPolling();
+  }, [watchId]);
 
   useEffect(() => {
     if (windowOpen && activeWindowSession) {

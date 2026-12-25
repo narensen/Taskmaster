@@ -641,6 +641,33 @@ fn strip_numeric_suffix(name: &str) -> &str {
     trimmed
 }
 
+/// The role a person already named, such as "Essay editor" in "Essay editor for my book".
+fn stated_role(prompt: &str) -> Option<String> {
+    const LEAD: &[&str] = &["create", "make", "build", "add", "i", "want", "need", "me", "us", "a", "an", "my", "new", "please", "be"];
+    const STOP: &[&str] = &["for", "to", "who", "that", "which", "of", "with", "in", "on", "and", "from"];
+    const NOT_ROLES: &[&str] = &[
+        "remember", "monitor", "answer", "deliver", "discover", "order", "gather", "consider", "newsletter", "letter", "paper", "number",
+        "weather", "twitter", "browser", "computer", "folder", "offer", "customer", "whether", "or", "error", "other", "after", "over",
+        "important", "restaurant", "list", "exist", "plant", "want",
+    ];
+    let first = prompt.trim().split(['.', ',', ';', ':', '!', '?', '\n']).next()?;
+    let words: Vec<&str> = first
+        .split_whitespace()
+        .skip_while(|w| LEAD.contains(&w.to_ascii_lowercase().as_str()))
+        .take_while(|w| !STOP.contains(&w.to_ascii_lowercase().as_str()))
+        .collect();
+    let last = words.last()?.to_ascii_lowercase();
+    let is_role = ["er", "or", "ist", "yst", "ant"].iter().any(|end| last.ends_with(end)) && !NOT_ROLES.contains(&last.as_str());
+    // A sentence such as "Tell me the weather tomorrow for" is not a name.
+    let plain = words.iter().all(|w| w.chars().all(|c| c.is_alphabetic() || c == '-'));
+    if !(2..=3).contains(&words.len()) || !is_role || !plain {
+        return None;
+    }
+    let name = words.join(" ");
+    let mut chars = name.chars();
+    Some(chars.next()?.to_uppercase().chain(chars).take(32).collect())
+}
+
 /// Derive a short, sensible role noun for a bot created from a sentence (never a verb or fragment).
 pub fn derive_conversation_role_name(prompt: &str) -> &'static str {
     let low = prompt.trim().to_ascii_lowercase();
@@ -1243,7 +1270,8 @@ impl BotStore {
     ) -> anyhow::Result<(Bot, Option<String>)> {
         let clean = prompt.trim();
         let low = clean.to_ascii_lowercase();
-        let base_role = derive_conversation_role_name(clean);
+        let stated = stated_role(clean);
+        let base_role = stated.as_deref().unwrap_or_else(|| derive_conversation_role_name(clean));
         let is_x = base_role == "Scout";
         let direct_task = extract_direct_assignment(clean);
         let req_key = normalize_request_key(clean);
@@ -1411,6 +1439,15 @@ mod tests {
 
     fn named(name: &str) -> BotUpsert {
         BotUpsert { name: Some(name.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_role_the_person_named_is_kept() {
+        assert_eq!(stated_role("Essay editor for my book").as_deref(), Some("Essay editor"));
+        assert_eq!(stated_role("Create a travel planner that finds flights").as_deref(), Some("Travel planner"));
+        for other in ["Remember to order", "watch the news for me", "check my newsletter", "help me with my mail", "Tell me the weather"] {
+            assert_eq!(stated_role(other), None, "{other}");
+        }
     }
 
     #[test]

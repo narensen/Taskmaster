@@ -315,14 +315,13 @@ export class NextStore extends StoreCore {
     }));
   }
 
-  startTakeOver() {
+  startTakeOver(sessionId: string) {
     this.setState({ takingOver: true });
-    this.startScreenPolling();
+    this.startScreenPolling(sessionId);
   }
 
   async handBack(session?: ComputerSession | null) {
     this.setState({ takingOver: false });
-    this.stopScreenPolling();
     if (!session) return;
     if (session.status === "needs_human" && session.handoff?.id) {
       await this.answerHandoff(session.id, session.handoff.id);
@@ -340,6 +339,7 @@ export class NextStore extends StoreCore {
           data: res.screen.data,
           info: res.screen.info,
           hash: res.screen.hash,
+          sessionId: this.getState().liveScreen?.sessionId,
         };
         this.screenHash = frame.hash;
         this.setState({ liveScreen: frame });

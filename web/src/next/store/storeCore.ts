@@ -53,6 +53,7 @@ export class StoreCore {
   private onVisible: (() => void) | null = null;
   private activeRoomBotId: string | null = null;
   screenHash: string | undefined;
+  private watched: string | null = null;
   private started = false;
 
   getState = (): StoreState => this.state;
@@ -321,7 +322,9 @@ export class StoreCore {
         : [...prev.sessions, summary];
       const liveScreen =
         full.status === "running" || full.status === "needs_human"
-          ? (full.latest_screen ?? prev.liveScreen)
+          ? (full.latest_screen && prev.liveScreen?.sessionId !== full.id
+            ? { ...full.latest_screen, sessionId: full.id }
+            : prev.liveScreen)
           : prev.liveScreen;
       return {
         ...prev,
@@ -367,16 +370,21 @@ export class StoreCore {
     });
   }
 
-  startScreenPolling() {
-    if (this.screenTimer !== null) return;
+  /** One open room × one small frame every 1.4 s, and nothing when the picture has not changed. */
+  startScreenPolling(sessionId: string) {
+    if (this.screenTimer !== null && this.watched === sessionId) return;
+    this.stopScreenPolling();
+    this.watched = sessionId;
+    this.screenHash = undefined;
     const tick = () => {
-      if (document.hidden || !this.state.takingOver) return;
+      if (document.hidden) return;
       void api
-        .computerScreen({ compact: true, since_hash: this.screenHash })
+        .computerScreen({ compact: true, since_hash: this.screenHash, watch: !this.state.takingOver })
         .then((res) => {
+          if (this.watched !== sessionId) return;
           if (res.hash) this.screenHash = res.hash;
           if (!res.unchanged && res.data) {
-            const frame: ScreenFrame = { mime: res.mime, data: res.data, info: res.info, hash: res.hash };
+            const frame: ScreenFrame = { mime: res.mime, data: res.data, info: res.info, hash: res.hash, sessionId };
             this.setState({ liveScreen: frame });
           }
         })
@@ -387,6 +395,7 @@ export class StoreCore {
   }
 
   stopScreenPolling() {
+    this.watched = null;
     if (this.screenTimer !== null) {
       window.clearInterval(this.screenTimer);
       this.screenTimer = null;

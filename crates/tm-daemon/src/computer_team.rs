@@ -863,6 +863,8 @@ struct SteerLaunchCtx {
 
 pub struct ComputerTeamManager {
     history_path: Option<PathBuf>,
+    /// When the history was last written, in unix seconds.
+    saved_at: std::sync::atomic::AtomicU64,
     /// Provider sessions the bots can carry on with.
     threads: Arc<bot_threads::Threads>,
     sessions: Mutex<HashMap<String, ComputerSession>>,
@@ -964,6 +966,7 @@ impl ComputerTeamManager {
         let threads = bot_threads::Threads::open(history_path.as_deref().map(|p| p.with_file_name("bot-threads.json")));
         Self {
             history_path,
+            saved_at: Default::default(),
             threads,
             sessions: Mutex::new(sessions),
             order: Mutex::new(order),
@@ -984,6 +987,7 @@ impl ComputerTeamManager {
         let (stream_tx, _) = broadcast::channel(64);
         Self {
             history_path: None,
+            saved_at: Default::default(),
             threads: bot_threads::Threads::open(None),
             sessions: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
@@ -1009,6 +1013,7 @@ impl ComputerTeamManager {
 
     fn persist_history(&self) {
         let Some(ref path) = self.history_path else { return };
+        self.saved_at.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
         let order = self.order.lock().unwrap().clone();
         let mut sessions = self.sessions.lock().unwrap();
         let mut list = Vec::with_capacity(order.len());
@@ -1188,7 +1193,12 @@ impl ComputerTeamManager {
     pub fn get(&self, id: &str) -> Option<ComputerSession> {
         let mut s = self.sessions.lock().unwrap().get(id).cloned()?;
         s.job.status_line = compute_status_line(&s);
-        if let Some((b64, info)) = crate::computer_use::last_capture() {
+        // The screen is shared by every job. Only attach what was seen during this one.
+        let seen = crate::computer_use::last_capture_at();
+        if seen >= s.created_at
+            && s.finished_at.is_none_or(|end| seen <= end + 2)
+            && let Some((b64, info)) = crate::computer_use::last_capture()
+        {
             let mime = if b64.starts_with("/9j/") { "image/jpeg" } else { "image/png" };
             s.latest_screen = Some(ScreenSnapshot {
                 mime: mime.into(),
@@ -1953,7 +1963,12 @@ impl ComputerTeamManager {
         if let Some(text) = crate::bot_jobs::milestone_for_step(normalize_tool_name(tool), &summary_for_milestone) {
             self.add_milestone(session_id, &text, "progress");
         }
-        self.persist_history();
+        // Every step × the whole saved history. Once in five seconds is enough: every change of
+        // status saves at once.
+        let now = unix_now();
+        if now.saturating_sub(self.saved_at.load(std::sync::atomic::Ordering::Relaxed)) >= 5 {
+            self.persist_history();
+        }
         recorded_seq
     }
 
@@ -2202,10 +2217,14 @@ impl ComputerTeamManager {
         if !local && bot_threads::resting(&harness_id, unix_now())
             && let Some(next) = bot_threads::next_engine(std::slice::from_ref(&harness_id), unix_now())
         {
-            notices.push(Notice {
+            // Said once, not on every message for as long as the other engine is away.
+            let said = parent_session_id.as_ref().is_some_and(|id| {
+                self.sessions.lock().unwrap().get(id).is_some_and(|s| tm_harness::canonical_name(&s.harness) == next.as_str())
+            });
+            if !said { notices.push(Notice {
                 at: unix_now(),
                 text: format!("Using {} while {} is unavailable.", bot_threads::display_name(&next), bot_threads::display_name(&harness_id)),
-            });
+            }); }
             harness_id = next;
             model = None;
         }
@@ -5537,6 +5556,14 @@ fn summarize_tool_call(name: &str, raw_input: &Value) -> String {
             | "browser_download"
             | "browser_extract"
     ) {
+        // "open" alone says nothing. The address goes with it.
+        let address = input.get("url").and_then(Value::as_str).map(str::trim).filter(|u| stripped == "browser_tabs" && u.contains("://"));
+        if let Some(url) = address {
+            let act = input.get("action").and_then(Value::as_str).unwrap_or("open");
+            let clean = url.split(['?', '#']).next().unwrap_or(url);
+            let tag = if input.get("dom_after").and_then(Value::as_bool) == Some(true) { " [+dom]" } else { "" };
+            return format!("{stripped} {act} {}{tag}", clean.chars().take(120).collect::<String>());
+        }
         let detail = input
             .get("action")
             .or_else(|| input.get("mode"))
@@ -7611,6 +7638,13 @@ for line in sys.stdin:
         assert_eq!(seen(), Some(first - 5), "a later edit must not move the finish time");
         mgr.update_session("t", |s| s.status = "running".into());
         assert_eq!(seen(), None, "a turn that goes on is not finished");
+    }
+
+    #[test]
+    fn a_step_names_the_address_it_opened() {
+        let said = summarize_tool_call("browser_tabs", &json!({ "action": "open", "url": "https://mail.example.com/inbox?token=abc" }));
+        assert_eq!(said, "browser_tabs open https://mail.example.com/inbox");
+        assert_eq!(summarize_tool_call("browser_tabs", &json!({ "action": "list" })), "browser_tabs \"list\"");
     }
 
     #[test]

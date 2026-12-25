@@ -56,7 +56,7 @@ export function LiveWindow({
     if (takingOver) {
       void store.handBack(session);
     } else {
-      store.startTakeOver();
+      store.startTakeOver(session.id);
     }
   };
 
@@ -69,7 +69,7 @@ export function LiveWindow({
       <header className="tm-window-head">
         <div className="tm-window-meta">
           <span className="tm-window-title">{takingOver ? "You are in control" : "Live view"}</span>
-          {frame.info && <span className="tm-window-sub">{frame.info}</span>}
+          {steps[0] && <span className="tm-window-sub">{steps[0]}</span>}
         </div>
         <div className="tm-window-actions">
           <button
@@ -100,7 +100,7 @@ export function LiveWindow({
         <div className="tm-window-frame">
           <img
             src={`data:${frame.mime};base64,${frame.data}`}
-            alt={frame.info ? `Live screen: ${frame.info}` : "Live bot screen"}
+            alt="The bot’s screen"
             className={takingOver ? "is-interactive" : undefined}
             onClick={onImageClick}
           />
@@ -112,11 +112,9 @@ export function LiveWindow({
             />
           )}
         </div>
-        <p className="tm-window-caption">
-          {takingOver
-            ? "Click anywhere on the view or type below. Choose Hand back when you’re done."
-            : "Watching the bot work. Choose Take over to click or type directly."}
-        </p>
+        {takingOver && (
+          <p className="tm-window-caption">Click anywhere on the view or type below. Choose Hand back when you’re done.</p>
+        )}
         {!takingOver && steps.length > 1 && (
           <ol className="tm-window-steps" aria-label="Latest steps, newest first">
             {steps.map((step, idx) => (

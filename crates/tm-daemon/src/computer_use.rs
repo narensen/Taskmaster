@@ -1020,6 +1020,34 @@ pub fn capture_screen_preview(since_hash: Option<&str>) -> anyhow::Result<Screen
     Ok(process_captured_preview_bytes(&backend, &bytes, since_hash, true))
 }
 
+/// A frame for someone watching a bot work. It leaves the bot's own idea of the screen alone (its
+/// click coordinates, its cached text and whether it has a current screenshot), and it only ever
+/// shows the bot's own display, never the person's desktop.
+pub fn watch_frame(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
+    if crate::virtual_desktop::active_virtual_display().is_none() {
+        bail!("The bot has no screen of its own right now.");
+    }
+    static LAST: Mutex<Option<(std::time::Instant, ScreenPreview)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    // Viewers × about one frame a second. Those who ask within the same moment share one capture.
+    if let Some((at, cached)) = last.as_ref()
+        && at.elapsed() < std::time::Duration::from_millis(400)
+    {
+        let unchanged = since_hash == Some(cached.hash.as_str());
+        return Ok(ScreenPreview { data: if unchanged { None } else { cached.data.clone() }, unchanged, ..cached.clone() });
+    }
+    let (_, _, bytes) = capture_screen_with_backend_bytes()?;
+    let full = encode_preview_from_bytes(&bytes, String::new(), None);
+    let unchanged = since_hash == Some(full.hash.as_str());
+    *last = Some((std::time::Instant::now(), full.clone()));
+    Ok(ScreenPreview { data: if unchanged { None } else { full.data.clone() }, unchanged, ..full })
+}
+
+/// When the bot last looked at the screen, in seconds since 1970.
+pub fn last_capture_at() -> u64 {
+    LAST_CAPTURE_MS.load(Ordering::Relaxed) / 1000
+}
+
 pub fn capture_screen_now() -> anyhow::Result<(String, String)> {
     let caps = detect_capabilities(true);
     let Some(backend) = caps.screenshot_backend else {

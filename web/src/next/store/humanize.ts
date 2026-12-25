@@ -221,7 +221,19 @@ export function humanizeStep(toolRaw: string, summaryRaw: string): string {
     return host ? `Reading ${host}` : "Reading a web page";
   }
   if (tool.includes("browser") || /open_url|navigate/i.test(summary)) {
-    return host ? `Checking ${host}` : "Browsing the web";
+    if (host) return `Opening ${host}`;
+    // The words the bot aimed at, unless it used a page selector nobody would recognise.
+    const aimed = summary.match(/"([^"]+)"/)?.[1]?.trim() ?? "";
+    const label = aimed && !/[#.>=[\]{}()]|^[a-z]+(_[a-z]+)+$/.test(aimed) ? aimed : "";
+    if (tool.includes("click")) return label ? `Choosing “${label}”` : "Choosing an item on the page";
+    if (tool.includes("fill")) return label ? `Filling in “${label}”` : "Filling in the page";
+    if (tool.includes("upload")) return label ? `Attaching ${label}` : "Attaching a file";
+    if (tool.includes("download")) return "Downloading a file";
+    if (tool.includes("batch")) return /fill|press/.test(summary) ? "Filling in the page" : "Working through the page";
+    if (/dom|extract|eval/.test(tool)) return "Reading the page";
+    if (/"(switch|list)"/.test(summary)) return "Looking through open tabs";
+    if (summary.includes('"close"')) return "Closing a tab";
+    return "Using the browser";
   }
   if (tool.includes("computer_screen") || tool.includes("screenshot")) {
     return "Looking at the screen";
@@ -243,7 +255,7 @@ export function humanizeStep(toolRaw: string, summaryRaw: string): string {
   if (tool.includes("schedule") || tool.includes("routine")) return "Updating a promise";
   if (tool.includes("terminal") || tool.includes("bash") || tool.includes("shell")) return "Running a local check";
   if (tool.includes("files") || tool.includes("read") || tool.includes("write") || tool.includes("edit")) {
-    return "Working with local files";
+    return /\b(write|save|create|edit)\b/.test(`${tool} ${summary}`) ? "Saving a file" : "Looking through files";
   }
   if (tool.includes("handoff") || tool.includes("intervention")) return "Waiting for your input";
   if (tool.includes("bot")) return "Checking with another bot";
@@ -258,7 +270,6 @@ export function humanizeStep(toolRaw: string, summaryRaw: string): string {
   return "Working on the next step";
 }
 
-/** One calm, truthful sentence explaining why a run stopped; technical details stay in disclosure. */
 /** Said beside a finished reply when the record does not back it up. Null when there is nothing to warn about. */
 export function unconfirmedNote(verification?: ComputerSession["verification"] | null): string | null {
   if (!verification || verification.verified) return null;
@@ -270,6 +281,7 @@ export function unconfirmedNote(verification?: ComputerSession["verification"] |
   return null;
 }
 
+/** One calm, truthful sentence explaining why a run stopped; technical details stay in disclosure. */
 export function humanizeFailure(session: Pick<ComputerSession, "limit" | "error" | "verification">): string {
   if (session.limit?.sentence?.trim()) return session.limit.sentence.trim();
   const raw = (session.error ?? "").trim();

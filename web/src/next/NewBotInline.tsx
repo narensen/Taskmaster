@@ -4,8 +4,9 @@ import { store, useStore } from "./store/clientStore";
 import { go } from "./store/router";
 import type { BotShape } from "./store/types";
 import { BotMark } from "./ui/BotMark";
+import { CHARACTERS } from "./ui/characters";
 
-const SHAPES: BotShape[] = ["lumi", "pip", "nova", "bolt", "hex", "rex", "orb", "milo"];
+const SHAPES: BotShape[] = ["lumi", "pip", "nova", "bolt", "hex", "rex", "orb", "milo", "ink", "cap", "fin", "dune"];
 const COLORS = ["#2563EB", "#D9531E", "#159957", "#7C4DFF", "#D62E49", "#C99600", "#0F9680", "#4C6A7B"];
 
 export function NewBotInline({
@@ -17,8 +18,9 @@ export function NewBotInline({
 }) {
   const busy = useStore((s) => Boolean(s.busyAction["bot:create"]));
   const [name, setName] = useState("");
-  const [shape, setShape] = useState<BotShape>("lumi");
-  const [color, setColor] = useState("#2563EB");
+  // A different character each time, so a new bot rarely looks like the last one.
+  const [shape, setShape] = useState<BotShape>(() => SHAPES[Math.floor(Math.random() * SHAPES.length)]!);
+  const [color, setColor] = useState(() => COLORS[Math.floor(Math.random() * COLORS.length)]!);
   const [job, setJob] = useState("");
 
   const submit = async (e: FormEvent) => {
@@ -72,11 +74,12 @@ export function NewBotInline({
             type="button"
             role="radio"
             aria-checked={shape === s}
-            aria-label={s}
+            aria-label={CHARACTERS[s].name}
+            title={CHARACTERS[s].name}
             className={`tm-new-bot-shape ${shape === s ? "is-picked" : ""}`}
             onClick={() => setShape(s)}
           >
-            <BotMark shape={s} color={color} size={20} />
+            <BotMark shape={s} color={color} size={34} />
           </button>
         ))}
       </div>

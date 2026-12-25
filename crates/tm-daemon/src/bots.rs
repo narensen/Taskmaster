@@ -238,7 +238,7 @@ fn default_model_3d() -> String {
 pub fn normalize_model_3d(raw: Option<&str>, avatar_hint: &str) -> String {
     if let Some(m) = raw.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         return match m.as_str() {
-            "chad" | "milo" | "pip" | "bolt" | "nova" | "hex" | "rex" | "lumi" | "orb" => m,
+            "chad" | "milo" | "pip" | "bolt" | "nova" | "hex" | "rex" | "lumi" | "orb" | "ink" | "cap" | "fin" | "dune" => m,
             "dots" | "voice" => "orb".into(),
             _ => "lumi".into(),
         };

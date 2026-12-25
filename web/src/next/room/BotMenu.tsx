@@ -6,8 +6,9 @@ import { botPalette, resolveBotShape } from "../store/humanize";
 import { go } from "../store/router";
 import type { BotShape } from "../store/types";
 import { BotMark } from "../ui/BotMark";
+import { CHARACTERS } from "../ui/characters";
 
-const SHAPES: BotShape[] = ["chad", "lumi", "pip", "nova", "bolt", "hex", "rex", "orb", "milo"];
+const SHAPES: BotShape[] = ["chad", "lumi", "pip", "nova", "bolt", "hex", "rex", "orb", "milo", "ink", "cap", "fin", "dune"];
 const SWATCHES = ["#E65A24", "#2563EB", "#159957", "#7C4DFF", "#D62E49", "#C99600", "#0F9680", "#4C6A7B"];
 
 type SubPanel = null | "rename" | "look" | "job" | "pages" | "clear" | "delete";
@@ -204,10 +205,12 @@ export function BotMenu({
                     type="button"
                     role="radio"
                     aria-checked={shape === s}
+                    aria-label={CHARACTERS[s].name}
+                    title={CHARACTERS[s].name}
                     className={`tm-look-choice ${shape === s ? "is-picked" : ""}`}
                     onClick={() => setShape(s)}
                   >
-                    <BotMark shape={s} color={s === "chad" ? "#FF692C" : color} size={24} />
+                    <BotMark shape={s} color={s === "chad" ? "#FF692C" : color} size={32} />
                   </button>
                 ))}
               </div>

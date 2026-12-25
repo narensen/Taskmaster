@@ -10,9 +10,9 @@ import type {
   ComputerSessionSummary,
 } from "../../api";
 
-export type BotMoodState = "rest" | "working" | "waiting" | "stopped" | "asleep";
+export type BotMoodState = "rest" | "working" | "waiting" | "stopped" | "asleep" | "listening" | "speaking";
 
-export type BotShape = "chad" | "lumi" | "pip" | "nova" | "bolt" | "hex" | "rex" | "orb" | "milo";
+export type BotShape = "chad" | "lumi" | "pip" | "nova" | "bolt" | "hex" | "rex" | "orb" | "milo" | "ink" | "cap" | "fin" | "dune";
 
 export interface ScreenFrame {
   mime: string;

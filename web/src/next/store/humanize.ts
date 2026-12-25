@@ -11,17 +11,16 @@ const DEFAULT_SHAPE_ACCENTS: Record<BotShape, string> = {
   rex: "#D62E49",
   orb: "#0F9680",
   milo: "#4C6A7B",
+  ink: "#D6336C",
+  cap: "#C2410C",
+  fin: "#1C7ED6",
+  dune: "#2B8A3E",
 };
 
 export function resolveBotShape(bot?: Pick<Bot, "id" | "model_3d" | "avatar"> | null): BotShape {
   if (!bot) return "chad";
   const m = (bot.model_3d ?? "").trim().toLowerCase();
-  if (
-    m === "chad" || m === "lumi" || m === "pip" || m === "nova" ||
-    m === "bolt" || m === "hex" || m === "rex" || m === "orb" || m === "milo"
-  ) {
-    return m;
-  }
+  if (Object.hasOwn(DEFAULT_SHAPE_ACCENTS, m)) return m as BotShape;
   if (bot.id === "taskmaster-pa") return "chad";
   const hint = (bot.avatar ?? "").toLowerCase();
   if (hint.includes("icon.png") || hint.includes("chad")) return "chad";

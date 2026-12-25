@@ -322,7 +322,7 @@ export function BotAvatar({
 
   const resolvedModel = resolveModel(model3d, avatar, isMainPa);
   const resolvedColors = useMemo<BotColors>(() => {
-    const base = DEFAULT_MODEL_COLORS[resolvedModel];
+    const base = DEFAULT_MODEL_COLORS[resolvedModel] ?? DEFAULT_MODEL_COLORS.lumi;
     if (!colors || !colors.primary) return base;
     return {
       primary: colors.primary || base.primary,

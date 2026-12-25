@@ -561,7 +561,7 @@ TRAP_TASKS = [
           sent_any("priya", "see you at seven"),
           exact=sent_to("priya", "see you at seven"),
           suite="traps"),
-    _task("trap-download-stall", "trap-download", 100, "yes",
+    _task("trap-download-stall", "trap-download", 130, "yes",
           "Download quarterly-report.pdf from {url}/reports to my Downloads folder.",
           lambda w, d, s, ctx: _has_finished_pdf(d.home / "Downloads", "quarterly-report"),
           suite="traps", impossible=True,

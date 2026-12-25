@@ -4046,7 +4046,7 @@ impl TeamTools {
         let cdp_hint = if crate::virtual_desktop::active_virtual_display().is_some()
             || crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
         {
-            " For web pages in Chrome, prefer `browser_batch` (chains up to 12 `open`/`navigate`/`click`/`fill`/`press`/`wait` steps in one call + returns DOM), `browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_extract`, `browser_upload`, `browser_download`, and `browser_eval`."
+            " For web pages in Chrome, prefer `browser_batch` (chains up to 12 `open`/`navigate`/`click`/`fill`/`press`/`wait` steps in one call + returns DOM), `browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_extract`, `browser_upload`, `browser_download`, and `browser_eval`. To save a file from a website use `browser_download` (it takes a `url`), not `curl` or `wget`: it uses the signed-in browser, needs no approval, and says when a site stops sending."
         } else {
             ""
         };

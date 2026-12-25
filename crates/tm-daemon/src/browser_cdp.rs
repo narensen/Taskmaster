@@ -2386,9 +2386,12 @@ impl BrowserCdpTools {
         }
 
         let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(12_000).clamp(500, 30_000);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let begun = Instant::now();
+        // `wait` is about a download that began earlier, and may have stopped moving since.
+        let since = if action == "wait" { started_at.checked_sub(Duration::from_secs(600)).unwrap_or(started_at) } else { started_at };
+        let mut partial = Partial::new(part_bytes(&save_dir, since));
         let mut completed: Option<(PathBuf, u64)> = None;
-        while Instant::now() < deadline {
+        let why = loop {
             // Pump pending CDP download events cleanly.
             let _ = page.eval_json("1").await;
             if let Some(ev) = page.downloads.iter().find(|d| d.state == "canceled") {
@@ -2398,14 +2401,18 @@ impl BrowserCdpTools {
             }
             if let Some(newest) = find_new_completed_file(&save_dir, &before, started_at) {
                 completed = Some(newest);
-                break;
+                break String::new();
+            }
+            // One folder read, about eight times a second, only while a download is awaited.
+            if let Some(why) = partial.verdict(part_bytes(&save_dir, since), begun.elapsed(), Duration::from_millis(timeout_ms)) {
+                break why;
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
-        }
+        };
         let errors = page.take_errors();
         self.release_page(&target, page).await;
         let Some((path, size_bytes)) = completed else {
-            bail!("Timed out after {timeout_ms}ms waiting for download in {}", save_dir.display());
+            bail!("{why}");
         };
         let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
         let mut out = json!({
@@ -2704,6 +2711,50 @@ fn snapshot_dir_files(dir: &std::path::Path) -> std::collections::HashMap<String
         }
     }
     map
+}
+
+/// Bytes in unfinished files this download is writing, or nothing when it has not started.
+fn part_bytes(dir: &std::path::Path, since: std::time::SystemTime) -> Option<u64> {
+    let since = since.checked_sub(Duration::from_secs(1)).unwrap_or(since);
+    std::fs::read_dir(dir).ok()?.flatten()
+        .filter(|e| { let n = e.file_name(); let n = n.to_string_lossy(); n.ends_with(".crdownload") || n.ends_with(".part") })
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.modified().is_ok_and(|t| t >= since))
+        .map(|m| m.len())
+        .reduce(|a, b| a + b)
+}
+
+/// Tells a download that hangs from one that is only large.
+struct Partial {
+    bytes: Option<u64>,
+    moved: Duration,
+}
+
+impl Partial {
+    const STUCK: Duration = Duration::from_secs(8);
+    const LONGEST: Duration = Duration::from_secs(90);
+
+    fn new(bytes: Option<u64>) -> Self {
+        Self { bytes, moved: Duration::ZERO }
+    }
+
+    /// Why to stop waiting, or nothing while it is worth waiting on.
+    fn verdict(&mut self, bytes: Option<u64>, at: Duration, patience: Duration) -> Option<String> {
+        if bytes != self.bytes {
+            self.bytes = bytes;
+            self.moved = at;
+        }
+        let Some(got) = self.bytes else {
+            return (at >= patience).then(|| format!("No download started within {} seconds.", patience.as_secs().max(1)));
+        };
+        if at.saturating_sub(self.moved) >= Self::STUCK {
+            return Some(format!(
+                "The download started and then stopped: {got} bytes arrived and nothing more for {} seconds. The site is not sending the file, so fetching the same address again or from a terminal will hang too. Tell the person it did not finish.",
+                Self::STUCK.as_secs()
+            ));
+        }
+        (at >= Self::LONGEST.max(patience)).then(|| format!("Still downloading: {got} bytes so far and more is arriving. Look again with action `list` in a while. Do not start it a second time."))
+    }
 }
 
 fn find_new_completed_file(
@@ -3247,6 +3298,24 @@ impl Extension for BrowserCdpTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stuck_download_is_not_taken_for_a_large_one() {
+        let s = Duration::from_secs;
+        let patience = s(12);
+        let mut none = Partial::new(None);
+        assert_eq!(none.verdict(None, s(11), patience), None);
+        assert!(none.verdict(None, s(12), patience).unwrap().starts_with("No download started"));
+        let mut stuck = Partial::new(None);
+        assert_eq!(stuck.verdict(Some(9), s(1), patience), None);
+        assert_eq!(stuck.verdict(Some(9), s(8), patience), None);
+        assert!(stuck.verdict(Some(9), s(9), patience).unwrap().contains("stopped: 9 bytes"));
+        let mut large = Partial::new(None);
+        for t in 1..90 {
+            assert_eq!(large.verdict(Some(t * 1_000_000), s(t), patience), None, "still arriving at {t} s");
+        }
+        assert!(large.verdict(Some(90_000_000), s(90), patience).unwrap().starts_with("Still downloading"));
+    }
 
     #[test]
     fn unreachable_port_returns_false_quickly() {

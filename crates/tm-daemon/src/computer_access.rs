@@ -840,7 +840,7 @@ impl Extension for ComputerAccessTools {
         if self.terminal.enabled {
             list.push(json!({
                 "name": "use_terminal",
-                "description": "DIRECT LOCAL TERMINAL: Execute a shell command or multi-line bash script directly on this computer and return `stdout`, `stderr`, `exit_code`, `cwd`, and `duration_ms`. ALWAYS use this instead of opening a GUI terminal/notepad or pasting commands via clipboard whenever installing packages/skills (`npx`, `npm`, `pip`, `cargo`, `git`, `brew`, `apt`), running scripts, checking processes/ports, or executing CLI commands. Default `cwd` is the user's home directory (`~`).",
+                "description": "DIRECT LOCAL TERMINAL: Execute a shell command or multi-line bash script directly on this computer and return `stdout`, `stderr`, `exit_code`, `cwd`, and `duration_ms`. ALWAYS use this instead of opening a GUI terminal/notepad or pasting commands via clipboard whenever installing packages/skills (`npx`, `npm`, `pip`, `cargo`, `git`, `brew`, `apt`), running scripts, checking processes/ports, or executing CLI commands. Not for saving a file from a website: use `browser_download`. Default `cwd` is the user's home directory (`~`).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["command"],

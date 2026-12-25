@@ -2235,10 +2235,19 @@ export interface RoutineHistoryEntry {
   summary?: string | null;
 }
 
+/** What a new follow-up needs. */
+export interface FollowUpSpec {
+  who: string;
+  about: string;
+  where: string;
+  until: string;
+  until_unix?: number | null;
+}
+
 export interface ComputerRoutine {
   id: string;
   name: string;
-  kind: "cron" | "once" | "webhook" | "watch" | "feed" | string;
+  kind: "cron" | "once" | "webhook" | "watch" | "feed" | "follow_up" | string;
   schedule: string;
   run_at?: string | null;
   prompt: string;
@@ -2246,6 +2255,7 @@ export interface ComputerRoutine {
   bot_id?: string | null;
   watch_path?: string | null;
   watch?: FeedWatch;
+  follow_up?: FollowUp | null;
   webhook_token?: string | null;
   mode: "virtual" | "host" | "keep" | string;
   harness?: string | null;
@@ -2263,7 +2273,6 @@ export interface ComputerRoutine {
   last_acknowledged_note?: string | null;
   next_run_at?: string | null;
   created_at?: string;
-  follow_up?: FollowUp | null;
 }
 
 /** Someone the bot is waiting to hear from. It only reads, and ends with an answer or at `until`. */
@@ -2272,6 +2281,7 @@ export interface FollowUp {
   about?: string | null;
   where?: string | null;
   until?: string | number | null;
+  until_unix?: number | null;
 }
 
 export interface ComputerSettings {
@@ -3590,7 +3600,7 @@ export const api = {
   upsertComputerRoutine: (body: {
     id?: string;
     name?: string;
-    kind?: "cron" | "once" | "webhook" | "watch" | "feed";
+    kind?: "cron" | "once" | "webhook" | "watch" | "feed" | "follow_up";
     schedule?: string;
     when?: string;
     delay_secs?: number;
@@ -3599,6 +3609,7 @@ export const api = {
     bot_id?: string;
     watch_path?: string;
     watch?: FeedWatch;
+    follow_up?: FollowUpSpec;
     mode?: "virtual" | "host" | "keep";
     harness?: string;
     model?: string;

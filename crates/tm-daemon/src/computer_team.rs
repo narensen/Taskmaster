@@ -81,8 +81,19 @@ fn compute_status_line(s: &ComputerSession) -> String {
 }
 
 fn computer_settings_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".taskmaster").join("computer-settings.json"))
+    #[cfg(test)]
+    {
+        Some(
+            std::env::temp_dir()
+                .join(format!("tm-test-state-{}", std::process::id()))
+                .join("computer-settings.json"),
+        )
+    }
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join(".taskmaster").join("computer-settings.json"))
+    }
 }
 
 fn default_true() -> bool {
@@ -120,6 +131,15 @@ fn default_settle_ms() -> u64 {
 }
 fn default_voice_endpoint_ms() -> u64 {
     1300
+}
+fn default_checkin_time() -> String {
+    crate::checkins::DEFAULT_CHECKIN_TIME.into()
+}
+fn default_checkin_quiet() -> String {
+    crate::checkins::DEFAULT_CHECKIN_QUIET.into()
+}
+fn default_checkin_daily_limit() -> u32 {
+    crate::checkins::DEFAULT_CHECKIN_DAILY_LIMIT
 }
 
 /// Dedicated settings for Computer Team & Routines, completely separate from coding worker roles.
@@ -178,6 +198,18 @@ pub struct ComputerSettings {
     /// Allow ordinary conversation to leave Ollama if it fails before replying.
     #[serde(default = "default_true")]
     pub fast_chat_fallback: bool,
+    /// Enable daily morning catch-up and quiet-hour / daily-limit check-in rules (default off).
+    #[serde(default)]
+    pub checkins_enabled: bool,
+    /// Local time (`"HH:MM"`) for the daily morning catch-up.
+    #[serde(default = "default_checkin_time")]
+    pub checkin_time: String,
+    /// Quiet hours range (`"HH:MM-HH:MM"`, supports midnight wrap) covering proactive messages.
+    #[serde(default = "default_checkin_quiet")]
+    pub checkin_quiet: String,
+    /// Maximum proactive bot-initiated messages per day before remaining messages wait for catch-up.
+    #[serde(default = "default_checkin_daily_limit")]
+    pub checkin_daily_limit: u32,
 }
 
 impl Default for ComputerSettings {
@@ -208,6 +240,10 @@ impl Default for ComputerSettings {
             fast_chat_enabled: false,
             fast_chat_model: String::new(),
             fast_chat_fallback: true,
+            checkins_enabled: false,
+            checkin_time: default_checkin_time(),
+            checkin_quiet: default_checkin_quiet(),
+            checkin_daily_limit: default_checkin_daily_limit(),
         }
     }
 }
@@ -240,6 +276,9 @@ impl ComputerSettings {
         self.voice_endpoint_ms = self.voice_endpoint_ms.clamp(450, 3000);
         self.voice_wake_word = self.voice_wake_word.trim().chars().take(64).collect();
         self.fast_chat_model = self.fast_chat_model.trim().chars().take(96).collect();
+        self.checkin_time = crate::checkins::sanitize_checkin_time(&self.checkin_time);
+        self.checkin_quiet = crate::checkins::sanitize_checkin_quiet(&self.checkin_quiet);
+        self.checkin_daily_limit = crate::checkins::sanitize_daily_limit(self.checkin_daily_limit);
         self
     }
 }
@@ -585,12 +624,7 @@ pub fn save_computer_settings(cfg: ComputerSettings) -> Result<ComputerSettings>
 pub fn save_computer_settings_at(path: &std::path::Path, cfg: ComputerSettings) -> Result<ComputerSettings> {
     let clean = cfg.sanitize();
     let _g = SETTINGS_LOCK.lock().unwrap();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&clean)?)?;
-    std::fs::rename(&tmp, path)?;
+    crate::log::write_private_json(path, &clean)?;
     Ok(clean)
 }
 
@@ -881,6 +915,10 @@ impl Origin {
     pub fn promise(title: impl Into<String>) -> Self {
         Self { kind: "promise", title: Some(title.into()) }
     }
+
+    pub fn checkin(title: impl Into<String>) -> Self {
+        Self { kind: "checkin", title: Some(title.into()) }
+    }
 }
 
 fn default_origin() -> String {
@@ -1059,14 +1097,34 @@ impl ComputerTeamManager {
     }
 
     #[cfg(test)]
-    fn new_ephemeral() -> Self {
+    pub(crate) fn new_ephemeral() -> Self {
+        Self::new_with_history_path(None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_history_path(history_path: Option<PathBuf>) -> Self {
+        let mut sessions = HashMap::new();
+        let mut order = Vec::new();
+        if let Some(ref path) = history_path
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(saved) = serde_json::from_str::<Vec<ComputerSession>>(&text)
+        {
+            for mut s in saved.into_iter().take(MAX_SESSIONS) {
+                s.latest_screen = None;
+                mark_scheduled(&mut s);
+                let last = last_activity(&s);
+                stamp_finish(&mut s, last);
+                order.push(s.id.clone());
+                sessions.insert(s.id.clone(), s);
+            }
+        }
         let (stream_tx, _) = broadcast::channel(64);
         Self {
-            history_path: None,
+            history_path,
             saved_at: Default::default(),
             threads: bot_threads::Threads::open(None),
-            sessions: Mutex::new(HashMap::new()),
-            order: Mutex::new(Vec::new()),
+            sessions: Mutex::new(sessions),
+            order: Mutex::new(order),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             steer_ctx: Mutex::new(HashMap::new()),
@@ -1077,6 +1135,76 @@ impl ComputerTeamManager {
             local_chats: broadcast::channel(32).0,
             stream_tx,
         }
+    }
+
+    /// Post a finished message in a bot's conversation without calling a model.
+    /// Used by morning catch-up (`origin: "checkin"`) and follow-up updates (`origin: "promise"`).
+    pub fn post_bot_message(
+        &self,
+        bot_id: Option<&str>,
+        origin: Origin,
+        final_reply: String,
+        now_unix: u64,
+    ) -> ComputerSession {
+        let bot = crate::bots::BotStore::global().resolve_or_default(bot_id);
+        let parent_session_id = self.latest_session_id_for_bot(&bot.id);
+        let id = format!(
+            "comp-{}",
+            crate::secret::random_hex(4).unwrap_or_else(|_| format!("{now_unix}"))
+        );
+        let clean_reply = crate::redact::redact_with_runtime(final_reply.trim()).into_owned();
+        let session = ComputerSession {
+            id: id.clone(),
+            bot_id: bot.id.clone(),
+            bot_name: bot.name.clone(),
+            bot_avatar: bot.avatar.clone(),
+            task: String::new(),
+            harness: String::new(),
+            model: None,
+            status: "done".into(),
+            created_at: now_unix,
+            parent_session_id,
+            agents: Vec::new(),
+            steps: Vec::new(),
+            handoff: None,
+            latest_screen: None,
+            final_reply: clean_reply.clone(),
+            error: None,
+            limit: None,
+            verification: None,
+            attachments: Vec::new(),
+            artifacts: Vec::new(),
+            ui_previews: Vec::new(),
+            stream_text: String::new(),
+            stream_thought: String::new(),
+            chain_depth: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: None,
+            ack_line: None,
+            is_inline: true,
+            task_id: None,
+            job: Default::default(),
+            origin: origin.kind.into(),
+            title: origin.title,
+            notices: Vec::new(),
+            finished_at: Some(now_unix),
+        };
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let mut order = self.order.lock().unwrap();
+            sessions.insert(id.clone(), session.clone());
+            order.insert(0, id.clone());
+            trim_history(&mut order, &mut sessions, &bot.id);
+        }
+        self.persist_history();
+        let mut ev = ComputerStreamEvent::of(&id, "done");
+        ev.status = Some("done".into());
+        ev.text = Some(clean_reply);
+        self.emit_stream(ev);
+        session
     }
 
     pub fn subscribe_stream(&self) -> broadcast::Receiver<(String, ComputerStreamEvent)> {
@@ -2087,7 +2215,7 @@ impl ComputerTeamManager {
         })
     }
 
-    fn build_history_context(&self, bot_id: &str, parent_session_id: Option<&str>, current_id: &str) -> String {
+    pub(crate) fn build_history_context(&self, bot_id: &str, parent_session_id: Option<&str>, current_id: &str) -> String {
         let order = self.order.lock().unwrap().clone();
         let sessions = self.sessions.lock().unwrap();
         let target_bot = if bot_id.trim().is_empty() {
@@ -2138,8 +2266,17 @@ impl ComputerTeamManager {
         let reply_room = |idx: usize| if idx + 3 >= count { 2_400 } else { HISTORY_CHARS / (2 * HISTORY_TURNS) };
         let mut lines = vec![format!("CONVERSATION HISTORY FOR THIS BOT (`{target_bot}`):")];
         for (idx, prev) in turns.iter().enumerate() {
-            let asked: String = prev.task.chars().take(reply_room(idx)).collect();
-            let who = if prev.origin == "user" { "User" } else { "Scheduled" };
+            let prompt_or_title = if prev.origin == "user" || prev.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                prev.task.as_str()
+            } else {
+                prev.title.as_deref().unwrap_or("")
+            };
+            let asked: String = prompt_or_title.chars().take(reply_room(idx)).collect();
+            let who = match prev.origin.as_str() {
+                "user" => "User",
+                "checkin" => "Check-in",
+                _ => "Scheduled",
+            };
             lines.push(format!("[Turn {} | {} | {}] {who}: {asked}", idx + 1, prev.id, prev.status));
             if !prev.steps.is_empty() {
                 let mut deduped = Vec::new();
@@ -3089,12 +3226,12 @@ impl ComputerTeamManager {
             _ => "\n             8. SENSITIVE ACTION SAFETY: Always call `request_human_intervention(category='confirmation', ...)` before financial payments, account/security changes, bulk file moves/deletes, or irreversible public posts unless the user's request explicitly authorized sending that exact content.",
         };
         let sched_tool_doc = if comp_settings.allow_self_scheduling && bot.has_capability("routines") {
-            "               • `computer_schedule(action='schedule_once'|'create_routine'|'list'|'toggle'|'delete'|'run_now', name?, prompt?, when?, delay_secs?, schedule?, mode?, macro_name?, notify?, new_thread?, id?, enabled?)`: **SELF-SCHEDULING & RECURRING ROUTINES!** Schedule yourself for a future one-shot follow-up task (`when='20m'`, `'2h'`, `'tomorrow 09:00'`, `'17:30'`, or ISO datetime — wakes up automatically in the same thread!) OR create recurring routines (`schedule='morning'`, `'weekdays'`, `'hourly'`, `'every_15m'`, `'nightly'`, `'weekly'`, or 5-field cron).\n"
+            "               • `computer_schedule(action='schedule_once'|'create_routine'|'follow_up'|'list'|'toggle'|'delete'|'run_now', name?, prompt?, when?, delay_secs?, schedule?, who?, about?, where?, until?, mode?, macro_name?, notify?, new_thread?, id?, enabled?)`: **SELF-SCHEDULING, FOLLOW-UPS & RECURRING ROUTINES!** Schedule a one-shot task (`when='20m'`, `'tomorrow 09:00'`, ISO datetime), create a recurring routine, or watch for a reply (`action='follow_up'` with `who`, `about`, `where`, `until` — read-only checks at most every 30 minutes; only set one when the user asked or agreed).\n"
         } else {
             ""
         };
         let sched_rule = if comp_settings.allow_self_scheduling && bot.has_capability("routines") {
-            "\n             7. SELF-SCHEDULING, FUTURE FOLLOW-UPS & RECURRING ROUTINES: Whenever the user asks to perform, check, remind, follow up, or send something later in the future OR on a recurring schedule, use `computer_schedule` immediately (defaulting `mode='virtual'` for background reliability unless the user asks for their real screen `'host'`). ALSO, if an external process (deploy, download, email reply, render) will take >2 minutes to finish, NEVER block a live session polling `wait` — schedule yourself via `computer_schedule(action='schedule_once', when='5m'|'15m', name=..., prompt=...)` so you wake up automatically in the same thread to finish and notify the user!"
+            "\n             7. SELF-SCHEDULING, FOLLOW-UPS & RECURRING ROUTINES: Whenever the user asks to perform, check, remind, follow up, or send something later OR on a recurring schedule, use `computer_schedule` (defaulting `mode='virtual'` unless they ask for their real screen). When the user asks or agrees to watch for someone's reply, use `computer_schedule(action='follow_up', who=..., about=..., where=..., until=...)` — NEVER set a follow-up unless the user asked or agreed. If an external process takes >2 minutes, use `computer_schedule(action='schedule_once', ...)` instead of blocking."
         } else {
             ""
         };
@@ -5090,7 +5227,7 @@ pub(crate) fn normalize_tool_name(name: &str) -> &str {
         .unwrap_or(stripped)
 }
 
-fn computer_gate_prefixes() -> Vec<String> {
+pub(crate) fn computer_gate_prefixes() -> Vec<String> {
     [
         "taskmaster__",
         "mcp__taskmaster__",
@@ -5151,7 +5288,7 @@ fn is_host_desktop_tool(name: &str, input: &Value) -> bool {
 
 /// Strip internal chain-of-thought blocks (`<think>`, `<thought>`, `<thinking>`, `<reasoning>`, `<scratchpad>`)
 /// that some harnesses/models emit inside text streams before replying to the user.
-fn sanitize_final_reply(raw: &str) -> String {
+pub(crate) fn sanitize_final_reply(raw: &str) -> String {
     let mut s = raw.to_string();
     for (open, close) in [
         ("<think>", "</think>"),

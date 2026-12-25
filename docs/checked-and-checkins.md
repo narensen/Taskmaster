@@ -33,12 +33,15 @@ at most 6. `text` is one plain sentence for a person: "budget.xlsx is in Documen
   conversation. An answer: the bot says so and may offer a draft; it never sends. Then the follow-up ends. At `until` with no
   answer it says that once and ends. The bot sets one only when the person asked or agreed.
 - A silent run is marked by the engine replying exactly `NOTHING_NEW`. That word must never reach a person.
-- Quiet hours and a daily limit cover everything a bot starts on its own. Held messages join the next catch-up. Approvals and
+- A follow-up says someone replied only when the engine's first line is `REPLY_FOUND`. `CANNOT_LOOK`, or anything else, is a
+  failed look: it is tried again once, then the person is told once that it could not be checked.
+- Quiet hours and a daily limit cover everything a bot starts on its own. Held messages are kept in full in the
+  conversation without a notification, and join the next catch-up. Approvals and
   failures of things the person asked for are not limited.
 
 `ComputerSettings` gains `checkins_enabled` (default false), `checkin_time` ("08:30"), `checkin_quiet` ("22:00-07:00") and
 `checkin_daily_limit` (3). Bad values fall back to the default. A catch-up is a session with `origin: "checkin"`,
-`title: "Morning catch-up"`, an empty `task`, status `done` and the text in `final_reply`. A follow-up that found something
+`title: "Morning catch-up"` ("Catch-up" from noon), an empty `task`, status `done` and the text in `final_reply`. A follow-up that found something
 has `origin: "promise"`, and a title such as "Priya replied". Off means nothing is posted by either; follow-ups the person asked for still run.
 
 ## C. Screens (`web/src/next` only)

@@ -364,6 +364,9 @@ pub struct ComputerRoutine {
     /// Optional structured watch pipeline configuration (`kind == "feed"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<crate::watch_engine::WatchSpec>,
+    /// Optional waiting-for-a-reply configuration (`kind == "follow_up"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<crate::checkins::FollowUpSpec>,
     #[serde(default)]
     pub created_at: String,
 }
@@ -406,6 +409,7 @@ impl Default for ComputerRoutine {
             failure_notified: false,
             last_succeeded_at: None,
             watch: None,
+            follow_up: None,
             created_at: String::new(),
         }
     }
@@ -872,6 +876,8 @@ fn refresh_routine_next_run(r: &mut ComputerRoutine, now: &WallClock) {
                 .map(|p| format!("Watching {p}"))
                 .unwrap_or_else(|| "On file change".into()),
         );
+    } else if r.kind == "follow_up" {
+        r.next_run_at = r.next_run_unix.map(crate::time::rfc3339);
     } else {
         r.next_run_at = r
             .next_run_unix
@@ -1271,6 +1277,29 @@ pub fn upsert_routine(routine: ComputerRoutine) -> Result<ComputerRoutine> {
 
 pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock) -> Result<ComputerRoutine> {
     let is_agent = item.created_by == "agent";
+    if item.kind.trim().is_empty() {
+        item.kind = if item.follow_up.is_some() {
+            "follow_up".into()
+        } else {
+            "cron".into()
+        };
+    }
+    if item.kind == "follow_up" {
+        let spec = item
+            .follow_up
+            .as_mut()
+            .context("follow_up routine requires `follow_up` details (`who`, `about`, `where`, `until`)")?;
+        let min_delay = if is_agent { MIN_AGENT_ONCE_DELAY_SECS } else { MIN_USER_ONCE_DELAY_SECS };
+        spec.normalize_and_validate(now, min_delay)?;
+        if item.name.trim().is_empty() {
+            item.name = spec.default_routine_name();
+        }
+        if item.prompt.trim().is_empty() {
+            item.prompt = crate::checkins::build_follow_up_prompt(spec, now, None);
+        }
+    } else if item.follow_up.is_some() {
+        bail!("`follow_up` details are only valid when routine `kind` is `follow_up`");
+    }
     if item.name.trim().is_empty() {
         let fallback = item.prompt.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
         if fallback.is_empty() {
@@ -1387,8 +1416,22 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         item.run_at_unix = None;
         item.run_at = None;
         item.next_run_unix = None;
+    } else if item.kind == "follow_up" {
+        let sched_raw = if item.schedule.trim().is_empty() || item.schedule.trim() == "morning" {
+            "*/30 * * * *"
+        } else {
+            item.schedule.as_str()
+        };
+        let norm = normalize_cron(sched_raw)?;
+        if cron_max_per_hour(&norm) > 2 {
+            bail!("Follow-ups check at most every 30 minutes (`*/30 * * * *`)");
+        }
+        item.schedule = norm;
+        item.run_at_unix = None;
+        item.run_at = None;
+        item.next_run_unix = Some(crate::checkins::next_follow_up_check_unix(&item.schedule, now));
     } else {
-        bail!("routine `kind` must be `once`, `cron`, `feed`, `webhook`, or `watch`");
+        bail!("routine `kind` must be `once`, `cron`, `feed`, `webhook`, `watch`, or `follow_up`");
     }
     if item.created_at.trim().is_empty() {
         item.created_at = crate::time::rfc3339(now.unix_secs);
@@ -1467,6 +1510,15 @@ pub fn toggle_routine_at(
             if enabled && r.kind == "once" && r.run_at_unix.is_some_and(|ts| ts <= now.unix_secs) {
                 bail!("this one-shot task already passed; edit `when` or create a new schedule");
             }
+            if enabled
+                && r.kind == "follow_up"
+                && r.follow_up
+                    .as_ref()
+                    .and_then(|f| f.effective_until_unix())
+                    .is_some_and(|ts| ts <= now.unix_secs)
+            {
+                bail!("this follow-up already passed its stop time; create a new one");
+            }
             r.enabled = enabled;
             if enabled {
                 r.retry_count = 0;
@@ -1474,6 +1526,8 @@ pub fn toggle_routine_at(
                 r.failure_notified = false;
                 if matches!(r.kind.as_str(), "cron" | "feed") {
                     r.next_run_unix = next_cron_unix(&r.schedule, now);
+                } else if r.kind == "follow_up" {
+                    r.next_run_unix = Some(crate::checkins::next_follow_up_check_unix(&r.schedule, now));
                 }
                 if let Some(watch) = &mut r.watch {
                     watch.backoff = Default::default();
@@ -1562,6 +1616,99 @@ pub fn record_routine_status(id: &str, session_id: Option<&str>, status: &str) {
     }
     if changed {
         let _ = write_json_atomic(&path, &list);
+    }
+}
+
+/// Atomically claim and disable any enabled `follow_up` routines whose `until` time has passed
+/// and are not currently running a probe.
+pub(crate) fn claim_expired_follow_ups_at(path: &Path, now: &WallClock) -> Vec<ComputerRoutine> {
+    let _g = routine_lock().lock().unwrap();
+    let mut list = read_routines_locked(path);
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let mut expired = Vec::new();
+    let mut dirty = false;
+    // 6 ticks/min × at most MAX_ROUTINES (48) routines; O(1) timestamp comparison per routine.
+    for r in &mut list {
+        if !r.enabled || r.kind != "follow_up" {
+            continue;
+        }
+        if r.last_status.as_deref() == Some("running") {
+            continue;
+        }
+        let Some(until_unix) = r.follow_up.as_ref().and_then(|f| f.effective_until_unix()) else {
+            continue;
+        };
+        if now.unix_secs < until_unix {
+            continue;
+        }
+        dirty = true;
+        r.enabled = false;
+        r.last_status = Some("expired".into());
+        r.next_run_unix = None;
+        r.next_run_at = None;
+        r.retry_at_unix = None;
+        r.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
+        expired.push(r.clone());
+    }
+    if dirty {
+        let _ = write_json_atomic(path, &list);
+    }
+    expired
+}
+
+/// Mark a silent follow-up check complete while keeping the follow-up enabled for its next check.
+pub(crate) fn mark_follow_up_silent_at(path: &Path, id: &str) {
+    let _g = routine_lock().lock().unwrap();
+    let mut list = read_routines_locked(path);
+    let mut changed = false;
+    for r in &mut list {
+        if r.id == id {
+            r.last_status = Some("silent".into());
+            r.retry_count = 0;
+            r.retry_at_unix = None;
+            r.last_error = None;
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write_json_atomic(path, &list);
+    }
+}
+
+/// End a follow-up routine atomically (either because a reply was found or because `until` passed).
+pub(crate) fn finish_follow_up_routine_at(
+    path: &Path,
+    id: &str,
+    session_id: Option<&str>,
+    status: &str,
+    now_unix: u64,
+) {
+    let _g = routine_lock().lock().unwrap();
+    let mut list = read_routines_locked(path);
+    let mut changed = false;
+    for r in &mut list {
+        if r.id == id {
+            r.enabled = false;
+            r.last_status = Some(status.to_string());
+            r.next_run_unix = None;
+            r.next_run_at = None;
+            r.retry_count = 0;
+            r.retry_at_unix = None;
+            r.last_error = None;
+            r.failure_notified = false;
+            if let Some(sid) = session_id {
+                r.last_run_id = Some(sid.to_string());
+            }
+            if status == "done" {
+                r.last_succeeded_at = Some(crate::time::rfc3339(now_unix));
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write_json_atomic(path, &list);
     }
 }
 
@@ -1865,6 +2012,19 @@ pub fn claim_due_routines_at(
     })
 }
 
+/// Single-pass tick helper: returns `(due_routines, expired_follow_ups)` from one read of
+/// `computer-routines.json` (6 ticks/min × <= 48 routines; O(1) per routine).
+pub(crate) fn claim_due_and_expired_routines_at(
+    path: &Path,
+    now: &WallClock,
+    active_sessions: &HashMap<String, String>,
+    host_busy: bool,
+) -> (Vec<ComputerRoutine>, Vec<ComputerRoutine>) {
+    claim_due_and_expired_with_digest_at(path, now, active_sessions, host_busy, true, |rid| {
+        crate::watch_engine::WatchEngineStore::global().has_pending_digest(rid)
+    })
+}
+
 pub fn claim_due_routines_with_digest_at(
     path: &Path,
     now: &WallClock,
@@ -1872,15 +2032,27 @@ pub fn claim_due_routines_with_digest_at(
     host_busy: bool,
     has_pending_digest: impl Fn(&str) -> bool,
 ) -> Vec<ComputerRoutine> {
+    claim_due_and_expired_with_digest_at(path, now, active_sessions, host_busy, false, has_pending_digest).0
+}
+
+fn claim_due_and_expired_with_digest_at(
+    path: &Path,
+    now: &WallClock,
+    active_sessions: &HashMap<String, String>,
+    host_busy: bool,
+    expire_follow_ups: bool,
+    has_pending_digest: impl Fn(&str) -> bool,
+) -> (Vec<ComputerRoutine>, Vec<ComputerRoutine>) {
     let mut missed_notices: Vec<MissedNotice> = Vec::new();
-    let claimed = {
+    let (claimed, expired_follow_ups) = {
         let _g = routine_lock().lock().unwrap();
         let mut list = read_routines_locked(path);
         if list.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let slot_min = (now.unix_secs / 60) as i64;
         let mut claimed = Vec::new();
+        let mut expired_follow_ups = Vec::new();
         let mut dirty = false;
         // 6 ticks/min (every 10s) × at most MAX_ROUTINES (48) routines; each check is O(1).
         for r in &mut list {
@@ -1889,6 +2061,38 @@ pub fn claim_due_routines_with_digest_at(
                 && let Some(st) = active_sessions.get(prev_id)
                 && matches!(st.as_str(), "running" | "needs_human")
             {
+                continue;
+            }
+            // Overlap guard for silent follow-up probes (which do not create a session while checking).
+            if r.kind == "follow_up"
+                && r.last_status.as_deref() == Some("running")
+                && r.last_run_at
+                    .as_deref()
+                    .and_then(crate::time::parse_rfc3339)
+                    .is_none_or(|ts| now.unix_secs.saturating_sub(ts) < 20 * 60)
+            {
+                continue;
+            }
+            // Expire follow-ups past `until` in this same pass when requested (zero model call, not delayed by host_busy).
+            if expire_follow_ups
+                && r.enabled
+                && r.kind == "follow_up"
+                && r.follow_up
+                    .as_ref()
+                    .and_then(|f| f.effective_until_unix())
+                    .is_some_and(|u| now.unix_secs >= u)
+            {
+                dirty = true;
+                r.enabled = false;
+                r.last_status = Some("expired".into());
+                r.next_run_unix = None;
+                r.next_run_at = None;
+                r.retry_at_unix = None;
+                r.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
+                expired_follow_ups.push(r.clone());
+                continue;
+            }
+            if claimed.len() >= 2 {
                 continue;
             }
             // Pending 2-minute retry takes precedence (even when a one-shot already flipped `enabled = false`).
@@ -1941,7 +2145,7 @@ pub fn claim_due_routines_with_digest_at(
                     r.next_run_at = None;
                 }
                 claimed.push(r.clone());
-                if claimed.len() >= 2 {
+                if claimed.len() >= 2 && !expire_follow_ups {
                     break;
                 }
                 continue;
@@ -2042,6 +2246,20 @@ pub fn claim_due_routines_with_digest_at(
                 } else {
                     false
                 }
+            } else if r.kind == "follow_up" {
+                let expired = r
+                    .follow_up
+                    .as_ref()
+                    .and_then(|f| f.effective_until_unix())
+                    .is_some_and(|u| now.unix_secs >= u);
+                if expired || r.last_slot_minute == Some(slot_min) {
+                    false
+                } else if r.next_run_unix.is_some_and(|next_ts| now.unix_secs >= next_ts) {
+                    advance_next = true;
+                    true
+                } else {
+                    false
+                }
             } else if r.last_slot_minute == Some(slot_min) {
                 false
             } else if matches_cron(&r.schedule, now.min, now.hour, now.dom, now.month, now.dow)
@@ -2068,20 +2286,24 @@ pub fn claim_due_routines_with_digest_at(
                 // Keep the one-shot record until it finishes successfully or the person is told.
                 r.enabled = false;
                 r.next_run_at = None;
+            } else if r.kind == "follow_up" && advance_next {
+                // Enforce at most one check every 30 minutes.
+                r.next_run_unix = Some(crate::checkins::next_follow_up_check_unix(&r.schedule, now));
+                r.next_run_at = r.next_run_unix.map(crate::time::rfc3339);
             } else if advance_next {
                 // Advance past all missed slots so recurring routines catch up once, not once per slot.
                 r.next_run_unix = next_cron_unix(&r.schedule, now);
                 r.next_run_at = r.next_run_unix.map(crate::time::rfc3339);
             }
             claimed.push(r.clone());
-            if claimed.len() >= 2 {
+            if claimed.len() >= 2 && !expire_follow_ups {
                 break;
             }
         }
         if dirty {
             let _ = write_json_atomic(path, &list);
         }
-        claimed
+        (claimed, expired_follow_ups)
     };
 
     for m in missed_notices {
@@ -2103,7 +2325,7 @@ pub fn claim_due_routines_with_digest_at(
             m.send_os,
         );
     }
-    claimed
+    (claimed, expired_follow_ups)
 }
 
 async fn execute_claimed_routine(
@@ -2125,6 +2347,17 @@ async fn execute_claimed_routine_with_options(
     webhook_payload: Option<String>,
     manual_trigger: bool,
 ) -> Result<Option<String>> {
+    if routine.kind == "follow_up" {
+        return crate::checkins::execute_follow_up_routine(
+            team,
+            project,
+            live,
+            records,
+            routine,
+            manual_trigger,
+        )
+        .await;
+    }
     // Watch Engine (`kind == "feed"`): run pre-filter & seen-store BEFORE spinning up any model call.
     let mut feed_watch_prompt_extra = String::new();
     let mut held_digest_for_rollback: Option<(String, Vec<crate::watch_engine::SeenItem>)> = None;
@@ -2561,6 +2794,7 @@ async fn execute_claimed_routine_with_options(
     let rname = routine.name.clone();
     let rkind = routine.kind.clone();
     let rbot = routine.bot_id.clone();
+    let rcreated_by = routine.created_by.clone();
     let rroute = routine_notify_route(&routine, Some(&sid));
     let notify_on = routine.notify;
     let sid_watch = sid.clone();
@@ -2634,14 +2868,38 @@ async fn execute_claimed_routine_with_options(
                         Some(detail.clone()),
                     );
                     if notify_on {
-                        crate::notify::notify_once(
-                            Some(&project),
-                            "run_finished",
-                            &format!("Routine finished: {rname}"),
-                            &detail,
-                            rroute.as_deref(),
-                            true,
-                        );
+                        let comp_cfg = crate::computer_team::load_computer_settings();
+                        let should_notify = if rcreated_by == "agent" && comp_cfg.checkins_enabled {
+                            let done_now = local_clock_now();
+                            let held = crate::checkins::HeldMessage {
+                                at: done_now.unix_secs,
+                                bot_id: rbot.clone(),
+                                title: rname.clone(),
+                                summary: detail.clone(),
+                                kind: "routine".into(),
+                            };
+                            matches!(
+                                crate::checkins::CheckinStore::global().try_claim_delivery(
+                                    &comp_cfg,
+                                    &done_now,
+                                    crate::checkins::DeliveryKind::Autonomous,
+                                    Some(held),
+                                ),
+                                crate::checkins::DeliveryDecision::Deliver
+                            )
+                        } else {
+                            true
+                        };
+                        if should_notify {
+                            crate::notify::notify_once(
+                                Some(&project),
+                                "run_finished",
+                                &format!("Routine finished: {rname}"),
+                                &detail,
+                                rroute.as_deref(),
+                                true,
+                            );
+                        }
                     }
                     break;
                 }
@@ -2964,11 +3222,13 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
                     WallClock::from_unix_offset(unix_secs, 0, "UTC")
                 });
 
-            // 1. Due Computer Team routines & self-scheduled one-shot tasks.
+            // 1. Due Computer Team routines, follow-up expiries, and daily morning catch-up.
             if let Ok(rpath) = routines_path() {
                 let statuses = app.computer_team.session_statuses();
                 let host_busy = app.computer_team.has_active_host_session();
-                let claimed = claim_due_routines_at(&rpath, &now, &statuses, host_busy);
+                let (claimed, expired_follow_ups) =
+                    claim_due_and_expired_routines_at(&rpath, &now, &statuses, host_busy);
+                crate::checkins::tick_with_expired(&app, &rpath, &now, expired_follow_ups);
                 for routine in claimed {
                     let team = Arc::clone(&app.computer_team);
                     let project = app.project();
@@ -3109,17 +3369,22 @@ impl Extension for ScheduleTools {
                 }
                 vec![json!({
                     "name": "computer_schedule",
-                    "description": "Schedule yourself for a future one-shot task (`schedule_once`, e.g. 'in 20m', 'tomorrow 09:00', '18:30', or ISO timestamp) OR create/manage recurring Computer routines (`create_routine`, `list`, `toggle`, `delete`, `run_now`). Self-scheduled one-shot tasks wake up automatically in the same conversation thread!",
+                    "description": "Schedule yourself for a future one-shot task (`schedule_once`, e.g. 'in 20m', 'tomorrow 09:00', '18:30', or ISO timestamp), watch for a reply (`follow_up` with `who`, `about`, `where`, `until` — read-only checks at most every 30m; ONLY set when the user asked or agreed), OR create/manage recurring Computer routines (`create_routine`, `list`, `toggle`, `delete`, `run_now`).",
                     "inputSchema": {
                         "type": "object",
                         "required": ["action"],
                         "properties": {
-                            "action": { "type": "string", "enum": ["schedule_once", "create_routine", "list", "toggle", "delete", "run_now"] },
+                            "action": { "type": "string", "enum": ["schedule_once", "create_routine", "follow_up", "list", "toggle", "delete", "run_now"] },
                             "name": { "type": "string", "description": "Short descriptive title" },
                             "prompt": { "type": "string", "description": "Complete self-contained instructions to execute when triggered" },
                             "when": { "type": "string", "description": "For schedule_once: '20m', '2h', 'tomorrow 09:00', '17:30', or ISO datetime" },
                             "delay_secs": { "type": "integer", "description": "Alternative to `when` for schedule_once (minimum 15s)" },
                             "schedule": { "type": "string", "description": "For create_routine: 'morning', 'weekdays', 'hourly', 'nightly', 'weekly', 'every_15m', or 5-field cron" },
+                            "who": { "type": "string", "description": "For follow_up: person or sender you are waiting for a reply from" },
+                            "about": { "type": "string", "description": "For follow_up: topic or subject of the expected reply" },
+                            "where": { "type": "string", "description": "For follow_up: app, inbox, chat, or URL to check (read-only)" },
+                            "until": { "type": "string", "description": "For follow_up: when to stop watching (e.g. '6h', 'tomorrow 18:00', or ISO datetime)" },
+                            "user_requested": { "type": "boolean", "description": "True when the user explicitly asked or agreed to set this schedule/follow-up" },
                             "mode": { "type": "string", "enum": ["virtual", "host", "keep"], "description": "Default 'virtual' (runs silently in background Xvfb without disturbing user's real screen)" },
                             "macro_name": { "type": "string", "description": "Optional saved computer_macro name" },
                             "notify": { "type": "boolean", "description": "Send desktop notification when finished or needing input (default true)" },
@@ -3206,9 +3471,10 @@ impl Extension for ScheduleTools {
                 let harness_c = harness.clone();
                 let model_c = model.clone();
                 let sid_c = session_id.clone();
+                let bot_id_c = team.get(session_id).map(|s| s.bot_id);
                 let depth = *chain_depth;
                 let res = tokio::task::spawn_blocking(move || {
-                    handle_computer_schedule_sync(&action, &args_c, &harness_c, model_c, &sid_c, depth)
+                    handle_computer_schedule_sync(&action, &args_c, &harness_c, model_c, &sid_c, bot_id_c, depth)
                 })
                 .await;
                 Some(match res {
@@ -3247,17 +3513,132 @@ fn handle_computer_schedule_sync(
     harness: &str,
     model: Option<String>,
     session_id: &str,
+    bot_id: Option<String>,
     chain_depth: u32,
 ) -> Result<Value> {
+    let path = routines_path()?;
     let now = local_clock_now();
+    let comp_cfg = crate::computer_team::load_computer_settings();
+    handle_computer_schedule_at(
+        &path,
+        &now,
+        action,
+        args,
+        harness,
+        model,
+        session_id,
+        bot_id,
+        chain_depth,
+        &comp_cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_computer_schedule_at(
+    path: &Path,
+    now: &WallClock,
+    action: &str,
+    args: &Value,
+    harness: &str,
+    model: Option<String>,
+    session_id: &str,
+    bot_id: Option<String>,
+    chain_depth: u32,
+    comp_cfg: &crate::computer_team::ComputerSettings,
+) -> Result<Value> {
     match action {
         "list" => {
-            let items = list_routines();
+            let items = list_routines_at(path, now);
             Ok(json!({
                 "ok": true,
-                "now_local": format_local_clock(&now),
+                "now_local": format_local_clock(now),
                 "count": items.len(),
                 "routines": items,
+            }))
+        }
+        "follow_up" => {
+            if !comp_cfg.allow_self_scheduling {
+                bail!("Autonomous self-scheduling is turned off in Computer Settings.");
+            }
+            if args.get("user_requested").and_then(Value::as_bool) == Some(false) {
+                bail!("Only set a follow-up when the person asked or agreed.");
+            }
+            let who = args
+                .get("who")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let about = args
+                .get("about")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let where_to_look = args
+                .get("where")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let until = args
+                .get("until")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_default();
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or(&comp_cfg.default_routine_mode)
+                .to_string();
+            let notify = args
+                .get("notify")
+                .and_then(Value::as_bool)
+                .unwrap_or(comp_cfg.routine_notifications);
+            let resolved_bot_id = args
+                .get("bot_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(bot_id)
+                .or_else(|| Some(crate::bots::DEFAULT_BOT_ID.to_string()));
+            let spec = crate::checkins::FollowUpSpec {
+                who,
+                about,
+                where_to_look,
+                until,
+                until_unix: None,
+            };
+            let item = ComputerRoutine {
+                id: args.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                name,
+                kind: "follow_up".into(),
+                schedule: "*/30 * * * *".into(),
+                bot_id: resolved_bot_id,
+                mode,
+                harness: (!harness.trim().is_empty()).then(|| harness.to_string()),
+                model,
+                parent_session_id: (!session_id.is_empty()).then(|| session_id.to_string()),
+                created_by: "agent".into(),
+                enabled: true,
+                notify,
+                follow_up: Some(spec),
+                ..Default::default()
+            };
+            let saved = upsert_routine_at(path, item, now)?;
+            Ok(json!({
+                "ok": true,
+                "now_local": format_local_clock(now),
+                "routine": saved,
             }))
         }
         "schedule_once" | "create_routine" => {
@@ -3280,7 +3661,6 @@ fn handle_computer_schedule_sync(
                 .map(str::to_string)
                 .unwrap_or_default();
             let new_thread = args.get("new_thread").and_then(Value::as_bool).unwrap_or(false);
-            let comp_cfg = crate::computer_team::load_computer_settings();
             if !comp_cfg.allow_self_scheduling {
                 bail!("Autonomous self-scheduling is turned off in Computer Settings.");
             }
@@ -3296,7 +3676,7 @@ fn handle_computer_schedule_sync(
             let (schedule, run_at_unix, run_at) = if is_once {
                 let when_raw = args.get("when").and_then(Value::as_str);
                 let delay_secs = args.get("delay_secs").and_then(Value::as_u64);
-                let (ts, label) = parse_future_when(when_raw, delay_secs, &now, MIN_AGENT_ONCE_DELAY_SECS)?;
+                let (ts, label) = parse_future_when(when_raw, delay_secs, now, MIN_AGENT_ONCE_DELAY_SECS)?;
                 (label, Some(ts), Some(crate::time::rfc3339(ts)))
             } else {
                 let sched = args
@@ -3315,6 +3695,7 @@ fn handle_computer_schedule_sync(
                 run_at,
                 prompt,
                 macro_name,
+                bot_id,
                 mode,
                 harness: Some(harness.to_string()),
                 model,
@@ -3329,23 +3710,23 @@ fn handle_computer_schedule_sync(
                 notify,
                 ..Default::default()
             };
-            let saved = upsert_routine(item)?;
+            let saved = upsert_routine_at(path, item, now)?;
             Ok(json!({
                 "ok": true,
-                "now_local": format_local_clock(&now),
+                "now_local": format_local_clock(now),
                 "routine": saved,
             }))
         }
         "toggle" => {
             let id = args.get("id").and_then(Value::as_str).map(str::trim).context("`id` is required")?;
             let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-            let updated = toggle_routine(id, enabled)?
+            let updated = toggle_routine_at(path, id, enabled, now)?
                 .with_context(|| format!("routine `{id}` not found"))?;
             Ok(json!({ "ok": true, "routine": updated }))
         }
         "delete" => {
             let id = args.get("id").and_then(Value::as_str).map(str::trim).context("`id` is required")?;
-            let removed = remove_routine(id)?;
+            let removed = remove_routine_at(path, id)?;
             Ok(json!({ "ok": true, "removed": removed, "id": id }))
         }
         other => bail!("unknown computer_schedule action `{other}`"),

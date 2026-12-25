@@ -152,8 +152,150 @@ struct Press {
     receipt: Receipt,
 }
 
+/// What a call to a connected account does, read from the tool's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Press(Kind),
+    /// An event, a page, a row: something is made or altered there.
+    Change,
+}
+
+/// A send, payment, deletion or change through a connected account, and what the service answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    act: Act,
+    server: String,
+    what: String,
+    receipt: Receipt,
+}
+
+/// How a connector call ended. The service's own answer is the receipt.
+pub enum Answer<'a> {
+    Result(&'a Value),
+    /// It answered with an error of its own, so it did not do it.
+    Refused,
+    /// The line broke. It may have been done.
+    Lost,
+}
+
+/// Marks a connector's result for [`Evidence::note`]: `answered`, `refused` or `lost`.
+pub const CALL_MARK: &str = "taskmaster/call";
+pub const DRAFTED: &str = "Draft created in Inbox. Nothing was sent. Wait for the user to review it.";
+
+fn act_of(tool: &str) -> Option<Act> {
+    let mut spaced = String::new();
+    let mut lower = false;
+    for c in tool.chars() {
+        if c.is_uppercase() && lower {
+            spaced.push(' ');
+        }
+        lower = c.is_lowercase();
+        spaced.push(c);
+    }
+    let low = words(&spaced);
+    if low.contains(" draft ") || low.contains(" drafts ") {
+        return None;
+    }
+    // The first verb decides: "get_post" reads, "post_message" sends.
+    low.split_whitespace().find_map(|w| match w {
+        "get" | "list" | "search" | "read" | "find" | "fetch" | "query" | "lookup" | "describe" | "download" | "export" | "check" | "count" | "view" => Some(None),
+        "send" | "post" | "reply" | "respond" | "publish" | "forward" | "submit" | "tweet" | "invite" => Some(Some(Act::Press(Kind::Send))),
+        "pay" | "purchase" | "buy" | "transfer" | "checkout" | "refund" | "donate" => Some(Some(Act::Press(Kind::Money))),
+        "delete" | "trash" | "remove" | "erase" => Some(Some(Act::Press(Kind::Delete))),
+        "create" | "add" | "update" | "edit" | "insert" | "set" | "move" | "schedule" | "upload" | "write" | "append" | "rename" | "share" | "cancel" => Some(Some(Act::Change)),
+        _ => None,
+    })?
+}
+
+fn reads_only(tool: &str) -> bool {
+    let low = words(&tool.replace(['_', '-', '.'], " "));
+    ["get", "list", "search", "read", "find", "fetch", "query", "lookup", "describe", "view"].iter().any(|v| low.contains(&format!(" {v} ")))
+}
+
+/// `None` for a call that only reads.
+pub fn call(server: &str, tool: &str, args: &Value, answer: Answer) -> Option<Call> {
+    let act = act_of(tool)?;
+    let keys: &[&str] = if act == Act::Change {
+        &["title", "summary", "name", "subject", "text", "content"]
+    } else {
+        &["body", "message", "text", "content", "comment", "status", "subject", "title"]
+    };
+    let what = keys.iter().find_map(|k| args.get(*k).and_then(Value::as_str).filter(|v| !v.trim().is_empty())).unwrap_or("").chars().take(200).collect();
+    let mut name = server.trim().chars();
+    let server = name.next().map(|c| c.to_uppercase().collect::<String>() + name.as_str()).unwrap_or_else(|| "The account".into());
+    let receipt = match answer {
+        Answer::Result(result) => answered(act, result),
+        Answer::Refused => Receipt::Failed,
+        Answer::Lost => Receipt::Unknown,
+    };
+    Some(Call { act, server, what, receipt })
+}
+
+/// Read a tool's result. Anything short of a plain yes stays unknown.
+fn answered(act: Act, result: &Value) -> Receipt {
+    let text: String = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n").chars().take(20_000).collect();
+    let low = words(&text.chars().take(600).collect::<String>());
+    if result["isError"] == true {
+        // A service that gave up waiting does not know either.
+        let gave_up = [" timeout ", " timed out ", " may have ", " unknown whether "].iter().any(|p| low.contains(p));
+        return if gave_up { Receipt::Unknown } else { Receipt::Failed };
+    }
+    if result.get("pendingElicitation").is_some() || result.pointer("/_meta/elicitation").is_some() {
+        return Receipt::Unknown;
+    }
+    let data = result.get("structuredContent").cloned().filter(Value::is_object).or_else(|| serde_json::from_str(text.trim()).ok()).unwrap_or(Value::Null);
+    if data.is_object() {
+        let no = |k: &str| data[k] == false;
+        let error = ["error", "errors"].iter().any(|k| match &data[*k] {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(list) => !list.is_empty(),
+            Value::Object(map) => !map.is_empty(),
+            _ => true,
+        });
+        let state = data["status"].as_str().unwrap_or("").to_ascii_lowercase();
+        if no("ok") || no("success") || error || matches!(state.as_str(), "failed" | "error" | "rejected" | "declined") {
+            return Receipt::Failed;
+        }
+        if matches!(state.as_str(), "draft" | "pending" | "queued" | "processing" | "requires_action") {
+            return Receipt::Unknown;
+        }
+        return Receipt::Confirmed;
+    }
+    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let unsure = first.is_empty() || is_error(first) || low.starts_with(" error ") || (act == Act::Press(Kind::Send) && low.contains(" draft "));
+    if unsure { Receipt::Unknown } else { Receipt::Confirmed }
+}
+
+impl Call {
+    pub fn finding(&self) -> Finding {
+        let s = &self.server;
+        let quoted = quote(&self.what).map(|q| format!("“{q}”"));
+        let what = quoted.clone().unwrap_or_else(|| if self.act == Act::Change { "the change".into() } else { "the message".into() });
+        let start = quoted.unwrap_or_else(|| "The message".into());
+        let (state, text) = match (self.receipt, self.act) {
+            (Receipt::Confirmed, Act::Press(Kind::Send)) => (State::Confirmed, format!("{s} answered that {what} was sent.")),
+            (Receipt::Confirmed, Act::Press(Kind::Money)) => (State::Confirmed, format!("{s} answered that the payment or order went through.")),
+            (Receipt::Confirmed, Act::Press(Kind::Delete)) => (State::Confirmed, format!("{s} answered that it was deleted.")),
+            (Receipt::Confirmed, Act::Change) => (State::Confirmed, format!("{s} answered that {what} was saved.")),
+            (Receipt::Failed, Act::Press(Kind::Send)) => (State::Missing, format!("{start} was not sent. {s} answered with an error.")),
+            (Receipt::Failed, Act::Press(Kind::Money)) => (State::Missing, format!("The payment or order did not go through. {s} answered with an error.")),
+            (Receipt::Failed, Act::Press(Kind::Delete)) => (State::Missing, format!("Nothing was deleted. {s} answered with an error.")),
+            (Receipt::Failed, Act::Change) => (State::Missing, format!("{s} answered with an error, so {what} was not saved.")),
+            (_, Act::Change) => (State::Unknown, format!("{s} did not say whether {what} was saved. Look there before trying again.")),
+            (_, Act::Press(Kind::Send)) => (State::Unknown, format!("{s} did not say whether {what} was sent. Look there before sending it again.")),
+            (_, Act::Press(Kind::Money)) => (State::Unknown, format!("{s} did not say whether the payment or order went through. Look there before trying again.")),
+            (_, Act::Press(Kind::Delete)) => (State::Unknown, format!("{s} did not say whether it was deleted.")),
+        };
+        Finding::new(state, false, text)
+    }
+}
+
 #[derive(Default)]
 struct Touched {
+    calls: Vec<Call>,
+    /// Messages put in the Inbox for a yes. Nothing left with them.
+    drafts: usize,
     made: Vec<Made>,
     folders: Vec<PathBuf>,
     promises: Vec<Promise>,
@@ -292,7 +434,26 @@ impl Evidence {
                     t.outbound = true;
                 }
             }
-            "connector_call" | "handoff_to_bot" | "t3_code_prompt" | "meet_chat" | "meet_speak" => t.outbound = true,
+            "connector_call" => {
+                let mark = out.pointer("/_meta").and_then(|m| m.get(CALL_MARK)).and_then(Value::as_str);
+                let answer = match mark {
+                    Some("answered") => Answer::Result(out),
+                    Some("refused") => Answer::Refused,
+                    Some(_) => Answer::Lost,
+                    // Stopped before it reached the service.
+                    None => {
+                        t.drafts += usize::from(out.pointer("/content/0/text").and_then(Value::as_str) == Some(DRAFTED));
+                        return;
+                    }
+                };
+                let input = args["arguments"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| args["arguments"].clone());
+                match call(arg("server"), arg("tool"), &input, answer) {
+                    Some(c) => push_capped(&mut t.calls, c),
+                    // Nothing known that it reads: count it as something that may have left.
+                    None => t.outbound |= !reads_only(arg("tool")),
+                }
+            }
+            "handoff_to_bot" | "t3_code_prompt" | "meet_chat" | "meet_speak" => t.outbound = true,
             "computer_act" | "dexter" | "dexter_act" => {
                 t.loose = true;
                 t.outbound |= desktop_leaves(args);
@@ -303,7 +464,8 @@ impl Evidence {
 
     /// Something was sent, paid or deleted through the gate, or an attempt was made to.
     pub fn pressed(&self) -> bool {
-        !self.0.lock().unwrap().presses.is_empty()
+        let t = self.0.lock().unwrap();
+        !t.presses.is_empty() || !t.calls.is_empty()
     }
 
     pub fn press_count(&self) -> usize {
@@ -313,14 +475,17 @@ impl Evidence {
     /// Something may have left this computer, so this run must never be repeated.
     pub fn may_have_left(&self) -> bool {
         let t = self.0.lock().unwrap();
-        t.outbound || !t.presses.is_empty()
+        t.outbound || !t.presses.is_empty() || !t.calls.is_empty()
     }
 
     /// Called just before the button goes down: from here on it may have happened.
     pub fn pressing(&self, commit: &Commit, before: Option<PageView>) -> Option<usize> {
         let kind = commit.kind()?;
         let text = needle(commit);
-        let host = crate::chrome_extension::extract_host(&commit.page).unwrap_or_default();
+        let host = match commit.page.strip_prefix("app://") {
+            Some(app) => app.to_string(),
+            None => crate::chrome_extension::extract_host(&commit.page).unwrap_or_default(),
+        };
         let mut t = self.0.lock().unwrap();
         t.presses.push(Press { kind, text, host, before, receipt: Receipt::Unknown });
         Some(t.presses.len() - 1)
@@ -346,6 +511,10 @@ impl Evidence {
     pub fn last_press(&self) -> Option<(usize, String)> {
         let t = self.0.lock().unwrap();
         t.presses.last().map(|p| (t.presses.len() - 1, p.text.clone()))
+    }
+
+    pub fn last_press_in_app(&self) -> bool {
+        self.0.lock().unwrap().presses.last().and_then(|p| p.before.as_ref()).is_some_and(|b| b.url.starts_with("app://"))
     }
 
     /// The page at the end of the run. Text still in the box counts as unsent only if it is
@@ -397,6 +566,7 @@ impl Evidence {
                 };
                 press_finding(p, receipt)
             })
+            .chain(t.calls.iter().map(Call::finding))
             .collect()
     }
 }
@@ -644,6 +814,8 @@ pub struct Claims {
     /// A reminder the reply speaks of that no tool of ours set. True when nothing else could have.
     loose_promise: Option<bool>,
     said_sent: Option<Kind>,
+    /// All that happened is a draft waiting for the person's yes.
+    only_drafted: bool,
 }
 
 impl Claims {
@@ -887,7 +1059,7 @@ impl Evidence {
     pub fn claims(&self, request: &str, reply: &str, steps: &[ComputerStep], home: &Path) -> Claims {
         let t = self.0.lock().unwrap();
         let acted = steps.iter().any(|s| !only_looks(s));
-        let mut out = Claims { files: Vec::new(), promises: Vec::new(), loose_promise: None, said_sent: None };
+        let mut out = Claims { files: Vec::new(), promises: Vec::new(), loose_promise: None, said_sent: None, only_drafted: false };
         // Talk about earlier work is not a claim about this run.
         if !acted && !asks_for_work(request) {
             return out;
@@ -969,9 +1141,10 @@ impl Evidence {
         if says_reminder && t.promises.is_empty() {
             out.loose_promise = Some(!acted);
         }
-        if !t.presses.is_empty() {
+        if !t.presses.is_empty() || t.calls.iter().any(|c| matches!(c.act, Act::Press(_))) {
             out.said_sent = None;
         }
+        out.only_drafted = t.drafts > 0 && !t.outbound;
         out
     }
 }
@@ -1245,6 +1418,7 @@ fn promise(p: &Promise, store: &[ComputerRoutine], now: &WallClock) -> Finding {
 fn look(evidence: &Evidence, claims: &Claims, at: &Places, routines: impl FnOnce() -> (Vec<ComputerRoutine>, WallClock)) -> Vec<Finding> {
     let mut out = evidence.press_findings();
     match claims.said_sent {
+        Some(_) if claims.only_drafted => out.push(Finding::new(State::Missing, false, "Nothing was sent yet. The draft waits in your Inbox for your yes.".into())),
         Some(Kind::Send) => out.push(Finding::new(State::Unknown, false, "No receipt was seen for what was sent.".into())),
         Some(Kind::Money) => out.push(Finding::new(State::Unknown, false, "No receipt was seen for the payment or order.".into())),
         _ => {}
@@ -1673,5 +1847,51 @@ mod tests {
         let begun = Instant::now();
         assert_eq!(one(&d.look("I saved budget.xlsx to Documents.")).1, State::Unknown);
         assert!(begun.elapsed() < Duration::from_millis(300), "{:?}", begun.elapsed());
+    }
+
+    #[test]
+    fn a_connected_account_answers_for_itself() {
+        let args = json!({ "to": "priya@example.com", "body": "Practice is at six." });
+        let text = |t: &str| json!({ "content": [{ "type": "text", "text": t }], "isError": false });
+        let state = |tool: &str, answer: Answer| call("gmail", tool, &args, answer).map(|c| c.finding().state);
+        let said = |tool: &str, t: &str| state(tool, Answer::Result(&text(t)));
+
+        assert_eq!(said("send_email", r#"{"id":"18f","labelIds":["SENT"]}"#), Some(State::Confirmed));
+        assert_eq!(said("sendEmail", "Email sent successfully with ID: 18f"), Some(State::Confirmed));
+        assert_eq!(said("slack_post_message", r#"{"ok":false,"error":"not_in_channel"}"#), Some(State::Missing));
+        assert_eq!(said("send_email", "Error: invalid recipient"), Some(State::Unknown));
+        assert_eq!(said("send_email", r#"{"status":"queued"}"#), Some(State::Unknown));
+        assert_eq!(said("send_email", ""), Some(State::Unknown));
+        assert_eq!(said("send_email", "Draft saved"), Some(State::Unknown));
+        assert_eq!(state("send_email", Answer::Refused), Some(State::Missing));
+        assert_eq!(state("send_email", Answer::Lost), Some(State::Unknown));
+        let slow = json!({ "content": [{ "type": "text", "text": "Request timed out" }], "isError": true });
+        assert_eq!(state("send_email", Answer::Result(&slow)), Some(State::Unknown));
+        for reads in ["get_post", "list_messages", "search_email", "create_draft"] {
+            assert_eq!(said(reads, "ok"), None, "{reads}");
+        }
+        let c = call("gmail", "send_email", &args, Answer::Result(&text(r#"{"id":"1"}"#))).unwrap().finding();
+        assert_eq!(c.text, "Gmail answered that “Practice is at six.” was sent.");
+        assert!(!c.repairable);
+    }
+
+    #[test]
+    fn a_draft_is_not_a_send_and_a_call_is_never_repeated() {
+        let args = json!({ "server": "gmail", "tool": "send_email", "arguments": { "body": "Practice is at six." } });
+        let at = Places { home: PathBuf::from("/nowhere"), work: PathBuf::from("/nowhere/w"), started: 0 };
+        let none = || (Vec::new(), WallClock::from_unix_offset(0, 0, "UTC"));
+        let e = Evidence::default();
+        e.note("connector_call", &args, &json!({ "content": [{ "type": "text", "text": DRAFTED }], "isError": false }));
+        assert!(!e.may_have_left() && !e.pressed());
+        let steps = [step("connector_call")];
+        let lie = look(&e, &e.claims("Email Priya", "I sent the email to Priya.", &steps, &at.home), &at, none);
+        assert_eq!(lie[0].state, State::Missing);
+        assert!(lie[0].text.contains("Inbox"));
+        assert!(look(&e, &e.claims("Email Priya", "The draft is ready for you to review.", &steps, &at.home), &at, none).is_empty());
+
+        e.note("connector_call", &args, &json!({ "content": [{ "type": "text", "text": "{\"id\":\"1\"}" }], "_meta": { CALL_MARK: "answered" } }));
+        assert!(e.may_have_left() && e.pressed());
+        let done = look(&e, &e.claims("Email Priya", "I sent the email to Priya.", &steps, &at.home), &at, none);
+        assert_eq!(done.iter().map(|f| f.state).collect::<Vec<_>>(), [State::Confirmed]);
     }
 }

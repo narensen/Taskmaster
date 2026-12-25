@@ -10,7 +10,9 @@ function lookAtPage(needle, roots) {
   const BUSY = /^(sending|posting|submitting|publishing|uploading|processing)\b/i;
   const count = (raw) => {
     if (!needle) return 0;
-    if (needle.length < 12) return raw.split('\n').filter((l) => lc(l) === needle).length;
+    // A short word is counted only as a line of its own, or after a name: "You: ok". A file name is
+    // special enough to be found anywhere.
+    if (needle.length < 12 && !/\S\.[a-z0-9]{2,5}$/.test(needle)) return raw.split('\n').map(lc).filter((l) => l === needle || (l.endsWith(`: ${needle}`) && l.length < needle.length + 40)).length;
     return lc(raw).split(needle).length - 1;
   };
   const seen = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.opacity !== '0'; };

@@ -41,6 +41,7 @@ pub mod computer_team;
 pub mod computer_use;
 pub mod preview_codec;
 pub mod desktop_capture;
+mod desktop_look;
 pub mod desktop_overlay;
 pub mod dexter;
 pub mod t3_code;

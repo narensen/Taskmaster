@@ -86,6 +86,12 @@ pub(super) async fn reply(headers: HeaderMap, Json(body): Json<ExtensionReply>) 
     ok(json!({ "matched": matched }))
 }
 
+/// From before 2.3, the first that reads a page beside its own scripts.
+fn outdated(version: &str) -> bool {
+    let mut parts = version.trim().split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < (2, 3)
+}
+
 #[derive(Deserialize, Default)]
 pub(super) struct StreamQuery {
     #[serde(default)]
@@ -102,6 +108,18 @@ pub(super) async fn stream(
 ) -> Result<Response, super::ApiError> {
     check_origin(&headers)?;
     let hub = ChromeExtensionHub::global();
+    if outdated(&query.version) {
+        // Once while the daemon runs, however often Chrome reconnects.
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            crate::notify::push_inbox(
+                "extension_old",
+                "Reload the Taskmaster extension",
+                "Chrome still runs an older copy, which cannot check what was sent on many sites. Open chrome://extensions and press the reload arrow on Taskmaster Browser Bridge.",
+                None,
+            );
+        });
+    }
     let guard = hub.attach_stream(query.version, query.browser);
     let session_id = guard.session_id.clone();
 

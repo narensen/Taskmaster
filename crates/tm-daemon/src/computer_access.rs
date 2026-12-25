@@ -1295,14 +1295,18 @@ pub(crate) async fn run_saved_macro(
             .with_context(|| format!("macro `{name}` failed"))?;
         Ok(json!({ "ok": true, "macro": mac.name, "kind": "browser_batch", "result": val }))
     } else {
-        cdp.guard_desktop("macro", &json!({ "steps": resolved })).await?;
+        let press = cdp.guard_desktop("macro", &json!({ "steps": resolved })).await?;
         let msg = tokio::task::spawn_blocking(move || {
             crate::computer_use::execute_action("batch", &json!({ "steps": resolved, "coord_space": "normalized" }))
         })
         .await
         .map_err(|e| anyhow::anyhow!("macro `{name}` panicked: {e}"))?
         .with_context(|| format!("macro `{name}` failed"))?;
-        Ok(json!({ "ok": true, "macro": mac.name, "kind": "computer_act", "result": msg }))
+        let receipt = match press {
+            Some(press) => cdp.desktop_receipt(press).await,
+            None => None,
+        };
+        Ok(json!({ "ok": true, "macro": mac.name, "kind": "computer_act", "result": msg, "receipt": receipt }))
     }
 }
 

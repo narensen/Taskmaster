@@ -1338,6 +1338,11 @@ pub fn cancel_task(server: &UserMcpServer, vault: &dyn SecretVault, task_id: &st
 
 /// Invoke one tool on a Streamable HTTP or pooled stdio MCP server (`tools/call`).
 /// Detects Elicitation payloads (`elicitation/create` / form / url) and captures them in memory.
+/// The service answered, and its answer was an error. Anything else may still have been done.
+pub fn service_refused(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with("MCP error from `")
+}
+
 pub fn call_http_tool(
     server: &UserMcpServer,
     vault: &dyn SecretVault,

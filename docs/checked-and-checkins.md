@@ -12,6 +12,12 @@ Today `goal_check` and `compute_verification` in `computer_team.rs` guess from t
   promise it says it set is in the routine store, enabled, with that time; a message it says it sent left a receipt.
 - A receipt for a send comes from what the browser shows after the press that `commit_gate.rs` let through (the text is now in
   the conversation or a sent notice appeared, and the box is empty). No receipt means "not confirmed". It never means "send again".
+- In the person's Chrome the extension reads the page beside its scripts, so a site that forbids eval is read too. The page
+  scripts are one copy, `extension/commit.js` and `extension/look.js`. A run keeps to its own tab.
+- For a connected account the service's own answer is the receipt, also for a draft sent later from the Inbox: the result is
+  added under the reply that made the draft. A broken line is "could not tell"; an error answer is "not sent".
+- For an app on the person's desktop, `desktop_look.rs` reads the window in front over the accessibility bus. An app that says
+  nothing there is read off the screen: the words left the place where they were typed and stand somewhere else.
 - Three results for each thing looked at: confirmed, missing, could not tell. Could not tell is never shown as failure or success.
 - Something missing gets one more turn through the existing `recovery` path, naming exactly what is missing. A send, a
   payment or a deletion is never repeated. If it is still missing, the person is told what is and is not done.

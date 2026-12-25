@@ -2060,6 +2060,19 @@ impl ComputerTeamManager {
         self.emit_stream(ev);
     }
 
+    /// A draft was sent after its run ended. Show what became of it under that run's reply.
+    pub(crate) fn add_finding(&self, id: &str, finding: &crate::outcome::Finding) {
+        self.update_session(id, |s| {
+            let mut ver = s.verification.take().unwrap_or_else(|| goal_check(&s.task, &s.steps));
+            let new = crate::outcome::checked(std::slice::from_ref(finding));
+            // The newest matters most, and the claim that it was still waiting is over.
+            ver.checked.retain(|c| !c.text.starts_with("Nothing was sent yet.") && !new.contains(c));
+            ver.checked.splice(0..0, new);
+            ver.checked.truncate(6);
+            s.verification = Some(ver);
+        });
+    }
+
     fn update_session(&self, id: &str, f: impl FnOnce(&mut ComputerSession)) {
         if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
             f(session);
@@ -4103,7 +4116,7 @@ impl TeamTools {
             self.manager.emit_card(&self.session_id, card.clone());
             crate::notify::push_inbox("draft_ready", &format!("Draft ready via {}", srv.name),
                 &card.prompt, Some(&format!("/inbox?bot={}&card={}", self.current_bot_id, card.id)));
-            return mcp_ok("Draft created in Inbox. Nothing was sent. Wait for the user to review it.");
+            return mcp_ok(crate::outcome::DRAFTED);
         }
         if srv.require_approval {
             let decision = self.manager.wait_for_human(&self.session_id, &grant.page, HumanHandoffPrompt {
@@ -4124,9 +4137,12 @@ impl TeamTools {
                 return mcp_err("Connector permissions changed. Check access again.");
             }
             let vault = crate::mesh::default_vault();
-            crate::mcp_http::call_http_tool(&srv, &vault, &tool, args)
-                .unwrap_or_else(|_| mcp_err("The connector could not complete the request."))
-        }).await.unwrap_or_else(|_| mcp_err("The connector request was interrupted."))
+            match crate::mcp_http::call_http_tool(&srv, &vault, &tool, args) {
+                Ok(result) => call_marked(result, "answered"),
+                Err(err) if crate::mcp_http::service_refused(&err) => call_marked(mcp_err("The connector refused the request."), "refused"),
+                Err(_) => call_marked(mcp_err("The connector did not answer. It may still have done it. Do not call it again; look there first."), "lost"),
+            }
+        }).await.unwrap_or_else(|_| call_marked(mcp_err("The connector request was interrupted. It may still have been done."), "lost"))
     }
 
     async fn run_one_specialist(
@@ -4422,7 +4438,12 @@ impl Extension for SteerAware {
         if let Some((browser, gate)) = &self.guard {
             gate.evidence.note(tool, args, &out);
             if let Some(press) = press {
-                browser.desktop_receipt(press).await;
+                // The bot is told too, or it may press again to be sure.
+                if let Some(hint) = browser.desktop_receipt(press).await
+                    && let Some(content) = out.get_mut("content").and_then(Value::as_array_mut)
+                {
+                    content.push(json!({ "type": "text", "text": hint }));
+                }
             }
         }
         if let Some((_, gate)) = &self.guard
@@ -6304,6 +6325,17 @@ fn mcp_ok(text: &str) -> Value {
         "content": [{ "type": "text", "text": text }],
         "isError": false,
     })
+}
+
+/// Say how a connector call ended, for the check after the run.
+fn call_marked(mut out: Value, how: &str) -> Value {
+    if let Some(map) = out.as_object_mut() {
+        let meta = map.entry("_meta").or_insert_with(|| json!({}));
+        if let Some(meta) = meta.as_object_mut() {
+            meta.insert(crate::outcome::CALL_MARK.into(), json!(how));
+        }
+    }
+    out
 }
 
 fn mcp_err(message: &str) -> Value {

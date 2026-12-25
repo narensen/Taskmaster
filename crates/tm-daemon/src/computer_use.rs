@@ -2751,6 +2751,13 @@ fn is_in_top_hud(x: i64, y: i64, sw: u32) -> bool {
 }
 
 /// Filter out OCR matches that fall inside Taskmaster's thick status card or 22px frame.
+/// Where these words stand on the screen, outside Taskmaster's own overlay. Blocking.
+pub(crate) fn find_on_screen(words: &str) -> Option<Vec<(i64, i64)>> {
+    let shot = capture_fresh_raw_screenshot(0).ok()?;
+    let found = filter_non_overlay_matches(ocr_find_text(&shot, words).ok()?);
+    Some(found.into_iter().map(|m| (m.cx, m.cy)).collect())
+}
+
 fn filter_non_overlay_matches(matches: Vec<OcrMatch>) -> Vec<OcrMatch> {
     let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
     let sw_i = sw as i64;

@@ -3326,7 +3326,10 @@ pub(crate) async fn send_bot_draft_card(
     let args = card.payload["arguments"].clone();
     let project = app.project();
     let actor = bot_id.clone();
-    let attempt = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+    let session_id = card.session_id.clone();
+    let (sent_with, sent_by, sent_args) = (server_name.clone(), tool_name.clone(), args.clone());
+    // The outer error is before the call: nothing left. The inner one is the call itself.
+    let attempt = tokio::task::spawn_blocking(move || -> anyhow::Result<anyhow::Result<Value>> {
         let srv = crate::mcp_user::bot_server(&project, &actor, &server_name)
             .ok_or_else(|| anyhow::anyhow!("Connector access changed."))?;
         if let Some(id) = card.payload["connector_id"].as_str() {
@@ -3341,13 +3344,31 @@ pub(crate) async fn send_bot_draft_card(
         anyhow::ensure!(crate::mcp_user::bot_server(&project, &actor, &server_name).as_ref() == Some(&srv),
             "Connector access changed.");
         let vault = crate::mesh::default_vault();
-        let result = crate::mcp_http::call_http_tool(&srv, &vault, &tool_name, args)?;
-        anyhow::ensure!(result.is_object() && result["isError"] != true, "Tool failed.");
-        Ok(result)
+        Ok(crate::mcp_http::call_http_tool(&srv, &vault, &tool_name, args))
     }).await;
-    let Ok(Ok(call_res)) = attempt else {
-        crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
-        return Err(fail(StatusCode::BAD_GATEWAY, "Delivery unconfirmed. Check connector access and the destination before retrying."));
+    use crate::outcome::{Answer, State};
+    let called = match &attempt {
+        Ok(Ok(Ok(result))) => Some(Answer::Result(result)),
+        Ok(Ok(Err(err))) if crate::mcp_http::service_refused(err) => Some(Answer::Refused),
+        Ok(Ok(Err(_))) | Err(_) => Some(Answer::Lost),
+        Ok(Err(_)) => None,
+    };
+    let finding = called.and_then(|answer| crate::outcome::call(&sent_with, &sent_by, &sent_args, answer)).map(|c| c.finding());
+    if let (Some(id), Some(finding)) = (&session_id, &finding) {
+        app.computer_team.add_finding(id, finding);
+    }
+    let call_res = match attempt {
+        Ok(Ok(Ok(result))) if result.is_object() && result["isError"] != true && finding.as_ref().is_none_or(|f| f.state != State::Missing) => result,
+        other => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            let why = match (other, finding) {
+                (Ok(Err(err)), _) => format!("Nothing was sent. {err:#}"),
+                (_, Some(f)) if f.state == State::Missing => f.text,
+                (_, Some(f)) => format!("Delivery unconfirmed. {}", f.text),
+                _ => "Delivery unconfirmed. Look there before trying again.".into(),
+            };
+            return Err(fail(StatusCode::BAD_GATEWAY, why));
+        }
     };
 
     let summary = call_res.to_string().chars().take(240).collect::<String>();

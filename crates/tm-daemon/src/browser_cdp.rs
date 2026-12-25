@@ -1034,6 +1034,8 @@ pub struct BrowserCdpTools {
     ext_labels: Mutex<HashMap<u64, String>>,
     /// The tab this run works in, in the person's Chrome. They may be looking at another one.
     chrome_tab: Mutex<Option<i64>>,
+    /// Where the last message was typed on the screen, for an app that only shows pixels.
+    typed_at: Mutex<Option<(i64, i64)>>,
 }
 
 
@@ -1065,6 +1067,7 @@ impl BrowserCdpTools {
             gate: None,
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
+            typed_at: Mutex::default(),
         })
     }
 
@@ -1080,6 +1083,7 @@ impl BrowserCdpTools {
             gate: Some(gate),
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
+            typed_at: Mutex::default(),
         })
     }
 
@@ -1095,6 +1099,7 @@ impl BrowserCdpTools {
             gate: None,
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
+            typed_at: Mutex::default(),
         })
     }
 
@@ -1110,6 +1115,7 @@ impl BrowserCdpTools {
             gate: None,
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
+            typed_at: Mutex::default(),
         })
     }
 
@@ -1129,6 +1135,7 @@ impl BrowserCdpTools {
             gate: None,
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
+            typed_at: Mutex::default(),
         })
     }
 
@@ -1282,6 +1289,13 @@ impl BrowserCdpTools {
     pub(crate) async fn look_again(&self) {
         let Some(evidence) = self.gate.as_ref().map(|g| &g.evidence) else { return };
         let Some((press, text)) = evidence.last_press() else { return };
+        if evidence.last_press_in_app() {
+            match tokio::time::timeout(Duration::from_millis(1_600), self.app_view(&text, false)).await {
+                Ok(Some(view)) => evidence.saw_again(press, &view),
+                _ => evidence.could_not_look_again(),
+            }
+            return;
+        }
         let read = async {
             if self.should_use_extension() {
                 return self.view(None, &Value::Null, &text).await;
@@ -1403,8 +1417,23 @@ impl BrowserCdpTools {
         let one = [args.clone()];
         let steps = args.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&one);
         let mut typed: Option<String> = None;
+        let on_page = crate::virtual_desktop::active_virtual_display().is_some() && is_cdp_reachable(self.port);
+        // On the person's own desktop the app in front is read, once for the whole call. The bot's
+        // separate desktop has no such window to ask, and theirs is none of its business.
+        let acts = steps.iter().any(|s| match s.get("action").and_then(Value::as_str).unwrap_or("") {
+            "click" | "click_text" => true,
+            "type" => s.get("press_enter").and_then(Value::as_bool) == Some(true),
+            "press" => presses(s.get("key").and_then(Value::as_str).unwrap_or("")),
+            _ => false,
+        });
+        let front = if acts && crate::virtual_desktop::active_virtual_display().is_none() {
+            tokio::task::spawn_blocking(crate::desktop_look::window).await.ok().flatten()
+        } else {
+            None
+        };
         for step in steps {
             let text = step.get("text").and_then(Value::as_str);
+            let in_app: Option<Commit>;
             let js = match step.get("action").and_then(Value::as_str).unwrap_or("") {
                 "click" => {
                     let at = |k: &str| step.get(k).and_then(Value::as_f64);
@@ -1414,24 +1443,35 @@ impl BrowserCdpTools {
                     let pixels = step.get("coord_space").or_else(|| args.get("coord_space")).and_then(Value::as_str) == Some("pixels")
                         || step.get("normalized").and_then(Value::as_bool) == Some(false);
                     match (x, y) {
-                        (Some(x), Some(y)) => crate::commit_gate::point_js(x, y, !pixels),
+                        (Some(x), Some(y)) => {
+                            let (w, h) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+                            let (px, py) = if pixels { (x, y) } else { (x / 1000.0 * f64::from(w), y / 1000.0 * f64::from(h)) };
+                            in_app = front.as_ref().and_then(|f| f.at(px, py));
+                            crate::commit_gate::point_js(x, y, !pixels)
+                        }
                         _ => continue,
                     }
                 }
-                "click_text" => render_locate_js(None, None, text, false, None)?,
+                "click_text" => {
+                    in_app = front.as_ref().zip(text).map(|(f, t)| f.press(t));
+                    render_locate_js(None, None, text, false, None)?
+                }
                 "type" => {
                     typed = text.map(str::to_string);
                     if step.get("press_enter").and_then(Value::as_bool) != Some(true) {
                         continue;
                     }
+                    in_app = front.as_ref().and_then(|f| f.enter(text));
                     crate::commit_gate::enter_js(text)
                 }
-                "press" if presses(step.get("key").and_then(Value::as_str).unwrap_or("")) => crate::commit_gate::enter_js(typed.as_deref()),
+                "press" if presses(step.get("key").and_then(Value::as_str).unwrap_or("")) => {
+                    in_app = front.as_ref().and_then(|f| f.enter(typed.as_deref()));
+                    crate::commit_gate::enter_js(typed.as_deref())
+                }
                 _ => continue,
             };
-            let on_page = crate::virtual_desktop::active_virtual_display().is_some() && is_cdp_reachable(self.port);
             let seen = if on_page { self.handle_eval_raw(&js).await.ok() } else { None };
-            let mut commit = seen.and_then(|v| commit_in(&v).or_else(|| serde_json::from_value(v).ok()));
+            let mut commit = seen.and_then(|v| commit_in(&v).or_else(|| serde_json::from_value(v).ok())).or(in_app);
             if commit.is_none() && step.get("action").and_then(Value::as_str) == Some("click_text") {
                 commit = text.map(Commit::named);
             }
@@ -1443,23 +1483,61 @@ impl BrowserCdpTools {
             self.ask_first(agent_page, commit.clone()).await?;
             if let Some((gate, commit)) = self.gate.as_ref().zip(commit.filter(|c| c.kind().is_some())) {
                 let text = crate::outcome::needle(&commit);
-                let before = if on_page { self.handle_eval_raw(&crate::outcome::look_js(COLLECT_ROOTS_JS, &text)).await.ok() } else { None };
-                press = gate.evidence.pressing(&commit, before.and_then(|v| serde_json::from_value(v).ok())).map(|id| (id, text));
+                let before = if on_page {
+                    self.handle_eval_raw(&crate::outcome::look_js(COLLECT_ROOTS_JS, &text)).await.ok().and_then(|v| serde_json::from_value(v).ok())
+                } else {
+                    *self.typed_at.lock().unwrap() = None;
+                    self.app_view(&text, true).await
+                };
+                press = gate.evidence.pressing(&commit, before).map(|id| (id, text));
             }
         }
         self.pressed();
         Ok(press)
     }
 
-    /// What the page shows after a desktop click or key that [`Self::guard_desktop`] let through.
-    pub(crate) async fn desktop_receipt(&self, press: (usize, String)) {
-        if crate::virtual_desktop::active_virtual_display().is_none() || !is_cdp_reachable(self.port) {
-            return;
+    /// What the app in front shows about `text`: its own words, else what stands on the screen.
+    async fn app_view(&self, text: &str, before: bool) -> Option<PageView> {
+        if crate::virtual_desktop::active_virtual_display().is_none()
+            && let Some(front) = tokio::task::spawn_blocking(crate::desktop_look::window).await.ok().flatten()
+            && front.speaks()
+        {
+            return Some(front.view(text));
         }
-        let Ok(target) = self.resolve_active_target_async().await else { return };
-        let Ok(mut page) = self.acquire_page(&target, false).await else { return };
-        self.receipt(Some(&mut page), &Value::Null, Some(press)).await;
-        self.release_page(&target, page).await;
+        let words = crate::desktop_look::opening(text)?;
+        let spots = tokio::task::spawn_blocking(move || crate::computer_use::find_on_screen(&words)).await.ok().flatten()?;
+        let mut typed_at = self.typed_at.lock().unwrap();
+        if before {
+            // The lowest one is the box: chats put it under the messages.
+            *typed_at = spots.iter().copied().max_by_key(|s| s.1);
+        }
+        // Without a place where it was typed, the box and the message cannot be told apart.
+        typed_at.as_ref()?;
+        Some(crate::desktop_look::screen_view(&spots, *typed_at))
+    }
+
+    /// What the page or the app shows after a desktop click or key that [`Self::guard_desktop`]
+    /// let through.
+    pub(crate) async fn desktop_receipt(&self, press: (usize, String)) -> Option<&'static str> {
+        if crate::virtual_desktop::active_virtual_display().is_some() && is_cdp_reachable(self.port) {
+            let target = self.resolve_active_target_async().await.ok()?;
+            let mut page = self.acquire_page(&target, false).await.ok()?;
+            let hint = self.receipt(Some(&mut page), &Value::Null, Some(press)).await;
+            self.release_page(&target, page).await;
+            return hint;
+        }
+        let evidence = &self.gate.as_ref()?.evidence;
+        let begun = Instant::now();
+        let mut last = Receipt::Unknown;
+        while begun.elapsed() < Duration::from_millis(3_000) {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let Some(view) = self.app_view(&press.1, false).await else { break };
+            last = evidence.saw(press.0, &view);
+            if matches!(last, Receipt::Confirmed | Receipt::Failed) || (last == Receipt::Stuck && begun.elapsed() > Duration::from_millis(1_500)) {
+                break;
+            }
+        }
+        Some(last.hint())
     }
 
     async fn handle_eval_raw(&self, js: &str) -> anyhow::Result<Value> {
@@ -3448,6 +3526,7 @@ mod tests {
             gate: None,
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
+            typed_at: Mutex::default(),
         });
 
         let planner = Grant { run: "r".into(), page: "master".into(), unit: String::new() };

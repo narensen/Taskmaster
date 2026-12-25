@@ -257,7 +257,44 @@ pub async fn dispatch(
 
 pub(crate) fn send_desktop(title: &str, detail: &str) {
     push_inbox("desktop", title, detail, Some("/computer"));
-    send_desktop_os_only(title, detail);
+    if !cfg!(test) {
+        send_desktop_os_only(title, detail);
+    }
+}
+
+/// Record a single inbox notification and optionally deliver OS desktop / webhook alerts
+/// without duplicating the inbox entry.
+pub fn notify_once(
+    project: Option<&Path>,
+    kind: &str,
+    title: &str,
+    detail: &str,
+    route: Option<&str>,
+    send_desktop_os: bool,
+) {
+    push_inbox(kind, title, detail, route);
+    if send_desktop_os && !cfg!(test) {
+        send_desktop_os_only(title, detail);
+    }
+    if let Some(proj) = project {
+        let cfg = load(proj);
+        if let Some(url) = cfg.webhook_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            let payload = json!({
+                "event": kind,
+                "title": crate::redact::redact_with_runtime(title),
+                "detail": crate::redact::redact_with_runtime(detail),
+                "route": route,
+                "at": crate::time::rfc3339_now(),
+            });
+            let url = url.to_string();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+                    let _ = agent.post(&url).send_json(payload);
+                });
+            }
+        }
+    }
 }
 
 fn send_desktop_os_only(title: &str, detail: &str) {

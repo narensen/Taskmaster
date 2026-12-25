@@ -1909,10 +1909,20 @@ pub(crate) async fn upsert_computer_routine(
     } else {
         body.schedule
     };
-    let harness = Some(crate::computer_team::resolve_default_harness(
-        &app.project(),
-        body.harness.as_deref(),
-    ));
+    let harness = if let Some(raw) = body
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        Some(
+            crate::scheduler::resolve_routine_provider(raw)
+                .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?,
+        )
+    } else {
+        let resolved = crate::computer_team::resolve_default_harness(&app.project(), body.harness.as_deref());
+        Some(crate::scheduler::canonical_provider_name(&resolved))
+    };
     let item = crate::scheduler::ComputerRoutine {
         id: body.id,
         name: body.name,

@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::providers::{Provider, spec};
 use crate::sandbox::resolve_binary;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a person can ask Taskmaster to do for a provider or a runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

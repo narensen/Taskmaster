@@ -30,7 +30,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 pub use gate::{Decision, PermissionGate, PermissionRequest, ToolKind, WorktreeGate, host_of};
-pub use providers::{ModelChoice, ProviderReport, provider_report, provider_reports, require_model};
+pub use providers::{ModelChoice, ProviderReport, provider_report, provider_reports, require_model, slow_report};
 
 /// Kills a spawned agent's whole process group when dropped, so a cancelled, timed-out or
 /// finished run leaves no grandchildren (language servers, shells, browsers) behind.

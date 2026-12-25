@@ -170,6 +170,25 @@ pub async fn provider_reports() -> Vec<ProviderReport> {
     vec![claude, agy, grok, codex, opencode, openrouter]
 }
 
+/// What to show for a harness that has not answered yet.
+pub fn slow_report(id: &str) -> ProviderReport {
+    match PROVIDERS.iter().find(|spec| spec.id == id) {
+        Some(spec) => {
+            let why = format!("{} is slow to answer. Its models will show here when it does.", spec.name);
+            report(spec, resolve_binary(spec.binary).is_ok(), Vec::new(), Some(why))
+        }
+        None => ProviderReport {
+            id: id.to_string(),
+            name: id.to_string(),
+            installed: false,
+            install: String::new(),
+            login: String::new(),
+            models: Vec::new(),
+            error: Some(format!("unknown harness `{id}`")),
+        },
+    }
+}
+
 /// Ask one harness which models it offers right now.
 pub async fn provider_report(id: &str) -> ProviderReport {
     let Some(spec) = PROVIDERS.iter().find(|spec| spec.id == id) else {

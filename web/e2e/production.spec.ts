@@ -15,11 +15,13 @@ async function restore(url: string, token: string, project: string) {
 
 async function pickIfNeeded(page: Page) {
   const choose = page.getByRole("button", { name: /Choose providers/ });
-  if (!(await choose.count()) || !(await choose.first().isVisible())) {
+  // The button appears once the provider check returns, so one immediate look can miss it.
+  if (!(await choose.first().waitFor({ timeout: 12_000 }).then(() => true, () => false))) {
     return;
   }
   await choose.first().click();
   await expect(page.getByRole("dialog", { name: "Models & options" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Master provider/ })).toBeVisible();
   for (const seat of ["Master", "Mid", "Worker", "Reviewer"]) {
     const button = page.getByRole("button", { name: new RegExp(`^${seat} provider`) });
     if (!(await button.isVisible())) continue;

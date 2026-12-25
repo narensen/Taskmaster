@@ -23,6 +23,10 @@ pub const FAIL_FRESH: Duration = Duration::from_secs(20);
 /// A report this old is not used at all.
 pub const KEEP: Duration = Duration::from_secs(30 * 60);
 
+/// How long the whole list waits for one slow CLI. The slow one keeps being asked behind the
+/// answer, so the next list has it.
+pub const LIST_WAIT: Duration = Duration::from_secs(8);
+
 /// Provider-list id for a harness. Grok's adapter calls itself `grok-build` and Antigravity
 /// `antigravity`; the model list is asked under `grok` and `agy`.
 pub fn provider_id_for(harness: &str) -> &str {
@@ -162,8 +166,18 @@ impl ProviderCache {
 
     /// Every harness's report, in [`HARNESSES`] order, asked at the same time.
     pub async fn reports(&self, fresh: bool) -> Vec<ProviderReport> {
-        let asks = HARNESSES.iter().map(|id| async move { if fresh { self.fetch(id).await } else { self.report(id).await } });
+        let asks = HARNESSES.iter().map(|id| async move { if fresh { self.fetch(id).await } else { self.report_within(id, LIST_WAIT).await } });
         futures_util::future::join_all(asks).await
+    }
+
+    /// [`Self::report`], but a CLI that hangs answers with that instead of holding up the others.
+    async fn report_within(&self, id: &str, wait: Duration) -> ProviderReport {
+        let (me, name) = (self.clone(), id.to_string());
+        let asked = tokio::spawn(async move { me.report(&name).await });
+        match tokio::time::timeout(wait, asked).await {
+            Ok(Ok(report)) => report,
+            _ => tm_harness::slow_report(id),
+        }
     }
 
     /// Forget one harness's report: it was installed, updated or signed in to.
@@ -212,6 +226,18 @@ mod tests {
         drop(guard);
         let report = tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap();
         assert_eq!(report.models[0].id, "ready");
+    }
+
+    #[tokio::test]
+    async fn a_hanging_cli_does_not_hold_up_the_list() {
+        let cache = ProviderCache::default();
+        cache.inflight.lock().unwrap().insert("opencode".into(), Arc::new(tokio::sync::Notify::new()));
+        let started = Instant::now();
+        let report = cache.report_within("opencode", Duration::from_millis(30)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(report.models.is_empty());
+        assert_eq!(report.name, "OpenCode");
+        assert!(report.error.unwrap().contains("slow"));
     }
 
     #[tokio::test]

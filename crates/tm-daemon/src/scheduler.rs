@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -73,6 +74,42 @@ fn routine_title(routine: &ComputerRoutine) -> String {
 
 static SCHEDULE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ROUTINE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ROUTINES_REV: AtomicU64 = AtomicU64::new(1);
+
+struct CachedRoutines {
+    #[cfg(test)]
+    stamp: Option<(u64, u128)>,
+    items: Vec<ComputerRoutine>,
+}
+
+static ROUTINES_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRoutines>>> = OnceLock::new();
+
+#[derive(Clone, PartialEq, Eq)]
+struct RoutinesReplyKey {
+    path: PathBuf,
+    rev: u64,
+    minute: u64,
+    offset_secs: i64,
+    tz_abbr: String,
+}
+
+static ROUTINES_REPLY_CACHE: OnceLock<Mutex<Option<(RoutinesReplyKey, String, axum::body::Bytes)>>> = OnceLock::new();
+
+fn routines_cache() -> &'static Mutex<HashMap<PathBuf, CachedRoutines>> {
+    ROUTINES_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
 
 fn sched_lock() -> &'static Mutex<()> {
     SCHEDULE_LOCK.get_or_init(|| Mutex::new(()))
@@ -129,12 +166,54 @@ impl WallClock {
     }
 }
 
-/// Read the system's current local wall-clock time via POSIX `date`, falling back to UTC.
+#[cfg(unix)]
+fn unix_local_clock(sys_unix: u64) -> Option<WallClock> {
+    static TZ_INIT: std::sync::Once = std::sync::Once::new();
+    TZ_INIT.call_once(|| {
+        unsafe extern "C" {
+            fn tzset();
+        }
+        // SAFETY: initialize process timezone database once before concurrent localtime_r calls.
+        unsafe { tzset() };
+    });
+    let ts = libc::time_t::try_from(sys_unix).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r writes into our stack-allocated `tm` without using shared static state.
+    let res = unsafe { libc::localtime_r(&ts, &mut tm) };
+    if res.is_null() {
+        return None;
+    }
+    let tz_abbr = if tm.tm_zone.is_null() {
+        "UTC".to_string()
+    } else {
+        // SAFETY: tm_zone points to a NUL-terminated static timezone name populated by localtime_r.
+        unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    Some(WallClock {
+        unix_secs: sys_unix,
+        min: u32::try_from(tm.tm_min).ok()?,
+        hour: u32::try_from(tm.tm_hour).ok()?,
+        dom: u32::try_from(tm.tm_mday).ok()?,
+        month: u32::try_from(tm.tm_mon + 1).ok()?,
+        dow: u32::try_from(tm.tm_wday).ok()?,
+        offset_secs: tm.tm_gmtoff as i64,
+        tz_abbr,
+    })
+}
+
+/// Read the system's current local wall-clock time without spawning a subprocess on Unix.
 pub fn local_clock_now() -> WallClock {
     let sys_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    #[cfg(unix)]
+    if let Some(clock) = unix_local_clock(sys_unix) {
+        return clock;
+    }
+    #[cfg(not(unix))]
     if let Ok(out) = std::process::Command::new("date")
         .arg("+%s:%M:%H:%d:%m:%w:%z:%Z")
         .output()
@@ -169,6 +248,7 @@ pub fn local_clock_now() -> WallClock {
     WallClock::from_unix_offset(sys_unix, 0, "UTC")
 }
 
+#[allow(dead_code)]
 fn parse_z_offset(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.len() < 5 {
@@ -930,9 +1010,29 @@ fn routine_notify_route(r: &ComputerRoutine, session_id: Option<&str>) -> Option
     Some("/computer".into())
 }
 
-/// Load routines from disk under `routine_lock()` and repair any legacy provider aliases in place.
+/// Load routines from memory when cached under `routine_lock()`, reading disk once per path.
 fn read_routines_locked(path: &Path) -> Vec<ComputerRoutine> {
+    {
+        let cache = routines_cache().lock().unwrap();
+        if let Some(entry) = cache.get(path) {
+            #[cfg(test)]
+            let valid = entry.stamp == file_stamp(path);
+            #[cfg(not(test))]
+            let valid = true;
+            if valid {
+                return entry.items.clone();
+            }
+        }
+    }
     let Ok(bytes) = crate::log::read_private(path) else {
+        routines_cache().lock().unwrap().insert(
+            path.to_path_buf(),
+            CachedRoutines {
+                #[cfg(test)]
+                stamp: None,
+                items: Vec::new(),
+            },
+        );
         return Vec::new();
     };
     let mut list: Vec<ComputerRoutine> = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -953,9 +1053,35 @@ fn read_routines_locked(path: &Path) -> Vec<ComputerRoutine> {
         }
     }
     if repaired {
-        let _ = write_json_atomic(path, &list);
+        let _ = write_routines_locked(path, &list);
+    } else {
+        routines_cache().lock().unwrap().insert(
+            path.to_path_buf(),
+            CachedRoutines {
+                #[cfg(test)]
+                stamp: file_stamp(path),
+                items: list.clone(),
+            },
+        );
     }
     list
+}
+
+fn write_routines_locked(path: &Path, list: &[ComputerRoutine]) -> Result<()> {
+    write_json_atomic(path, &list)?;
+    routines_cache().lock().unwrap().insert(
+        path.to_path_buf(),
+        CachedRoutines {
+            #[cfg(test)]
+            stamp: file_stamp(path),
+            items: list.to_vec(),
+        },
+    );
+    ROUTINES_REV.fetch_add(1, Ordering::Release);
+    if let Some(slot) = ROUTINES_REPLY_CACHE.get() {
+        *slot.lock().unwrap() = None;
+    }
+    Ok(())
 }
 
 pub fn list(project: &Path) -> Vec<ScheduledRun> {
@@ -1251,6 +1377,53 @@ pub fn list_routines() -> Vec<ComputerRoutine> {
     list_routines_at(&path, &local_clock_now())
 }
 
+/// Serialized `{ now_local, routines }` payload with an ETag, cached by revision and local minute.
+/// Six app polls/min × at most 48 routines; steady-state reads are O(1) with no subprocess or disk I/O.
+pub(crate) fn list_routines_cached_json() -> (String, axum::body::Bytes) {
+    let now = local_clock_now();
+    let Ok(path) = routines_path() else {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "now_local": format_local_clock(&now),
+            "routines": Vec::<ComputerRoutine>::new(),
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        return (format!("\"rt-empty-{}\"", now.unix_secs / 60), axum::body::Bytes::from(body));
+    };
+    let rev = ROUTINES_REV.load(Ordering::Acquire);
+    let minute = now.unix_secs / 60;
+    let key = RoutinesReplyKey {
+        path: path.clone(),
+        rev,
+        minute,
+        offset_secs: now.offset_secs,
+        tz_abbr: now.tz_abbr.clone(),
+    };
+    let cache = ROUTINES_REPLY_CACHE.get_or_init(|| Mutex::new(None));
+    #[cfg(not(test))]
+    if let Some((ref cached_key, ref etag, ref bytes)) = *cache.lock().unwrap()
+        && *cached_key == key
+    {
+        return (etag.clone(), bytes.clone());
+    }
+    let routines = list_routines_at(&path, &now);
+    #[derive(Serialize)]
+    struct RoutinesPayload<'a> {
+        now_local: String,
+        routines: &'a [ComputerRoutine],
+    }
+    let payload = RoutinesPayload {
+        now_local: format_local_clock(&now),
+        routines: &routines,
+    };
+    let bytes = axum::body::Bytes::from(serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec()));
+    let etag = format!("\"rt-{rev}-{minute}\"");
+    #[cfg(not(test))]
+    {
+        *cache.lock().unwrap() = Some((key, etag.clone(), bytes.clone()));
+    }
+    (etag, bytes)
+}
+
 pub fn list_routines_at(path: &Path, now: &WallClock) -> Vec<ComputerRoutine> {
     let _g = routine_lock().lock().unwrap();
     let mut items = read_routines_locked(path);
@@ -1485,7 +1658,7 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         }
         list.insert(0, item.clone());
     }
-    write_json_atomic(path, &list)?;
+    write_routines_locked(path, &list)?;
     refresh_routine_next_run(&mut item, now);
     Ok(item)
 }
@@ -1539,7 +1712,7 @@ pub fn toggle_routine_at(
         }
     }
     if updated.is_some() {
-        write_json_atomic(path, &list)?;
+        write_routines_locked(path, &list)?;
     }
     Ok(updated)
 }
@@ -1554,7 +1727,7 @@ pub fn remove_routine_at(path: &Path, id: &str) -> Result<bool> {
     let mut list = read_routines_locked(path);
     let before = list.len();
     list.retain(|r| r.id != id);
-    write_json_atomic(path, &list)?;
+    write_routines_locked(path, &list)?;
     Ok(list.len() != before)
 }
 
@@ -1575,7 +1748,7 @@ pub fn close_routines_for_bot_at(path: &Path, bot_id: &str) -> Result<usize> {
     list.retain(|r| r.bot_id.as_deref() != Some(target));
     let removed = before.saturating_sub(list.len());
     if removed > 0 {
-        write_json_atomic(path, &list)?;
+        write_routines_locked(path, &list)?;
     }
     Ok(removed)
 }
@@ -1594,7 +1767,7 @@ pub fn clear_completed_routines_at(path: &Path) -> Result<usize> {
     list.retain(|r| r.kind != "once" || r.enabled || !can_delete_once_routine(r));
     let removed = before.saturating_sub(list.len());
     if removed > 0 {
-        write_json_atomic(path, &list)?;
+        write_routines_locked(path, &list)?;
     }
     Ok(removed)
 }
@@ -1614,7 +1787,7 @@ pub fn record_routine_status(id: &str, session_id: Option<&str>, status: &str) {
         }
     }
     if changed {
-        let _ = write_json_atomic(&path, &list);
+        let _ = write_routines_locked(&path, &list);
     }
 }
 
@@ -1652,7 +1825,7 @@ pub(crate) fn claim_expired_follow_ups_at(path: &Path, now: &WallClock) -> Vec<C
         expired.push(r.clone());
     }
     if dirty {
-        let _ = write_json_atomic(path, &list);
+        let _ = write_routines_locked(path, &list);
     }
     expired
 }
@@ -1672,7 +1845,7 @@ pub(crate) fn mark_follow_up_silent_at(path: &Path, id: &str) {
         }
     }
     if changed {
-        let _ = write_json_atomic(path, &list);
+        let _ = write_routines_locked(path, &list);
     }
 }
 
@@ -1707,7 +1880,7 @@ pub(crate) fn finish_follow_up_routine_at(
         }
     }
     if changed {
-        let _ = write_json_atomic(path, &list);
+        let _ = write_routines_locked(path, &list);
     }
 }
 
@@ -1731,7 +1904,7 @@ pub fn record_routine_success_at(path: &Path, id: &str, session_id: Option<&str>
         }
     }
     if changed {
-        let _ = write_json_atomic(path, &list);
+        let _ = write_routines_locked(path, &list);
     }
 }
 
@@ -1794,7 +1967,7 @@ pub fn handle_routine_failure_at(
                 RoutineFailureAction::NotifiedFailure
             }
         };
-        let _ = write_json_atomic(path, &list);
+        let _ = write_routines_locked(path, &list);
         outcome
     };
     if let Some((title, detail, route, send_os)) = notify_info {
@@ -1866,7 +2039,7 @@ pub fn recover_interrupted_routines_at(
             }
         }
         if count > 0 {
-            let _ = write_json_atomic(path, &list);
+            let _ = write_routines_locked(path, &list);
         }
         count
     };
@@ -1908,7 +2081,7 @@ fn update_routine_watch_state_at(
         return Ok(false);
     }
     current.watch = Some(watch.clone());
-    write_json_atomic(path, &list)?;
+    write_routines_locked(path, &list)?;
     Ok(true)
 }
 
@@ -2300,7 +2473,7 @@ fn claim_due_and_expired_with_digest_at(
             }
         }
         if dirty {
-            let _ = write_json_atomic(path, &list);
+            let _ = write_routines_locked(path, &list);
         }
         (claimed, expired_follow_ups)
     };
@@ -3039,7 +3212,7 @@ async fn trigger_routine_inner(
             r.enabled = false;
         }
         let cloned = r.clone();
-        write_json_atomic(&path, &list)?;
+        write_routines_locked(&path, &list)?;
         cloned
     };
     if routine.kind == "follow_up" {
@@ -3126,7 +3299,7 @@ pub async fn relay_computer_routine(
             }
         }
         let cloned = r.clone();
-        write_json_atomic(&path, &list)?;
+        write_routines_locked(&path, &list)?;
         (cloned, paused_sid)
     };
 
@@ -3189,7 +3362,7 @@ pub async fn relay_computer_routine(
             r.last_run_id = Some(sid.clone());
             r.last_run_at = Some(now_iso);
             r.last_status = Some("running".into());
-            let _ = write_json_atomic(&path, &list);
+            let _ = write_routines_locked(&path, &list);
         }
     }
     let rid = routine.id.clone();

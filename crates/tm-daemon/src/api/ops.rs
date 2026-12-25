@@ -1851,15 +1851,9 @@ pub(crate) struct ComputerRoutineBody {
     notify: Option<bool>,
 }
 
-pub(crate) async fn list_computer_routines() -> Reply {
-    let now = tokio::task::spawn_blocking(crate::scheduler::local_clock_now)
-        .await
-        .ok();
-    let routines = crate::scheduler::list_routines();
-    ok(json!({
-        "now_local": now.as_ref().map(crate::scheduler::format_local_clock),
-        "routines": routines,
-    }))
+pub(crate) async fn list_computer_routines(headers: axum::http::HeaderMap) -> Reply {
+    let (etag, bytes) = crate::scheduler::list_routines_cached_json();
+    super::json_bytes_reply(&headers, Some(&etag), bytes)
 }
 
 pub(super) async fn preview_watch(

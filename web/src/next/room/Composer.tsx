@@ -1,0 +1,220 @@
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { ArrowUp, Mic, MicOff, Paperclip, Square, X } from "lucide-react";
+import { api, type DocArtifact } from "../../api";
+import type { VoiceController, VoicePhase } from "../../voice";
+import { store } from "../store/clientStore";
+
+export function Composer({
+  botId,
+  botName,
+  runningSessionId,
+  inputRef,
+  draft,
+  onDraftChange,
+}: {
+  botId: string;
+  botName: string;
+  runningSessionId: string | null;
+  inputRef: React.RefObject<HTMLTextAreaElement | null>;
+  draft: string;
+  onDraftChange: (next: string) => void;
+}) {
+  const [sending, setSending] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [attached, setAttached] = useState<DocArtifact[]>([]);
+  const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
+  const [interim, setInterim] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
+  const voiceRef = useRef<VoiceController | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  useEffect(() => () => {
+    voiceRef.current?.dispose();
+    voiceRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+  }, [draft, inputRef]);
+
+  const ensureVoice = async (): Promise<VoiceController> => {
+    if (voiceRef.current) return voiceRef.current;
+    const { VoiceController: Ctor } = await import("../../voice");
+    const vc = new Ctor({
+      onPhase: setVoicePhase,
+      onInterim: setInterim,
+      onTranscript: (text) => {
+        setInterim("");
+        const clean = text.trim();
+        if (!clean) return;
+        const next = draftRef.current.trim() ? `${draftRef.current.trim()} ${clean}` : clean;
+        onDraftChange(next);
+        inputRef.current?.focus();
+      },
+      onError: (msg) => store.pushNotice(msg, "error"),
+    });
+    voiceRef.current = vc;
+    return vc;
+  };
+
+  const uploadFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploading(true);
+    try {
+      for (const file of Array.from(files)) {
+        if (file.size > 25 * 1024 * 1024) {
+          store.pushNotice(`${file.name} is over the 25 MB limit.`, "error");
+          continue;
+        }
+        const b64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const raw = String(reader.result ?? "");
+            const idx = raw.indexOf(",");
+            resolve(idx >= 0 ? raw.slice(idx + 1) : raw);
+          };
+          reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+          reader.readAsDataURL(file);
+        });
+        const uploaded = await api.uploadComputerFile({ name: file.name, data_base64: b64 });
+        setAttached((prev) => [...prev.filter((d) => d.id !== uploaded.id), uploaded]);
+      }
+    } catch (err) {
+      store.pushNotice(err instanceof Error ? err.message : "Could not attach file.", "error");
+    } finally {
+      setUploading(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  };
+
+  const submit = async () => {
+    const text = draft.trim();
+    if (!text || sending) return;
+    setSending(true);
+    const ids = attached.map((d) => d.id);
+    onDraftChange("");
+    const ok = await store.sendMessage(botId, text, ids);
+    if (ok) setAttached([]);
+    else onDraftChange(text);
+    setSending(false);
+  };
+
+  const onFormSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submit();
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void submit();
+    }
+  };
+
+  const toggleVoice = async () => {
+    const vc = await ensureVoice();
+    if (voicePhase === "listening") {
+      await vc.stopListening();
+    } else if (voicePhase === "speaking") {
+      vc.stopSpeaking();
+    } else {
+      await vc.startListening({ autoVad: false });
+    }
+  };
+
+  const isRunning = Boolean(runningSessionId);
+
+  return (
+    <form className="tm-composer" onSubmit={onFormSubmit} data-testid="room-composer">
+      {(attached.length > 0 || voicePhase !== "idle" || interim) && (
+        <div className="tm-composer-strip">
+          {attached.map((doc) => (
+            <span key={doc.id} className="tm-attached-item">
+              <span>{doc.filename}</span>
+              <button
+                type="button"
+                aria-label={`Remove ${doc.filename}`}
+                onClick={() => setAttached((prev) => prev.filter((d) => d.id !== doc.id))}
+              >
+                <X size={12} aria-hidden />
+              </button>
+            </span>
+          ))}
+          {voicePhase === "listening" && <span className="tm-voice-note">Listening… {interim}</span>}
+          {voicePhase === "processing" && <span className="tm-voice-note">Transcribing…</span>}
+        </div>
+      )}
+
+      <div className="tm-composer-box">
+        <textarea
+          ref={inputRef}
+          rows={1}
+          value={draft}
+          onChange={(e) => onDraftChange(e.target.value)}
+          onKeyDown={onKeyDown}
+          aria-label={isRunning ? `Steer ${botName}` : `Message ${botName}`}
+          placeholder={isRunning ? `Steer ${botName} while it works…` : `Message ${botName}…`}
+          disabled={sending}
+          data-testid="composer-input"
+        />
+
+        <div className="tm-composer-bar">
+          <div className="tm-composer-left">
+            <input ref={fileRef} type="file" multiple hidden onChange={(e) => void uploadFiles(e.target.files)} />
+            <button
+              type="button"
+              className="tm-icon-btn"
+              aria-label="Attach file"
+              title="Attach file"
+              disabled={uploading || isRunning}
+              onClick={() => fileRef.current?.click()}
+            >
+              <Paperclip size={16} strokeWidth={1.7} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className={`tm-icon-btn ${voicePhase === "listening" ? "is-recording" : ""}`}
+              aria-label={voicePhase === "listening" ? "Stop voice input" : "Voice input"}
+              title={voicePhase === "listening" ? "Stop listening" : "Dictate"}
+              onClick={() => void toggleVoice()}
+            >
+              {voicePhase === "listening" ? (
+                <MicOff size={16} strokeWidth={1.7} aria-hidden />
+              ) : (
+                <Mic size={16} strokeWidth={1.7} aria-hidden />
+              )}
+            </button>
+          </div>
+
+          <div className="tm-composer-right">
+            {isRunning && runningSessionId && (
+              <button
+                type="button"
+                className="tm-btn-subtle tm-stop-btn"
+                onClick={() => void store.stopSession(runningSessionId)}
+                data-testid="composer-stop-btn"
+              >
+                <Square size={12} strokeWidth={2} aria-hidden />
+                <span>Stop</span>
+              </button>
+            )}
+            <button
+              type="submit"
+              className="tm-btn-accent tm-send-btn"
+              disabled={sending || !draft.trim()}
+              aria-label={isRunning ? "Send steer" : "Send message"}
+              data-testid="composer-send-btn"
+            >
+              <ArrowUp size={15} strokeWidth={2} aria-hidden />
+              <span>{isRunning ? "Steer" : "Send"}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </form>
+  );
+}

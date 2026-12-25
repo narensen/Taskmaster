@@ -6,7 +6,7 @@ import { expect, finishedRun, test } from "./fixtures";
 
 test("mobile drawer tracks the pointer, resists past open, and settles with springs", async ({ open, page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await open("/");
+  await open("/runs");
   await page.getByRole("button", { name: "Menu" }).click();
   const side = page.locator(".side.open");
   await expect(side).toBeVisible();
@@ -61,7 +61,7 @@ test("mobile drawer tracks the pointer, resists past open, and settles with spri
 test("reduced motion closes the drawer without springing or transitions", async ({ open, page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await open("/");
+  await open("/runs");
   await page.getByRole("button", { name: "Menu" }).click();
   const side = page.locator(".side.open");
   await expect(side).toBeVisible();

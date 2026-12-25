@@ -1,0 +1,159 @@
+/* Taskmaster next shell — design tokens (light & dark, single alignment grid). */
+
+:root {
+  --font-sans: "Geist Variable", "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "Ubuntu Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --text-base: 15px;
+  --text-sm: 13px;
+  --text-xs: 12px;
+  --text-title: 20px;
+  --text-page: 22px;
+
+  --measure: 68ch;
+  --rail-w: 256px;
+  --head-h: 56px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-mid: 220ms;
+
+  /* Default bot tint before a room overrides it */
+  --bot-accent: #e65a24;
+  --bot-btn-bg: #c94712;
+  --bot-btn-ink: #ffffff;
+  --bot-accent-ink: #b83d0d;
+
+  /* Warm editorial light palette */
+  --bg: #f7f6f2;
+  --rail-bg: #f1efe9;
+  --surface: #ffffff;
+  --surface-subtle: #efede7;
+  --surface-hover: rgba(23, 22, 20, 0.045);
+  --ink: #171614;
+  --ink-secondary: #43403a;
+  --muted: #5c5851;
+  --rule: rgba(23, 22, 20, 0.1);
+  --rule-strong: rgba(23, 22, 20, 0.2);
+  --danger: #b52a2a;
+  --danger-bg: rgba(181, 42, 42, 0.07);
+  --ok: #1b7346;
+
+  --room-bg: var(--bg);
+  --room-surface: var(--surface);
+  --room-tint: color-mix(in srgb, var(--bot-accent) 9%, transparent);
+  --room-tint-strong: color-mix(in srgb, var(--bot-accent) 14%, transparent);
+  --room-rule: color-mix(in srgb, var(--rule) 82%, var(--bot-accent));
+  --room-wash-opacity: 0.032;
+}
+
+:root[data-theme="dark"] {
+  --bg: #111110;
+  --rail-bg: #151513;
+  --surface: #191917;
+  --surface-subtle: #1f1f1c;
+  --surface-hover: rgba(242, 240, 235, 0.055);
+  --ink: #f2f0eb;
+  --ink-secondary: #cbc7be;
+  --muted: #9e9a92;
+  --rule: rgba(242, 240, 235, 0.11);
+  --rule-strong: rgba(242, 240, 235, 0.22);
+  --danger: #f07b73;
+  --danger-bg: rgba(240, 123, 115, 0.1);
+  --ok: #5bc78b;
+
+  --room-bg: var(--bg);
+  --room-surface: var(--surface);
+  --room-tint: color-mix(in srgb, var(--bot-accent) 12%, transparent);
+  --room-tint-strong: color-mix(in srgb, var(--bot-accent) 19%, transparent);
+  --room-rule: color-mix(in srgb, var(--rule) 80%, var(--bot-accent));
+  --room-wash-opacity: 0.042;
+}
+
+:root[data-density="compact"] {
+  --head-h: 50px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  overflow: hidden;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--bot-accent-ink);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.tm-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tm-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+  }
+}
+
+:root[data-motion="reduced"] *,
+:root[data-motion="reduced"] *::before,
+:root[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms;
+  animation-iteration-count: 1;
+  transition-duration: 0.01ms;
+}

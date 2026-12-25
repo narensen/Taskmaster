@@ -4060,6 +4060,11 @@ export interface ComputerLimit {
   disposition?: "retryable" | "fatal_auth" | string | null;
 }
 
+export interface SessionNotice {
+  at: number;
+  text: string;
+}
+
 export interface ComputerSessionSummary {
   handoff?: ComputerSession["handoff"];
   verification?: ComputerVerification | null;
@@ -4067,6 +4072,9 @@ export interface ComputerSessionSummary {
   bot_id?: string;
   bot_name?: string;
   bot_avatar?: string;
+  origin?: "user" | "promise" | "bot" | string;
+  title?: string | null;
+  notices?: SessionNotice[];
   task: string;
   harness: string;
   model: string | null;
@@ -4102,6 +4110,9 @@ export interface ComputerSession {
   bot_id?: string;
   bot_name?: string;
   bot_avatar?: string;
+  origin?: "user" | "promise" | "bot" | string;
+  title?: string | null;
+  notices?: SessionNotice[];
   task: string;
   harness: string;
   model: string | null;

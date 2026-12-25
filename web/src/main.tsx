@@ -1,20 +1,22 @@
-import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
-import { QueryClientProvider } from "@tanstack/react-query";
-import "@fontsource-variable/geist";
-import "@fontsource/ubuntu-mono/latin-400.css";
-import "@fontsource/ubuntu-mono/latin-700.css";
-import { App } from "./App";
-import { Router } from "./router";
-import { queryClient } from "./query";
-import "./styles.css";
+import { setToken, tokenFromRedirect } from "./api";
+import { isNextRoute } from "./next/routes";
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <Router>
-        <App />
-      </Router>
-    </QueryClientProvider>
-  </StrictMode>,
-);
+// Account OAuth redirects back with `#token=...` (often on `/signed-in`).
+// Store it before choosing the shell so signing in always lands in the bot room.
+const handed = tokenFromRedirect();
+if (handed) {
+  setToken(handed);
+  const back =
+    window.location.pathname === "/signed-in"
+      ? "/"
+      : window.location.pathname + window.location.search;
+  window.history.replaceState(null, "", back);
+}
+
+const root = document.getElementById("root")!;
+
+if (isNextRoute(window.location.pathname)) {
+  void import("./next/entry").then(({ mountNext }) => mountNext(root));
+} else {
+  void import("./legacyEntry").then(({ mountLegacy }) => mountLegacy(root));
+}

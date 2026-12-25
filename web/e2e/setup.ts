@@ -13,7 +13,10 @@ export const STATE = join(tmpdir(), `taskmaster-e2e-${process.env.TM_E2E_RUN_ID}
 export default async function setup() {
   const root = resolve(here, "../..");
   const daemon = process.env.TM_DAEMON ?? join(root, "target/debug/tm-daemon");
-  if (!existsSync(daemon)) throw new Error(`build the daemon first: cargo build -p tm-daemon (looked for ${daemon})`);
+  const fixtureBin = join(root, "target/debug/examples/ui_fixture");
+  const fixtureOnly = process.env.TM_FIXTURE_ONLY === "1" || (!existsSync(daemon) && existsSync(fixtureBin));
+  if (!fixtureOnly && !existsSync(daemon)) throw new Error(`build the daemon first: cargo build -p tm-daemon (looked for ${daemon})`);
+  if (fixtureOnly && !existsSync(fixtureBin)) throw new Error(`build the fixture first: cargo build -p tm-daemon --example ui_fixture (looked for ${fixtureBin})`);
   const dist = resolve(here, "../dist");
   if (!existsSync(join(dist, "index.html"))) throw new Error("build the app first: npm run build");
   const base = mkdtempSync(join(tmpdir(), "tm-e2e-"));
@@ -29,36 +32,41 @@ export default async function setup() {
     JSON.stringify({ skills: [{ name: "tidy-css", source: { repo: "acme/kit", path: "skills/tidy-css", tree: "v1" }, enabled: true, installed: "2026-11-17T10:00:00Z" }] }),
   );
   mkdirSync(join(base, "home"), { recursive: true });
-  const child = spawn(daemon, ["serve", project, "--bind", "127.0.0.1:0", "--web", dist, "--commons", join(base, "commons"), "--dictionary", join(base, "dictionary")], {
-    detached: process.platform !== "win32",
-    stdio: ["ignore", "pipe", "pipe"],
-    // Its own holder (H3), so a test run's builders never share the person's.
-    env: { ...isolatedEnv(), TM_OLLAMA_URL: "http://127.0.0.1:9", XDG_DATA_HOME: join(base, "data"), TASKMASTER_SKILLS: skills, TASKMASTER_HOLD: join(base, "hold/hold.sock"), ...(process.env.SHOTS ? {} : { HOME: join(base, "home") }) },
-  });
-  const line = await new Promise<string>((ok, fail) => {
-    let said = "";
-    const timer = setTimeout(() => fail(new Error(`tm-daemon did not start: ${said}`)), 20_000);
-    const read = (chunk: Buffer) => {
-      said += chunk.toString();
-      const found = said.split("\n").find((l) => l.includes(" code "));
-      if (found) {
-        clearTimeout(timer);
-        ok(found);
-      }
-    };
-    child.stdout.on("data", read);
-    child.stderr.on("data", read);
-    child.on("exit", (code) => fail(new Error(`tm-daemon exited with ${code}: ${said}`)));
-  });
-  const url = /api (\S+)/.exec(line)![1]!.replace(/\/$/, "");
-  const code = /code (\S+)/.exec(line)![1]!;
-  const paired = await fetch(`${url}/api/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) });
-  const { token } = (await paired.json()) as { token: string };
-  child.unref();
+  let url = "";
+  let token = "";
+  let daemonPid: number | null = null;
+  if (!fixtureOnly) {
+    const child = spawn(daemon, ["serve", project, "--bind", "127.0.0.1:0", "--web", dist, "--commons", join(base, "commons"), "--dictionary", join(base, "dictionary")], {
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      // Its own holder (H3), so a test run's builders never share the person's.
+      env: { ...isolatedEnv(), TM_OLLAMA_URL: "http://127.0.0.1:9", XDG_DATA_HOME: join(base, "data"), TASKMASTER_SKILLS: skills, TASKMASTER_HOLD: join(base, "hold/hold.sock"), ...(process.env.SHOTS ? {} : { HOME: join(base, "home") }) },
+    });
+    const line = await new Promise<string>((ok, fail) => {
+      let said = "";
+      const timer = setTimeout(() => fail(new Error(`tm-daemon did not start: ${said}`)), 20_000);
+      const read = (chunk: Buffer) => {
+        said += chunk.toString();
+        const found = said.split("\n").find((l) => l.includes(" code "));
+        if (found) {
+          clearTimeout(timer);
+          ok(found);
+        }
+      };
+      child.stdout.on("data", read);
+      child.stderr.on("data", read);
+      child.on("exit", (code) => fail(new Error(`tm-daemon exited with ${code}: ${said}`)));
+    });
+    url = /api (\S+)/.exec(line)![1]!.replace(/\/$/, "");
+    const code = /code (\S+)/.exec(line)![1]!;
+    const paired = await fetch(`${url}/api/pair`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }) });
+    token = ((await paired.json()) as { token: string }).token;
+    daemonPid = child.pid ?? null;
+    child.unref();
+  }
 
   // A second daemon whose agents are scripts (examples/ui_fixture.rs), for runs that go
   // from plan to done with real ledgers and transcripts, and no model.
-  const fixtureBin = join(root, "target/debug/examples/ui_fixture");
   let fixture: { url: string; token: string; pid: number } | null = null;
   if (existsSync(fixtureBin)) {
     const fixtureProject = join(base, "fixture");
@@ -101,7 +109,7 @@ export default async function setup() {
     fixture = { url: fUrl, token: ((await fPaired.json()) as { token: string }).token, pid: f.pid! };
     f.unref();
   }
-  writeFileSync(STATE, JSON.stringify({ url, token, pid: child.pid, base, project, fixture }), { mode: 0o600, flag: "wx" });
+  writeFileSync(STATE, JSON.stringify({ url: url || fixture!.url, token: token || fixture!.token, pid: daemonPid, base, project, fixture }), { mode: 0o600, flag: "wx" });
 }
 
 // A test daemon never talks to the person's compositor, portals or local models.

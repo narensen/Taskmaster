@@ -1,7 +1,7 @@
 import { expect, test } from "./fixtures";
 
 test("the local inbox is reachable from Home and reads the daemon", async ({ page, open }) => {
-  await open("/");
+  await open("/bots");
   const response = page.waitForResponse(r => r.url().includes("/api/inbox/bots?offset=0"));
   await page.getByRole("navigation", { name: "Workspace" }).getByRole("link", { name: "Inbox" }).click();
   expect((await response).status()).toBe(200);

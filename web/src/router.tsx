@@ -10,6 +10,7 @@
 
 import { startTransition, createContext, useContext, useEffect, useState, type AnchorHTMLAttributes, type ReactNode } from "react";
 import { flushSync } from "react-dom";
+import { crossesAppBoundary } from "./next/routes";
 import { motionOn } from "./prefs";
 
 const PathContext = createContext("/");
@@ -43,6 +44,11 @@ function transition(update: () => void, morph: boolean) {
 
 export function navigate(to: string, replace = false, morph = false) {
   if (to === window.location.pathname + window.location.search) return;
+  if (crossesAppBoundary(window.location.pathname, to)) {
+    if (replace) window.location.replace(to);
+    else window.location.assign(to);
+    return;
+  }
   transition(() => {
     if (replace) window.history.replaceState(null, "", to);
     else window.history.pushState(null, "", to);

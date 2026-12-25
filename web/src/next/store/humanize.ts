@@ -1,0 +1,368 @@
+import type { Bot, ComputerRoutine, ComputerSession, ComputerSessionSummary } from "../../api";
+import type { BotShape } from "./types";
+
+const DEFAULT_SHAPE_ACCENTS: Record<BotShape, string> = {
+  chad: "#E65A24",
+  lumi: "#2563EB",
+  pip: "#D9531E",
+  nova: "#7C4DFF",
+  bolt: "#C99600",
+  hex: "#159957",
+  rex: "#D62E49",
+  orb: "#0F9680",
+  milo: "#4C6A7B",
+};
+
+export function resolveBotShape(bot?: Pick<Bot, "id" | "model_3d" | "avatar"> | null): BotShape {
+  if (!bot) return "chad";
+  const m = (bot.model_3d ?? "").trim().toLowerCase();
+  if (
+    m === "chad" || m === "lumi" || m === "pip" || m === "nova" ||
+    m === "bolt" || m === "hex" || m === "rex" || m === "orb" || m === "milo"
+  ) {
+    return m;
+  }
+  if (bot.id === "taskmaster-pa") return "chad";
+  const hint = (bot.avatar ?? "").toLowerCase();
+  if (hint.includes("icon.png") || hint.includes("chad")) return "chad";
+  if (hint.includes("meet")) return "milo";
+  if (hint.includes("studio")) return "pip";
+  if (hint.includes("routine")) return "bolt";
+  if (hint.includes("scout")) return "nova";
+  if (hint.includes("coder")) return "hex";
+  if (hint.includes("ops")) return "rex";
+  if (hint.includes("orb") || hint.includes("dots")) return "orb";
+  return "lumi";
+}
+
+function parseHex(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function toHex(r: number, g: number, b: number): string {
+  const clamp = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  return `#${clamp(r)}${clamp(g)}${clamp(b)}`;
+}
+
+function luminance(rgb: [number, number, number]): number {
+  const lin = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+}
+
+function contrastRatio(a: [number, number, number], b: [number, number, number]): number {
+  const la = luminance(a);
+  const lb = luminance(b);
+  const [hi, lo] = la > lb ? [la, lb] : [lb, la];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function scaleRgb(rgb: [number, number, number], target: [number, number, number], t: number): [number, number, number] {
+  return [
+    rgb[0] + (target[0] - rgb[0]) * t,
+    rgb[1] + (target[1] - rgb[1]) * t,
+    rgb[2] + (target[2] - rgb[2]) * t,
+  ];
+}
+
+/** Shift `rgb` toward `target` until its contrast against `bg` is at least `minRatio`. */
+function ensureContrast(
+  rgb: [number, number, number],
+  bg: [number, number, number],
+  target: [number, number, number],
+  minRatio: number,
+): [number, number, number] {
+  if (contrastRatio(rgb, bg) >= minRatio) return rgb;
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 12; i++) {
+    const mid = (lo + hi) / 2;
+    if (contrastRatio(scaleRgb(rgb, target, mid), bg) >= minRatio) hi = mid;
+    else lo = mid;
+  }
+  return scaleRgb(rgb, target, hi);
+}
+
+export interface BotPalette {
+  shape: BotShape;
+  /** Raw colour for the bot SVG body. */
+  body: string;
+  /** Room tint hue (used in CSS color-mix). */
+  accent: string;
+  /** High-contrast button fill (>= 4.6:1 with `onButton`). */
+  buttonBg: string;
+  /** Foreground text/icon colour on `buttonBg`. */
+  onButton: string;
+  /** Readable accent colour for links/focus on light canvas. */
+  accentLight: string;
+  /** Readable accent colour for links/focus on dark canvas. */
+  accentDark: string;
+}
+
+const WHITE: [number, number, number] = [255, 255, 255];
+const INK_DARK: [number, number, number] = [20, 19, 17];
+const LIGHT_BG: [number, number, number] = [247, 246, 242];
+const DARK_BG: [number, number, number] = [17, 17, 16];
+
+export function botPalette(bot?: Pick<Bot, "id" | "model_3d" | "avatar" | "colors"> | null): BotPalette {
+  const shape = resolveBotShape(bot);
+  const raw = bot?.colors?.primary?.trim();
+  const parsedRaw = raw ? parseHex(raw) : null;
+  // Taskmaster keeps its signature vermilion orange; very pale monochrome defaults fall back to the shape colour.
+  const tooNeutral =
+    parsedRaw &&
+    Math.max(...parsedRaw) - Math.min(...parsedRaw) < 14 &&
+    (luminance(parsedRaw) > 0.72 || luminance(parsedRaw) < 0.04);
+  const baseHex =
+    shape === "chad" && (!parsedRaw || tooNeutral)
+      ? DEFAULT_SHAPE_ACCENTS.chad
+      : parsedRaw && !tooNeutral
+        ? raw!
+        : DEFAULT_SHAPE_ACCENTS[shape];
+  const baseRgb = parseHex(baseHex) ?? [230, 90, 36];
+
+  const onWhiteContrast = contrastRatio(baseRgb, WHITE);
+  const onDarkContrast = contrastRatio(baseRgb, INK_DARK);
+  let buttonRgb = baseRgb;
+  let onButton = "#FFFFFF";
+  if (onDarkContrast >= 4.7 && onDarkContrast > onWhiteContrast) {
+    onButton = "#141311";
+  } else if (onWhiteContrast >= 4.7) {
+    onButton = "#FFFFFF";
+  } else if (luminance(baseRgb) > 0.36) {
+    buttonRgb = ensureContrast(baseRgb, INK_DARK, WHITE, 4.8);
+    onButton = "#141311";
+  } else {
+    buttonRgb = ensureContrast(baseRgb, WHITE, INK_DARK, 4.8);
+    onButton = "#FFFFFF";
+  }
+
+  const lightTextRgb = ensureContrast(baseRgb, LIGHT_BG, INK_DARK, 4.7);
+  const darkTextRgb = ensureContrast(baseRgb, DARK_BG, WHITE, 4.7);
+
+  return {
+    shape,
+    body: shape === "chad" ? "#FF692C" : baseHex,
+    accent: baseHex,
+    buttonBg: toHex(...buttonRgb),
+    onButton,
+    accentLight: toHex(...lightTextRgb),
+    accentDark: toHex(...darkTextRgb),
+  };
+}
+
+/** True when a session was started by a schedule/watch/other bot and must never render `task`. */
+export function isNonUserSession(s: Pick<ComputerSessionSummary, "origin" | "task">): boolean {
+  if (s.origin && s.origin !== "user") return true;
+  return (s.task ?? "").trimStart().startsWith("[SCHEDULED");
+}
+
+/** Plain label for a scheduled or bot-originated session; never returns the raw internal prompt. */
+export function nonUserSessionLabel(s: Pick<ComputerSessionSummary, "origin" | "title" | "task">): string {
+  const title = s.title?.trim();
+  if (s.origin === "bot") {
+    return title ? `From ${title}` : "From another bot";
+  }
+  if (title) {
+    return /^scheduled\b/i.test(title) ? title : `Scheduled: ${title}`;
+  }
+  const task = s.task ?? "";
+  // Extract quoted routine name from formats like `[SCHEDULED ROUTINE "Check the build"] ...`
+  const quoted = task.match(/\[SCHEDULED[^\]]*["“]([^"”]+)["”]/i) ?? task.match(/["“]([^"”]{2,80})["”]/);
+  if (quoted?.[1]?.trim()) {
+    return `Scheduled: ${quoted[1].trim()}`;
+  }
+  const bracketed = task.match(/^\[SCHEDULED(?:\s+ROUTINE|\s+WATCH|\s+TASK)?\s*[:–-]?\s*([^\]]+)\]/i);
+  if (bracketed?.[1]?.trim()) {
+    const clean = bracketed[1].trim().replace(/^["']|["']$/g, "");
+    if (clean && !/^(routine|watch|task)$/i.test(clean)) {
+      return `Scheduled: ${clean}`;
+    }
+  }
+  return "Scheduled run";
+}
+
+function extractHost(text: string): string | null {
+  const m = text.match(/https?:\/\/([^/\s"']+)/i);
+  if (!m?.[1]) return null;
+  const host = m[1].replace(/^www\./i, "").toLowerCase();
+  if (host.includes("mail.google.com")) return "Gmail";
+  if (host.includes("docs.google.com")) return "Google Docs";
+  if (host.includes("calendar.google.com")) return "Google Calendar";
+  if (host.includes("github.com")) return "GitHub";
+  if (host.includes("linkedin.com")) return "LinkedIn";
+  if (host.includes("youtube.com")) return "YouTube";
+  return host;
+}
+
+/** Turn any step/tool call into a plain, human sentence with zero raw tool identifiers. */
+export function humanizeStep(toolRaw: string, summaryRaw: string): string {
+  const tool = (toolRaw || "").toLowerCase();
+  const summary = (summaryRaw || "").trim();
+  const host = extractHost(summary);
+
+  if (tool.includes("search_web") || tool.includes("web_search")) {
+    const q = summary
+      .replace(/^.*?(?:search_web|web_search)[:\s"']*/i, "")
+      .replace(/["']+$/g, "")
+      .trim();
+    if (q && !/^[a-z0-9_]+$/.test(q) && q.length <= 72) return `Searching for “${q}”`;
+    return "Searching the web";
+  }
+  if (tool.includes("web_fetch") || tool.includes("fetch_url")) {
+    return host ? `Reading ${host}` : "Reading a web page";
+  }
+  if (tool.includes("browser") || /open_url|navigate/i.test(summary)) {
+    return host ? `Checking ${host}` : "Browsing the web";
+  }
+  if (tool.includes("computer_screen") || tool.includes("screenshot")) {
+    return "Looking at the screen";
+  }
+  if (tool.includes("computer_act")) {
+    if (host) return `Opening ${host}`;
+    const app = summary.match(/(?:switch_app|open_app|focus_window)\s+"?([^"\n[]+)"?/i);
+    if (app?.[1]) return `Switching to ${app[1].trim()}`;
+    if (/\btype\b/i.test(summary)) return "Typing on screen";
+    if (/\bclick\b/i.test(summary)) return "Clicking on screen";
+    if (/\bscroll\b/i.test(summary)) return "Scrolling the page";
+    return "Working on screen";
+  }
+  if (tool.includes("pptx")) return "Preparing slides";
+  if (tool.includes("docx")) return "Drafting a document";
+  if (tool.includes("xlsx")) return "Building a spreadsheet";
+  if (tool.includes("pdf") || tool.includes("doc_")) return "Preparing a document";
+  if (tool.includes("memory")) return "Checking saved memory";
+  if (tool.includes("schedule") || tool.includes("routine")) return "Updating a promise";
+  if (tool.includes("terminal") || tool.includes("bash") || tool.includes("shell")) return "Running a local check";
+  if (tool.includes("files") || tool.includes("read") || tool.includes("write") || tool.includes("edit")) {
+    return "Working with local files";
+  }
+  if (tool.includes("handoff") || tool.includes("intervention")) return "Waiting for your input";
+  if (tool.includes("bot")) return "Checking with another bot";
+  if (tool.includes("mail") || tool.includes("gmail")) return "Checking mail";
+  if (tool.includes("calendar")) return "Checking calendar";
+  if (tool.includes("preview") || tool.includes("canvas")) return "Preparing a preview";
+  if (host) return `Checking ${host}`;
+  // Strip raw snake_case or mcp__ prefixes if summary itself looks like a readable phrase.
+  if (summary && !/^[a-z0-9_.:/-]+$/i.test(summary) && !/mcp__|computer_|doc_|user_/.test(summary)) {
+    return summary.length > 96 ? `${summary.slice(0, 93)}…` : summary;
+  }
+  return "Working on the next step";
+}
+
+/** One calm, truthful sentence explaining why a run stopped; technical details stay in disclosure. */
+export function humanizeFailure(session: Pick<ComputerSession, "limit" | "error" | "verification">): string {
+  if (session.limit?.sentence?.trim()) return session.limit.sentence.trim();
+  const raw = (session.error ?? "").trim();
+  if (!raw) return "This stopped before it could finish.";
+  if (/^goal unverified\./i.test(raw) || session.verification?.verified === false) {
+    return "Couldn’t confirm the result was finished.";
+  }
+  if (/rate.?limit|429|too many requests/i.test(raw)) {
+    return "Paused because the AI service asked to slow down.";
+  }
+  if (/quota|usage limit|credit|billing|balance/i.test(raw)) {
+    return "Stopped because this service reached its usage limit.";
+  }
+  if (/unauthorized|401|403|sign.?in|auth|api.?key|token expired/i.test(raw)) {
+    return "Stopped because this service needs you to sign in again.";
+  }
+  if (/timed?\s*out|timeout|deadline/i.test(raw)) {
+    return "Stopped because the work took too long without progress.";
+  }
+  if (/enoent|not found on path|command not found|not installed|executable/i.test(raw)) {
+    return "Stopped because an engine isn’t ready on this computer.";
+  }
+  if (/network|econnrefused|dns|fetch failed|connection refused|offline/i.test(raw)) {
+    return "Stopped because the connection dropped.";
+  }
+  if (/cancel/i.test(raw)) {
+    return "Stopped before finishing.";
+  }
+  // If the error is already short, plain prose (no stack trace, JSON, path, or exit code), show it calmly.
+  const firstLine = raw.split("\n")[0]?.trim() ?? "";
+  const looksTechnical =
+    /[{}[\]\\]|exit code|stderr|stdout|stack|at \w+\.|status \d{3}|\/usr\/|\/home\/|Error:|panic/i.test(firstLine);
+  if (firstLine && !looksTechnical && firstLine.length <= 130) {
+    return firstLine.endsWith(".") ? firstLine : `${firstLine}.`;
+  }
+  return "This stopped unexpectedly before finishing.";
+}
+
+export function formatLimitReset(limit?: ComputerSession["limit"] | null): string | null {
+  if (!limit) return null;
+  if (limit.reset?.trim()) return limit.reset.trim();
+  if (limit.retry_at_unix && Number.isFinite(limit.retry_at_unix) && limit.retry_at_unix > 0) {
+    return formatClock(limit.retry_at_unix * 1000);
+  }
+  return null;
+}
+
+export function formatElapsed(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return rem ? `${m} m ${rem} s` : `${m} m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM ? `${h} h ${remM} m` : `${h} h`;
+}
+
+export function formatClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+export function formatNextTime(iso?: string | null): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const now = new Date();
+  const target = new Date(ts);
+  const sameDay =
+    now.getFullYear() === target.getFullYear() &&
+    now.getMonth() === target.getMonth() &&
+    now.getDate() === target.getDate();
+  const clock = formatClock(ts);
+  if (sameDay) return `at ${clock}`;
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  const isTomorrow =
+    tomorrow.getFullYear() === target.getFullYear() &&
+    tomorrow.getMonth() === target.getMonth() &&
+    tomorrow.getDate() === target.getDate();
+  if (isTomorrow) return `tomorrow at ${clock}`;
+  return `${target.toLocaleDateString([], { month: "short", day: "numeric" })} at ${clock}`;
+}
+
+export function formatRelativeUnix(unixSec: number): string {
+  if (!unixSec) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+  if (diff < 45) return "just now";
+  if (diff < 3600) return `${Math.round(diff / 60)} min ago`;
+  if (diff < 86_400) return `${Math.round(diff / 3600)} h ago`;
+  return new Date(unixSec * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+export function humanizeSchedule(r: ComputerRoutine): string {
+  if (r.kind === "once") return "One-time follow-up";
+  if (r.kind === "watch") return r.watch_path ? `Watches ${r.watch_path}` : "File watch";
+  if (r.kind === "webhook") return "Runs when triggered";
+  const s = (r.schedule || "").trim();
+  const prefix = r.kind === "feed" ? "Feed watch · " : "";
+  if (s === "morning" || s === "0 9 * * *") return `${prefix}Every morning at 09:00`;
+  if (s === "weekdays" || s === "0 9 * * 1-5") return `${prefix}Weekdays at 09:00`;
+  if (s === "hourly" || s === "0 * * * *") return `${prefix}Every hour`;
+  if (s === "every_15m" || s === "*/15 * * * *") return `${prefix}Every 15 minutes`;
+  if (s === "nightly" || s === "0 2 * * *") return `${prefix}Every night at 02:00`;
+  if (s === "weekly" || s === "0 3 * * 1") return `${prefix}Every Monday`;
+  return `${prefix}${s || "Scheduled"}`;
+}

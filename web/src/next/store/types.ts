@@ -1,0 +1,100 @@
+import type {
+  AvatarPreset,
+  Bot,
+  BotCapabilityMeta,
+  BotCard,
+  BotPage,
+  ComputerCapabilities,
+  ComputerRoutine,
+  ComputerSession,
+  ComputerSessionSummary,
+} from "../../api";
+
+export type BotMoodState = "rest" | "working" | "waiting" | "stopped" | "asleep";
+
+export type BotShape = "chad" | "lumi" | "pip" | "nova" | "bolt" | "hex" | "rex" | "orb" | "milo";
+
+export interface ScreenFrame {
+  mime: string;
+  data: string;
+  info: string;
+  hash?: string;
+}
+
+export interface StreamSlice {
+  text: string;
+  thought: string;
+}
+
+export type NeedItem =
+  | {
+      kind: "handoff";
+      key: string;
+      botId: string;
+      sessionId: string;
+      createdAt: number;
+      handoff: NonNullable<ComputerSession["handoff"]>;
+      session: ComputerSessionSummary;
+      fullSession?: ComputerSession;
+    }
+  | {
+      kind: "limit";
+      key: string;
+      botId: string;
+      sessionId: string;
+      createdAt: number;
+      session: ComputerSessionSummary;
+      fullSession?: ComputerSession;
+    }
+  | {
+      kind: "card";
+      key: string;
+      botId: string;
+      sessionId: string | null;
+      createdAt: number;
+      card: BotCard;
+    };
+
+export interface DayMark {
+  id: string;
+  side: "past" | "future";
+  atMs: number;
+  timeLabel: string;
+  title: string;
+  detail: string;
+  status: "done" | "failed" | "stopped" | "scheduled";
+  sessionId?: string;
+  routineId?: string;
+}
+
+export interface StoreNotice {
+  id: string;
+  text: string;
+  tone: "info" | "error";
+}
+
+export interface StoreState {
+  ready: boolean;
+  loading: boolean;
+  error: string | null;
+  bots: Bot[];
+  avatars: AvatarPreset[];
+  capabilities: BotCapabilityMeta[];
+  defaultBotId: string;
+  sessions: ComputerSessionSummary[];
+  sessionDetails: Record<string, ComputerSession>;
+  loadedCountByBot: Record<string, number>;
+  loadingOlderByBot: Record<string, boolean>;
+  inboxCards: BotCard[];
+  cardsByBot: Record<string, BotCard[]>;
+  pagesByBot: Record<string, BotPage[]>;
+  routines: ComputerRoutine[];
+  computerCaps: ComputerCapabilities | null;
+  liveScreen: ScreenFrame | null;
+  windowDismissedFor: Record<string, string>;
+  windowForcedFor: Record<string, string>;
+  takingOver: boolean;
+  pendingPromptByBot: Record<string, string | null>;
+  busyAction: Record<string, boolean>;
+  notices: StoreNotice[];
+}

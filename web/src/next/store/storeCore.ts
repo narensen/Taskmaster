@@ -46,6 +46,7 @@ function readPersistedQueue(): QueuedMessage[] {
           text: q.text,
           attachmentIds: Array.isArray(q.attachmentIds) ? q.attachmentIds.filter((a) => typeof a === "string") : undefined,
           createdAt: typeof q.createdAt === "number" ? q.createdAt : Date.now(),
+          failed: typeof q.failed === "string" ? q.failed : undefined,
         });
       }
     }
@@ -66,9 +67,13 @@ function writePersistedQueue(list: QueuedMessage[]) {
 }
 
 export function isNetworkError(err: unknown): boolean {
-  if (err instanceof ApiError) return err.status === 0;
-  if (err instanceof TypeError) return true;
-  return !daemonReachable();
+  return err instanceof ApiError && err.status === 0;
+}
+
+export function newClientId(): string {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
 const INITIAL_STATE: StoreState = {
@@ -512,6 +517,8 @@ export class StoreCore {
       }
       void this.fetchSessionDetails(detailIds).then(() => this.refreshLight());
       for (const botId of refreshedBots) void this.refreshBotWork(botId);
+      // A turn that just ended may have started a watch.
+      if (refreshes.some((r) => r.terminal)) void this.refreshWaits();
     }
   }
 
@@ -592,11 +599,9 @@ export class StoreCore {
     }
   }
 
-  protected enqueueMessage(botId: string, text: string, attachmentIds?: string[]): QueuedMessage {
+  protected enqueueMessage(id: string, botId: string, text: string, attachmentIds?: string[]): QueuedMessage {
     const item: QueuedMessage = {
-      id: typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+      id,
       botId: normalizeBotId(botId),
       text,
       attachmentIds: attachmentIds?.length ? [...attachmentIds] : undefined,
@@ -608,7 +613,13 @@ export class StoreCore {
     return item;
   }
 
-  protected removeQueuedMessage(id: string) {
+  protected markQueuedMessage(id: string, failed: string | undefined) {
+    const next = this.state.queuedMessages.map((q) => (q.id === id ? { ...q, failed } : q));
+    writePersistedQueue(next);
+    this.setState({ queuedMessages: next });
+  }
+
+  removeQueuedMessage(id: string) {
     const cur = this.state.queuedMessages;
     if (!cur.some((q) => q.id === id)) return;
     const next = cur.filter((q) => q.id !== id);
@@ -660,15 +671,16 @@ export class StoreCore {
         this.scheduleHealthProbe(true);
       }
     };
+    // The daemon is usually on this machine and answers without any network, so only a failed request says it is gone.
     this.onOffline = () => {
-      this.setReconnecting(true);
+      void api.health().catch(() => undefined);
     };
     if (typeof window.addEventListener === "function") {
       window.addEventListener("taskmaster-connection", this.onConnectionChange);
       window.addEventListener("online", this.onOnline);
       window.addEventListener("offline", this.onOffline);
     }
-    if (!daemonReachable() || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+    if (!daemonReachable()) {
       this.setReconnecting(true);
     }
     this.pollTimer = window.setInterval(() => {
@@ -709,7 +721,7 @@ export class StoreCore {
   }
 
   /**
-   * Poll `/api/computer/waits` only while at least one wait is open, at most every 15 s, paused when hidden.
+   * A new wait shows up when a turn ends or a room opens. Poll `/api/computer/waits` only while at least one wait is open, at most every 15 s, paused when hidden.
    * Frequency x cardinality: <= 1 request / 15 s (0 when no open waits or tab hidden) x waits count (~1-10), ETag/304.
    */
   private syncWaitsPolling() {
@@ -934,6 +946,7 @@ export class StoreCore {
 
   async loadRoom(botId: string) {
     const id = normalizeBotId(botId);
+    if (this.activeRoomBotId !== id && this.state.ready) void this.refreshWaits();
     this.activeRoomBotId = id;
     const count = this.state.loadedCountByBot[id] ?? PAGE_SIZE;
     if (this.state.loadedCountByBot[id] === undefined) {

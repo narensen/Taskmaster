@@ -10,7 +10,7 @@ import {
 } from "../../api";
 import { invalidateComputerSessions } from "../../computerSessions";
 import { indexSessionsByBot, normalizeBotId } from "./selectors";
-import { isNetworkError, StoreCore } from "./storeCore";
+import { isNetworkError, newClientId, StoreCore } from "./storeCore";
 import type { ScreenFrame } from "./types";
 import { cancelComputerWait } from "./waitsApi";
 
@@ -25,9 +25,10 @@ export class NextStore extends StoreCore {
   private async sendDirect(
     id: string,
     text: string,
-    attachmentIds?: string[],
+    attachmentIds: string[] | undefined,
+    clientId: string,
     showPending = true,
-  ): Promise<{ ok: boolean; networkError?: boolean }> {
+  ): Promise<{ ok: boolean; networkError?: boolean; reason?: string }> {
     const state = this.getState();
     const list = indexSessionsByBot(state.sessions).get(id) ?? [];
     const running = list.findLast((s) => (state.sessionDetails[s.id]?.status ?? s.status) === "running");
@@ -35,17 +36,15 @@ export class NextStore extends StoreCore {
     // While the bot works, the same composer sends a steer.
     if (running) {
       try {
-        await api.steerComputerSession(running.id, text);
+        await api.steerComputerSession(running.id, text, clientId);
         this.pushNotice("Sent to the running work.");
         await this.fetchSessionDetail(running.id);
         return { ok: true };
       } catch (err) {
         if (isNetworkError(err)) return { ok: false, networkError: true };
-        this.pushNotice(
-          err instanceof Error ? err.message : "That note did not reach the running work. Send it again.",
-          "error",
-        );
-        return { ok: false };
+        const reason = err instanceof Error ? err.message : "That note did not reach the running work. Send it again.";
+        this.pushNotice(reason, "error");
+        return { ok: false, reason };
       }
     }
 
@@ -60,6 +59,7 @@ export class NextStore extends StoreCore {
     try {
       const started = await api.startComputerSession({
         task: text,
+        client_id: clientId,
         bot_id: id,
         harness: bot?.harness?.trim() || undefined,
         model: bot?.model?.trim() || undefined,
@@ -72,8 +72,9 @@ export class NextStore extends StoreCore {
       return { ok: true };
     } catch (err) {
       if (isNetworkError(err)) return { ok: false, networkError: true };
-      this.pushNotice(err instanceof Error ? err.message : "Could not send message.", "error");
-      return { ok: false };
+      const reason = err instanceof Error ? err.message : "Could not send message.";
+      this.pushNotice(reason, "error");
+      return { ok: false, reason };
     } finally {
       if (showPending) {
         this.setState((prev) => ({
@@ -89,24 +90,34 @@ export class NextStore extends StoreCore {
     const text = rawText.trim();
     if (!text) return false;
 
-    const offline =
-      this.getState().reconnecting ||
-      !daemonReachable() ||
-      (typeof navigator !== "undefined" && navigator.onLine === false);
-    if (offline) {
-      this.enqueueMessage(id, text, attachmentIds);
+    const clientId = newClientId();
+    const { reconnecting, queuedMessages } = this.getState();
+    // Behind one that still waits, so a chat keeps its order.
+    const behind = queuedMessages.some((q) => q.botId === id && !q.failed);
+    if (!reconnecting && daemonReachable() && behind) {
+      this.enqueueMessage(clientId, id, text, attachmentIds);
+      void this.flushQueuedMessages();
+      return true;
+    }
+    if (reconnecting || !daemonReachable()) {
+      this.enqueueMessage(clientId, id, text, attachmentIds);
       this.setReconnecting(true);
       return true;
     }
 
-    const res = await this.sendDirect(id, text, attachmentIds, true);
+    const res = await this.sendDirect(id, text, attachmentIds, clientId);
     if (res.ok) return true;
     if (res.networkError) {
-      this.enqueueMessage(id, text, attachmentIds);
+      this.enqueueMessage(clientId, id, text, attachmentIds);
       this.setReconnecting(true);
       return true;
     }
     return false;
+  }
+
+  resendQueued(id: string) {
+    this.markQueuedMessage(id, undefined);
+    void this.flushQueuedMessages();
   }
 
   async flushQueuedMessages(): Promise<void> {
@@ -116,13 +127,13 @@ export class NextStore extends StoreCore {
     try {
       while (true) {
         if (this.getState().reconnecting || !daemonReachable()) break;
-        const item = this.getState().queuedMessages[0];
+        const item = this.getState().queuedMessages.find((q) => !q.failed);
         if (!item) break;
         if (this.inFlightQueuedIds.has(item.id)) break;
         this.inFlightQueuedIds.add(item.id);
-        let res: { ok: boolean; networkError?: boolean };
+        let res: { ok: boolean; networkError?: boolean; reason?: string };
         try {
-          res = await this.sendDirect(item.botId, item.text, item.attachmentIds, false);
+          res = await this.sendDirect(item.botId, item.text, item.attachmentIds, item.id, false);
         } finally {
           this.inFlightQueuedIds.delete(item.id);
         }
@@ -132,8 +143,8 @@ export class NextStore extends StoreCore {
           this.setReconnecting(true);
           break;
         } else {
-          // Server rejected the message with a non-network error; drop it so later queued items aren't wedged.
-          this.removeQueuedMessage(item.id);
+          // Refused, not lost: it stays in the chat for the person to send again or remove.
+          this.markQueuedMessage(item.id, res.reason ?? "Could not send message.");
         }
       }
     } finally {

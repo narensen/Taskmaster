@@ -281,8 +281,13 @@ export function RoomView({
   // Scroll to bottom when opening a room normally or when new turns / queued prompts arrive.
   const latestId = visibleIds[visibleIds.length - 1] ?? null;
   const queuedCount = queuedMessages.length;
+  const wroteRef = useRef({ focusSessionId, pendingPrompt, queuedCount });
   useEffect(() => {
-    if (focusSessionId) return;
+    const was = wroteRef.current;
+    wroteRef.current = { focusSessionId, pendingPrompt, queuedCount };
+    // On an older turn, stay there until the person writes something.
+    const wrote = was.focusSessionId === focusSessionId && ((pendingPrompt && pendingPrompt !== was.pendingPrompt) || queuedCount > was.queuedCount);
+    if (focusSessionId && !wrote) return;
     followRef.current = true;
     const scroller = scrollRef.current;
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
@@ -545,7 +550,17 @@ export function RoomView({
                       <div className="tm-user-text">{q.text}</div>
                     </div>
                     <div className="tm-bot-turn">
-                      <p className="tm-notice-line">Waiting to send…</p>
+                      <p className="tm-notice-line">{q.failed ? `Not sent. ${q.failed}` : "Waiting to send…"}</p>
+                      <div className="tm-ask-actions">
+                        {q.failed && (
+                          <button type="button" className="tm-btn-text" onClick={() => store.resendQueued(q.id)}>
+                            Send again
+                          </button>
+                        )}
+                        <button type="button" className="tm-btn-text" onClick={() => store.removeQueuedMessage(q.id)}>
+                          Remove
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ))}

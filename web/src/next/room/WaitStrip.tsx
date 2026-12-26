@@ -4,6 +4,7 @@ import { store, useStore } from "../store/clientStore";
 import { formatCheckedAgo, waitRoomText } from "../store/humanize";
 import { go } from "../store/router";
 import type { ComputerWait } from "../store/types";
+import { waitLink } from "../store/waitsApi";
 
 /** Updates only its own text node every 5 s while mounted so wait timestamps stay fresh without room re-renders. */
 const CheckedAgoText = memo(function CheckedAgoText({ unixSec }: { unixSec: number }) {
@@ -31,7 +32,7 @@ const CheckedAgoText = memo(function CheckedAgoText({ unixSec }: { unixSec: numb
 });
 
 function WaitOpenAction({ wait }: { wait: ComputerWait }) {
-  const link = wait.link?.trim();
+  const link = waitLink(wait);
   if (!link) return null;
   const label = wait.title ? `Open ${wait.title}` : "Open";
   if (link.startsWith("/")) {

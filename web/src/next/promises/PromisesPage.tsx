@@ -16,7 +16,7 @@ import {
 import { go } from "../store/router";
 import { DEFAULT_BOT_ID, normalizeBotId, selectBotMap, selectBotName } from "../store/selectors";
 import type { ComputerWait } from "../store/types";
-import { isOpenWait } from "../store/waitsApi";
+import { isOpenWait, waitLink } from "../store/waitsApi";
 import { BotMark } from "../ui/BotMark";
 import "./promises.css";
 
@@ -119,7 +119,7 @@ function WaitRow({
       : wait.status === "finished"
         ? "rest"
         : "stopped";
-  const link = wait.link?.trim() || null;
+  const link = waitLink(wait);
   const externalLink = Boolean(link && /^https?:\/\//i.test(link));
 
   return (

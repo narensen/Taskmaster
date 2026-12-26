@@ -86,6 +86,8 @@ beforeEach(async () => {
     else if (p === "/api/computer/sessions" && method === "POST") {
       const body = JSON.parse(String(init?.body ?? "{}"));
       server.sentTasks.push(body);
+      if (server.refuse) return new Response(JSON.stringify({ error: server.refuse }), { status: 400 });
+      if (server.loseAnswer) throw new TypeError("connection dropped");
       const created = {
         id: `sent-${server.sentTasks.length}`,
         bot_id: body.bot_id ?? "a",
@@ -383,6 +385,47 @@ test("messages typed while offline are persisted, survive reload, and send once 
   assert.equal(server.sentTasks[0].task, "Check the deploy");
   assert.equal(store.getState().queuedMessages.length, 0);
   assert.equal(keptStorage.get(QUEUED_MESSAGES_KEY), undefined);
+});
+
+test("a message whose answer was lost goes again under the same id", async () => {
+  await open("a");
+  server.loseAnswer = true;
+  assert.equal(await store.sendMessage("a", "Post it"), true);
+  assert.equal(store.getState().queuedMessages.length, 1);
+  server.loseAnswer = false;
+  await sleep(1200);
+  await sleep(100);
+  assert.equal(server.sentTasks.length, 2);
+  assert.ok(server.sentTasks[0].client_id);
+  assert.equal(server.sentTasks[0].client_id, server.sentTasks[1].client_id);
+  assert.equal(store.getState().queuedMessages.length, 0);
+});
+
+test("a waiting message the daemon refuses stays until the person sends it again or removes it", async () => {
+  await open("a");
+  server.offline = true;
+  await store.sendMessage("a", "One");
+  await store.sendMessage("a", "Two");
+  server.offline = false;
+  server.refuse = "No engine";
+  await sleep(1200);
+  assert.deepEqual(store.getState().queuedMessages.map((q) => [q.text, q.failed]), [["One", "No engine"], ["Two", "No engine"]]);
+  server.refuse = null;
+  const [one, two] = store.getState().queuedMessages;
+  store.resendQueued(one.id);
+  await sleep(60);
+  store.removeQueuedMessage(two.id);
+  assert.equal(store.getState().queuedMessages.length, 0);
+  assert.equal(server.sentTasks.at(-1).task, "One");
+});
+
+test("a watch started by a turn shows up when that turn ends", async () => {
+  put("s", "a", { status: "running" });
+  await open("a");
+  server.waits = [{ id: "w9", bot_id: "a", kind: "t3_thread", target_id: "t", title: "Fix", status: "waiting", created_at: 1 }];
+  live("s").emit?.("done", { kind: "done", status: "done", text: "Watching" });
+  await sleep(120);
+  assert.equal(store.getState().waits.length, 1);
 });
 
 test("ensureSessionLoaded expands loadedCountByBot for older turns and returns false when gone", async () => {

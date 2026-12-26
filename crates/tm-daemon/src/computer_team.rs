@@ -1230,6 +1230,17 @@ impl ComputerTeamManager {
         session
     }
 
+    /// The turn that already took the message the app sent under this id.
+    pub fn turn_that_took(&self, client_id: &str) -> Option<ComputerSession> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.values().find(|s| s.job.client_ids.iter().any(|id| id == client_id)).cloned()
+    }
+
+    pub fn note_taken(&self, session_id: &str, client_id: &str) {
+        self.update_session(session_id, |s| s.job.took(client_id));
+        self.persist_history();
+    }
+
     pub fn subscribe_stream(&self) -> broadcast::Receiver<(String, ComputerStreamEvent)> {
         self.stream_tx.subscribe()
     }
@@ -8290,6 +8301,7 @@ for line in sys.stdin:
             is_inline: false,
             task_id: None,
             job: crate::bot_jobs::JobState {
+                client_ids: Vec::new(),
                 milestones: vec![crate::bot_jobs::Milestone {
                     seq: 1,
                     ts: 101,
@@ -8342,6 +8354,21 @@ for line in sys.stdin:
         let (etag3, bytes3) = mgr.list_cached_json();
         assert_eq!(etag2, etag3);
         assert_eq!(bytes2, bytes3);
+    }
+
+    #[test]
+    fn a_message_sent_again_after_a_lost_answer_finds_its_turn_even_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("tm-client-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let mgr = ComputerTeamManager::new_with_history_path(Some(path.clone()));
+        mgr.insert_test_running_session("comp-a");
+        mgr.note_taken("comp-a", "msg-1");
+        assert_eq!(mgr.turn_that_took("msg-1").unwrap().id, "comp-a");
+        assert!(mgr.turn_that_took("msg-2").is_none());
+        let again = ComputerTeamManager::new_with_history_path(Some(path));
+        assert_eq!(again.turn_that_took("msg-1").unwrap().id, "comp-a");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

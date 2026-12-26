@@ -3410,6 +3410,7 @@ mod tests {
             notices: Vec::new(),
             finished_at: None,
             job: crate::bot_jobs::JobState {
+                client_ids: Vec::new(),
                 milestones: vec![crate::bot_jobs::Milestone {
                     seq: 1,
                     ts: 101,

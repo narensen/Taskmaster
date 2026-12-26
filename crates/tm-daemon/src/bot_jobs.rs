@@ -60,9 +60,20 @@ pub struct JobState {
     /// Plain-text status line, recomputed whenever the session is read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status_line: String,
+    /// Ids the app gave to the messages this job took, so one sent again after a lost answer is not taken twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_ids: Vec<String>,
 }
 
+const MAX_CLIENT_IDS: usize = 40;
+
 impl JobState {
+    pub fn took(&mut self, client_id: &str) {
+        self.client_ids.push(client_id.chars().take(64).collect());
+        let extra = self.client_ids.len().saturating_sub(MAX_CLIENT_IDS);
+        self.client_ids.drain(..extra);
+    }
+
     /// Add a checkpoint. Consecutive duplicates are dropped; returns the new one when added.
     pub fn push_milestone(&mut self, ts: u64, text: &str, kind: &str) -> Option<Milestone> {
         let text = clean_milestone(text)?;

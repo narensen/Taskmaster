@@ -2738,6 +2738,7 @@ export const api = {
     model?: string;
     parent_session_id?: string;
     attachments?: string[];
+    client_id?: string;
   }) => call<ComputerSession>("POST", "/api/computer/sessions", body),
   computerSessionStreamUrl: (id: string) => {
     const t = token();
@@ -2889,8 +2890,8 @@ export const api = {
       { question, allow_model: allowModel },
     ),
   /** Steer a running job; the instruction reaches the worker with its next step. */
-  steerComputerSession: (id: string, text: string) =>
-    call<{ outcome: "queued" | "resumed" }>("POST", `/api/computer/sessions/${enc(id)}/steer`, { text }),
+  steerComputerSession: (id: string, text: string, clientId?: string) =>
+    call<{ outcome: "queued" | "resumed" }>("POST", `/api/computer/sessions/${enc(id)}/steer`, { text, client_id: clientId }),
   computerLogs: (opts?: { limit?: number; session_id?: string; only_issues?: boolean; issue?: string }) => {
     const q = new URLSearchParams();
     if (opts?.limit) q.set("limit", String(opts.limit));

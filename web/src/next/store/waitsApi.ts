@@ -32,6 +32,12 @@ export function isOpenWait(wait: Pick<ComputerWait, "status">): boolean {
   return wait.status === "waiting" || wait.status === "unreachable" || wait.status === "needs_you";
 }
 
+/** Where the wait can be opened. The link came from another program, so only known kinds are followed. */
+export function waitLink(wait: Pick<ComputerWait, "link">): string | null {
+  const link = wait.link?.trim() ?? "";
+  return /^((https?|t3|t3-thread):\/\/|\/(?!\/))/i.test(link) ? link : null;
+}
+
 export interface WaitsFetchResult {
   waits: ComputerWait[] | null;
   etag: string | null;

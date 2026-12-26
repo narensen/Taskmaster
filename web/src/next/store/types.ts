@@ -84,6 +84,8 @@ export interface QueuedMessage {
   text: string;
   attachmentIds?: string[];
   createdAt: number;
+  /** Why the daemon refused it. It waits for the person instead of being sent again. */
+  failed?: string;
 }
 
 export interface StoreState {

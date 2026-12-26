@@ -1,8 +1,9 @@
 //! Desktop and webhook notifications for approvals, limits, and finished runs (Item 4.5).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,409 @@ pub struct InboxNotification {
     pub created_at: String,
     #[serde(default)]
     pub read: bool,
+}
+
+/// Strip markdown formatting into clean plain text (links become their label),
+/// collapse whitespace, and redact any secrets.
+pub fn plain_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_fence = false;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        let mut line = if in_fence {
+            trimmed
+        } else {
+            let mut s = trimmed;
+            while let Some(rest) = s.strip_prefix('>') {
+                s = rest.trim_start();
+            }
+            if s.starts_with('#') {
+                let hashes = s.bytes().take_while(|&b| b == b'#').count();
+                if hashes <= 6 && s[hashes..].starts_with(' ') {
+                    s = s[hashes..].trim_start();
+                }
+            }
+            if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")).or_else(|| s.strip_prefix("• ")) {
+                s = rest.trim_start();
+            } else {
+                let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits > 0 && digits <= 3 && s[digits..].starts_with(". ") {
+                    s = s[digits + 2..].trim_start();
+                }
+            }
+            s
+        };
+        line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&strip_inline_markdown(line));
+    }
+    let collapsed: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::redact::redact_with_runtime(&collapsed).into_owned()
+}
+
+fn strip_inline_markdown(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < len {
+        // Image `![alt](url)` or link `[label](url)` -> keep label/alt only.
+        let is_img = chars[i] == '!' && i + 1 < len && chars[i + 1] == '[';
+        if is_img || chars[i] == '[' {
+            let start = if is_img { i + 2 } else { i + 1 };
+            if let Some(close_bracket) = (start..len).find(|&j| chars[j] == ']')
+                && close_bracket + 1 < len
+                && chars[close_bracket + 1] == '('
+                && let Some(close_paren) = (close_bracket + 2..len).find(|&j| chars[j] == ')')
+            {
+                let label: String = chars[start..close_bracket].iter().collect();
+                out.push_str(&strip_inline_markdown(&label));
+                i = close_paren + 1;
+                continue;
+            }
+        }
+        // Inline code `` `text` `` -> `text`.
+        if chars[i] == '`' {
+            let ticks = (i..len).take_while(|&j| chars[j] == '`').count();
+            i += ticks;
+            continue;
+        }
+        // Bold / strikethrough markers `**`, `__`, `~~`.
+        if i + 1 < len && ((chars[i] == '*' && chars[i + 1] == '*') || (chars[i] == '_' && chars[i + 1] == '_') || (chars[i] == '~' && chars[i + 1] == '~')) {
+            i += 2;
+            continue;
+        }
+        // Single `*` or boundary `_` italic markers.
+        if chars[i] == '*' {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '_' {
+            let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+            let next_alnum = i + 1 < len && chars[i + 1].is_alphanumeric();
+            if !(prev_alnum && next_alnum) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Trim text to at most `max_chars` at a word boundary, appending `…` when cut.
+pub fn trim_readable(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if max_chars == 0 || trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let budget = max_chars.saturating_sub(1);
+    let prefix: String = trimmed.chars().take(budget).collect();
+    let cut = prefix
+        .rfind(char::is_whitespace)
+        .filter(|&idx| idx > prefix.len() / 2)
+        .map(|idx| prefix[..idx].trim_end_matches([',', ';', ':', '-', '—']))
+        .unwrap_or_else(|| prefix.trim_end());
+    format!("{cut}…")
+}
+
+/// Return the first full plain-text sentence (up to `max_chars`), rather than cutting mid-sentence.
+pub fn first_sentence(raw: &str, max_chars: usize) -> String {
+    let clean = plain_text(raw);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    let len = chars.len();
+    for i in 0..len {
+        let c = chars[i];
+        if !matches!(c, '.' | '!' | '?') {
+            continue;
+        }
+        // Skip decimal numbers like 3.5 or version strings like v1.2.
+        if c == '.' && i > 0 && i + 1 < len && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit() {
+            continue;
+        }
+        // Must end the string or be followed by whitespace / closing quote / paren.
+        let at_end = i + 1 == len;
+        let next_is_sep = !at_end && (chars[i + 1].is_whitespace() || matches!(chars[i + 1], '"' | '\'' | ')' | '”' | '’'));
+        if !at_end && !next_is_sep {
+            continue;
+        }
+        // Avoid splitting on single-letter abbreviations like "e.g." or "U.S."
+        if c == '.' && i >= 1 && chars[i - 1].is_ascii_alphabetic() && (i == 1 || !chars[i - 2].is_ascii_alphabetic()) {
+            continue;
+        }
+        let end = if !at_end && matches!(chars[i + 1], '"' | '\'' | ')' | '”' | '’') {
+            i + 2
+        } else {
+            i + 1
+        };
+        let sentence: String = chars[..end].iter().collect();
+        if sentence.chars().count() <= max_chars {
+            return sentence;
+        }
+        return trim_readable(&sentence, max_chars);
+    }
+    trim_readable(&clean, max_chars)
+}
+
+/// Clean a person's request into a readable task title without boilerplate prefixes.
+pub fn clean_task_title(raw: &str) -> String {
+    let mut s = plain_text(raw);
+    for prefix in [
+        "On it — handling ",
+        "On it - handling ",
+        "On it, handling ",
+        "On it — ",
+        "On it - ",
+        "Queued task:",
+        "Queued task :",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
+            for suffix in [" now.", " now"] {
+                if let Some(inner) = s.strip_suffix(suffix) {
+                    s = inner.trim().to_string();
+                }
+            }
+            if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+                || (s.starts_with('“') && s.ends_with('”') && s.chars().count() >= 2)
+            {
+                let mut cs = s.chars();
+                cs.next();
+                cs.next_back();
+                s = cs.as_str().trim().to_string();
+            }
+            break;
+        }
+    }
+    trim_readable(&s, 72)
+}
+
+/// Formatted alert ready for inbox, desktop, and privacy-safe phone push delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotAlert {
+    pub kind: &'static str,
+    pub title: String,
+    pub push_title: String,
+    pub body: String,
+    pub push_body: &'static str,
+    pub route: String,
+    pub dedup_key: String,
+}
+
+/// Build an honest, plain-text alert from a bot session's status and verification outcome.
+/// Never claims "Done" or "finished" when verification failed (`verified == Some(false)`).
+pub fn format_bot_alert(
+    bot_id: &str,
+    bot_name: &str,
+    session_id: &str,
+    status: &str,
+    verified: Option<bool>,
+    task: &str,
+    reply_or_error: &str,
+) -> Option<BotAlert> {
+    let (kind, prefix, push_body) = match (status, verified) {
+        ("done", Some(false)) => (
+            "bot_failed",
+            "Could not finish",
+            "Open Taskmaster to see what happened.",
+        ),
+        ("done", _) => (
+            "bot_done",
+            "Done",
+            "Open Taskmaster to see the result.",
+        ),
+        ("needs_human" | "paused", _) => (
+            "bot_needs_human",
+            "Needs you",
+            "Needs your input. Open Taskmaster to reply.",
+        ),
+        ("failed", _) => (
+            "bot_failed",
+            "Could not finish",
+            "Open Taskmaster to see what happened.",
+        ),
+        _ => return None,
+    };
+    let clean_bot = plain_text(bot_name);
+    let subject = clean_task_title(task);
+    let title = if subject.is_empty() {
+        format!("{prefix}: {clean_bot}")
+    } else {
+        format!("{prefix}: {subject}")
+    };
+    let push_title = format!("{prefix}: {clean_bot}");
+    let body_src = if reply_or_error.trim().is_empty() { task } else { reply_or_error };
+    let body = first_sentence(body_src, 200);
+    let route = format!("/?bot={bot_id}&turn={session_id}");
+    let dedup_key = format!("bot:{session_id}:{kind}");
+    Some(BotAlert {
+        kind,
+        title,
+        push_title,
+        body,
+        push_body,
+        route,
+        dedup_key,
+    })
+}
+
+const ALERT_DEDUP_CAP: usize = 512;
+
+struct AlertDedup {
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+fn alert_dedup() -> &'static Mutex<AlertDedup> {
+    static DEDUP: OnceLock<Mutex<AlertDedup>> = OnceLock::new();
+    DEDUP.get_or_init(|| {
+        Mutex::new(AlertDedup {
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
+
+/// Record `dedup_key` if it has not alerted yet. Returns `true` on the first call
+/// and `false` on duplicates. Bounded to 512 keys in O(1).
+pub fn mark_alert_once(dedup_key: &str) -> bool {
+    let key = dedup_key.trim();
+    if key.is_empty() {
+        return true;
+    }
+    let mut guard = alert_dedup().lock().unwrap();
+    if guard.seen.contains(key) {
+        return false;
+    }
+    if guard.order.len() >= ALERT_DEDUP_CAP
+        && let Some(oldest) = guard.order.pop_front()
+    {
+        guard.seen.remove(&oldest);
+    }
+    guard.seen.insert(key.to_string());
+    guard.order.push_back(key.to_string());
+    true
+}
+
+/// Push an inbox notification at most once per `dedup_key`.
+pub fn push_inbox_once(
+    dedup_key: &str,
+    kind: &str,
+    title: &str,
+    detail: &str,
+    route: Option<&str>,
+) -> bool {
+    if !mark_alert_once(dedup_key) {
+        return false;
+    }
+    push_inbox(kind, title, detail, route);
+    true
+}
+
+#[cfg(test)]
+type DesktopHook = Box<dyn FnMut(&str, &str) -> bool>;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DESKTOP_HOOK: std::cell::RefCell<Option<DesktopHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_DESKTOP_AVAILABLE: std::cell::RefCell<Option<bool>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_desktop_sink<R>(
+    available: bool,
+    sink: impl FnMut(&str, &str) -> bool + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<bool>, Option<DesktopHook>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_DESKTOP_AVAILABLE.with(|c| *c.borrow_mut() = self.0.take());
+            TEST_DESKTOP_HOOK.with(|c| *c.borrow_mut() = self.1.take());
+        }
+    }
+    let prev_avail = TEST_DESKTOP_AVAILABLE.with(|c| c.replace(Some(available)));
+    let prev_hook = TEST_DESKTOP_HOOK.with(|c| c.replace(Some(Box::new(sink))));
+    let _guard = Guard(prev_avail, prev_hook);
+    f()
+}
+
+/// Whether OS desktop notifications can be delivered on this machine right now.
+/// Zero network calls; cached for the process lifetime outside tests.
+pub fn desktop_available() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(v) = TEST_DESKTOP_AVAILABLE.with(|c| *c.borrow()) {
+            return v;
+        }
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static AVAIL: OnceLock<bool> = OnceLock::new();
+        *AVAIL.get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            {
+                let has_display = std::env::var_os("DISPLAY").is_some()
+                    || std::env::var_os("WAYLAND_DISPLAY").is_some();
+                let has_bin = std::env::var_os("PATH").is_some_and(|paths| {
+                    std::env::split_paths(&paths).any(|dir| dir.join("notify-send").is_file())
+                });
+                has_display && has_bin
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Path::new("/usr/bin/osascript").is_file()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                false
+            }
+        })
+    }
+}
+
+/// Try to deliver an OS desktop notification. Returns `true` only if delivery was actually
+/// accepted/spawned (never spawns a real OS command in `#[cfg(test)]`).
+pub fn try_send_desktop(title: &str, detail: &str) -> bool {
+    let clean_title = plain_text(title);
+    let clean_detail = plain_text(detail);
+    #[cfg(test)]
+    {
+        let avail = TEST_DESKTOP_AVAILABLE.with(|c| *c.borrow()).unwrap_or(false);
+        if !avail {
+            return false;
+        }
+        TEST_DESKTOP_HOOK.with(|c| {
+            if let Some(ref mut hook) = *c.borrow_mut() {
+                hook(&clean_title, &clean_detail)
+            } else {
+                false
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        if !desktop_available() {
+            return false;
+        }
+        send_desktop_os_only(&clean_title, &clean_detail)
+    }
 }
 
 /// Extract a bot ID from a notification route such as `/?bot=<id>`, `/inbox?bot=<id>&card=...`,
@@ -369,15 +773,16 @@ pub fn notify_once(
     }
 }
 
-fn send_desktop_os_only(title: &str, detail: &str) {
+fn send_desktop_os_only(title: &str, detail: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("notify-send")
+        Command::new("notify-send")
             .args([title, detail])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+            .is_ok()
     }
     #[cfg(target_os = "macos")]
     {
@@ -385,12 +790,18 @@ fn send_desktop_os_only(title: &str, detail: &str) {
             "display notification {:?} with title {:?}",
             detail, title
         );
-        let _ = Command::new("osascript")
+        Command::new("osascript")
             .args(["-e", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (title, detail);
+        false
     }
 }
 
@@ -474,6 +885,103 @@ mod tests {
             assert_eq!(list_inbox().len(), 2);
         });
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_text_strips_markdown_and_keeps_link_labels() {
+        let raw = "## **I couldn't confirm** [the report](https://example.com/r) with `curl`.\n- Second item";
+        let clean = plain_text(raw);
+        assert_eq!(clean, "I couldn't confirm the report with curl. Second item");
+        assert!(!clean.contains("**"));
+        assert!(!clean.contains("https://example.com/r"));
+        // Preserves underscores inside identifiers.
+        assert_eq!(plain_text("check _this_ `foo_bar` now"), "check this foo_bar now");
+    }
+
+    #[test]
+    fn first_sentence_returns_complete_first_sentence_not_mid_cut() {
+        let raw = "**I couldn't confirm the booking.** The airline site timed out after 3.5 seconds. Try again later.";
+        assert_eq!(first_sentence(raw, 200), "I couldn't confirm the booking.");
+        let decimal = "Latency dropped to 3.5 seconds on the server. Everything else is steady.";
+        assert_eq!(first_sentence(decimal, 200), "Latency dropped to 3.5 seconds on the server.");
+    }
+
+    #[test]
+    fn clean_task_title_removes_on_it_handling_and_trims_cleanly() {
+        assert_eq!(
+            clean_task_title("On it — handling \"yo open my calendar and check tomorrow\" now."),
+            "yo open my calendar and check tomorrow"
+        );
+        let long = "Please summarize the quarterly engineering report and compare it with last year's targets for every team";
+        let title = clean_task_title(long);
+        assert!(title.chars().count() <= 72);
+        assert!(title.ends_with('…'));
+        assert!(!title.contains("On it"));
+    }
+
+    #[test]
+    fn format_bot_alert_reflects_status_and_verification_with_turn_route() {
+        let unverified = format_bot_alert(
+            "taskmaster-pa",
+            "Taskmaster",
+            "comp-a1b2",
+            "done",
+            Some(false),
+            "Book dinner",
+            "**I couldn't confirm** the reservation. Please check OpenTable.",
+        )
+        .unwrap();
+        assert_eq!(unverified.kind, "bot_failed");
+        assert!(unverified.title.starts_with("Could not finish:"));
+        assert!(!unverified.title.to_ascii_lowercase().contains("finished"));
+        assert_eq!(unverified.body, "I couldn't confirm the reservation.");
+        assert_eq!(unverified.route, "/?bot=taskmaster-pa&turn=comp-a1b2");
+        assert_eq!(unverified.push_body, "Open Taskmaster to see what happened.");
+
+        let done = format_bot_alert(
+            "taskmaster-pa",
+            "Taskmaster",
+            "comp-c3d4",
+            "done",
+            Some(true),
+            "Check inbox",
+            "Found 2 urgent emails from [Alex](https://mail.example.com/1). Nothing else.",
+        )
+        .unwrap();
+        assert_eq!(done.kind, "bot_done");
+        assert_eq!(done.title, "Done: Check inbox");
+        assert_eq!(done.body, "Found 2 urgent emails from Alex.");
+        assert_eq!(done.route, "/?bot=taskmaster-pa&turn=comp-c3d4");
+        assert_eq!(done.push_body, "Open Taskmaster to see the result.");
+
+        let waiting = format_bot_alert(
+            "taskmaster-pa",
+            "Taskmaster",
+            "comp-e5f6",
+            "needs_human",
+            None,
+            "Sign in to Gmail",
+            "Please complete 2FA in Chrome.",
+        )
+        .unwrap();
+        assert_eq!(waiting.kind, "bot_needs_human");
+        assert_eq!(waiting.title, "Needs you: Sign in to Gmail");
+        assert_eq!(waiting.route, "/?bot=taskmaster-pa&turn=comp-e5f6");
+        assert_eq!(waiting.push_body, "Needs your input. Open Taskmaster to reply.");
+    }
+
+    #[test]
+    fn same_alert_event_never_fires_twice() {
+        let dir = std::env::temp_dir().join(format!("tm-notify-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("notifications-feed.json");
+        with_test_inbox_path(Some(path), || {
+            let key = format!("test-dedup-{}", std::process::id());
+            assert!(push_inbox_once(&key, "bot_done", "Done: X", "All set.", Some("/?bot=b&turn=t1")));
+            assert!(!push_inbox_once(&key, "bot_done", "Done: X", "All set.", Some("/?bot=b&turn=t1")));
+            assert_eq!(list_inbox().len(), 1);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

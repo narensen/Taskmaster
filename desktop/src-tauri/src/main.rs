@@ -732,6 +732,7 @@ fn main() {
     }
 
     let instance_guard = Mutex::new(instance_guard);
+    let program_file = single_instance::ProgramStamp::now();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -830,10 +831,16 @@ fn main() {
                 if let Some(guard) = instance_guard.lock().unwrap().take() {
                     let handle = app.handle().clone();
                     let listener = guard.spawn_listener(move || {
+                        if program_file.replaced() {
+                            handle.state::<AppState>().quitting.store(true, Ordering::Release);
+                            handle.exit(0);
+                            return false;
+                        }
                         let h = handle.clone();
                         let _ = handle.run_on_main_thread(move || {
                             show_main_window(&h);
                         });
+                        true
                     });
                     *st.instance_listener.lock().unwrap() = Some(listener);
                 }

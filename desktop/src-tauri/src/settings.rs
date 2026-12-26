@@ -183,7 +183,7 @@ pub fn render_autostart_entry(exec_path: &Path) -> String {
          Name=Taskmaster\n\
          Comment=Personal bot app that keeps working in the background\n\
          Exec={exec} --hidden\n\
-         Icon=taskmaster\n\
+         Icon=taskmaster-desktop\n\
          Terminal=false\n\
          Categories=Development;Utility;\n\
          X-GNOME-Autostart-enabled=true\n"

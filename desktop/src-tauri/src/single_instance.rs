@@ -51,6 +51,42 @@ pub fn socket_path() -> PathBuf {
     socket_path_from(runtime.as_deref(), state.as_deref(), home.as_deref())
 }
 
+/// The app's program file as it was when this process started. An update puts another file at the
+/// same path, and the app now lives on after its window closes, so opening the icon would otherwise
+/// keep showing the old version for days.
+pub struct ProgramStamp {
+    path: PathBuf,
+    stamp: Option<(u64, std::time::SystemTime)>,
+}
+
+impl ProgramStamp {
+    pub fn now() -> Self {
+        Self::of(std::env::current_exe().unwrap_or_default())
+    }
+
+    fn of(path: PathBuf) -> Self {
+        let stamp = stamp_of(&path);
+        Self { path, stamp }
+    }
+
+    /// Whether another program file is in place. A missing one (half way through an install) is not.
+    pub fn replaced(&self) -> bool {
+        stamp_of(&self.path).is_some_and(|now| self.stamp.is_some_and(|then| then != now))
+    }
+}
+
+fn stamp_of(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// What the running app answers when it leaves so that a newer version can start.
+#[cfg(unix)]
+const REPLACED: &str = "REPLACED";
+/// Stopping the daemon with its jobs may take a while.
+#[cfg(unix)]
+const LEAVE_WITHIN: Duration = Duration::from_secs(45);
+
 /// Result of attempting to acquire the single-instance lock.
 pub enum AcquireResult {
     /// We are the primary instance.
@@ -116,7 +152,14 @@ fn notify_existing(path: &Path, show_existing: bool) -> bool {
     let mut ack = String::new();
     let mut reader = BufReader::new(stream);
     let _ = reader.read_line(&mut ack);
-    true
+    if ack.trim() != REPLACED {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + LEAVE_WITHIN;
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    path.exists()
 }
 
 /// Acquire the single-instance socket at `path`.
@@ -161,10 +204,11 @@ pub fn acquire_at(path: PathBuf, show_existing: bool) -> std::io::Result<Acquire
 }
 
 impl InstanceGuard {
+    /// `on_show` returns whether this app stays; `false` means it is leaving for a newer version.
     /// Start accepting activation requests from future launches.
     pub fn spawn_listener(
         mut self,
-        on_show: impl Fn() + Send + 'static,
+        on_show: impl Fn() -> bool + Send + 'static,
     ) -> ListenerHandle {
         let path = self.path.clone();
         #[cfg(unix)]
@@ -181,10 +225,8 @@ impl InstanceGuard {
                             let mut line = String::new();
                             let mut reader = BufReader::new(&stream);
                             if reader.read_line(&mut line).is_ok() {
-                                if line.trim() == "SHOW" {
-                                    on_show();
-                                }
-                                let _ = stream.write_all(b"OK\n");
+                                let stays = line.trim() != "SHOW" || on_show();
+                                let _ = stream.write_all(if stays { "OK\n".into() } else { format!("{REPLACED}\n") }.as_bytes());
                                 let _ = stream.flush();
                             }
                         }
@@ -247,6 +289,7 @@ mod tests {
         let shown_cb = Arc::clone(&shown);
         let handle = guard.spawn_listener(move || {
             shown_cb.fetch_add(1, Ordering::SeqCst);
+            true
         });
 
         // Second launch with show_existing=true activates the primary.
@@ -274,6 +317,38 @@ mod tests {
         assert!(matches!(recovered, AcquireResult::Primary(_)));
         drop(recovered);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_program_takes_over_from_the_one_still_running() {
+        let dir = std::env::temp_dir().join(format!("tm-single-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("app");
+        std::fs::write(&program, "old").unwrap();
+        let stamp = ProgramStamp::of(program.clone());
+        assert!(!stamp.replaced());
+        std::fs::remove_file(&program).unwrap();
+        assert!(!stamp.replaced(), "half way through an install");
+        std::fs::write(&program, "newer").unwrap();
+        assert!(stamp.replaced());
+
+        let sock = dir.join("test.sock");
+        let AcquireResult::Primary(guard) = acquire_at(sock.clone(), true).unwrap() else { panic!("first") };
+        let (leave, left) = std::sync::mpsc::channel();
+        let handle = guard.spawn_listener(move || {
+            leave.send(()).unwrap();
+            !stamp.replaced()
+        });
+        let old = std::thread::spawn(move || {
+            left.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            drop(handle);
+        });
+        assert!(matches!(acquire_at(sock.clone(), true).unwrap(), AcquireResult::Primary(_)), "the new one opens");
+        old.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

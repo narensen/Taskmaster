@@ -8,6 +8,13 @@
   background: var(--bg);
 }
 
+/* Fullscreen TalkView covers the shell; skip painting obscured panes underneath. */
+:root[data-talk-open="true"] .tm-rail,
+:root[data-talk-open="true"] .tm-room,
+:root[data-talk-open="true"] .tm-window {
+  visibility: hidden;
+}
+
 .tm-rail {
   width: var(--rail-w);
   flex-shrink: 0;

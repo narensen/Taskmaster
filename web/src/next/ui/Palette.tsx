@@ -24,6 +24,17 @@ export function Palette({
   onClose: () => void;
   onNewBot: () => void;
 }) {
+  if (!open) return null;
+  return <PaletteDialog onClose={onClose} onNewBot={onNewBot} />;
+}
+
+function PaletteDialog({
+  onClose,
+  onNewBot,
+}: {
+  onClose: () => void;
+  onNewBot: () => void;
+}) {
   const bots = useStore((s) => s.bots);
   const needsCount = useStore((s) => selectNeeds(s).length);
   const [query, setQuery] = useState("");
@@ -31,12 +42,9 @@ export function Palette({
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setQuery("");
-      setActive(0);
-      requestAnimationFrame(() => inputRef.current?.focus());
-    }
-  }, [open]);
+    const raf = requestAnimationFrame(() => inputRef.current?.focus());
+    return () => cancelAnimationFrame(raf);
+  }, []);
 
   const items = useMemo<PaletteItem[]>(() => {
     const botItems: PaletteItem[] = bots.map((b) => ({
@@ -115,8 +123,6 @@ export function Palette({
   useEffect(() => {
     setActive(0);
   }, [query]);
-
-  if (!open) return null;
 
   return (
     <div

@@ -4,15 +4,27 @@
 
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Thousandths of a hertz of the screen the window is on.
 static RATE: AtomicU32 = AtomicU32::new(60_000);
+/// Whether the main window is currently hidden in the background.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Slow fallback cadence (2 Hz) while hidden so WebKit does not wake 60-240 times/sec.
+const HIDDEN_RATE_MHZ: u32 = 2_000;
 
 pub fn set_rate(millihertz: i32) {
     if (24_000..=1_000_000).contains(&millihertz) {
         RATE.store(millihertz as u32, Ordering::Relaxed);
     }
+}
+
+pub fn set_hidden(hidden: bool) {
+    HIDDEN.store(hidden, Ordering::Relaxed);
+}
+
+fn effective_rate(rate_mhz: u32, hidden: bool) -> u32 {
+    if hidden { HIDDEN_RATE_MHZ } else { rate_mhz }
 }
 
 fn next_tick(now_ns: i64, millihertz: u32) -> i64 {
@@ -40,7 +52,8 @@ pub unsafe extern "C" fn drmWaitVBlank(fd: c_int, request: *mut c_void) -> c_int
     unsafe {
         let mut at: libc::timespec = std::mem::zeroed();
         libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at);
-        let tick = next_tick(at.tv_sec * 1_000_000_000 + at.tv_nsec, RATE.load(Ordering::Relaxed));
+        let rate = effective_rate(RATE.load(Ordering::Relaxed), HIDDEN.load(Ordering::Relaxed));
+        let tick = next_tick(at.tv_sec * 1_000_000_000 + at.tv_nsec, rate);
         at.tv_sec = tick / 1_000_000_000;
         at.tv_nsec = tick % 1_000_000_000;
         while libc::clock_nanosleep(libc::CLOCK_MONOTONIC, libc::TIMER_ABSTIME, &at, std::ptr::null_mut()) == libc::EINTR {}
@@ -59,5 +72,11 @@ mod tests {
         assert_eq!(super::next_tick(0, 200_000), 5_000_000);
         assert_eq!(super::next_tick(5_000_000, 200_000), 10_000_000);
         assert_eq!(super::next_tick(12_345_678, 200_000), 15_000_000);
+    }
+
+    #[test]
+    fn hidden_window_uses_slow_cadence() {
+        assert_eq!(super::effective_rate(144_000, false), 144_000);
+        assert_eq!(super::effective_rate(144_000, true), super::HIDDEN_RATE_MHZ);
     }
 }

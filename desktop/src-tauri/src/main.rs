@@ -1,5 +1,5 @@
 //! Taskmaster for the desktop: start tm-daemon (the bundled sidecar) on this machine, open
-//! its app in a window already signed in, and stop the daemon when the window closes.
+//! its app in a window already signed in, and keep working in the background when closed.
 //!
 //! The window has no system title bar (macOS keeps its traffic lights): the web app draws
 //! its own, with its own window controls, and sends desktop notifications through the
@@ -12,28 +12,86 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod settings;
+mod single_instance;
+mod supervisor;
 #[cfg(target_os = "linux")]
 mod vblank;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// The port the daemon tries first, so the window's address (and what it keeps, such
 /// as the theme) is the same every launch.
 const PREFERRED_PORT: u16 = 47737;
 
-#[derive(Default)]
+const FIRST_HIDE_NOTIFICATION: &str =
+    "Taskmaster is still working in the background. Open it again from its icon.";
+
+#[derive(Clone)]
+struct LaunchSpec {
+    program: PathBuf,
+    project: PathBuf,
+    web: Option<PathBuf>,
+    port: u16,
+}
+
+#[derive(Clone)]
+enum DaemonHealth {
+    Running { port: Option<u16>, attached: bool },
+    Restarting { attempt: usize, max_attempts: usize },
+    Stopped { reason: String },
+}
+
+impl Default for DaemonHealth {
+    fn default() -> Self {
+        Self::Stopped { reason: "Not started yet.".into() }
+    }
+}
+
 struct AppState {
     daemon: Mutex<Option<tm_launcher::Daemon>>,
+    daemon_health: Mutex<DaemonHealth>,
+    daemon_started_at: Mutex<Instant>,
+    restart_tracker: Mutex<supervisor::RestartTracker>,
+    launch_spec: Mutex<Option<LaunchSpec>>,
     update: Mutex<Option<Update>>,
     daemon_url: Mutex<String>,
+    daemon_token: Mutex<String>,
     init_script: Mutex<String>,
+    settings: Mutex<settings::DesktopSettings>,
+    quitting: Arc<AtomicBool>,
+    pending_reconnect: AtomicBool,
+    instance_listener: Mutex<Option<single_instance::ListenerHandle>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            daemon: Mutex::new(None),
+            daemon_health: Mutex::new(DaemonHealth::default()),
+            daemon_started_at: Mutex::new(Instant::now()),
+            restart_tracker: Mutex::new(supervisor::RestartTracker::default()),
+            launch_spec: Mutex::new(None),
+            update: Mutex::new(None),
+            daemon_url: Mutex::new(String::new()),
+            daemon_token: Mutex::new(String::new()),
+            init_script: Mutex::new(String::new()),
+            settings: Mutex::new(settings::DesktopSettings::default()),
+            quitting: Arc::new(AtomicBool::new(false)),
+            pending_reconnect: AtomicBool::new(false),
+            instance_listener: Mutex::new(None),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -42,6 +100,259 @@ struct UpdateInfo {
     current: String,
     date: Option<String>,
     notes: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BackgroundState {
+    keep_working_on_close: bool,
+    start_on_login: bool,
+    autostart_supported: bool,
+    daemon_status: String,
+    daemon_detail: String,
+    daemon_attached: bool,
+}
+
+fn build_background_state(state: &AppState) -> BackgroundState {
+    let cfg = state.settings.lock().unwrap().clone();
+    let health = state.daemon_health.lock().unwrap().clone();
+    let (daemon_status, daemon_detail, daemon_attached) = match health {
+        DaemonHealth::Running { port, attached } => {
+            let detail = match (port, attached) {
+                (Some(p), true) => format!("Connected to existing service on port {p}."),
+                (Some(p), false) => format!("Running on port {p}."),
+                (None, true) => "Connected to existing service.".into(),
+                (None, false) => "Running.".into(),
+            };
+            ("running".into(), detail, attached)
+        }
+        DaemonHealth::Restarting { attempt, max_attempts } => (
+            "restarting".into(),
+            format!("Restarting background service ({attempt} of {max_attempts})…"),
+            false,
+        ),
+        DaemonHealth::Stopped { reason } => ("stopped".into(), reason, false),
+    };
+    BackgroundState {
+        keep_working_on_close: cfg.keep_working_on_close,
+        start_on_login: cfg.start_on_login,
+        autostart_supported: settings::autostart_supported(),
+        daemon_status,
+        daemon_detail,
+        daemon_attached,
+    }
+}
+
+fn set_vblank_hidden(hidden: bool) {
+    #[cfg(target_os = "linux")]
+    vblank::set_hidden(hidden);
+    #[cfg(not(target_os = "linux"))]
+    let _ = hidden;
+}
+
+fn build_init_script(token: &str) -> Result<String, serde_json::Error> {
+    Ok(format!(
+        concat!(
+            "try {{ localStorage.setItem('taskmaster.token', {}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}\n",
+            "if (!window.__tmZoomLocked) {{\n",
+            "  window.__tmZoomLocked = true;\n",
+            "  document.addEventListener('wheel', function(e) {{ if (e.ctrlKey || e.metaKey) e.preventDefault(); }}, {{ passive: false, capture: true }});\n",
+            "  document.addEventListener('keydown', function(e) {{ if ((e.ctrlKey || e.metaKey) && (['+', '-', '=', '_', '0'].includes(e.key) || ['NumpadAdd', 'NumpadSubtract', 'Numpad0', 'Equal', 'Minus'].includes(e.code))) e.preventDefault(); }}, {{ capture: true }});\n",
+            "  ['gesturestart','gesturechange','gestureend'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ e.preventDefault(); }}, {{ passive: false, capture: true }}); }});\n",
+            "  ['touchstart','touchmove'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ if (e.touches && e.touches.length > 1 && e.cancelable) e.preventDefault(); }}, {{ passive: false, capture: true }}); }});\n",
+            "}}"
+        ),
+        serde_json::to_string(token)?
+    ))
+}
+
+fn reconnect_webview(win: &tauri::WebviewWindow, url: &str, token: &str) {
+    let Ok(token_json) = serde_json::to_string(token) else { return };
+    let Ok(url_json) = serde_json::to_string(url.trim_end_matches('/')) else { return };
+    let js = format!(
+        "try {{ localStorage.setItem('taskmaster.token', {token_json}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}\n\
+         if (window.location.origin !== {url_json}) {{\n\
+           window.location.replace({url_json} + window.location.pathname + window.location.search + window.location.hash);\n\
+         }} else {{\n\
+           window.location.reload();\n\
+         }}"
+    );
+    let _ = win.eval(js);
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    set_vblank_hidden(false);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let state = app.state::<AppState>();
+        if state.pending_reconnect.swap(false, Ordering::AcqRel) {
+            let url = state.daemon_url.lock().unwrap().clone();
+            let token = state.daemon_token.lock().unwrap().clone();
+            if !url.is_empty() && !token.is_empty() {
+                reconnect_webview(&win, &url, &token);
+            }
+        }
+    }
+}
+
+fn hide_main_window(app: &tauri::AppHandle, win: &tauri::Window) {
+    let _ = win.hide();
+    set_vblank_hidden(true);
+
+    let state = app.state::<AppState>();
+    let should_notify = {
+        let mut cfg = state.settings.lock().unwrap();
+        if !cfg.hidden_notice_shown {
+            cfg.hidden_notice_shown = true;
+            let _ = settings::save_to(&settings::settings_path(), &cfg);
+            true
+        } else {
+            false
+        }
+    };
+    if should_notify {
+        let _ = app
+            .notification()
+            .builder()
+            .title("Taskmaster")
+            .body(FIRST_HIDE_NOTIFICATION)
+            .show();
+    }
+}
+
+fn install_daemon_state(state: &AppState, daemon: tm_launcher::Daemon) {
+    let url = daemon.url.clone();
+    let token = daemon.token.clone();
+    let port = daemon.port();
+    let attached = !daemon.owned();
+    let _ = settings::write_saved_token(&settings::token_path(), &token);
+    if let Ok(script) = build_init_script(&token) {
+        *state.init_script.lock().unwrap() = script;
+    }
+    *state.daemon_url.lock().unwrap() = url;
+    *state.daemon_token.lock().unwrap() = token;
+    *state.daemon_health.lock().unwrap() = DaemonHealth::Running { port, attached };
+    *state.daemon_started_at.lock().unwrap() = Instant::now();
+    *state.daemon.lock().unwrap() = Some(daemon);
+}
+
+fn notify_webviews_reconnected(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let url = state.daemon_url.lock().unwrap().clone();
+    let token = state.daemon_token.lock().unwrap().clone();
+    if url.is_empty() || token.is_empty() {
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st = handle.state::<AppState>();
+        if let Some(main_win) = handle.get_webview_window("main") {
+            if main_win.is_visible().unwrap_or(false) {
+                reconnect_webview(&main_win, &url, &token);
+            } else {
+                st.pending_reconnect.store(true, Ordering::Release);
+            }
+        }
+        if let Some(orb_win) = handle.get_webview_window("orb")
+            && orb_win.is_visible().unwrap_or(false)
+        {
+            reconnect_webview(&orb_win, &url, &token);
+        }
+    });
+}
+
+fn sleep_interruptible(duration: Duration, quitting: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if quitting.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
+        std::thread::sleep(step);
+    }
+    !quitting.load(Ordering::Acquire)
+}
+
+fn spawn_daemon_supervisor(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let quitting = Arc::clone(&app.state::<AppState>().quitting);
+        while !quitting.load(Ordering::Acquire) {
+            if !sleep_interruptible(Duration::from_secs(2), &quitting) {
+                break;
+            }
+            let state = app.state::<AppState>();
+            let died = {
+                let mut guard = state.daemon.lock().unwrap();
+                match guard.as_mut() {
+                    Some(daemon) => {
+                        if daemon.alive() {
+                            false
+                        } else {
+                            // Drop the dead daemon handle before restarting on the same port.
+                            guard.take();
+                            true
+                        }
+                    }
+                    None => false,
+                }
+            };
+            if !died || quitting.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let mut uptime = state.daemon_started_at.lock().unwrap().elapsed();
+            loop {
+                if quitting.load(Ordering::Acquire) {
+                    break;
+                }
+                let next_step = {
+                    let mut tracker = state.restart_tracker.lock().unwrap();
+                    let delay = tracker.on_exit(uptime);
+                    delay.map(|d| (d, tracker.failures(), tracker.max_failures()))
+                };
+                let Some((delay, attempt, max_attempts)) = next_step else {
+                    *state.daemon_health.lock().unwrap() = DaemonHealth::Stopped {
+                        reason: "Background service stopped after repeated failures.".into(),
+                    };
+                    break;
+                };
+                *state.daemon_health.lock().unwrap() =
+                    DaemonHealth::Restarting { attempt, max_attempts };
+
+                if !sleep_interruptible(delay, &quitting) {
+                    break;
+                }
+
+                let Some(spec) = state.launch_spec.lock().unwrap().clone() else {
+                    *state.daemon_health.lock().unwrap() = DaemonHealth::Stopped {
+                        reason: "Background service configuration unavailable.".into(),
+                    };
+                    break;
+                };
+
+                match tm_launcher::start(&tm_launcher::Launch {
+                    program: &spec.program,
+                    project: &spec.project,
+                    web: spec.web.as_deref(),
+                    port: Some(spec.port),
+                    existing_token: None,
+                }) {
+                    Ok(new_daemon) => {
+                        install_daemon_state(&state, new_daemon);
+                        notify_webviews_reconnected(&app);
+                        break;
+                    }
+                    Err(err) => {
+                        eprintln!("failed to restart tm-daemon (attempt {attempt}/{max_attempts}): {err}");
+                        uptime = Duration::ZERO;
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -63,12 +374,98 @@ async fn install_update(app: tauri::AppHandle, state: tauri::State<'_, AppState>
     let update = state.update.lock().unwrap().take().ok_or("check for updates first")?;
     // The plugin refuses an installer whose signature does not match the built-in key.
     update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+    state.quitting.store(true, Ordering::Release);
     // Builders at work go on in the holder; the restarted app's daemon picks them up (H3).
     let daemon = state.daemon.lock().unwrap().take();
     if let Some(daemon) = daemon {
         daemon.hand_off();
     }
     app.restart();
+}
+
+#[tauri::command]
+fn get_background_state(state: tauri::State<'_, AppState>) -> BackgroundState {
+    build_background_state(&state)
+}
+
+#[tauri::command]
+fn set_keep_working_on_close(
+    enabled: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<BackgroundState, String> {
+    {
+        let mut cfg = state.settings.lock().unwrap();
+        cfg.keep_working_on_close = enabled;
+        settings::save_to(&settings::settings_path(), &cfg)?;
+    }
+    Ok(build_background_state(&state))
+}
+
+#[tauri::command]
+fn set_start_on_login(
+    enabled: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<BackgroundState, String> {
+    if !settings::autostart_supported() {
+        return Err("Start on login is not supported on this platform.".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    settings::sync_autostart(&settings::autostart_path(), enabled, &exe)?;
+    {
+        let mut cfg = state.settings.lock().unwrap();
+        cfg.start_on_login = enabled;
+        settings::save_to(&settings::settings_path(), &cfg)?;
+    }
+    Ok(build_background_state(&state))
+}
+
+#[tauri::command]
+async fn restart_daemon(app: tauri::AppHandle) -> Result<BackgroundState, String> {
+    let spec = app
+        .state::<AppState>()
+        .launch_spec
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "Background service configuration unavailable.".to_string())?;
+    {
+        let state = app.state::<AppState>();
+        state.restart_tracker.lock().unwrap().reset();
+        state.daemon.lock().unwrap().take();
+        *state.daemon_health.lock().unwrap() =
+            DaemonHealth::Restarting { attempt: 1, max_attempts: 1 };
+    }
+    let started = tauri::async_runtime::spawn_blocking(move || {
+        tm_launcher::start(&tm_launcher::Launch {
+            program: &spec.program,
+            project: &spec.project,
+            web: spec.web.as_deref(),
+            port: Some(spec.port),
+            existing_token: None,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let state = app.state::<AppState>();
+    match started {
+        Ok(new_daemon) => {
+            install_daemon_state(&state, new_daemon);
+            notify_webviews_reconnected(&app);
+            Ok(build_background_state(&state))
+        }
+        Err(err) => {
+            *state.daemon_health.lock().unwrap() =
+                DaemonHealth::Stopped { reason: format!("Could not start background service: {err}") };
+            Err(err.to_string())
+        }
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
+    state.quitting.store(true, Ordering::Release);
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -83,11 +480,7 @@ fn open_main_route(app: tauri::AppHandle, route: String) -> Result<(), String> {
 
 #[tauri::command]
 fn restore_main_window(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
+    show_main_window(&app);
     Ok(())
 }
 
@@ -266,10 +659,8 @@ fn follow_screen_rate(view: &webkit2gtk::WebView) {
 }
 
 fn open_route_in_main(app: &tauri::AppHandle, route: &str) -> Result<(), String> {
+    show_main_window(app);
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
         let target = if route.starts_with('/') { route.to_string() } else { format!("/{route}") };
         let route_json = serde_json::to_string(&target).map_err(|e| e.to_string())?;
         let _ = win.eval(format!(
@@ -291,7 +682,27 @@ fn sidecar() -> Result<PathBuf, String> {
     Ok(exe.parent().ok_or("the app has no folder")?.join(name))
 }
 
+fn preferred_port() -> u16 {
+    std::env::var("TASKMASTER_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(PREFERRED_PORT)
+}
+
 fn main() {
+    let start_hidden = std::env::args().any(|arg| arg == "--hidden");
+
+    // Enforce a single desktop instance before touching GTK, WebKit, or tm-daemon.
+    let instance_guard = match single_instance::acquire_at(single_instance::socket_path(), !start_hidden) {
+        Ok(single_instance::AcquireResult::Primary(guard)) => Some(guard),
+        Ok(single_instance::AcquireResult::Secondary) => return,
+        Err(err) => {
+            eprintln!("single-instance lock failed (continuing): {err}");
+            None
+        }
+    };
+
     // Ubuntu/GNOME often exports NO_AT_BRIDGE=1, which hides WebKitGTK windows from AT-SPI2
     // so Wayland helpers cannot detect when Taskmaster's own window covers the screen.
     // SAFETY: called once at startup before any threads or GTK are initialized.
@@ -320,6 +731,9 @@ fn main() {
         }
     }
 
+    let instance_guard = Mutex::new(instance_guard);
+    let program_file = single_instance::ProgramStamp::now();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -329,42 +743,66 @@ fn main() {
             check_update,
             install_update,
             app_version,
+            get_background_state,
+            set_keep_working_on_close,
+            set_start_on_login,
+            restart_daemon,
+            quit_app,
             toggle_orb_window,
             open_main_route,
             restore_main_window,
             snapshot_windows,
             capture_os_snapshot
         ])
-        .setup(|app| {
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let state = app.state::<AppState>();
+                if state.quitting.load(Ordering::Acquire) {
+                    return;
+                }
+                let keep_working = state.settings.lock().unwrap().keep_working_on_close;
+                if keep_working {
+                    api.prevent_close();
+                    hide_main_window(app, window);
+                } else {
+                    state.quitting.store(true, Ordering::Release);
+                }
+            }
+        })
+        .setup(move |app| {
+            let loaded_settings = settings::load_from(&settings::settings_path());
             let program = sidecar()?;
             let web = app.path().resource_dir()?.join("web");
-            let project = std::env::var_os("TASKMASTER_PROJECT").map(PathBuf::from).unwrap_or_else(tm_launcher::default_project);
+            let web_dir = web.join("index.html").is_file().then_some(web);
+            let project = std::env::var_os("TASKMASTER_PROJECT")
+                .map(PathBuf::from)
+                .unwrap_or_else(tm_launcher::default_project);
+            let port = preferred_port();
+            let existing_token = std::env::var("TASKMASTER_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| settings::read_saved_token(&settings::token_path()));
+
             let daemon = tm_launcher::start(&tm_launcher::Launch {
                 program: &program,
                 project: &project,
-                web: web.join("index.html").is_file().then_some(web.as_path()),
-                port: Some(PREFERRED_PORT),
+                web: web_dir.as_deref(),
+                port: Some(port),
+                existing_token: existing_token.as_deref(),
             })?;
-            // The window opens signed in: the token goes where the app keeps it, and zoom
-            // triggers are blocked in capture phase before any page script runs.
-            let script = format!(
-                concat!(
-                    "try {{ localStorage.setItem('taskmaster.token', {}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}\n",
-                    "if (!window.__tmZoomLocked) {{\n",
-                    "  window.__tmZoomLocked = true;\n",
-                    "  document.addEventListener('wheel', function(e) {{ if (e.ctrlKey || e.metaKey) e.preventDefault(); }}, {{ passive: false, capture: true }});\n",
-                    "  document.addEventListener('keydown', function(e) {{ if ((e.ctrlKey || e.metaKey) && (['+', '-', '=', '_', '0'].includes(e.key) || ['NumpadAdd', 'NumpadSubtract', 'Numpad0', 'Equal', 'Minus'].includes(e.code))) e.preventDefault(); }}, {{ capture: true }});\n",
-                    "  ['gesturestart','gesturechange','gestureend'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ e.preventDefault(); }}, {{ passive: false, capture: true }}); }});\n",
-                    "  ['touchstart','touchmove'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ if (e.touches && e.touches.length > 1 && e.cancelable) e.preventDefault(); }}, {{ passive: false, capture: true }}); }});\n",
-                    "}}"
-                ),
-                serde_json::to_string(&daemon.token)?
-            );
+            let bound_port = daemon.port().unwrap_or(port);
+            let script = build_init_script(&daemon.token)?;
             let url = format!("{}/", daemon.url).parse()?;
+
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("Taskmaster")
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(880.0, 600.0)
+                .visible(!start_hidden)
                 .background_color(tauri::window::Color(7, 7, 9, 255))
                 .zoom_hotkeys_enabled(false)
                 .initialization_script(&script);
@@ -376,12 +814,39 @@ fn main() {
             let window = window.decorations(false);
             let built = window.build()?;
             lock_webview_zoom(&built);
+            if start_hidden {
+                set_vblank_hidden(true);
+            }
+
             {
                 let st = app.state::<AppState>();
-                *st.daemon_url.lock().unwrap() = daemon.url.clone();
-                *st.init_script.lock().unwrap() = script.clone();
-                *st.daemon.lock().unwrap() = Some(daemon);
+                *st.settings.lock().unwrap() = loaded_settings;
+                *st.launch_spec.lock().unwrap() = Some(LaunchSpec {
+                    program,
+                    project,
+                    web: web_dir,
+                    port: bound_port,
+                });
+                install_daemon_state(&st, daemon);
+                if let Some(guard) = instance_guard.lock().unwrap().take() {
+                    let handle = app.handle().clone();
+                    let listener = guard.spawn_listener(move || {
+                        if program_file.replaced() {
+                            handle.state::<AppState>().quitting.store(true, Ordering::Release);
+                            handle.exit(0);
+                            return false;
+                        }
+                        let h = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            show_main_window(&h);
+                        });
+                        true
+                    });
+                    *st.instance_listener.lock().unwrap() = Some(listener);
+                }
             }
+
+            spawn_daemon_supervisor(app.handle().clone());
 
             if let (Ok(show_item), Ok(comp_item), Ok(orb_item), Ok(quit_item)) = (
                 MenuItemBuilder::with_id("show", "Show Main Window").build(app),
@@ -405,7 +870,10 @@ fn main() {
                         "orb" => {
                             let _ = toggle_orb_inner(app);
                         }
-                        "quit" => app.exit(0),
+                        "quit" => {
+                            app.state::<AppState>().quitting.store(true, Ordering::Release);
+                            app.exit(0);
+                        }
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, ev| {
@@ -428,10 +896,22 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("Taskmaster could not start")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
-                // Stop the daemon and everything it started with the app.
-                app.state::<AppState>().daemon.lock().unwrap().take();
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { api, .. } => {
+                let state = app.state::<AppState>();
+                if !state.quitting.load(Ordering::Acquire)
+                    && state.settings.lock().unwrap().keep_working_on_close
+                {
+                    api.prevent_exit();
+                }
             }
+            RunEvent::Exit => {
+                let state = app.state::<AppState>();
+                state.quitting.store(true, Ordering::Release);
+                // Stop the daemon only if we started it; attached daemons stay running.
+                state.daemon.lock().unwrap().take();
+                state.instance_listener.lock().unwrap().take();
+            }
+            _ => {}
         });
 }

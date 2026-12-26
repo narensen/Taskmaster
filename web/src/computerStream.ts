@@ -19,6 +19,7 @@ const STREAM_EVENTS = [
   "card",
   "page",
   "noted",
+  "notice",
   "handoff",
   "needs_human",
   "milestone",
@@ -57,21 +58,24 @@ export function applyComputerStreamEvent(
   let notedOut: string | undefined;
 
   if (kind === "text_reset") {
-    next = { ...turn, stream_text: "" };
+    if (turn.stream_text) next = { ...turn, stream_text: "" };
   } else if (kind === "text_delta" && typeof ev.text === "string" && ev.text) {
     next = { ...turn, stream_text: (turn.stream_text || "") + ev.text };
   } else if (kind === "thought_delta" && typeof ev.thought === "string" && ev.thought) {
     next = { ...turn, stream_thought: (turn.stream_thought || "") + ev.thought };
   } else if (kind === "activity") {
     const line = String(ev.summary ?? ev.activity ?? "").trim();
-    if (line) {
+    if (line && turn.agents.length > 0) {
       const targetAgent = typeof ev.agent === "string" ? ev.agent : "main";
-      const agents = turn.agents.map((a, idx) =>
-        a.id === targetAgent || (targetAgent === "main" && idx === 0)
-          ? { ...a, activity: [...a.activity.slice(-19), line] }
-          : a,
-      );
-      next = { ...turn, agents };
+      let matched = false;
+      const agents = turn.agents.map((a, idx) => {
+        if (a.id === targetAgent || (targetAgent === "main" && idx === 0)) {
+          matched = true;
+          return { ...a, activity: [...a.activity.slice(-19), line] };
+        }
+        return a;
+      });
+      if (matched) next = { ...turn, agents };
     }
   } else if (kind === "step") {
     const nested = ev.step as
@@ -85,14 +89,30 @@ export function applyComputerStreamEvent(
       summary: String(ev.summary ?? ""),
       ok: ev.ok === undefined ? true : Boolean(ev.ok),
     };
-    const exists = turn.steps.some((s) => s.seq === step.seq);
-    const steps = exists
-      ? turn.steps.map((s) => (s.seq === step.seq ? step : s))
-      : [...turn.steps, step];
-    next = { ...turn, steps };
+    const idx = turn.steps.findIndex((s) => s.seq === step.seq);
+    if (idx >= 0) {
+      const prev = turn.steps[idx]!;
+      if (
+        prev.ts !== step.ts ||
+        prev.agent !== step.agent ||
+        prev.tool !== step.tool ||
+        prev.summary !== step.summary ||
+        prev.ok !== step.ok
+      ) {
+        const steps = turn.steps.slice();
+        steps[idx] = step;
+        next = { ...turn, steps };
+      }
+    } else {
+      next = { ...turn, steps: [...turn.steps, step] };
+    }
   } else if (kind === "step_failed" && typeof ev.seq === "number") {
-    const steps = turn.steps.map((s) => (s.seq === ev.seq ? { ...s, ok: false } : s));
-    next = { ...turn, steps };
+    const idx = turn.steps.findIndex((s) => s.seq === ev.seq);
+    if (idx >= 0 && turn.steps[idx]!.ok) {
+      const steps = turn.steps.slice();
+      steps[idx] = { ...steps[idx]!, ok: false };
+      next = { ...turn, steps };
+    }
   } else if (kind === "artifact" && ev.artifact) {
     const art = ev.artifact as DocArtifact;
     const arts = [...(turn.artifacts ?? []).filter((a) => a.id !== art.id), art];
@@ -129,8 +149,10 @@ export function applyComputerStreamEvent(
     }
   } else if (kind === "steer_delivered") {
     const job = jobOf(turn);
-    const steers = job.steers.map((s) => (s.state === "queued" ? { ...s, state: "delivered" } : s));
-    next = { ...turn, job: { ...job, steers } };
+    if (job.steers.some((s) => s.state === "queued")) {
+      const steers = job.steers.map((s) => (s.state === "queued" ? { ...s, state: "delivered" } : s));
+      next = { ...turn, job: { ...job, steers } };
+    }
   } else if (kind === "card" && ev.card) {
     cardOut = ev.card as BotCard;
     needsRefresh = true;

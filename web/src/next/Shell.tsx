@@ -283,6 +283,10 @@ export function Shell() {
 
   const activeBotId = loc.view === "room" ? (loc.botId || defaultBotId || DEFAULT_BOT_ID) : null;
 
+  useEffect(() => {
+    store.setVisibleRoomBot(activeBotId);
+  }, [activeBotId]);
+
   return (
     <div
       className={`tm-shell ${mobileListOpen ? "is-mobile-list" : ""}`}

@@ -167,6 +167,16 @@ impl Threads {
         self.save();
     }
 
+    /// Detach all warm provider sessions cleanly on daemon shutdown so their transcripts remain
+    /// intact on disk for the next restart, then flush `bot-threads.json`.
+    pub fn detach_all_warm(&self) {
+        let warm: Vec<Warm> = self.warm.lock().unwrap().drain().map(|(_, w)| w).collect();
+        for w in warm {
+            w.session.detach();
+        }
+        self.save();
+    }
+
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let Ok(bytes) = serde_json::to_vec(&*self.open.lock().unwrap()) else { return };

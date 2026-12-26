@@ -3428,6 +3428,7 @@ mod tests {
                     state: "delivered".into(),
                 }],
                 status_line: "Done in 4s".into(),
+                recovery: Default::default(),
             },
         };
         let rows = collect_bot_message_rows("mach-1", &[sess]);

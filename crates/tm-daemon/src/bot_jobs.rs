@@ -49,6 +49,39 @@ pub struct SteerNote {
     pub state: String,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Persisted recovery metadata for a bot job across daemon restarts and quota pauses.
+/// Never stores secrets.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobRecoveryMeta {
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub recovery_attempts: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_have_sent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried_engines: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub quota_attempt: u32,
+}
+
+impl JobRecoveryMeta {
+    pub fn is_empty(&self) -> bool {
+        self.recovery_attempts == 0
+            && !self.may_have_sent
+            && !self.interrupted
+            && self.project_path.is_none()
+            && self.tried_engines.is_empty()
+            && self.quota_attempt == 0
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JobState {
     #[serde(default)]
@@ -60,6 +93,8 @@ pub struct JobState {
     /// Plain-text status line, recomputed whenever the session is read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status_line: String,
+    #[serde(default, skip_serializing_if = "JobRecoveryMeta::is_empty")]
+    pub recovery: JobRecoveryMeta,
 }
 
 impl JobState {
@@ -238,7 +273,13 @@ pub fn status_line(view: &JobView<'_>) -> String {
             }
             _ => "Failed".into(),
         },
-        "cancelled" => "Stopped".into(),
+        "cancelled" => {
+            if view.error.is_some_and(|e| e.to_ascii_lowercase().contains("interrupted")) {
+                "Interrupted".into()
+            } else {
+                "Stopped".into()
+            }
+        }
         other => other.to_string(),
     }
 }
@@ -291,7 +332,13 @@ pub fn digest_answer(view: &JobView<'_>, job: &JobState) -> String {
             Some(e) if !e.trim().is_empty() => format!("It stopped with an error: {}", e.trim()),
             _ => "It stopped with an error.".into(),
         }),
-        "cancelled" => parts.push("It was stopped.".into()),
+        "cancelled" => {
+            if view.error.is_some_and(|e| e.to_ascii_lowercase().contains("interrupted")) {
+                parts.push("It was interrupted by a restart.".into());
+            } else {
+                parts.push("It was stopped.".into());
+            }
+        }
         _ => {}
     }
     let recent: Vec<&Milestone> = job.milestones.iter().rev().take(3).collect();

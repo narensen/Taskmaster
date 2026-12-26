@@ -20,7 +20,7 @@ export class NextStore extends StoreCore {
 
     const state = this.getState();
     const list = indexSessionsByBot(state.sessions).get(id) ?? [];
-    const running = [...list].reverse().find((s) => (state.sessionDetails[s.id]?.status ?? s.status) === "running");
+    const running = list.findLast((s) => (state.sessionDetails[s.id]?.status ?? s.status) === "running");
 
     // While the bot works, the same composer sends a steer.
     if (running) return this.steerSession(running.id, text);
@@ -239,13 +239,21 @@ export class NextStore extends StoreCore {
     const id = normalizeBotId(botId);
     try {
       await api.clearComputerSessions(id);
+      const removedIds: string[] = [];
+      for (const s of this.getState().sessions) {
+        if (normalizeBotId(s.bot_id) === id) removedIds.push(s.id);
+      }
+      for (const sid of removedIds) this.dropSessionStream(sid);
       this.setState((prev) => {
         const remaining = prev.sessions.filter((s) => normalizeBotId(s.bot_id) !== id);
+        let removedDetail = false;
         const nextDetails: Record<string, ComputerSession> = {};
         for (const [k, v] of Object.entries(prev.sessionDetails)) {
           if (normalizeBotId(v.bot_id) !== id) nextDetails[k] = v;
+          else removedDetail = true;
         }
-        return { ...prev, sessions: remaining, sessionDetails: nextDetails };
+        if (remaining.length === prev.sessions.length && !removedDetail) return prev;
+        return { ...prev, sessions: remaining, sessionDetails: removedDetail ? nextDetails : prev.sessionDetails };
       });
       invalidateComputerSessions();
       this.pushNotice("Conversation cleared.");
@@ -299,22 +307,48 @@ export class NextStore extends StoreCore {
 
   closeWindow(botId: string, sessionId: string) {
     const id = normalizeBotId(botId);
-    this.setState((prev) => ({
-      ...prev,
-      takingOver: false,
-      windowDismissedFor: { ...prev.windowDismissedFor, [id]: sessionId },
-      windowForcedFor: { ...prev.windowForcedFor, [id]: "" },
-    }));
+    this.setState((prev) => {
+      if (
+        !prev.takingOver &&
+        prev.windowDismissedFor[id] === sessionId &&
+        prev.windowForcedFor[id] === ""
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        takingOver: false,
+        windowDismissedFor:
+          prev.windowDismissedFor[id] === sessionId
+            ? prev.windowDismissedFor
+            : { ...prev.windowDismissedFor, [id]: sessionId },
+        windowForcedFor:
+          prev.windowForcedFor[id] === ""
+            ? prev.windowForcedFor
+            : { ...prev.windowForcedFor, [id]: "" },
+      };
+    });
     this.stopScreenPolling();
   }
 
   reopenWindow(botId: string, sessionId: string) {
     const id = normalizeBotId(botId);
-    this.setState((prev) => ({
-      ...prev,
-      windowDismissedFor: { ...prev.windowDismissedFor, [id]: "" },
-      windowForcedFor: { ...prev.windowForcedFor, [id]: sessionId },
-    }));
+    this.setState((prev) => {
+      if (prev.windowDismissedFor[id] === "" && prev.windowForcedFor[id] === sessionId) {
+        return prev;
+      }
+      return {
+        ...prev,
+        windowDismissedFor:
+          prev.windowDismissedFor[id] === ""
+            ? prev.windowDismissedFor
+            : { ...prev.windowDismissedFor, [id]: "" },
+        windowForcedFor:
+          prev.windowForcedFor[id] === sessionId
+            ? prev.windowForcedFor
+            : { ...prev.windowForcedFor, [id]: sessionId },
+      };
+    });
   }
 
   startTakeOver(sessionId: string) {

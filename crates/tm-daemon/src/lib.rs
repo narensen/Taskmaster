@@ -66,6 +66,7 @@ pub mod hooks;
 pub mod host_discovery;
 pub mod hosts;
 pub mod issues;
+pub mod job_recovery;
 pub mod log;
 pub mod jobs;
 pub mod live;

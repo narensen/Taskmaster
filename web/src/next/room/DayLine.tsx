@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { Bot } from "../../api";
 import type { BotMoodState, DayMark } from "../store/types";
 import { BotMark } from "../ui/BotMark";
@@ -30,7 +30,7 @@ function labelFor(mark: DayMark, dayStart: number): string {
  * The bot's day as a line from midnight to midnight. The bot stands at the current time,
  * with finished work behind it and promised work ahead.
  */
-export function DayLine({
+export const DayLine = memo(function DayLine({
   bot,
   state,
   past,
@@ -112,4 +112,4 @@ export function DayLine({
       </div>
     </div>
   );
-}
+});

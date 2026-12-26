@@ -1,24 +1,23 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { memo, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ArrowUp, Mic, MicOff, Paperclip, Square, X } from "lucide-react";
 import { api, type DocArtifact } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
 import { store } from "../store/clientStore";
 
-export function Composer({
+export const Composer = memo(function Composer({
   botId,
   botName,
   runningSessionId,
   inputRef,
-  draft,
-  onDraftChange,
+  fillDraftRef,
 }: {
   botId: string;
   botName: string;
   runningSessionId: string | null;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
-  draft: string;
-  onDraftChange: (next: string) => void;
+  fillDraftRef?: React.MutableRefObject<((next: string) => void) | null>;
 }) {
+  const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [attached, setAttached] = useState<DocArtifact[]>([]);
@@ -28,17 +27,59 @@ export function Composer({
   const voiceRef = useRef<VoiceController | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const prevDraftRef = useRef("");
+  const lastHeightRef = useRef(0);
+  const baseHeightRef = useRef(0);
+
+  useEffect(() => {
+    if (!fillDraftRef) return;
+    fillDraftRef.current = setDraft;
+    return () => {
+      if (fillDraftRef.current === setDraft) fillDraftRef.current = null;
+    };
+  }, [fillDraftRef]);
 
   useEffect(() => () => {
     voiceRef.current?.dispose();
     voiceRef.current = null;
   }, []);
 
+  // 1 mounted composer × ~25 keystrokes/sec while typing.
+  // Skip resetting height to "auto" on single-line or growing input to avoid double layout per key.
   useEffect(() => {
     const el = inputRef.current;
     if (!el) return;
+    const prev = prevDraftRef.current;
+    prevDraftRef.current = draft;
+
+    if (!draft) {
+      if (lastHeightRef.current !== 0) {
+        el.style.height = "";
+        lastHeightRef.current = 0;
+      }
+      return;
+    }
+
+    if (baseHeightRef.current === 0) {
+      baseHeightRef.current = el.clientHeight || 26;
+    }
+
+    const base = baseHeightRef.current;
+    const grew = draft.length >= prev.length && draft.startsWith(prev);
+    if (grew || lastHeightRef.current <= base) {
+      const next = Math.min(el.scrollHeight, 168);
+      if (next > Math.max(lastHeightRef.current, base)) {
+        el.style.height = `${next}px`;
+        lastHeightRef.current = next;
+      }
+      return;
+    }
+
+    // Expanded multi-line text may have shrunk, so measure natural height once.
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+    const next = Math.min(el.scrollHeight, 168);
+    el.style.height = `${next}px`;
+    lastHeightRef.current = next;
   }, [draft, inputRef]);
 
   const ensureVoice = async (): Promise<VoiceController> => {
@@ -52,7 +93,7 @@ export function Composer({
         const clean = text.trim();
         if (!clean) return;
         const next = draftRef.current.trim() ? `${draftRef.current.trim()} ${clean}` : clean;
-        onDraftChange(next);
+        setDraft(next);
         inputRef.current?.focus();
       },
       onError: (msg) => store.pushNotice(msg, "error"),
@@ -96,10 +137,10 @@ export function Composer({
     if (!text || sending) return;
     setSending(true);
     const ids = attached.map((d) => d.id);
-    onDraftChange("");
+    setDraft("");
     const ok = await store.sendMessage(botId, text, ids);
     if (ok) setAttached([]);
-    else onDraftChange(text);
+    else setDraft(text);
     setSending(false);
   };
 
@@ -154,7 +195,7 @@ export function Composer({
           ref={inputRef}
           rows={1}
           value={draft}
-          onChange={(e) => onDraftChange(e.target.value)}
+          onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
           aria-label={isRunning ? `Add to what ${botName} is doing` : `Message ${botName}`}
           placeholder={isRunning ? `Add something while ${botName} works…` : `Message ${botName}…`}
@@ -217,4 +258,4 @@ export function Composer({
       </div>
     </form>
   );
-}
+});

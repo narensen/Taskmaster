@@ -1,18 +1,32 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ComputerSession } from "../../api";
 import { useSessionStream } from "../store/clientStore";
 import { formatElapsed, humanizeStep, streamedText, withoutSilentWord } from "../store/humanize";
 import { NextMarkdown } from "../ui/NextMarkdown";
 
-function ElapsedClock({ startUnix }: { startUnix: number }) {
-  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
+/** 1 tick/sec per active turn (typically 0-1); updates only its own text node. */
+const ElapsedClock = memo(function ElapsedClock({ startUnix }: { startUnix: number }) {
+  const spanRef = useRef<HTMLSpanElement>(null);
+
   useEffect(() => {
-    const t = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+    const el = spanRef.current;
+    if (!el) return;
+    const paint = () => {
+      const next = formatElapsed(Math.floor(Date.now() / 1000) - startUnix);
+      if (el.textContent !== next) el.textContent = next;
+    };
+    paint();
+    const t = window.setInterval(paint, 1000);
     return () => window.clearInterval(t);
-  }, []);
-  return <span className="tm-tabular">{formatElapsed(now - startUnix)}</span>;
-}
+  }, [startUnix]);
+
+  return (
+    <span ref={spanRef} className="tm-tabular">
+      {formatElapsed(Math.floor(Date.now() / 1000) - startUnix)}
+    </span>
+  );
+});
 
 export function collectPlainSteps(turn: ComputerSession): string[] {
   const lines: string[] = [];
@@ -92,7 +106,7 @@ export const LiveWork = memo(function LiveWork({ turn }: { turn: ComputerSession
             <span className="tm-work-current">{current}</span>
           </button>
           <span className="tm-work-time">
-            <ElapsedClock startUnix={turn.created_at} />
+            <ElapsedClock key={turn.created_at} startUnix={turn.created_at} />
           </span>
         </div>
         {open && (

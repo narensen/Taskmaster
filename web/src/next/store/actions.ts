@@ -7,7 +7,7 @@ import {
   type ComputerSession,
   type ComputerSessionSummary,
 } from "../../api";
-import { invalidateComputerSessions } from "../../query";
+import { invalidateComputerSessions } from "../../computerSessions";
 import { indexSessionsByBot, normalizeBotId } from "./selectors";
 import { StoreCore } from "./storeCore";
 import type { ScreenFrame } from "./types";

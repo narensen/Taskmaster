@@ -7,7 +7,7 @@ import {
   type SessionNotice,
 } from "../../api";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../../computerStream";
-import { fetchComputerSessions, invalidateComputerSessions } from "../../query";
+import { fetchComputerSessions, invalidateComputerSessions } from "../../computerSessions";
 import { isSilentRun, withoutSilentWord } from "./humanize";
 import { DEFAULT_BOT_ID, indexSessionsByBot, normalizeBotId } from "./selectors";
 import { deepEqual, reconcileByKey } from "./structural";

@@ -1,58 +1,10 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import { extname, join } from "node:path";
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 import { defineConfig, type Plugin, type ResolvedConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
 const COMPRESSIBLE = new Set([".js", ".mjs", ".css", ".html", ".svg", ".json", ".webmanifest", ".txt"]);
-const NEXT_SESSIONS_ID = "\0taskmaster:next-sessions-cache";
-
-/**
- * `src/next/store/{actions,storeCore}.ts` only import `fetchComputerSessions` and
- * `invalidateComputerSessions` from `src/query.ts`, which otherwise pulls in
- * `@tanstack/react-query` via top-level `new QueryClient(...)`.
- * Remove this once those two helpers live outside `src/query.ts`.
- */
-function isolateNextQuery(): Plugin {
-  let root = "";
-  const norm = (p: string) => p.replace(/\\/g, "/");
-  return {
-    name: "taskmaster-isolate-next-query",
-    enforce: "pre",
-    configResolved(config: ResolvedConfig) {
-      root = norm(resolve(config.root));
-    },
-    resolveId(source, importer) {
-      if (!importer || !source.startsWith(".")) return null;
-      if (!norm(importer).startsWith(`${root}/src/next/`)) return null;
-      const target = norm(resolve(dirname(importer), source)).replace(/\.tsx?$/, "");
-      return target === `${root}/src/query` ? NEXT_SESSIONS_ID : null;
-    },
-    load(id) {
-      if (id !== NEXT_SESSIONS_ID) return null;
-      const apiPath = JSON.stringify(`${root}/src/api.ts`);
-      return `
-import { api } from ${apiPath};
-let sessionsInFlight = null;
-let sessionsCached = null;
-export function invalidateComputerSessions() {
-  sessionsCached = null;
-  sessionsInFlight = null;
-}
-export function fetchComputerSessions(force = false) {
-  const now = Date.now();
-  if (!force && sessionsCached && now - sessionsCached.at < 1500) return Promise.resolve(sessionsCached.data);
-  if (!force && sessionsInFlight) return sessionsInFlight;
-  const req = api.computerSessions()
-    .then((res) => { if (sessionsInFlight === req) sessionsCached = { at: Date.now(), data: res }; return res; })
-    .finally(() => { if (sessionsInFlight === req) sessionsInFlight = null; });
-  sessionsInFlight = req;
-  return req;
-}
-`;
-    },
-  };
-}
 
 /** Write .br and .gz neighbours next to text assets so the daemon can serve them precompressed. */
 function precompress(): Plugin {
@@ -95,7 +47,7 @@ function precompress(): Plugin {
 const daemon = process.env.TASKMASTER_DAEMON ?? "http://127.0.0.1:8737";
 
 export default defineConfig({
-  plugins: [isolateNextQuery(), react(), precompress()],
+  plugins: [react(), precompress()],
   server: { proxy: { "/api": { target: daemon, changeOrigin: true } } },
   build: {
     outDir: "dist",
@@ -131,13 +83,13 @@ export default defineConfig({
               priority: 15,
               minShareCount: 2,
               includeDependenciesRecursively: false,
-              test: /[\\/]src[\\/](?:api|prefs|remote|desktop|keys|computerStream|fileLinks)\.ts$|[\\/]src[\\/]components[\\/]botWelcome\.ts$|[\\/]node_modules[\\/]lucide-react[\\/]/,
+              test: /[\\/]src[\\/](?:api|prefs|remote|desktop|keys|computerSessions|computerStream|fileLinks)\.ts$|[\\/]src[\\/]components[\\/]botWelcome\.ts$|[\\/]node_modules[\\/]lucide-react[\\/]/,
             },
             {
               name: "next-core",
               priority: 10,
               includeDependenciesRecursively: false,
-              test: /[\\/]src[\\/]next[\\/]store[\\/]|taskmaster:next-/,
+              test: /[\\/]src[\\/]next[\\/]store[\\/]/,
             },
           ],
         },

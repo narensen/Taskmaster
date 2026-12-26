@@ -461,11 +461,14 @@ test("on a phone the live view leaves the current work and the composer in view"
 
   await expect(page.getByTestId("live-window")).toBeVisible();
   await expect(page.getByTestId("live-work")).toBeInViewport({ ratio: 1 });
-  const [view, work, line] = await Promise.all(
-    ["live-window", "live-work", "day-line"].map(async (id) => (await page.getByTestId(id).boundingBox())!),
-  );
-  expect(view!.y).toBeGreaterThanOrEqual(line!.y + line!.height - 1);
-  expect(work!.y).toBeGreaterThan(view!.y + view!.height);
+  // The live view slides in, so a slow machine can measure it before it has settled.
+  await expect(async () => {
+    const [view, work, line] = await Promise.all(
+      ["live-window", "live-work", "day-line"].map(async (id) => (await page.getByTestId(id).boundingBox())!),
+    );
+    expect(view!.y).toBeGreaterThanOrEqual(line!.y + line!.height - 1);
+    expect(work!.y).toBeGreaterThan(view!.y + view!.height);
+  }).toPass({ timeout: 5000 });
   await expect(page.getByTestId("composer-stop-btn")).toBeInViewport();
 
   // Once the person scrolls up to read, nothing pulls them back down.

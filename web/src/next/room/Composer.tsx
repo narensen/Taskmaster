@@ -1,24 +1,97 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ArrowUp, Mic, MicOff, Paperclip, Square, X } from "lucide-react";
 import { api, type DocArtifact } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
 import { store } from "../store/clientStore";
 
-export function Composer({
+const ComposerBar = memo(function ComposerBar({
+  uploading,
+  isRunning,
+  runningSessionId,
+  voicePhase,
+  canSend,
+  onPickFile,
+  onToggleVoice,
+  onStop,
+}: {
+  uploading: boolean;
+  isRunning: boolean;
+  runningSessionId: string | null;
+  voicePhase: VoicePhase;
+  canSend: boolean;
+  onPickFile: () => void;
+  onToggleVoice: () => void;
+  onStop: () => void;
+}) {
+  return (
+    <div className="tm-composer-bar">
+      <div className="tm-composer-left">
+        <button
+          type="button"
+          className="tm-icon-btn"
+          aria-label="Attach file"
+          title="Attach file"
+          disabled={uploading || isRunning}
+          onClick={onPickFile}
+        >
+          <Paperclip size={16} strokeWidth={1.7} aria-hidden />
+        </button>
+        <button
+          type="button"
+          className={`tm-icon-btn ${voicePhase === "listening" ? "is-recording" : ""}`}
+          aria-label={voicePhase === "listening" ? "Stop voice input" : "Voice input"}
+          title={voicePhase === "listening" ? "Stop listening" : "Dictate"}
+          onClick={onToggleVoice}
+        >
+          {voicePhase === "listening" ? (
+            <MicOff size={16} strokeWidth={1.7} aria-hidden />
+          ) : (
+            <Mic size={16} strokeWidth={1.7} aria-hidden />
+          )}
+        </button>
+      </div>
+
+      <div className="tm-composer-right">
+        {isRunning && runningSessionId && (
+          <button
+            type="button"
+            className="tm-btn-subtle tm-stop-btn"
+            onClick={onStop}
+            data-testid="composer-stop-btn"
+          >
+            <Square size={12} strokeWidth={2} aria-hidden />
+            <span>Stop</span>
+          </button>
+        )}
+        <button
+          type="submit"
+          className="tm-btn-accent tm-send-btn"
+          disabled={!canSend}
+          aria-label={isRunning ? "Add to the running work" : "Send message"}
+          data-testid="composer-send-btn"
+        >
+          <ArrowUp size={15} strokeWidth={2} aria-hidden />
+          <span>{isRunning ? "Add" : "Send"}</span>
+        </button>
+      </div>
+    </div>
+  );
+});
+
+export const Composer = memo(function Composer({
   botId,
   botName,
   runningSessionId,
   inputRef,
-  draft,
-  onDraftChange,
+  fillDraftRef,
 }: {
   botId: string;
   botName: string;
   runningSessionId: string | null;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
-  draft: string;
-  onDraftChange: (next: string) => void;
+  fillDraftRef?: React.MutableRefObject<((next: string) => void) | null>;
 }) {
+  const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [attached, setAttached] = useState<DocArtifact[]>([]);
@@ -28,17 +101,70 @@ export function Composer({
   const voiceRef = useRef<VoiceController | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const prevDraftRef = useRef("");
+  const lastHeightRef = useRef(0);
+  const baseHeightRef = useRef(0);
+  const widthRef = useRef(0);
+
+  useEffect(() => {
+    if (!fillDraftRef) return;
+    fillDraftRef.current = setDraft;
+    return () => {
+      if (fillDraftRef.current === setDraft) fillDraftRef.current = null;
+    };
+  }, [fillDraftRef]);
 
   useEffect(() => () => {
     voiceRef.current?.dispose();
     voiceRef.current = null;
   }, []);
 
-  useEffect(() => {
+  // 1 mounted composer × ~25 keystrokes/sec while typing.
+  // Skip layout reads on short single-line input and skip resetting to "auto" while growing.
+  useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
+    const prev = prevDraftRef.current;
+    prevDraftRef.current = draft;
+
+    if (!draft) {
+      if (lastHeightRef.current !== 0) {
+        el.style.height = "";
+        lastHeightRef.current = 0;
+      }
+      return;
+    }
+
+    if (baseHeightRef.current === 0) {
+      baseHeightRef.current = el.clientHeight || 26;
+      widthRef.current = el.clientWidth || 0;
+    }
+
+    const base = baseHeightRef.current;
+    if (
+      lastHeightRef.current <= base &&
+      widthRef.current > 0 &&
+      !draft.includes("\n") &&
+      draft.length * 10 < widthRef.current
+    ) {
+      return;
+    }
+
+    const grew = draft.length >= prev.length && draft.startsWith(prev);
+    if (grew || lastHeightRef.current <= base) {
+      const next = Math.min(el.scrollHeight, 168);
+      if (next > Math.max(lastHeightRef.current, base)) {
+        el.style.height = `${next}px`;
+        lastHeightRef.current = next;
+      }
+      return;
+    }
+
+    // Expanded multi-line text may have shrunk, so measure natural height once.
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+    const next = Math.min(el.scrollHeight, 168);
+    el.style.height = `${next}px`;
+    lastHeightRef.current = next;
   }, [draft, inputRef]);
 
   const ensureVoice = async (): Promise<VoiceController> => {
@@ -52,7 +178,7 @@ export function Composer({
         const clean = text.trim();
         if (!clean) return;
         const next = draftRef.current.trim() ? `${draftRef.current.trim()} ${clean}` : clean;
-        onDraftChange(next);
+        setDraft(next);
         inputRef.current?.focus();
       },
       onError: (msg) => store.pushNotice(msg, "error"),
@@ -96,10 +222,10 @@ export function Composer({
     if (!text || sending) return;
     setSending(true);
     const ids = attached.map((d) => d.id);
-    onDraftChange("");
+    setDraft("");
     const ok = await store.sendMessage(botId, text, ids);
     if (ok) setAttached([]);
-    else onDraftChange(text);
+    else setDraft(text);
     setSending(false);
   };
 
@@ -115,18 +241,31 @@ export function Composer({
     }
   };
 
-  const toggleVoice = async () => {
-    const vc = await ensureVoice();
-    if (voicePhase === "listening") {
-      await vc.stopListening();
-    } else if (voicePhase === "speaking") {
-      vc.stopSpeaking();
-    } else {
-      await vc.startListening({ autoVad: false });
-    }
-  };
+  const onPickFile = useCallback(() => {
+    fileRef.current?.click();
+  }, []);
+
+  const voicePhaseRef = useRef(voicePhase);
+  voicePhaseRef.current = voicePhase;
+  const onToggleVoice = useCallback(() => {
+    void (async () => {
+      const vc = await ensureVoice();
+      if (voicePhaseRef.current === "listening") {
+        await vc.stopListening();
+      } else if (voicePhaseRef.current === "speaking") {
+        vc.stopSpeaking();
+      } else {
+        await vc.startListening({ autoVad: false });
+      }
+    })();
+  }, []);
+
+  const onStop = useCallback(() => {
+    if (runningSessionId) void store.stopSession(runningSessionId);
+  }, [runningSessionId]);
 
   const isRunning = Boolean(runningSessionId);
+  const canSend = !sending && draft.trim().length > 0;
 
   return (
     <form className="tm-composer" onSubmit={onFormSubmit} data-testid="room-composer">
@@ -154,7 +293,7 @@ export function Composer({
           ref={inputRef}
           rows={1}
           value={draft}
-          onChange={(e) => onDraftChange(e.target.value)}
+          onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
           aria-label={isRunning ? `Add to what ${botName} is doing` : `Message ${botName}`}
           placeholder={isRunning ? `Add something while ${botName} works…` : `Message ${botName}…`}
@@ -162,59 +301,18 @@ export function Composer({
           data-testid="composer-input"
         />
 
-        <div className="tm-composer-bar">
-          <div className="tm-composer-left">
-            <input ref={fileRef} type="file" multiple hidden onChange={(e) => void uploadFiles(e.target.files)} />
-            <button
-              type="button"
-              className="tm-icon-btn"
-              aria-label="Attach file"
-              title="Attach file"
-              disabled={uploading || isRunning}
-              onClick={() => fileRef.current?.click()}
-            >
-              <Paperclip size={16} strokeWidth={1.7} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className={`tm-icon-btn ${voicePhase === "listening" ? "is-recording" : ""}`}
-              aria-label={voicePhase === "listening" ? "Stop voice input" : "Voice input"}
-              title={voicePhase === "listening" ? "Stop listening" : "Dictate"}
-              onClick={() => void toggleVoice()}
-            >
-              {voicePhase === "listening" ? (
-                <MicOff size={16} strokeWidth={1.7} aria-hidden />
-              ) : (
-                <Mic size={16} strokeWidth={1.7} aria-hidden />
-              )}
-            </button>
-          </div>
-
-          <div className="tm-composer-right">
-            {isRunning && runningSessionId && (
-              <button
-                type="button"
-                className="tm-btn-subtle tm-stop-btn"
-                onClick={() => void store.stopSession(runningSessionId)}
-                data-testid="composer-stop-btn"
-              >
-                <Square size={12} strokeWidth={2} aria-hidden />
-                <span>Stop</span>
-              </button>
-            )}
-            <button
-              type="submit"
-              className="tm-btn-accent tm-send-btn"
-              disabled={sending || !draft.trim()}
-              aria-label={isRunning ? "Add to the running work" : "Send message"}
-              data-testid="composer-send-btn"
-            >
-              <ArrowUp size={15} strokeWidth={2} aria-hidden />
-              <span>{isRunning ? "Add" : "Send"}</span>
-            </button>
-          </div>
-        </div>
+        <input ref={fileRef} type="file" multiple hidden onChange={(e) => void uploadFiles(e.target.files)} />
+        <ComposerBar
+          uploading={uploading}
+          isRunning={isRunning}
+          runningSessionId={runningSessionId}
+          voicePhase={voicePhase}
+          canSend={canSend}
+          onPickFile={onPickFile}
+          onToggleVoice={onToggleVoice}
+          onStop={onStop}
+        />
       </div>
     </form>
   );
-}
+});

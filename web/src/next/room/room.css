@@ -1,16 +1,15 @@
 /* Room layout, head, day line, transcript, live work, receipt, composer, menu. */
 
-.tm-room-layout { position: relative; display: flex; height: 100%; min-width: 0; background: var(--room-bg); isolation: isolate; }
-.tm-room-layout::before {
-  content: ""; position: absolute; inset: 0; background: var(--bot-accent);
-  opacity: var(--room-wash-opacity); pointer-events: none; z-index: 0;
+.tm-room-layout {
+  position: relative; display: flex; height: 100%; min-width: 0;
+  background: var(--room-painted-bg, var(--room-bg)); isolation: isolate;
   transition: background-color var(--dur-mid) var(--ease-out);
 }
 .tm-room { position: relative; z-index: 1; flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; }
 .tm-room-column { width: 100%; max-width: calc(var(--measure) + 48px); margin: 0 auto; padding-inline: 24px; }
 
 /* Head */
-.tm-room-head { flex-shrink: 0; }
+.tm-room-head { flex-shrink: 0; contain: layout style paint; }
 .tm-room-head-inner {
   width: 100%; max-width: calc(var(--measure) + 48px); margin: 0 auto;
   min-height: var(--head-h); padding: 10px 24px;
@@ -26,12 +25,12 @@
 .tm-room-head-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
 /* The day line: the head's only rule. The bot stands on it at the current time. */
-.tm-dayline { flex-shrink: 0; padding: 0 24px; }
+.tm-dayline { flex-shrink: 0; padding: 0 24px; contain: layout style paint; }
 .tm-dayline-track { position: relative; height: 66px; max-width: var(--measure); margin: 0 auto; }
 .tm-dayline-track::before, .tm-dayline-lived { content: ""; position: absolute; left: 0; top: 42px; height: 1px; background: var(--rule-strong); }
 .tm-dayline-track::before { right: 0; }
 .tm-dayline-lived { background: var(--bot-accent-ink); }
-.tm-day-now { position: absolute; top: 4px; margin-left: -20px; pointer-events: none; transition: left 600ms var(--ease-out); }
+.tm-day-now { position: absolute; top: 4px; margin-left: -20px; pointer-events: none; transition: left 600ms var(--ease-out); will-change: transform; contain: layout style; }
 .tm-day-mark {
   position: absolute; top: 30px; width: 24px; height: 36px; margin-left: -12px; padding: 0;
   background: transparent; border: 0; cursor: pointer;
@@ -58,14 +57,21 @@
 
 /* Transcript */
 /* Short conversations rest on the composer instead of hanging from the top. */
-.tm-room-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 0 28px; display: flex; flex-direction: column; }
+.tm-room-scroll {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 24px 0 28px;
+  display: flex; flex-direction: column;
+  background: var(--room-painted-bg, var(--room-bg));
+  contain: strict; will-change: scroll-position; transform: translateZ(0);
+}
 .tm-room-scroll > .tm-room-column { margin-top: auto; }
 .tm-transcript { display: flex; flex-direction: column; gap: 28px; }
 .tm-older-row { display: flex; justify-content: center; padding-bottom: 4px; }
 .tm-turn { display: flex; flex-direction: column; gap: 12px; animation: tm-turn-in var(--dur-fast) var(--ease-out); }
 /* Settled turns clip at their edge. The room at the sides keeps focus rings whole. */
 .tm-turn { margin-inline: -6px; padding-inline: 6px; }
-.tm-turn.is-settled { content-visibility: auto; contain-intrinsic-size: auto 120px; }
+.tm-turn.is-active { contain: layout style; }
+.tm-turn.is-active .tm-md > * { contain: layout style; }
+.tm-turn.is-settled { animation: none; content-visibility: auto; contain-intrinsic-size: auto 480px; }
 @keyframes tm-turn-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 
 .tm-origin-divider { display: flex; align-items: center; gap: 12px; margin: 4px 0; }
@@ -172,7 +178,7 @@ button.tm-checked:hover { color: var(--ink); }
 .tm-page-sheet-summary { margin: 0 0 16px; color: var(--muted); font-size: var(--text-sm); }
 
 /* Composer */
-.tm-composer-dock { flex-shrink: 0; padding: 0 0 max(16px, env(safe-area-inset-bottom)); }
+.tm-composer-dock { flex-shrink: 0; padding: 0 0 max(16px, env(safe-area-inset-bottom)); contain: layout style; }
 .tm-composer { display: flex; flex-direction: column; gap: 6px; }
 .tm-composer-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: var(--text-xs); color: var(--muted); }
 .tm-attached-item { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-secondary); }

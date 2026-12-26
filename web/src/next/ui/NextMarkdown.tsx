@@ -1,6 +1,7 @@
-import { Fragment, memo, useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import { openLinkedFile } from "../../fileLinks";
+import { parseMarkdownIncremental, type MarkdownParseState, type MdBlock } from "./nextMarkdownBlocks";
 
 function decodeFileLabel(href: string): string {
   try {
@@ -37,7 +38,7 @@ function looksLikeFilePath(raw: string): boolean {
   return /^(?:\.{1,2}\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.@+-]+)+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?$/.test(s);
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+const CodeBlock = memo(function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
   useEffect(() => () => { if (timer.current !== null) window.clearTimeout(timer.current); }, []);
@@ -62,9 +63,13 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       <pre className="tm-md-pre tm-mono"><code>{code}</code></pre>
     </div>
   );
-}
+});
+
+const INLINE_HINT_RE = /[*~`[:/]/;
 
 function renderInline(text: string): ReactNode[] {
+  if (!text) return [];
+  if (!INLINE_HINT_RE.test(text) && !text.includes("www.")) return [text];
   const nodes: ReactNode[] = [];
   const pattern =
     /(!\[([^\]\n]*)\]\(((?:https?:\/\/|data:image\/)[^\s)]+)\)|\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|~~([^~\n]+?)~~|`([^`\n]+?)`|\[([^\]\n]+)\]\(([^\s)]+)\)|((?:https?:\/\/|file:\/\/\/|www\.)[^\s<>()]+)|((?:~\/|\/(?:home|Users|tmp|var|opt|etc|mnt|media|srv|Volumes)\/)[^\s<>()'"`]+))/g;
@@ -182,140 +187,94 @@ function renderInline(text: string): ReactNode[] {
   return nodes;
 }
 
-function splitRow(line: string): string[] {
-  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
-}
-
-function isSeparator(line: string): boolean {
-  const cells = splitRow(line);
-  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
-}
-
-export const NextMarkdown = memo(function NextMarkdown({ text }: { text: string }) {
-  const deferred = useDeferredValue(text);
-  const lines = deferred.replace(/\r\n/g, "\n").split("\n");
-  const blocks: ReactNode[] = [];
-  let i = 0;
-  let key = 0;
-
-  while (i < lines.length) {
-    const line = lines[i] ?? "";
-    if (line.trimStart().startsWith("```")) {
-      const lang = line.trimStart().slice(3).trim();
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !(lines[i] ?? "").trimStart().startsWith("```")) {
-        codeLines.push(lines[i] ?? "");
-        i++;
-      }
-      if (i < lines.length) i++;
-      blocks.push(<CodeBlock key={key++} lang={lang} code={codeLines.join("\n")} />);
-      continue;
-    }
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-    if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(line)) {
-      blocks.push(<hr key={key++} className="tm-md-hr" />);
-      i++;
-      continue;
-    }
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
-    if (heading?.[2]) {
-      blocks.push(<div key={key++} className="tm-md-heading">{renderInline(heading[2])}</div>);
-      i++;
-      continue;
-    }
-    if (/^\s*>\s?/.test(line)) {
-      const qLines: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i] ?? "")) {
-        qLines.push((lines[i] ?? "").replace(/^\s*>\s?/, ""));
-        i++;
-      }
-      blocks.push(
-        <blockquote key={key++} className="tm-md-quote">
-          {qLines.map((q, idx) => (
+/** One memoised markdown block so streamed updates only reconcile the open tail. */
+const MarkdownBlockView = memo(function MarkdownBlockView({ block }: { block: MdBlock }) {
+  switch (block.kind) {
+    case "code":
+      return <CodeBlock lang={block.lang} code={block.code} />;
+    case "hr":
+      return <hr className="tm-md-hr" />;
+    case "heading":
+      return <div className="tm-md-heading">{renderInline(block.text)}</div>;
+    case "quote":
+      return (
+        <blockquote className="tm-md-quote">
+          {block.lines.map((q, idx) => (
             <Fragment key={idx}>{idx > 0 && <br />}{renderInline(q)}</Fragment>
           ))}
-        </blockquote>,
+        </blockquote>
       );
-      continue;
-    }
-    if (line.includes("|") && i + 1 < lines.length && (lines[i + 1] ?? "").includes("|") && isSeparator(lines[i + 1] ?? "")) {
-      const headers = splitRow(line);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length && (lines[i] ?? "").includes("|") && (lines[i] ?? "").trim()) {
-        rows.push(splitRow(lines[i] ?? ""));
-        i++;
-      }
-      blocks.push(
-        <div key={key++} className="tm-md-table-wrap">
+    case "table":
+      return (
+        <div className="tm-md-table-wrap">
           <table className="tm-md-table">
             <thead>
-              <tr>{headers.map((h, hi) => <th key={hi}>{renderInline(h)}</th>)}</tr>
+              <tr>{block.headers.map((h, hi) => <th key={hi}>{renderInline(h)}</th>)}</tr>
             </thead>
             <tbody>
-              {rows.map((r, ri) => (
-                <tr key={ri}>{headers.map((_, ci) => <td key={ci}>{renderInline(r[ci] ?? "")}</td>)}</tr>
+              {block.rows.map((r, ri) => (
+                <tr key={ri}>{block.headers.map((_, ci) => <td key={ci}>{renderInline(r[ci] ?? "")}</td>)}</tr>
               ))}
             </tbody>
           </table>
-        </div>,
+        </div>
       );
-      continue;
-    }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i] ?? "")) {
-        items.push((lines[i] ?? "").replace(/^\s*[-*]\s+/, ""));
-        i++;
-      }
-      blocks.push(
-        <ul key={key++} className="tm-md-list">
-          {items.map((item, idx) => <li key={idx}>{renderInline(item)}</li>)}
-        </ul>,
+    case "ul":
+      return (
+        <ul className="tm-md-list">
+          {block.items.map((item, idx) => <li key={idx}>{renderInline(item)}</li>)}
+        </ul>
       );
-      continue;
-    }
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      const start = Math.max(1, Number.parseInt(line.trim(), 10) || 1);
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? "")) {
-        items.push((lines[i] ?? "").replace(/^\s*\d+\.\s+/, ""));
-        i++;
-      }
-      blocks.push(
-        <ol key={key++} className="tm-md-list" start={start === 1 ? undefined : start}>
-          {items.map((item, idx) => <li key={idx}>{renderInline(item)}</li>)}
-        </ol>,
+    case "ol":
+      return (
+        <ol className="tm-md-list" start={block.start === 1 ? undefined : block.start}>
+          {block.items.map((item, idx) => <li key={idx}>{renderInline(item)}</li>)}
+        </ol>
       );
-      continue;
-    }
-    // Always take this line. One that only looks like the start of a block, such as the "## " of a
-    // heading still arriving, would otherwise be offered here for ever and freeze the window.
-    const para: string[] = [line];
-    i++;
-    while (
-      i < lines.length &&
-      (lines[i] ?? "").trim() &&
-      !(lines[i] ?? "").trimStart().startsWith("```") &&
-      !/^#{1,4}\s+/.test(lines[i] ?? "") &&
-      !/^\s*>\s?/.test(lines[i] ?? "") &&
-      !/^\s*[-*]\s+/.test(lines[i] ?? "") &&
-      !/^\s*\d+\.\s+/.test(lines[i] ?? "") &&
-      !/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(lines[i] ?? "")
-    ) {
-      para.push(lines[i] ?? "");
-      i++;
-    }
-    blocks.push(
-      <p key={key++} className="tm-md-p">
-        {para.map((p, idx) => <Fragment key={idx}>{idx > 0 && <br />}{renderInline(p)}</Fragment>)}
-      </p>,
-    );
+    case "p":
+      return (
+        <p className="tm-md-p">
+          {block.lines.map((p, idx) => <Fragment key={idx}>{idx > 0 && <br />}{renderInline(p)}</Fragment>)}
+        </p>
+      );
   }
+});
 
-  return <div className="tm-md">{blocks}</div>;
+const FrozenMarkdownBlocks = memo(function FrozenMarkdownBlocks({ blocks }: { blocks: MdBlock[] }) {
+  return (
+    <>
+      {blocks.map((block, idx) => (
+        <MarkdownBlockView key={idx} block={block} />
+      ))}
+    </>
+  );
+});
+
+export function NextMarkdownBlocks({ blocks }: { blocks: MdBlock[] }) {
+  return (
+    <div className="tm-md">
+      {blocks.map((block, idx) => (
+        <MarkdownBlockView key={idx} block={block} />
+      ))}
+    </div>
+  );
+}
+
+export const NextMarkdown = memo(function NextMarkdown({ text }: { text: string }) {
+  // Streamed replies update up to 60x/s for 1 active turn; finished blocks stay memoised.
+  const stateRef = useRef<MarkdownParseState | null>(null);
+  const parsed = useMemo(() => parseMarkdownIncremental(stateRef.current, text), [text]);
+  useEffect(() => {
+    stateRef.current = parsed;
+  }, [parsed]);
+
+  const frozenCount = parsed.frozen.length;
+  return (
+    <div className="tm-md">
+      {frozenCount > 0 && <FrozenMarkdownBlocks blocks={parsed.frozen} />}
+      {parsed.open.map((block, idx) => (
+        <MarkdownBlockView key={frozenCount + idx} block={block} />
+      ))}
+    </div>
+  );
 });

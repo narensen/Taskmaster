@@ -223,6 +223,8 @@ fn unix_local_clock(sys_unix: u64) -> Option<WallClock> {
             .into_owned()
     };
     drop(guard);
+    #[allow(clippy::unnecessary_cast)]
+    let offset_secs = tm.tm_gmtoff as i64;
     Some(WallClock {
         unix_secs: sys_unix,
         min: u32::try_from(tm.tm_min).ok()?,
@@ -230,7 +232,7 @@ fn unix_local_clock(sys_unix: u64) -> Option<WallClock> {
         dom: u32::try_from(tm.tm_mday).ok()?,
         month: u32::try_from(tm.tm_mon + 1).ok()?,
         dow: u32::try_from(tm.tm_wday).ok()?,
-        offset_secs: tm.tm_gmtoff as i64,
+        offset_secs,
         tz_abbr,
     })
 }

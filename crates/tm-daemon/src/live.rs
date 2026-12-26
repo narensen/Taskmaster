@@ -1178,9 +1178,21 @@ fn run_writer_loop(
     flushed_seq: Arc<AtomicU64>,
 ) {
     let mut state = RunWriterState::new(run, store, hub, flushed_seq);
+    let mut pending_since: Option<Instant> = None;
     loop {
-        let timeout = if state.pending_lines > 0 || !state.coalesce.is_empty() {
-            WRITER_FLUSH_INTERVAL
+        let has_pending = state.pending_lines > 0 || !state.coalesce.is_empty();
+        if has_pending {
+            let since = *pending_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= WRITER_FLUSH_INTERVAL {
+                state.flush_disk();
+                pending_since = None;
+                continue;
+            }
+        } else {
+            pending_since = None;
+        }
+        let timeout = if let Some(since) = pending_since {
+            WRITER_FLUSH_INTERVAL.saturating_sub(since.elapsed())
         } else if !state.carry.is_empty() {
             CARRY_IDLE_FLUSH
         } else {
@@ -1202,14 +1214,24 @@ fn run_writer_loop(
                 }
                 if !acks.is_empty() {
                     state.flush_disk();
+                    pending_since = None;
                     for ack in acks {
                         let _ = ack.send(());
                     }
+                } else if state.pending_lines > 0 || !state.coalesce.is_empty() {
+                    let since = *pending_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= WRITER_FLUSH_INTERVAL {
+                        state.flush_disk();
+                        pending_since = None;
+                    }
+                } else {
+                    pending_since = None;
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if state.pending_lines > 0 || !state.coalesce.is_empty() {
                     state.flush_disk();
+                    pending_since = None;
                 } else if !state.carry.is_empty() {
                     state.flush_stale_carry(false);
                     state.flush_disk();
@@ -1562,5 +1584,27 @@ mod tests {
         assert_eq!(saved[0].text, "Updated message");
         assert!(!saved[0].queued);
         assert_eq!(saved[0].context.len(), 2);
+    }
+
+    #[test]
+    fn rapid_streaming_flushes_within_interval_without_starvation() {
+        let live = Live::new(tmp("stream-deadline"));
+        let agent = json!({ "id": "worker", "call": 1 });
+        let mut rx = live.watch("r-stream");
+        let start = Instant::now();
+        let mut first_notify = None;
+        for i in 0..12 {
+            live.push("r-stream", &agent, "text", json!({ "text": format!("tok {i} ") }));
+            std::thread::sleep(Duration::from_millis(15));
+            if first_notify.is_none() && rx.has_changed().unwrap_or(false) {
+                let _ = rx.borrow_and_update();
+                first_notify = Some(start.elapsed());
+            }
+        }
+        let elapsed = first_notify.expect("writer should flush during continuous rapid token pushes");
+        assert!(
+            elapsed < Duration::from_millis(160),
+            "expected flush within ~50ms interval, got {elapsed:?}"
+        );
     }
 }

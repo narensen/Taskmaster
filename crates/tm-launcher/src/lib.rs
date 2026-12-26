@@ -16,9 +16,10 @@ use anyhow::{Context, bail};
 /// How long the daemon may take to say where it is.
 const START_WITHIN: Duration = Duration::from_secs(30);
 
-/// A running daemon. Dropping it stops the daemon.
+/// A running daemon. Dropping it stops the daemon if this launcher started it;
+/// an attached daemon is left running.
 pub struct Daemon {
-    child: Child,
+    child: Option<Child>,
     /// `http://127.0.0.1:<port>`, without a trailing slash.
     pub url: String,
     pub token: String,
@@ -26,18 +27,34 @@ pub struct Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        stop(&mut self.child);
+        if let Some(child) = self.child.as_mut() {
+            stop(child);
+        }
     }
 }
 
 impl Daemon {
-    pub fn id(&self) -> u32 {
-        self.child.id()
+    /// Process id of the spawned daemon, or `None` when attached to an existing one.
+    pub fn id(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// Whether this launcher started (and therefore owns) the daemon process.
+    pub fn owned(&self) -> bool {
+        self.child.is_some()
+    }
+
+    /// The TCP port parsed from [`Self::url`].
+    pub fn port(&self) -> Option<u16> {
+        self.url.rsplit(':').next()?.trim_end_matches('/').parse().ok()
     }
 
     /// Whether the daemon is still running.
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => health_ok(&self.url),
+        }
     }
 
     /// Before an update restarts the app: hand the daemon's running builders to the next
@@ -45,7 +62,10 @@ impl Daemon {
     /// daemon the restarted app starts picks them up. Returns whether the daemon handed off;
     /// when it did not in time, it is stopped with everything it started, as on drop.
     pub fn hand_off(mut self) -> bool {
-        hand_off(&mut self.child, Duration::from_secs(10))
+        match self.child.as_mut() {
+            Some(child) => hand_off(child, Duration::from_secs(10)),
+            None => true,
+        }
     }
 }
 
@@ -83,12 +103,63 @@ pub struct Launch<'a> {
     /// A port to try first, so the app's address (and what the window keeps for it, such
     /// as the theme) is the same every launch. Taken ports fall back to any free one.
     pub port: Option<u16>,
+    /// If a daemon already answers on `port` and accepts this token, attach to it rather
+    /// than starting a second daemon. An attached daemon is never killed on drop.
+    pub existing_token: Option<&'a str>,
+}
+
+/// Check whether `url` answers `/api/health` with `{"ok": true}`.
+fn health_ok(url: &str) -> bool {
+    let Ok(resp) = ureq::get(&format!("{url}/api/health")).timeout(Duration::from_secs(2)).call() else {
+        return false;
+    };
+    if resp.status() != 200 {
+        return false;
+    }
+    resp.into_json::<serde_json::Value>().ok().and_then(|v| v["ok"].as_bool()) == Some(true)
+}
+
+/// Check whether `token` authenticates against `url`.
+fn token_matches(url: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    ureq::get(&format!("{url}/api/runs"))
+        .set("authorization", &format!("Bearer {token}"))
+        .timeout(Duration::from_secs(2))
+        .call()
+        .is_ok_and(|resp| resp.status() == 200)
+}
+
+/// Try to attach to an already-running daemon on `127.0.0.1:<port>` if `token` is accepted.
+pub fn try_attach(port: u16, token: &str) -> Option<Daemon> {
+    let url = format!("http://127.0.0.1:{port}");
+    if health_ok(&url) && token_matches(&url, token) {
+        Some(Daemon { child: None, url, token: token.to_string() })
+    } else {
+        None
+    }
 }
 
 /// Start the daemon, wait for its address and code, and pair.
+/// If a daemon already answers on `launch.port` and accepts `launch.existing_token`,
+/// attaches to it without spawning a second process.
 pub fn start(launch: &Launch<'_>) -> anyhow::Result<Daemon> {
     std::fs::create_dir_all(launch.project).with_context(|| format!("cannot create {}", launch.project.display()))?;
-    let port = launch.port.filter(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()).unwrap_or(0);
+    let port = match launch.port {
+        Some(preferred) => match std::net::TcpListener::bind(("127.0.0.1", preferred)) {
+            Ok(_listener) => preferred,
+            Err(_) => {
+                if let Some(tok) = launch.existing_token
+                    && let Some(attached) = try_attach(preferred, tok)
+                {
+                    return Ok(attached);
+                }
+                0
+            }
+        },
+        None => 0,
+    };
     let mut cmd = Command::new(launch.program);
     cmd.arg("serve").arg(launch.project).args(["--bind", &format!("127.0.0.1:{port}")]);
     // The daemon keeps its settings and logs under HOME. Windows names that folder
@@ -116,7 +187,7 @@ pub fn start(launch: &Launch<'_>) -> anyhow::Result<Daemon> {
             return Err(err);
         }
     };
-    Ok(Daemon { child, url, token })
+    Ok(Daemon { child: Some(child), url, token })
 }
 
 /// Start `cmd` in its own process group and return the first line `wanted` accepts.
@@ -289,8 +360,11 @@ mod tests {
         }
         let project = std::env::temp_dir().join(format!("tm-launcher-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&project);
-        let mut daemon = start(&Launch { program: &program, project: &project, web: None, port: None }).unwrap();
+        let mut daemon = start(&Launch { program: &program, project: &project, web: None, port: None, existing_token: None }).unwrap();
         assert!(daemon.url.starts_with("http://127.0.0.1:"));
+        assert!(daemon.owned());
+        assert!(daemon.id().is_some());
+        assert!(daemon.port().is_some());
         assert_eq!(daemon.token.len(), 64, "a full token");
         let runs = ureq::get(&format!("{}/api/runs", daemon.url)).set("authorization", &format!("Bearer {}", daemon.token)).call().unwrap();
         assert_eq!(runs.status(), 200);
@@ -298,6 +372,75 @@ mod tests {
         let url = daemon.url.clone();
         drop(daemon);
         assert!(ureq::get(&format!("{url}/api/health")).timeout(Duration::from_secs(2)).call().is_err(), "stopped with the app");
+        std::fs::remove_dir_all(project).ok();
+    }
+
+    #[test]
+    fn attaches_to_existing_daemon_when_token_matches_and_never_kills_it() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_srv = Arc::clone(&running);
+        listener.set_nonblocking(true).unwrap();
+
+        let server = std::thread::spawn(move || {
+            while running_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let (status, body) = if req.starts_with("GET /api/health ") {
+                            ("200 OK", r#"{"ok":true}"#)
+                        } else if req.starts_with("GET /api/runs ") && req.to_ascii_lowercase().contains("authorization: bearer secret-token") {
+                            ("200 OK", r#"[]"#)
+                        } else {
+                            ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Wrong token must not attach.
+        assert!(try_attach(port, "wrong-token").is_none());
+        assert!(try_attach(port, "").is_none());
+
+        // Matching token attaches and leaves the server alive after drop.
+        let project = std::env::temp_dir().join(format!("tm-launcher-attach-{}", std::process::id()));
+        let mut daemon = start(&Launch {
+            program: Path::new("/nonexistent-tm-daemon"),
+            project: &project,
+            web: None,
+            port: Some(port),
+            existing_token: Some("secret-token"),
+        })
+        .unwrap();
+        assert!(!daemon.owned());
+        assert_eq!(daemon.id(), None);
+        assert_eq!(daemon.port(), Some(port));
+        assert!(daemon.alive());
+        let url = daemon.url.clone();
+        drop(daemon);
+        // Server must still answer health after dropping an attached Daemon.
+        assert!(health_ok(&url));
+
+        running.store(false, Ordering::Relaxed);
+        let _ = server.join();
         std::fs::remove_dir_all(project).ok();
     }
 }

@@ -382,9 +382,36 @@ struct SeenStoreDisk {
     runs: Vec<WatchRun>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WatchFileStamp {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn watch_file_stamp(path: &Path) -> Option<WatchFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(WatchFileStamp {
+        len: meta.len(),
+        mtime_nanos,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
 pub struct WatchEngineStore {
     root: Option<PathBuf>,
     mem: Mutex<HashMap<String, SeenStoreDisk>>,
+    runs_cache: Mutex<HashMap<PathBuf, (WatchFileStamp, Vec<WatchRun>)>>,
 }
 
 static GLOBAL_WATCH_STORE: OnceLock<Arc<WatchEngineStore>> = OnceLock::new();
@@ -400,6 +427,7 @@ impl WatchEngineStore {
             Arc::new(Self {
                 root,
                 mem: Mutex::new(HashMap::new()),
+                runs_cache: Mutex::new(HashMap::new()),
             })
         })
     }
@@ -408,6 +436,7 @@ impl WatchEngineStore {
         Self {
             root: Some(root),
             mem: Mutex::new(HashMap::new()),
+            runs_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -442,6 +471,12 @@ impl WatchEngineStore {
     fn save_disk(&self, routine_id: &str, disk: &SeenStoreDisk) {
         if let Some(p) = self.path_for(routine_id) {
             let _ = crate::log::write_private_json(&p, disk);
+            let mut cache = self.runs_cache.lock().unwrap();
+            if let Some(stamp) = watch_file_stamp(&p) {
+                cache.insert(p, (stamp, disk.runs.clone()));
+            } else {
+                cache.remove(&p);
+            }
         }
         self.mem.lock().unwrap().insert(
             routine_id.to_string(),
@@ -716,13 +751,27 @@ impl WatchEngineStore {
         } else if let Some(ref root) = self.root
             && let Ok(rd) = std::fs::read_dir(root)
         {
+            // Inbox visits × watch-store files: stat each file and re-parse only when changed on disk.
+            let mut present = HashSet::new();
+            let mut cache = self.runs_cache.lock().unwrap();
             for entry in rd.flatten() {
-                if let Ok(bytes) = std::fs::read(entry.path())
+                let path = entry.path();
+                let Some(stamp) = watch_file_stamp(&path) else { continue };
+                present.insert(path.clone());
+                if let Some((cached_stamp, runs)) = cache.get(&path)
+                    && *cached_stamp == stamp
+                {
+                    all.extend(runs.iter().cloned());
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&path)
                     && let Ok(disk) = serde_json::from_slice::<SeenStoreDisk>(&bytes)
                 {
-                    all.extend(disk.runs);
+                    all.extend(disk.runs.iter().cloned());
+                    cache.insert(path, (stamp, disk.runs));
                 }
             }
+            cache.retain(|p, _| present.contains(p));
         } else {
             let mem = self.mem.lock().unwrap();
             for disk in mem.values() {
@@ -2190,6 +2239,50 @@ for line in sys.stdin:
         let mut outbound = src.clone();
         outbound.tool = Some("publish_post".into());
         assert!(poll_mcp_source(&dir, crate::bots::DEFAULT_BOT_ID, &mut outbound).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_runs_cache_detects_external_edits_and_deletions() {
+        let dir = std::env::temp_dir().join(format!("tm-watch-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = WatchEngineStore::for_test(dir.clone());
+        let path = dir.join("rt-01.json");
+        let make_run = |id: &str| WatchRun {
+            id: id.into(),
+            routine_id: "rt-01".into(),
+            bot_id: "taskmaster-pa".into(),
+            trigger: "schedule".into(),
+            started_at: 100,
+            ended_at: 110,
+            sources: vec![],
+            calls: 1,
+            scanned: 1,
+            new_items: 1,
+            cheap_dropped: 0,
+            model_scored: 1,
+            kept_alert: 0,
+            kept_digest: 1,
+            outcome: "digest".into(),
+            error: None,
+            fallback: None,
+        };
+        let disk1 = SeenStoreDisk { runs: vec![make_run("wr-1")], ..Default::default() };
+        std::fs::write(&path, serde_json::to_vec(&disk1).unwrap()).unwrap();
+        assert_eq!(store.list_runs(None, None).len(), 1);
+
+        // External atomic replacement with two runs.
+        let tmp = dir.join("rt-01.tmp");
+        let disk2 = SeenStoreDisk { runs: vec![make_run("wr-1"), make_run("wr-2")], ..Default::default() };
+        std::fs::write(&tmp, serde_json::to_vec(&disk2).unwrap()).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert_eq!(store.list_runs(None, None).len(), 2);
+
+        // External deletion removes cached runs.
+        std::fs::remove_file(&path).unwrap();
+        assert!(store.list_runs(None, None).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

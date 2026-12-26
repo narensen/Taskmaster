@@ -1968,7 +1968,7 @@ async fn collect_snapshot(
         .await
         .unwrap_or_else(|_| json!({}));
     let routines_data = sanitize_routines_for_relay(
-        body_of(crate::api::ops::list_computer_routines().await)
+        body_of(crate::api::ops::list_computer_routines(axum::http::HeaderMap::new()).await)
             .await
             .unwrap_or_else(|_| json!({})),
     );

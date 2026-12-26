@@ -975,10 +975,21 @@ struct SteerLaunchCtx {
     rt: tokio::runtime::Handle,
 }
 
+struct SessionsListCache {
+    rev: u64,
+    has_running: bool,
+    bucket: u64,
+    etag: String,
+    bytes: axum::body::Bytes,
+}
+
 pub struct ComputerTeamManager {
     history_path: Option<PathBuf>,
     /// When the history was last written, in unix seconds.
     saved_at: std::sync::atomic::AtomicU64,
+    /// Monotonic revision bumped whenever `sessions` or `order` changes.
+    list_rev: std::sync::atomic::AtomicU64,
+    list_cache: Mutex<Option<SessionsListCache>>,
     /// Provider sessions the bots can carry on with.
     threads: Arc<bot_threads::Threads>,
     sessions: Mutex<HashMap<String, ComputerSession>>,
@@ -1081,6 +1092,8 @@ impl ComputerTeamManager {
         Self {
             history_path,
             saved_at: Default::default(),
+            list_rev: std::sync::atomic::AtomicU64::new(1),
+            list_cache: Mutex::new(None),
             threads,
             sessions: Mutex::new(sessions),
             order: Mutex::new(order),
@@ -1122,6 +1135,8 @@ impl ComputerTeamManager {
         Self {
             history_path,
             saved_at: Default::default(),
+            list_rev: std::sync::atomic::AtomicU64::new(1),
+            list_cache: Mutex::new(None),
             threads: bot_threads::Threads::open(None),
             sessions: Mutex::new(sessions),
             order: Mutex::new(order),
@@ -1199,6 +1214,7 @@ impl ComputerTeamManager {
             order.insert(0, id.clone());
             trim_history(&mut order, &mut sessions, &bot.id);
         }
+        self.bump_list_rev();
         self.persist_history();
         let mut ev = ComputerStreamEvent::of(&id, "done");
         ev.status = Some("done".into());
@@ -1239,6 +1255,11 @@ impl ComputerTeamManager {
         }
     }
 
+    fn bump_list_rev(&self) {
+        self.list_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
+        *self.list_cache.lock().unwrap() = None;
+    }
+
     pub fn clear_history(&self) {
         self.threads.forget_all();
         let active: Vec<String> = self.handles.lock().unwrap().keys().cloned().collect();
@@ -1248,6 +1269,7 @@ impl ComputerTeamManager {
             sessions.retain(|id, _| active.contains(id));
             order.retain(|id| active.contains(id));
         }
+        self.bump_list_rev();
         self.persist_history();
     }
 
@@ -1289,6 +1311,7 @@ impl ComputerTeamManager {
             }
             order.retain(|id| !del_set.contains(id.as_str()));
         }
+        self.bump_list_rev();
         self.persist_history();
         count
     }
@@ -1347,6 +1370,7 @@ impl ComputerTeamManager {
             }
             order.retain(|oid| !to_delete.contains(oid));
         }
+        self.bump_list_rev();
         self.persist_history();
         crate::log::note(&format!("computer: deleted thread `{id}` ({} turn(s))", to_delete.len()));
         to_delete.len()
@@ -1388,6 +1412,44 @@ impl ComputerTeamManager {
                 })
             })
             .collect()
+    }
+
+    /// Serialized `{ "sessions": [...] }` payload with an ETag, cached by mutation revision
+    /// (and per-second while any session is actively running so elapsed status lines stay live).
+    /// Polls/min × retained sessions; steady-state reads are O(1) without locking or re-serializing.
+    pub fn list_cached_json(&self) -> (String, axum::body::Bytes) {
+        let rev = self.list_rev.load(std::sync::atomic::Ordering::Acquire);
+        let now = unix_now();
+        {
+            let cache = self.list_cache.lock().unwrap();
+            if let Some(ref entry) = *cache
+                && entry.rev == rev
+                && (!entry.has_running || entry.bucket == now)
+            {
+                return (entry.etag.clone(), entry.bytes.clone());
+            }
+        }
+        let summaries = self.list();
+        let has_running = summaries.iter().any(|s| s.status == "running");
+        let bucket = if has_running { now } else { 0 };
+        #[derive(Serialize)]
+        struct SessionsPayload<'a> {
+            sessions: &'a [ComputerSessionSummary],
+        }
+        let bytes = axum::body::Bytes::from(
+            serde_json::to_vec(&SessionsPayload { sessions: &summaries }).unwrap_or_else(|_| b"{\"sessions\":[]}".to_vec()),
+        );
+        let etag = format!("\"cs-{rev}-{bucket}\"");
+        if self.list_rev.load(std::sync::atomic::Ordering::Acquire) == rev {
+            *self.list_cache.lock().unwrap() = Some(SessionsListCache {
+                rev,
+                has_running,
+                bucket,
+                etag: etag.clone(),
+                bytes: bytes.clone(),
+            });
+        }
+        (etag, bytes)
     }
 
     pub fn list_full(&self) -> Vec<ComputerSession> {
@@ -1513,6 +1575,9 @@ impl ComputerTeamManager {
                 cancelled_any = true;
             }
             drop(sessions);
+        }
+        if cancelled_any {
+            self.bump_list_rev();
         }
         if let Some(mut snap) = cancelled_snapshot {
             snap.stream_text.clear();
@@ -2074,9 +2139,14 @@ impl ComputerTeamManager {
     }
 
     fn update_session(&self, id: &str, f: impl FnOnce(&mut ComputerSession)) {
+        let mut updated = false;
         if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
             f(session);
             stamp_finish(session, unix_now());
+            updated = true;
+        }
+        if updated {
+            self.bump_list_rev();
         }
     }
 
@@ -2535,6 +2605,7 @@ impl ComputerTeamManager {
             order.insert(0, id.clone());
             trim_history(&mut order, &mut sessions, &bot.id);
         }
+        self.bump_list_rev();
         self.persist_history();
         let history_ctx = if open_t3 { String::new() } else {
             self.build_history_context(&bot.id, parent_session_id.as_deref(), &id)
@@ -4398,6 +4469,7 @@ impl Extension for SteerAware {
                     })
             };
             if pause {
+                self.manager.bump_list_rev();
                 let decision = self.manager.wait_for_human(&self.session_id, &grant.page, HumanHandoffPrompt {
                     agent_name: grant.page.clone(), category: "blocked".into(),
                     reason: "You have desktop control".into(),
@@ -6875,6 +6947,8 @@ impl ComputerTeamManager {
             finished_at: None,
             },
         );
+        drop(sessions);
+        self.bump_list_rev();
     }
 
     pub(crate) fn emit_test_stream_sequence(&self, id: &str) {
@@ -8244,4 +8318,22 @@ for line in sys.stdin:
         assert_eq!(value["job"]["milestones"][0]["text"], "Opening calendar");
     }
 
+    #[test]
+    fn list_cached_json_matches_list_and_invalidates_on_mutation() {
+        let mgr = ComputerTeamManager::new_ephemeral();
+        let (etag1, bytes1) = mgr.list_cached_json();
+        let v1: Value = serde_json::from_slice(&bytes1).unwrap();
+        assert_eq!(v1["sessions"].as_array().unwrap().len(), 0);
+
+        mgr.post_bot_message(None, Origin::user(), "Hello".into(), 100);
+        let (etag2, bytes2) = mgr.list_cached_json();
+        assert_ne!(etag1, etag2);
+        let v2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(v2["sessions"].as_array().unwrap().len(), 1);
+
+        // Repeated read hits cache with same ETag.
+        let (etag3, bytes3) = mgr.list_cached_json();
+        assert_eq!(etag2, etag3);
+        assert_eq!(bytes2, bytes3);
+    }
 }

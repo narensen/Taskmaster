@@ -983,6 +983,13 @@ struct SessionsListCache {
     bytes: axum::body::Bytes,
 }
 
+/// The clock at start, so a browser that kept a list from an earlier daemon never gets a false 304.
+fn first_list_rev() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64)
+}
+
 pub struct ComputerTeamManager {
     history_path: Option<PathBuf>,
     /// When the history was last written, in unix seconds.
@@ -1092,7 +1099,7 @@ impl ComputerTeamManager {
         Self {
             history_path,
             saved_at: Default::default(),
-            list_rev: std::sync::atomic::AtomicU64::new(1),
+            list_rev: std::sync::atomic::AtomicU64::new(first_list_rev()),
             list_cache: Mutex::new(None),
             threads,
             sessions: Mutex::new(sessions),
@@ -1135,7 +1142,7 @@ impl ComputerTeamManager {
         Self {
             history_path,
             saved_at: Default::default(),
-            list_rev: std::sync::atomic::AtomicU64::new(1),
+            list_rev: std::sync::atomic::AtomicU64::new(first_list_rev()),
             list_cache: Mutex::new(None),
             threads: bot_threads::Threads::open(None),
             sessions: Mutex::new(sessions),
@@ -8335,5 +8342,14 @@ for line in sys.stdin:
         let (etag3, bytes3) = mgr.list_cached_json();
         assert_eq!(etag2, etag3);
         assert_eq!(bytes2, bytes3);
+    }
+
+    #[test]
+    fn a_restarted_daemon_never_repeats_an_old_list_etag() {
+        let before = ComputerTeamManager::new_ephemeral().list_cached_json().0;
+        let after = ComputerTeamManager::new_ephemeral();
+        after.post_bot_message(None, Origin::user(), "Hello".into(), 100);
+        assert_ne!(before, after.list_cached_json().0);
+        assert_ne!(before, ComputerTeamManager::new_ephemeral().list_cached_json().0);
     }
 }

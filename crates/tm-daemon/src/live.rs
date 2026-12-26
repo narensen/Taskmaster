@@ -1607,4 +1607,19 @@ mod tests {
             "expected flush within ~50ms interval, got {elapsed:?}"
         );
     }
+
+    #[test]
+    fn a_long_secret_streamed_in_small_pieces_leaves_nothing_in_the_transcript() {
+        let live = Live::new(tmp("stream-long-secret"));
+        let agent = json!({ "id": "worker", "call": 1 });
+        let text = format!("use Bearer {}ENDOFKEY now", "a1b2c3d4".repeat(30));
+        for piece in text.as_bytes().chunks(6) {
+            live.push("r-secret", &agent, "text", json!({ "text": std::str::from_utf8(piece).unwrap() }));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (_, entries) = live.read("r-secret", 0);
+        let written: String = entries.iter().filter_map(|e| e["text"].as_str()).collect();
+        assert!(!written.contains("a1b2") && !written.contains("ENDOFKEY"), "{written}");
+        assert!(written.contains("•••"), "{written}");
+    }
 }

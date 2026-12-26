@@ -369,8 +369,11 @@ pub fn potential_secret_tail_start(input: &str, extra_literals: &[String]) -> Op
     if input.is_empty() {
         return None;
     }
-    // Look only at the trailing window (up to 128 bytes, aligned to a UTF-8 char boundary).
-    let mut win_start = input.len().saturating_sub(128);
+    // Look at the whole last token, the longest registered secret, and at least 128 bytes. A shorter
+    // window loses the start of a long token, and the rest of it would then be written in plain text.
+    let token_len = input.bytes().rev().take_while(|b| is_token_char(*b)).count();
+    let longest = extra_literals.iter().map(|s| s.trim().len()).max().unwrap_or(0);
+    let mut win_start = input.len().saturating_sub((token_len + "Bearer ".len()).max(longest).max(128));
     while win_start < input.len() && !input.is_char_boundary(win_start) {
         win_start += 1;
     }
@@ -598,6 +601,15 @@ redact_patterns = ["SUPER_SECRET_42"]
         let emoji_right_before = "🎉🚀sk-ant-123";
         let emoji_sk_pos = emoji_right_before.find("sk-ant-").unwrap();
         assert_eq!(potential_secret_tail_start(emoji_right_before, &[]), Some(emoji_sk_pos));
+
+        // A token longer than any fixed window is held from its start.
+        let long = format!("say Bearer {}", "a1b2".repeat(200));
+        assert_eq!(potential_secret_tail_start(&long, &[]), Some(4));
+        let long = format!("key sk-proj-{}", "a1b2".repeat(200));
+        assert_eq!(potential_secret_tail_start(&long, &[]), Some(4));
+        let secret = "x y ".repeat(100) + "end";
+        let part = format!("it is {}", &secret[..300]);
+        assert_eq!(potential_secret_tail_start(&part, &[secret]), Some(6));
 
         // Redaction itself also works cleanly with multibyte UTF-8 right before tokens.
         assert_eq!(redact_text("é€ Bearer abcdef1234567890", &[]), "é€ Bearer •••");

@@ -1088,7 +1088,8 @@ fn read_routines_locked(path: &Path) -> Vec<ComputerRoutine> {
         routines_cache().lock().unwrap().insert(
             path.to_path_buf(),
             CachedRoutines {
-                stamp: file_stamp(path),
+                // Taken before the read, so an edit made meanwhile is read next time.
+                stamp: disk_stamp,
                 items: list.clone(),
             },
         );

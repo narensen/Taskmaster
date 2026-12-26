@@ -241,7 +241,8 @@ test("phone inline run: compact Check progress chip", async ({ page, open }) => 
   await expect(progress).toBeVisible();
   const progressBox = (await progress.boundingBox())!;
   const columnBox = (await page.locator(".comp-msg-bot").first().boundingBox())!;
-  expect(progressBox.height).toBeGreaterThanOrEqual(40);
+  // The box is measured in fractions: 39.99998 is 40.
+  expect(Math.round(progressBox.height)).toBeGreaterThanOrEqual(40);
   expect(progressBox.width).toBeLessThan(columnBox.width * 0.6);
 
   await progress.click();

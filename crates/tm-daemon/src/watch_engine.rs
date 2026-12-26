@@ -471,12 +471,8 @@ impl WatchEngineStore {
     fn save_disk(&self, routine_id: &str, disk: &SeenStoreDisk) {
         if let Some(p) = self.path_for(routine_id) {
             let _ = crate::log::write_private_json(&p, disk);
-            let mut cache = self.runs_cache.lock().unwrap();
-            if let Some(stamp) = watch_file_stamp(&p) {
-                cache.insert(p, (stamp, disk.runs.clone()));
-            } else {
-                cache.remove(&p);
-            }
+            // The next read fills it. Two saves at once could otherwise keep one's runs under the other's stamp.
+            self.runs_cache.lock().unwrap().remove(&p);
         }
         self.mem.lock().unwrap().insert(
             routine_id.to_string(),

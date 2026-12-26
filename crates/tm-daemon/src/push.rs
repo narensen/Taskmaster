@@ -12,8 +12,8 @@
 //! and the ntfy topic.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
 use base64::Engine;
@@ -73,6 +73,24 @@ pub struct Sent {
     pub native: usize,
     pub ntfy: bool,
     pub errors: Vec<String>,
+}
+
+/// Read-only summary of configured phone/push targets (no secrets, no endpoints, no tokens).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct PushSummary {
+    pub web_subscriptions: usize,
+    pub native_devices: usize,
+    pub ntfy_enabled: bool,
+}
+
+impl PushSummary {
+    pub fn has_targets(&self) -> bool {
+        self.web_subscriptions > 0 || self.native_devices > 0 || self.ntfy_enabled
+    }
+
+    pub fn total_targets(&self) -> usize {
+        self.web_subscriptions + self.native_devices + usize::from(self.ntfy_enabled)
+    }
 }
 
 pub struct Push {
@@ -145,6 +163,15 @@ impl Push {
     pub fn has_targets(&self) -> bool {
         let s = self.saved.lock().unwrap();
         !s.expo.is_empty() || !s.subscriptions.is_empty() || s.ntfy.is_some()
+    }
+
+    pub fn summary(&self) -> PushSummary {
+        let s = self.saved.lock().unwrap();
+        PushSummary {
+            web_subscriptions: s.subscriptions.len(),
+            native_devices: s.expo.len(),
+            ntfy_enabled: s.ntfy.is_some(),
+        }
     }
 
     pub fn native(&self, token: &str, enabled: bool) -> anyhow::Result<()> {
@@ -224,7 +251,7 @@ impl Push {
             let body = if note.body.starts_with("Needs approval for ") { "Approval needed. Open Taskmaster to review." } else { &note.body };
             let message = json!({
                 "to": token, "title": note.title, "body": body, "sound": "default",
-                "channelId": "bots", "data": { "runId": note.path.strip_prefix("/runs/") }
+                "channelId": "bots", "data": { "runId": note.path.strip_prefix("/runs/"), "path": note.path }
             });
             let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
                 let response = ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).build()
@@ -403,7 +430,87 @@ fn encrypt(payload: &[u8], p256dh: &str, auth: &str) -> anyhow::Result<Vec<u8>> 
 
 /// Where the store lives for a daemon: beside the hosts file, in `~/.taskmaster`.
 pub fn default_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| Path::new(&home).join(".taskmaster/push.json"))
+    #[cfg(test)]
+    {
+        TEST_PUSH_PATH.with(|c| c.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("HOME").map(|home| Path::new(&home).join(".taskmaster/push.json"))
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PUSH_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_push_path<R>(override_path: Option<PathBuf>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_PUSH_PATH.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_PUSH_PATH.with(|c| c.replace(override_path));
+    let _guard = Guard(prev);
+    f()
+}
+
+struct CachedPushSummary {
+    path: PathBuf,
+    stamp: Option<(u64, SystemTime)>,
+    summary: PushSummary,
+}
+
+fn summary_cache() -> &'static Mutex<Option<CachedPushSummary>> {
+    static CACHE: OnceLock<Mutex<Option<CachedPushSummary>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Read-only, mtime-cached push target summary for `path` (O(1) stat on cache hit, zero network).
+pub fn cached_summary_at(path: &Path) -> PushSummary {
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    {
+        let guard = summary_cache().lock().unwrap();
+        if let Some(ref entry) = *guard
+            && entry.path == path
+            && entry.stamp == stamp
+        {
+            return entry.summary.clone();
+        }
+    }
+    let summary = if stamp.is_some() {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+            .map(|s| PushSummary {
+                web_subscriptions: s.subscriptions.len(),
+                native_devices: s.expo.len(),
+                ntfy_enabled: s.ntfy.is_some(),
+            })
+            .unwrap_or_default()
+    } else {
+        PushSummary::default()
+    };
+    *summary_cache().lock().unwrap() = Some(CachedPushSummary {
+        path: path.to_path_buf(),
+        stamp,
+        summary: summary.clone(),
+    });
+    summary
+}
+
+/// Read-only, mtime-cached summary of the daemon's push store (in tests returns empty unless
+/// overridden with [`with_test_push_path`]).
+pub fn cached_summary() -> PushSummary {
+    default_path()
+        .as_deref()
+        .map(cached_summary_at)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -503,6 +610,31 @@ mod tests {
         assert_eq!(push.view()["ntfy"]["app_url"], format!("ntfy://ntfy.sh/{}", ntfy.topic));
         assert!(push.set_ntfy(true, Some("http://evil.example")).is_err());
         assert!(push.set_ntfy(false, None).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_summary_reflects_store_without_exposing_secrets() {
+        let dir = std::env::temp_dir().join(format!("tm-push-summary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("push.json");
+        assert!(!cached_summary_at(&path).has_targets());
+
+        let push = Push::open(&path).unwrap();
+        push.native("ExponentPushToken[example-device_456]", true).unwrap();
+        push.set_ntfy(true, Some("http://127.0.0.1:9999")).unwrap();
+
+        let sum = cached_summary_at(&path);
+        assert!(sum.has_targets());
+        assert_eq!(sum.native_devices, 1);
+        assert_eq!(sum.web_subscriptions, 0);
+        assert!(sum.ntfy_enabled);
+        assert_eq!(sum.total_targets(), 2);
+
+        with_test_push_path(Some(path.clone()), || {
+            assert_eq!(cached_summary(), sum);
+        });
+        assert!(!cached_summary().has_targets(), "tests never read ~/.taskmaster/push.json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

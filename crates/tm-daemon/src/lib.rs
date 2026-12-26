@@ -21,6 +21,7 @@ pub mod approvals;
 pub mod atlas;
 pub mod attachments;
 pub mod auth;
+pub mod awareness;
 mod browser;
 pub mod browser_cdp;
 pub mod audit;

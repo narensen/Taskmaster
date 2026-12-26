@@ -850,7 +850,12 @@ fn probe_bot_job(app: &crate::api::App, session_id: &str) -> ProbeResult {
             last_message: session.error.clone(),
             link,
         },
-        "needs_human" | "interrupted" => {
+        // A paused job with a time goes on by itself; one without waits for the person.
+        "paused" if session.limit.as_ref().is_some_and(|l| l.retry_at_unix.is_some()) => {
+            ProbeResult::Running { state, link }
+        }
+        "interrupted" => ProbeResult::NeedsYou { state, last_message: Some(session.final_reply.clone()), link },
+        "needs_human" | "paused" => {
             let reason = session
                 .handoff
                 .as_ref()

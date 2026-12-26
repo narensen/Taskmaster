@@ -10,6 +10,7 @@ import {
   humanizeFailure,
   isBotFirst,
   isNonUserSession,
+  isPeerReply,
   isPeerSession,
   nonUserSessionLabel,
   resolvePeerSession,
@@ -59,7 +60,7 @@ export const TurnItem = memo(function TurnItem({
   const turn: ComputerSession | null = detail ?? null;
   const status = turn?.status ?? summary?.status ?? "done";
   const isRunning = status === "running";
-  const isSettled = status === "done" || status === "failed" || status === "cancelled";
+  const isSettled = status === "done" || status === "failed" || status === "cancelled" || status === "interrupted";
   const verification = turn?.verification ?? summary?.verification;
 
   const checks = useMemo(() => {
@@ -98,7 +99,10 @@ export const TurnItem = memo(function TurnItem({
     if (carryingOn) return;
     setCarryingOn(true);
     try {
-      await store.sendMessage(botId, "carry on");
+      // "Carry on" means the last thing said. Older work has to be named.
+      const newer = store.getState().sessions.some((s) => s.bot_id === botId && s.id !== sessionId && s.created_at > (summary?.created_at ?? 0));
+      const task = summary?.task.split("\n")[0]?.trim().slice(0, 160);
+      await store.sendMessage(botId, newer && task ? `Carry on with this: ${task}` : "carry on");
     } finally {
       setCarryingOn(false);
     }
@@ -125,7 +129,7 @@ export const TurnItem = memo(function TurnItem({
         <div className="tm-origin-divider" data-testid="peer-divider">
           <span className="tm-origin-line" aria-hidden />
           <span className="tm-origin-label">
-            {"Asked by "}
+            {isPeerReply(turn ?? summary) ? "Reply from " : "Asked by "}
             {peerInfo.peerBot ? (
               <button
                 type="button"
@@ -251,7 +255,7 @@ export const TurnItem = memo(function TurnItem({
         {status === "interrupted" && (
           <div className="tm-ask" role="status" data-testid={`turn-interrupted-${summary.id}`}>
             <div className="tm-ask-title">Interrupted before finishing.</div>
-            <p className="tm-ask-body">This work stopped mid-way, such as during a restart. You can ask the bot to pick it back up.</p>
+            {!finalReply && <p className="tm-ask-body">This work stopped part way. The bot can pick it up again.</p>}
             <div className="tm-ask-actions">
               <button
                 type="button"

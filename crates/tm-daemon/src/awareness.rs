@@ -388,7 +388,7 @@ pub fn build_full_snapshot(input: &AwarenessInput, recent_hours: u64) -> Value {
         .iter()
         .filter(|s| {
             s.id != input.turn.session_id
-                && matches!(s.status.as_str(), "done" | "failed" | "cancelled")
+                && matches!(s.status.as_str(), "done" | "failed" | "cancelled" | "interrupted")
                 && s.finished_at.unwrap_or(s.created_at) >= cutoff
         })
         .take(20)

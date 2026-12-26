@@ -223,13 +223,18 @@ export interface PeerResolution {
   suffix: string;
 }
 
+/** A bot's answer to this one, as against a question from it. */
+export function isPeerReply(s: Pick<ComputerSessionSummary, "title">): boolean {
+  return /^reply from /i.test(s.title ?? "");
+}
+
 /** Resolve the asking bot from a peer-origin session's title so tapping the name can open its room. */
 export function resolvePeerSession(
   s: Pick<ComputerSessionSummary, "origin" | "title">,
   bots: Bot[],
 ): PeerResolution {
   const raw = (s.title ?? "").trim();
-  const stripped = raw.replace(/^(?:asked\s+by|from)\s+/i, "").trim();
+  const stripped = raw.replace(/^(?:asked\s+by|reply\s+from|from)\s+/i, "").trim();
   if (!stripped) {
     return { peerBot: null, peerName: "another bot", suffix: "" };
   }
@@ -262,7 +267,7 @@ export function nonUserSessionLabel(s: Pick<ComputerSessionSummary, "origin" | "
   if (title && isBotFirst(s)) return title;
   if (isPeerSession(s)) {
     if (!title) return "From another bot";
-    if (/^(?:asked\s+by|from)\s+/i.test(title)) return title;
+    if (/^(?:asked\s+by|reply\s+from|from)\s+/i.test(title)) return title;
     return `Asked by ${title}`;
   }
   if (title) {

@@ -337,6 +337,7 @@ impl Drop for Server {
             }
             ctx.previews.stop_all();
         }
+        self.app.computer_team.graceful_shutdown();
         if let Some((_, task)) = self.app.network.lock().unwrap().take() {
             task.abort();
         }
@@ -589,6 +590,16 @@ impl Server {
             supabase: Arc::new(crate::supabase::SupabaseBridge::new(options.supabase)),
         });
         app.close_interrupted_reviews();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            app.computer_team.recover_on_startup(Some(
+                crate::job_recovery::RecoveryLaunchCtx {
+                    project: app.project(),
+                    live: app.live(),
+                    records: app.records(),
+                    rt,
+                },
+            ));
+        }
         // H3: runs whose agents the last daemon handed to this one go on at once.
         if app.holder.is_some() {
             let app = app.clone();

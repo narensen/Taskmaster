@@ -664,7 +664,7 @@ pub fn classify_session_issues(entry: &SessionLogEntry) -> Vec<String> {
     let mut tags = Vec::new();
     if entry.status == "failed" {
         tags.push("failed".into());
-    } else if entry.status == "cancelled" {
+    } else if matches!(entry.status.as_str(), "cancelled" | "interrupted") {
         tags.push("cancelled".into());
     }
     if entry.limit_kind.is_some() {
@@ -791,7 +791,7 @@ pub fn build_report_from(
         match s.status.as_str() {
             "done" => stats.done_sessions += 1,
             "failed" => stats.failed_sessions += 1,
-            "cancelled" => stats.cancelled_sessions += 1,
+            "cancelled" | "interrupted" => stats.cancelled_sessions += 1,
             _ => {}
         }
         if s.verified == Some(false) {

@@ -95,14 +95,13 @@ export function LimitAsk({
   const reset = formatLimitReset(session.limit);
   const isAuth = session.limit?.kind === "auth";
   const isPaused = session.status === "paused";
-  const bodyText =
-    reset && isPaused
-      ? `Resets ${reset}. The bot will retry by itself.`
-      : reset
-        ? `Resets ${reset}.`
-        : isPaused
-          ? "The bot will retry by itself."
-          : null;
+  // The daemon gives a time only when it will really try again.
+  const next = !isPaused
+    ? null
+    : session.limit?.retry_at_unix
+      ? "The bot will retry by itself."
+      : "Something may already have gone out, so check first and then press Retry.";
+  const bodyText = [reset && `Resets ${reset}.`, next].filter(Boolean).join(" ");
 
   return (
     <div className="tm-ask" data-testid={`limit-ask-${session.id}`}>

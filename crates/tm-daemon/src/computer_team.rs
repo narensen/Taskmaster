@@ -902,7 +902,7 @@ pub struct ComputerSession {
     pub task: String,
     pub harness: String,
     pub model: Option<String>,
-    /// "running" | "needs_human" | "done" | "failed" | "cancelled"
+    /// "running" | "needs_human" | "paused" | "done" | "failed" | "cancelled" | "interrupted"
     pub status: String,
     pub created_at: u64,
     #[serde(default)]
@@ -1080,6 +1080,10 @@ pub struct ComputerTeamManager {
     steer_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
     /// Saved launch context for quota-paused sessions so UI Resume/Switch can relaunch after wait/exit.
     paused_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
+    /// Recovery state: startup sweep, paused retry timers, restored handoff listeners.
+    recovery: crate::job_recovery::RecoveryState,
+    /// Tracked background tasks store (injected in tests so tests never touch ~/.taskmaster).
+    tasks_store: Option<Arc<crate::bot_cards::BotTasksStore>>,
     /// Steers waiting to ride along with the worker's next Taskmaster tool result.
     steer_inbox: Mutex<HashMap<String, Vec<String>>>,
     /// Bot IDs already visited in a `handoff_to_bot` chain, keyed by session ID, to prevent loops.
@@ -1123,7 +1127,7 @@ fn mark_scheduled(s: &mut ComputerSession) {
 
 /// Keep `finished_at` true to the status, whichever path changed it.
 fn stamp_finish(s: &mut ComputerSession, at: u64) {
-    if matches!(s.status.as_str(), "done" | "failed" | "cancelled") {
+    if matches!(s.status.as_str(), "done" | "failed" | "cancelled" | "interrupted") {
         s.finished_at.get_or_insert(at);
     } else {
         s.finished_at = None;
@@ -1158,10 +1162,6 @@ impl ComputerTeamManager {
             && let Ok(saved) = serde_json::from_str::<Vec<ComputerSession>>(&text)
         {
             for mut s in saved.into_iter().take(MAX_SESSIONS) {
-                if s.status == "running" || s.status == "needs_human" {
-                    s.status = "cancelled".into();
-                    s.handoff = None;
-                }
                 s.latest_screen = None;
                 mark_scheduled(&mut s);
                 let last = last_activity(&s);
@@ -1184,6 +1184,8 @@ impl ComputerTeamManager {
             handoffs: Mutex::new(HashMap::new()),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
+            recovery: crate::job_recovery::RecoveryState::new(),
+            tasks_store: Some(Arc::clone(crate::bot_cards::BotTasksStore::global())),
             steer_inbox: Mutex::new(HashMap::new()),
             handoff_chains: Mutex::new(HashMap::new()),
             takeover: Mutex::new(HashMap::new()),
@@ -1196,6 +1198,23 @@ impl ComputerTeamManager {
     #[cfg(test)]
     pub(crate) fn new_ephemeral() -> Self {
         Self::new_with_history_path(None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tasks_store(mut self, store: Arc<crate::bot_cards::BotTasksStore>) -> Self {
+        self.tasks_store = Some(store);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_step_for_test(&self, session_id: &str, tool: &str, summary: &str) {
+        self.saved_at.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
+        self.record_step(session_id, "Main Agent", tool, summary.into(), true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_retry_timer(&self, session_id: &str) -> bool {
+        self.recovery.has_retry_timer(session_id)
     }
 
     #[cfg(test)]
@@ -1216,18 +1235,21 @@ impl ComputerTeamManager {
             }
         }
         let (stream_tx, _) = broadcast::channel(64);
+        let threads = bot_threads::Threads::open(history_path.as_deref().map(|p| p.with_file_name("bot-threads.json")));
         Self {
             history_path,
             saved_at: Default::default(),
             list_rev: std::sync::atomic::AtomicU64::new(first_list_rev()),
             list_cache: Mutex::new(None),
-            threads: bot_threads::Threads::open(None),
+            threads,
             sessions: Mutex::new(sessions),
             order: Mutex::new(order),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
+            recovery: crate::job_recovery::RecoveryState::new(),
+            tasks_store: None,
             steer_inbox: Mutex::new(HashMap::new()),
             handoff_chains: Mutex::new(HashMap::new()),
             takeover: Mutex::new(HashMap::new()),
@@ -1235,6 +1257,31 @@ impl ComputerTeamManager {
             local_chats: broadcast::channel(32).0,
             stream_tx,
         }
+    }
+
+    /// Reconcile tracked tasks against live sessions so no task stays "working" without one.
+    pub fn reconcile_tasks(&self) -> usize {
+        let Some(ref store) = self.tasks_store else { return 0 };
+        let statuses = self.session_statuses();
+        let mut live: std::collections::HashSet<String> = self.handles.lock().unwrap().keys().cloned().collect();
+        live.extend(self.handoffs.lock().unwrap().keys().cloned());
+        live.extend(self.recovery.retry_timer_ids());
+        live.extend(self.recovery.restored_handoff_ids());
+        store.reconcile_with_sessions(&statuses, &live)
+    }
+
+    /// Save all unfinished sessions with their latest steps first, detach warm provider sessions,
+    /// then stop active handles and retry timers cleanly on daemon shutdown.
+    pub fn graceful_shutdown(&self) {
+        self.recovery.cancel_all_retry_timers();
+        self.persist_history();
+        self.threads.detach_all_warm();
+        let handles: Vec<AbortHandle> = self.handles.lock().unwrap().drain().map(|(_, h)| h).collect();
+        for h in handles {
+            h.abort();
+        }
+        self.handoffs.lock().unwrap().clear();
+        self.recovery.clear_restored_handoffs();
     }
 
     /// Post a finished message in a bot's conversation without calling a model.
@@ -1358,12 +1405,19 @@ impl ComputerTeamManager {
 
     pub fn clear_history(&self) {
         self.threads.forget_all();
+        self.recovery.cancel_all_retry_timers();
+        self.recovery.clear_restored_handoffs();
         let active: Vec<String> = self.handles.lock().unwrap().keys().cloned().collect();
-        {
+        let removed: Vec<String> = {
             let mut sessions = self.sessions.lock().unwrap();
             let mut order = self.order.lock().unwrap();
+            let removed: Vec<String> = sessions.keys().filter(|id| !active.contains(id)).cloned().collect();
             sessions.retain(|id, _| active.contains(id));
             order.retain(|id| active.contains(id));
+            removed
+        };
+        if let Some(ref store) = self.tasks_store {
+            store.stop_for_sessions(&removed);
         }
         self.bump_list_rev();
         self.persist_history();
@@ -1390,12 +1444,18 @@ impl ComputerTeamManager {
             return 0;
         }
         for sid in &to_delete {
+            self.recovery.cancel_retry_timer(sid);
+            self.recovery.take_restored_handoff(sid);
+            self.paused_ctx.lock().unwrap().remove(sid);
             if let Some(handle) = self.handles.lock().unwrap().remove(sid) {
                 handle.abort();
             }
             if let Some(tx) = self.handoffs.lock().unwrap().remove(sid) {
                 let _ = tx.send(HandoffDecision { resume: false, note: None });
             }
+        }
+        if let Some(ref store) = self.tasks_store {
+            store.stop_for_sessions(&to_delete);
         }
         let count = to_delete.len();
         {
@@ -1454,6 +1514,9 @@ impl ComputerTeamManager {
         for sid in &to_delete {
             self.cancel(sid);
         }
+        if let Some(ref store) = self.tasks_store {
+            store.stop_for_sessions(&to_delete);
+        }
         // The provider's transcript still holds the deleted turns.
         if let Some(bot) = self.sessions.lock().unwrap().get(id).map(|s| s.bot_id.clone()) {
             self.threads.forget_bot(&bot);
@@ -1478,33 +1541,35 @@ impl ComputerTeamManager {
         order
             .into_iter()
             .filter_map(|id| {
-                sessions.get(&id).map(|s| ComputerSessionSummary {
-                    // List polls × retained sessions. Only waiting rows copy a prompt,
-                    // never screen data, transcripts, or a user's response.
-                    handoff: if s.status == "needs_human" { s.handoff.clone() } else { None },
-                    id: s.id.clone(),
-                    bot_id: s.bot_id.clone(),
-                    bot_name: s.bot_name.clone(),
-                    bot_avatar: s.bot_avatar.clone(),
-                    task: s.task.clone(),
-                    harness: s.harness.clone(),
-                    model: s.model.clone(),
-                    status: s.status.clone(),
-                    created_at: s.created_at,
-                    parent_session_id: s.parent_session_id.clone(),
-                    agent_count: s.agents.len(),
-                    step_count: s.steps.len(),
-                    error: s.error.clone(),
-                    status_line: compute_status_line(s),
-                    latest_milestone: s.job.latest_milestone().map(|m| m.text.clone()),
-                    // Six list refreshes/minute × retained sessions. Reuse the saved
-                    // check in O(1) per row without loading steps or screenshots.
-                    verification: s.verification.clone(),
-                    origin: s.origin.clone(),
-                    title: s.title.clone(),
-                    notices: s.notices.clone(),
-                    finished_at: s.finished_at,
-                    limit: if s.status == "paused" { s.limit.clone() } else { None },
+                sessions.get(&id).map(|s| {
+                    ComputerSessionSummary {
+                        // List polls × retained sessions. Only waiting rows
+                        // copy a prompt, never screen data, transcripts, or a user's response.
+                        handoff: if s.status == "needs_human" { s.handoff.clone() } else { None },
+                        id: s.id.clone(),
+                        bot_id: s.bot_id.clone(),
+                        bot_name: s.bot_name.clone(),
+                        bot_avatar: s.bot_avatar.clone(),
+                        task: s.task.clone(),
+                        harness: s.harness.clone(),
+                        model: s.model.clone(),
+                        status: s.status.clone(),
+                        created_at: s.created_at,
+                        parent_session_id: s.parent_session_id.clone(),
+                        agent_count: s.agents.len(),
+                        step_count: s.steps.len(),
+                        error: s.error.clone(),
+                        status_line: compute_status_line(s),
+                        latest_milestone: s.job.latest_milestone().map(|m| m.text.clone()),
+                        // Six list refreshes/minute × retained sessions. Reuse the saved
+                        // check in O(1) per row without loading steps or screenshots.
+                        verification: s.verification.clone(),
+                        origin: s.origin.clone(),
+                        title: s.title.clone(),
+                        notices: s.notices.clone(),
+                        finished_at: s.finished_at,
+                        limit: if s.status == "paused" { s.limit.clone() } else { None },
+                    }
                 })
             })
             .collect()
@@ -1631,6 +1696,9 @@ impl ComputerTeamManager {
 
     fn cancel_inner(&self, id: &str, stop_overlay: bool) -> bool {
         self.takeover.lock().unwrap().remove(id);
+        self.recovery.cancel_retry_timer(id);
+        self.recovery.take_restored_handoff(id);
+        self.paused_ctx.lock().unwrap().remove(id);
         if stop_overlay {
             crate::desktop_overlay::stop();
         }
@@ -1645,11 +1713,12 @@ impl ComputerTeamManager {
         {
             let mut sessions = self.sessions.lock().unwrap();
             if let Some(session) = sessions.get_mut(id) {
-                if session.status == "running" || session.status == "needs_human" {
+                if matches!(session.status.as_str(), "running" | "needs_human" | "paused") {
                     session.status = "cancelled".into();
                     session.handoff = None;
+                    session.limit = None;
                     for agent in &mut session.agents {
-                        if agent.status == "working" || agent.status == "waiting_for_human" {
+                        if matches!(agent.status.as_str(), "working" | "waiting_for_human" | "paused") {
                             agent.status = "failed".into();
                             if agent.report.is_empty() {
                                 agent.report = "Cancelled by user.".into();
@@ -1673,6 +1742,9 @@ impl ComputerTeamManager {
             drop(sessions);
         }
         if cancelled_any {
+            if let Some(ref store) = self.tasks_store {
+                store.update_for_session(id, Some("stopped"), Some("Stopped by user."), None);
+            }
             self.bump_list_rev();
         }
         if let Some(mut snap) = cancelled_snapshot {
@@ -1729,30 +1801,48 @@ impl ComputerTeamManager {
     }
 
     /// Resume a session paused for human intervention (login, credit card, CAPTCHA, etc.).
-    pub fn resume_handoff(&self, id: &str, note: Option<String>) -> bool {
+    /// Also handles a waiting question restored after a daemon restart by continuing the job
+    /// with the person's answer.
+    pub fn resume_handoff(self: &Arc<Self>, id: &str, note: Option<String>) -> bool {
         let tx = self.handoffs.lock().unwrap().remove(id);
-        if tx.is_some() {
+        if let Some(tx) = tx {
             self.add_milestone(id, "Back to work after your reply", "progress");
-        }
-        crate::desktop_overlay::set_state("running", "");
-        crate::desktop_overlay::set_next_act("Resuming", "Continuing task…");
-        self.update_session(id, |s| {
-            if s.status == "needs_human" {
-                s.status = "running".into();
-                s.handoff = None;
-                for agent in &mut s.agents {
-                    if agent.status == "waiting_for_human" {
-                        agent.status = "working".into();
+            crate::desktop_overlay::set_state("running", "");
+            crate::desktop_overlay::set_next_act("Resuming", "Continuing task…");
+            self.update_session(id, |s| {
+                if s.status == "needs_human" {
+                    s.status = "running".into();
+                    s.handoff = None;
+                    for agent in &mut s.agents {
+                        if agent.status == "waiting_for_human" {
+                            agent.status = "working".into();
+                        }
                     }
                 }
-            }
-        });
-        if let Some(tx) = tx {
+            });
             let _ = tx.send(HandoffDecision { resume: true, note });
-            true
-        } else {
-            false
+            return true;
         }
+        // Restored after restart: continue the job in-place with the person's answer.
+        if self.recovery.take_restored_handoff(id)
+            && let Some(ctx) = self.recovery.launch_ctx()
+        {
+            let handoff_ctx = self.sessions.lock().unwrap().get(id).and_then(|s| {
+                (s.status == "needs_human").then(|| {
+                    let base = handover_note(&s.steps, &s.final_reply);
+                    crate::job_recovery::handoff_answer_handover(&base, s.handoff.as_ref(), note.as_deref())
+                })
+            });
+            if let Some(handover) = handoff_ctx {
+                self.add_milestone(id, "Back to work after your reply", "progress");
+                return self.launch_in_place(id.to_string(), ctx, handover, false);
+            }
+        }
+        // Nobody is listening: do not leave a stale `needs_human` looking answerable.
+        if self.sessions.lock().unwrap().get(id).is_some_and(|s| s.status == "needs_human") {
+            self.interrupt(id, crate::job_recovery::InterruptReason::NoListener, "This stopped");
+        }
+        false
     }
 
     /// Handle a steering prompt submitted from the live desktop overlay's bottom prompt bar.
@@ -1866,6 +1956,7 @@ impl ComputerTeamManager {
     }
 
     /// Resume a quota-paused (or provider-limited) session, optionally switching provider/model.
+    /// Cancels any pending automatic retry timer and guarantees at most one live copy of the job.
     pub fn resume_paused(
         self: &Arc<Self>,
         id: &str,
@@ -1873,18 +1964,21 @@ impl ComputerTeamManager {
         model_override: Option<String>,
         note: Option<String>,
     ) -> bool {
+        self.recovery.cancel_retry_timer(id);
+        if self.handles.lock().unwrap().contains_key(id) {
+            return false;
+        }
         let session_meta = self.sessions.lock().unwrap().get(id).and_then(|s| {
             (s.status == "paused" || (s.status == "failed" && s.limit.is_some())).then(|| {
                 (
-                    s.bot_id.clone(),
-                    s.task.clone(),
                     s.harness.clone(),
                     s.model.clone(),
-                    s.chain_depth,
+                    handover_note(&s.steps, &s.final_reply),
+                    s.job.recovery.project_path.clone(),
                 )
             })
         });
-        let Some((bot_id, orig_task, harness_id, orig_model, chain_depth)) = session_meta else {
+        let Some((harness_id, orig_model, base_handover, saved_project)) = session_meta else {
             return false;
         };
         let ctx = self
@@ -1892,7 +1986,24 @@ impl ComputerTeamManager {
             .lock()
             .unwrap()
             .remove(id)
-            .or_else(|| self.steer_ctx.lock().unwrap().remove(id));
+            .or_else(|| self.steer_ctx.lock().unwrap().remove(id))
+            .map(|c| crate::job_recovery::RecoveryLaunchCtx {
+                project: c.project,
+                live: c.live,
+                records: c.records,
+                rt: c.rt,
+            })
+            .or_else(|| {
+                self.recovery.launch_ctx().map(|mut c| {
+                    if let Some(p) = saved_project.as_deref() {
+                        let pb = PathBuf::from(p);
+                        if pb.is_dir() {
+                            c.project = pb;
+                        }
+                    }
+                    c
+                })
+            });
         let Some(ctx) = ctx else {
             return false;
         };
@@ -1904,7 +2015,6 @@ impl ComputerTeamManager {
             .unwrap_or_else(|| crate::usage::canonical_provider(&harness_id));
         if tm_harness::harness(&chosen_harness).is_err() {
             crate::log::note(&format!("computer {id}: cannot resume paused session, unknown provider `{chosen_harness}`"));
-            self.paused_ctx.lock().unwrap().insert(id.to_string(), ctx);
             return false;
         }
         let chosen_model = model_override
@@ -1914,24 +2024,395 @@ impl ComputerTeamManager {
             } else {
                 None
             });
-        let resume_prompt = match note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(n) => format!("Resuming after provider pause ({n}). Continue task: {orig_task}"),
-            None => format!("Resuming after provider quota pause. Continue task: {orig_task}"),
+        self.update_session(id, |s| {
+            s.harness = chosen_harness.clone();
+            s.model = chosen_model.clone();
+            if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                main.harness = chosen_harness.clone();
+                main.model = chosen_model.clone();
+            }
+        });
+        bot_threads::wake(&chosen_harness);
+        let extra = match note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => format!("\n\nResuming after provider pause ({n})."),
+            None => String::new(),
         };
-        let _guard = ctx.rt.enter();
-        self.start_for_bot(
-            resume_prompt,
-            chosen_harness,
-            chosen_model,
-            Some(id.to_string()),
-            Vec::new(),
-            ctx.project,
-            ctx.live,
-            ctx.records,
-            chain_depth.saturating_add(1),
-            Some(bot_id),
-        )
-        .is_ok()
+        let handover = format!("{base_handover}{extra}");
+        self.launch_in_place(id.to_string(), ctx, handover, false)
+    }
+
+    /// Sweep unfinished sessions loaded from disk on daemon startup:
+    /// - Auto-continues recent person-started safe `running` sessions in-place (bounded concurrency,
+    ///   one per bot, at most once per restart and twice in total)
+    /// - Re-schedules `paused` quota retries at their reset time
+    /// - Registers restored `needs_human` listeners so answering continues the job
+    /// - Marks anything older, non-user, `may_have_sent`, superseded, or over the loop limit interrupted
+    /// - Reconciles `BotTasksStore` so no tracked task stays `"working"` without a live session
+    pub fn recover_on_startup(
+        self: &Arc<Self>,
+        ctx: Option<crate::job_recovery::RecoveryLaunchCtx>,
+    ) -> Vec<crate::job_recovery::SweepAction> {
+        if let Some(c) = ctx {
+            self.recovery.attach_launch_ctx(c);
+        }
+        let has_runtime = self.recovery.launch_ctx().is_some();
+        let resumed_boot = self.recovery.resumed_this_boot_snapshot();
+        let now = unix_now();
+        let actions = {
+            let order = self.order.lock().unwrap().clone();
+            let sessions = self.sessions.lock().unwrap();
+            let ordered: Vec<&ComputerSession> = order.iter().filter_map(|id| sessions.get(id)).collect();
+            crate::job_recovery::plan_startup_sweep(
+                &ordered,
+                now,
+                has_runtime,
+                &resumed_boot,
+                |s| {
+                    let base = may_have_sent(&s.task, &s.steps, &crate::outcome::Evidence::default());
+                    crate::job_recovery::may_have_sent_offline(s, base)
+                },
+                |h| {
+                    let canon = crate::usage::canonical_provider(h);
+                    tm_harness::harness(&canon).is_ok()
+                },
+            )
+        };
+
+        let mut to_resume: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut to_schedule: Vec<(String, u64)> = Vec::new();
+        for action in &actions {
+            match action {
+                crate::job_recovery::SweepAction::MarkInterrupted { session_id, reason } => {
+                    self.interrupt(session_id, *reason, "Interrupted by a restart");
+                }
+                crate::job_recovery::SweepAction::KeepNeedsHuman { session_id } => {
+                    self.recovery.register_restored_handoff(session_id.clone());
+                }
+                crate::job_recovery::SweepAction::SchedulePausedRetry { session_id, retry_at_unix } => {
+                    to_schedule.push((session_id.clone(), *retry_at_unix));
+                }
+                crate::job_recovery::SweepAction::ResumeRunning { session_id } => {
+                    if !self.recovery.mark_resumed_this_boot(session_id) {
+                        continue;
+                    }
+                    let mut prep = None;
+                    self.update_session(session_id, |s| {
+                        s.job.recovery.recovery_attempts = s.job.recovery.recovery_attempts.saturating_add(1);
+                        s.notices.push(Notice {
+                            at: now,
+                            text: crate::job_recovery::RESTART_NOTICE.into(),
+                        });
+                        s.job.push_milestone(now, crate::job_recovery::RESTART_NOTICE, "progress");
+                        prep = Some((
+                            handover_note(&s.steps, &s.final_reply),
+                            s.job.recovery.project_path.clone(),
+                        ));
+                    });
+                    if let Some((handover, saved_project)) = prep {
+                        to_resume.push((session_id.clone(), handover, saved_project));
+                    }
+                }
+            }
+        }
+        // Persist recovery_attempts and interrupted markers BEFORE spawning recovered jobs
+        // so a job that crashes the daemon counts toward the loop limit on the next boot.
+        self.persist_history();
+
+        for (sid, retry_at_unix) in to_schedule {
+            self.schedule_paused_retry(&sid, retry_at_unix);
+        }
+        if let Some(base_ctx) = self.recovery.launch_ctx() {
+            for (sid, handover, saved_project) in to_resume {
+                let mut ctx = base_ctx.clone();
+                if let Some(p) = saved_project.as_deref() {
+                    let pb = PathBuf::from(p);
+                    if pb.is_dir() {
+                        ctx.project = pb;
+                    }
+                }
+                self.launch_in_place(sid, ctx, handover, true);
+            }
+        }
+        self.reconcile_tasks();
+        actions
+    }
+
+    /// End a job that will not go on by itself, and say what is known and how to pick it up.
+    /// `cause` opens the sentence.
+    fn interrupt(&self, id: &str, reason: crate::job_recovery::InterruptReason, cause: &str) {
+        let now = unix_now();
+        self.recovery.cancel_retry_timer(id);
+        self.update_session(id, |s| {
+            s.final_reply = crate::job_recovery::interrupted_reply(s, reason, cause);
+            s.status = "interrupted".into();
+            s.handoff = None;
+            s.limit = None;
+            s.error = None;
+            s.job.push_milestone(now, cause, "stopped");
+            for agent in &mut s.agents {
+                if matches!(agent.status.as_str(), "working" | "waiting_for_human" | "paused") {
+                    agent.status = "failed".into();
+                    if agent.report.is_empty() {
+                        agent.report = format!("{cause}.");
+                    }
+                }
+            }
+            stamp_finish(s, now);
+        });
+        if let Some(ref store) = self.tasks_store {
+            store.stop_for_sessions(&[id.to_string()]);
+        }
+        let mut ev = ComputerStreamEvent::of(id, "done");
+        ev.status = Some("interrupted".into());
+        self.emit_stream(ev);
+    }
+
+    /// The time a paused job goes on by itself. When something may already have gone out it does
+    /// not: the time is taken off, so nothing promises a retry, and the person decides.
+    pub(crate) fn settle_paused(&self, id: &str) -> Option<u64> {
+        let (at, sent) = {
+            let sessions = self.sessions.lock().unwrap();
+            let s = sessions.get(id).filter(|s| s.status == "paused")?;
+            let base = may_have_sent(&s.task, &s.steps, &crate::outcome::Evidence::default());
+            (s.limit.as_ref().and_then(|l| l.retry_at_unix)?, crate::job_recovery::may_have_sent_offline(s, base))
+        };
+        if !sent {
+            return Some(at);
+        }
+        self.update_session(id, |s| {
+            if let Some(limit) = &mut s.limit {
+                limit.retry_at_unix = None;
+            }
+        });
+        None
+    }
+
+    /// Schedule an automatic retry for a `"paused"` session at `retry_at_unix`.
+    fn schedule_paused_retry(self: &Arc<Self>, session_id: &str, retry_at_unix: u64) {
+        let saved_project = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .and_then(|s| s.job.recovery.project_path.clone());
+        let ctx = self
+            .paused_ctx
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|c| crate::job_recovery::RecoveryLaunchCtx {
+                project: c.project.clone(),
+                live: Arc::clone(&c.live),
+                records: c.records.clone(),
+                rt: c.rt.clone(),
+            })
+            .or_else(|| {
+                self.recovery.launch_ctx().map(|mut c| {
+                    if let Some(p) = saved_project.as_deref() {
+                        let pb = PathBuf::from(p);
+                        if pb.is_dir() {
+                            c.project = pb;
+                        }
+                    }
+                    c
+                })
+            });
+        let Some(ctx) = ctx else {
+            return;
+        };
+        let mgr = Arc::clone(self);
+        let sid = session_id.to_string();
+        let rt = ctx.rt.clone();
+        let handle = rt
+            .spawn(async move {
+                let wait = retry_at_unix.saturating_sub(unix_now());
+                if wait > 0 {
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                }
+                mgr.execute_paused_retry(&sid, ctx);
+            })
+            .abort_handle();
+        self.recovery.set_retry_timer(session_id.to_string(), handle);
+    }
+
+    fn execute_paused_retry(
+        self: &Arc<Self>,
+        session_id: &str,
+        ctx: crate::job_recovery::RecoveryLaunchCtx,
+    ) {
+        self.recovery.cancel_retry_timer(session_id);
+        if self.handles.lock().unwrap().contains_key(session_id) {
+            return;
+        }
+        let prep = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(s) = sessions.get(session_id) else { return };
+            if s.status != "paused" {
+                return;
+            }
+            Some((
+                s.harness.clone(),
+                s.job.recovery.tried_engines.clone(),
+                handover_note(&s.steps, &s.final_reply),
+            ))
+        };
+        let Some((current_harness, tried, handover)) = prep else {
+            return;
+        };
+        let (chosen, switched) = crate::job_recovery::pick_retry_engine(&current_harness, &tried, unix_now());
+        if switched {
+            let notice = format!(
+                "{} is still resting. Continuing with {}.",
+                bot_threads::display_name(&current_harness),
+                bot_threads::display_name(&chosen)
+            );
+            self.update_session(session_id, |s| {
+                s.harness = chosen.clone();
+                s.model = None;
+                s.notices.push(Notice { at: unix_now(), text: notice });
+                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                    main.harness = chosen.clone();
+                    main.model = None;
+                }
+            });
+        } else {
+            bot_threads::wake(&chosen);
+        }
+        self.add_milestone(session_id, "Retrying after provider quota pause", "progress");
+        self.launch_in_place(session_id.to_string(), ctx, handover, false);
+    }
+
+    /// Continue an existing session in-place (used by startup recovery, paused auto-retry,
+    /// manual paused resume, and post-restart `needs_human` answers). Never starts two copies.
+    fn launch_in_place(
+        self: &Arc<Self>,
+        session_id: String,
+        ctx: crate::job_recovery::RecoveryLaunchCtx,
+        initial_handover: String,
+        use_recovery_slot: bool,
+    ) -> bool {
+        let mut handles = self.handles.lock().unwrap();
+        if handles.contains_key(&session_id) {
+            return false;
+        }
+        let meta = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(s) = sessions.get_mut(&session_id) else {
+                return false;
+            };
+            let canon = crate::usage::canonical_provider(&s.harness);
+            if tm_harness::harness(&canon).is_err() {
+                return false;
+            }
+            s.status = "running".into();
+            s.handoff = None;
+            s.limit = None;
+            s.error = None;
+            s.finished_at = None;
+            for agent in &mut s.agents {
+                if agent.id == "main" {
+                    agent.status = "working".into();
+                }
+            }
+            (
+                s.bot_id.clone(),
+                s.task.clone(),
+                s.parent_session_id.clone(),
+                s.attachments.clone(),
+                canon,
+                s.model.clone(),
+                s.chain_depth,
+                s.job.recovery.tried_engines.clone(),
+            )
+        };
+        let (bot_id, task, parent_session_id, attachments, harness_id, model, chain_depth, initial_tried) = meta;
+        let bot = crate::bots::BotStore::global().resolve_or_default(Some(&bot_id));
+        let history_ctx = self.build_history_context(&bot.id, parent_session_id.as_deref(), &session_id);
+        self.steer_ctx.lock().unwrap().insert(
+            session_id.clone(),
+            SteerLaunchCtx {
+                project: ctx.project.clone(),
+                live: Arc::clone(&ctx.live),
+                records: ctx.records.clone(),
+                rt: ctx.rt.clone(),
+            },
+        );
+        if let Some(ref store) = self.tasks_store {
+            store.update_for_session(&session_id, Some("working"), None, None);
+        }
+        let mgr = Arc::clone(self);
+        let run_id = session_id.clone();
+        let slots = use_recovery_slot.then(|| self.recovery.recovery_slots());
+        let is_virtual = crate::virtual_desktop::active_virtual_display().is_some();
+        let join = ctx.rt.spawn(async move {
+            let _permit = match slots {
+                Some(sem) => sem.acquire_owned().await.ok(),
+                None => None,
+            };
+            let outcome = mgr
+                .drive_to_end(
+                    &run_id,
+                    bot,
+                    task,
+                    history_ctx,
+                    attachments,
+                    harness_id,
+                    model,
+                    ctx.project,
+                    ctx.live,
+                    ctx.records,
+                    chain_depth,
+                    false,
+                    initial_handover,
+                    initial_tried,
+                )
+                .await;
+            if let Err(err) = outcome {
+                let msg = format!("{err:#}");
+                mgr.update_session(&run_id, |s| {
+                    if s.status == "running" || s.status == "needs_human" {
+                        s.status = "failed".into();
+                        s.handoff = None;
+                        s.error = Some(msg.clone());
+                        if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                            main.status = "failed".into();
+                        }
+                    }
+                });
+                if let Some(ref store) = mgr.tasks_store {
+                    store.update_for_session(&run_id, Some("failed"), Some(&msg), None);
+                }
+                if let Some(snap) = mgr.get(&run_id) {
+                    mgr.emit_session_alert(&snap);
+                }
+                let mut done = ComputerStreamEvent::of(&run_id, "done");
+                done.status = Some("failed".into());
+                mgr.emit_stream(done);
+            }
+            mgr.persist_history();
+            mgr.takeover.lock().unwrap().remove(&run_id);
+            mgr.handles.lock().unwrap().remove(&run_id);
+            let paused_retry_at = mgr.settle_paused(&run_id);
+            if let Some(sctx) = mgr.steer_ctx.lock().unwrap().remove(&run_id)
+                && mgr.sessions.lock().unwrap().get(&run_id).is_some_and(|s| s.status == "paused")
+            {
+                mgr.paused_ctx.lock().unwrap().insert(run_id.clone(), sctx);
+            }
+            if let Some(retry_at) = paused_retry_at {
+                mgr.schedule_paused_retry(&run_id, retry_at);
+            }
+            mgr.reconcile_tasks();
+            if !is_virtual && !mgr.has_active_host_session() {
+                crate::desktop_overlay::stop();
+            }
+        });
+        handles.insert(session_id.clone(), join.abort_handle());
+        drop(handles);
+        self.bump_list_rev();
+        let mut ev = ComputerStreamEvent::of(&session_id, "status");
+        ev.status = Some("running".into());
+        self.emit_stream(ev);
+        true
     }
 
     /// Stop `id` and continue its chat with `prompt` as a chained turn (the old steer path,
@@ -2054,12 +2535,14 @@ impl ComputerTeamManager {
             added = s.job.push_milestone(unix_now(), text, kind);
         });
         if let Some(m) = added {
-            crate::bot_cards::BotTasksStore::global().update_for_session(
-                session_id,
-                None,
-                Some(&format!("Latest checkpoint: {}", m.text)),
-                None,
-            );
+            if let Some(ref store) = self.tasks_store {
+                store.update_for_session(
+                    session_id,
+                    None,
+                    Some(&format!("Latest checkpoint: {}", m.text)),
+                    None,
+                );
+            }
             let mut ev = ComputerStreamEvent::of(session_id, "milestone");
             ev.summary = Some(m.text);
             ev.seq = Some(m.seq);
@@ -2589,6 +3072,20 @@ impl ComputerTeamManager {
         bot_id: Option<String>,
     ) -> Result<ComputerSession> {
         let bot = crate::bots::BotStore::global().resolve_or_default(bot_id.as_deref());
+        // A paused chat turn makes way for the next message. A background job keeps its retry.
+        if origin.kind == "user" {
+            let paused: Vec<String> = self
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|s| s.bot_id == bot.id && s.status == "paused" && s.task_id.is_none())
+                .map(|s| s.id.clone())
+                .collect();
+            for id in paused.iter().filter(|id| self.recovery.has_retry_timer(id)) {
+                self.interrupt(id, crate::job_recovery::InterruptReason::SupersededByNewer, "Stopped at a usage limit");
+            }
+        }
         // If this bot was still in conversational onboarding, a real task ends onboarding at once.
         if matches!(bot.onboarding.state.as_str(), "pending" | "active")
             && crate::bots::extract_direct_assignment(&task).is_some()
@@ -2634,17 +3131,15 @@ impl ComputerTeamManager {
                 .map(crate::notify::clean_task_title)
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| crate::notify::clean_task_title(&task));
-            let created = crate::bot_cards::BotTasksStore::global().create_for_session(
-                &bot.id,
-                &id,
-                &clean_title,
-                &crate::notify::clean_task_title(&task),
-            );
-            Some(created.id)
+            self.tasks_store.as_ref().map(|store| {
+                store.create_for_session(&bot.id, &id, &clean_title, &crate::notify::clean_task_title(&task)).id
+            })
         } else {
             None
         };
         let now = unix_now();
+        let mut job_state = crate::bot_jobs::JobState::default();
+        job_state.recovery.project_path = Some(project.display().to_string());
         let session = ComputerSession {
             id: id.clone(),
             bot_id: bot.id.clone(),
@@ -2688,7 +3183,7 @@ impl ComputerTeamManager {
             ack_line: None,
             is_inline: !needs_job,
             task_id,
-            job: Default::default(),
+            job: job_state,
             origin: origin.kind.into(),
             title: origin.title,
             notices,
@@ -2746,7 +3241,7 @@ impl ComputerTeamManager {
             let outcome = if open_t3 {
                 mgr.open_t3_workspace(&run_id, bot.has_capability("code")).await
             } else {
-                mgr.drive_to_end(&run_id, bot, task, history_ctx, attachments, harness_id, model, project, live, records, chain_depth, local).await
+                mgr.drive_to_end(&run_id, bot, task, history_ctx, attachments, harness_id, model, project, live, records, chain_depth, local, String::new(), Vec::new()).await
             };
             if let Err(err) = outcome {
                 let msg = format!("{err:#}");
@@ -2764,7 +3259,9 @@ impl ComputerTeamManager {
                 if !local && let Some(snap) = mgr.get(&run_id) {
                     if let Some(task) = &snap.task_id {
                         crate::log::note(&format!("computer {run_id}: task {task} could not start: {msg}"));
-                        crate::bot_cards::BotTasksStore::global().update_for_session(&run_id, Some("failed"), Some(&msg), None);
+                        if let Some(ref store) = mgr.tasks_store {
+                            store.update_for_session(&run_id, Some("failed"), Some(&msg), None);
+                        }
                     }
                     mgr.emit_session_alert(&snap);
                     let mut done = ComputerStreamEvent::of(&run_id, "done");
@@ -2780,11 +3277,16 @@ impl ComputerTeamManager {
             mgr.persist_history();
             mgr.takeover.lock().unwrap().remove(&run_id);
             mgr.handles.lock().unwrap().remove(&run_id);
+            let paused_retry_at = mgr.settle_paused(&run_id);
             if let Some(ctx) = mgr.steer_ctx.lock().unwrap().remove(&run_id)
                 && mgr.sessions.lock().unwrap().get(&run_id).is_some_and(|s| s.status == "paused")
             {
                 mgr.paused_ctx.lock().unwrap().insert(run_id.clone(), ctx);
             }
+            if let Some(retry_at) = paused_retry_at {
+                mgr.schedule_paused_retry(&run_id, retry_at);
+            }
+            mgr.reconcile_tasks();
             if !is_virtual && !mgr.has_active_host_session() {
                 crate::desktop_overlay::stop();
             }
@@ -2845,13 +3347,17 @@ impl ComputerTeamManager {
         records: Records,
         chain_depth: u32,
         local: bool,
+        initial_handover: String,
+        initial_tried: Vec<String>,
     ) -> Result<()> {
-        let (mut engine, mut model, mut handover) = (harness_id, model, String::new());
-        let mut tried = Vec::new();
+        let (mut engine, mut model, mut handover) = (harness_id, model, initial_handover);
+        let mut tried = initial_tried;
         // One record for the whole job: a second engine must not forget what the first one sent.
         let evidence = Arc::new(crate::outcome::Evidence::default());
         loop {
-            tried.push(engine.clone());
+            if !tried.iter().any(|t| tm_harness::canonical_name(t) == tm_harness::canonical_name(&engine)) {
+                tried.push(engine.clone());
+            }
             let attempt = self
                 .drive_session(
                     session_id, bot.clone(), task.clone(), history_ctx.clone(), attachments.clone(), engine, model.take(),
@@ -2980,14 +3486,12 @@ impl ComputerTeamManager {
         };
         let (mcp, mcp_url) = (&desk.mcp, desk.url.clone());
         let (main_token, worker_token) = (desk.main_token.clone(), desk.worker_token.clone());
-        mcp.grant(
-            &main_token,
-            Grant {
-                run: session_id.to_string(),
-                page: "main".into(),
-                unit: String::new(),
-            },
-        );
+        let main_grant = Grant {
+            run: session_id.to_string(),
+            page: "main".into(),
+            unit: String::new(),
+        };
+        mcp.grant(&main_token, main_grant.clone());
         mcp.grant(
             &worker_token,
             Grant {
@@ -3314,8 +3818,14 @@ impl ComputerTeamManager {
         if bot.has_capability("code") && (project.join(".flow").is_dir() || project.join(".git").is_dir()) {
             extensions.push(crate::flow_tools::FlowTools::new(project.clone(), live.clone()));
         }
+        let combined_extensions = Arc::new(crate::code::Extensions(extensions));
+        let registered_tools: Vec<String> = combined_extensions
+            .tools(&main_grant)
+            .into_iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
         mcp.extend(Arc::new(SteerAware {
-            inner: Arc::new(crate::code::Extensions(extensions)),
+            inner: combined_extensions,
             manager: Arc::clone(self),
             session_id: session_id.to_string(),
             guard: Some((gated_browser, commit_gate)),
@@ -3749,9 +4259,12 @@ impl ComputerTeamManager {
         };
 
         let quota_cfg = crate::settings::Settings::load(&project).map(|s| s.quota).unwrap_or_default();
-        let mut quota_attempt = 0u32;
+        let mut quota_attempt = self
+            .get(session_id)
+            .map_or(0u32, |s| s.job.recovery.quota_attempt);
         let mut continuation = String::new();
         let mut recovery = 0;
+        let mut permission_retried = false;
         let mut checked = None;
         let mut owed = None;
         let mut findings = Vec::new();
@@ -3837,10 +4350,34 @@ impl ComputerTeamManager {
                     }
                 });
             }
+            if evidence.may_have_left() {
+                self.update_session(session_id, |s| {
+                    s.job.recovery.may_have_sent = true;
+                });
+            }
             let transient_limit = match &attempt_res {
                 Ok(_) => reply::limit_of(&attempt_reply),
                 Err(err) => reply::limit_from_error(err),
             };
+            let denied_this_turn = !attempt_denied.is_empty()
+                || matches!(&attempt_res, Ok(summary) if summary.denied > 0);
+            if denied_this_turn && attempt_res.is_err() && !permission_retried && transient_limit.is_none()
+                && let Some(snapshot) = self.get(session_id)
+                && snapshot.status == "running"
+            {
+                let may_have_sent_now = may_have_sent(&snapshot.task, &snapshot.steps, evidence);
+                if !may_have_sent_now {
+                    permission_retried = true;
+                    self.reset_stream_text(session_id);
+                    self.add_milestone(session_id, "Retrying with allowed Taskmaster tools", "progress");
+                    continuation = crate::job_recovery::permission_denial_continuation(
+                        &attempt_denied,
+                        &registered_tools,
+                        &attempt_reply,
+                    );
+                    continue;
+                }
+            }
             let error_text = attempt_res.as_ref().err().map(|err| format!("{err:#}"));
             let short_wait = transient_limit.as_ref().is_some_and(|limit| {
                 quota_cfg.auto_retry
@@ -3945,6 +4482,10 @@ impl ComputerTeamManager {
                         continuation = format!("\n\nContinue this same run. The result was checked and this is missing: {gap}\nLook at the current state first, then finish only that. Do not send, submit, pay for or delete anything. If the person changed it themselves, leave it. If it cannot be done, say plainly what is done and what is not. Then repeat your answer in full.");
                         continue;
                     }
+                    if summary.denied > 0 || !attempt_denied.is_empty() {
+                        continuation = crate::job_recovery::permission_denial_continuation(&attempt_denied, &registered_tools, &attempt_reply);
+                        continue;
+                    }
                     continuation = format!("\n\nContinue this same run. Verification gap: {} Recent tools: {trace}. Prior reply (unverified): {}\nInspect current state first. Do not restart or repeat side effects. Complete only missing authorized work. If the work is already complete, repeat your answer in full. If something cannot be done, say plainly what is done, what is not, and the one thing you need.", check.note, attempt_reply.chars().take(1500).collect::<String>());
                     continue;
                 }
@@ -4025,6 +4566,8 @@ impl ComputerTeamManager {
                                 s.status = "paused".into();
                                 s.error = None;
                                 s.limit = Some(typed_limit);
+                                s.job.recovery.tried_engines = tried.to_vec();
+                                s.job.recovery.quota_attempt = quota_attempt;
                                 s.final_reply = reply_text.trim().to_string();
                                 if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
                                     main.status = "paused".into();
@@ -4128,6 +4671,8 @@ impl ComputerTeamManager {
                                 s.status = "paused".into();
                                 s.error = None;
                                 s.limit = Some(typed_limit);
+                                s.job.recovery.tried_engines = tried.to_vec();
+                                s.job.recovery.quota_attempt = quota_attempt;
                                 if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
                                     main.status = "paused".into();
                                     main.report = format!("Paused: provider quota, retrying at {retry_at_label}");
@@ -4174,7 +4719,7 @@ impl ComputerTeamManager {
             let task_st = match snap.status.as_str() {
                 "done" => "done",
                 "paused" | "needs_human" => "waiting",
-                "cancelled" => "stopped",
+                "cancelled" | "interrupted" => "stopped",
                 _ => "failed",
             };
             let resume_note = if snap.final_reply.trim().is_empty() {
@@ -4187,12 +4732,14 @@ impl ComputerTeamManager {
                 .iter()
                 .find(|a| a.kind == "page")
                 .map(|a| a.id.clone());
-            crate::bot_cards::BotTasksStore::global().update_for_session(
-                session_id,
-                Some(task_st),
-                Some(&resume_note),
-                result_ref.as_deref(),
-            );
+            if let Some(ref store) = self.tasks_store {
+                store.update_for_session(
+                    session_id,
+                    Some(task_st),
+                    Some(&resume_note),
+                    result_ref.as_deref(),
+                );
+            }
             self.emit_session_alert(&snap);
             let mut ev = ComputerStreamEvent::of(session_id, "done");
             ev.status = Some(snap.status.clone());
@@ -8713,6 +9260,31 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn an_answer_from_another_bot_is_posted_whole_and_only_once_it_ended() {
+        let mgr = ComputerTeamManager::new_ephemeral();
+        mgr.insert_test_running_session("comp-peer");
+        mgr.update_session("comp-peer", |s| {
+            s.bot_name = "Scout".into();
+            s.task = "Request from peer bot Taskmaster:\nFind the cheapest flight".into();
+        });
+        assert!(mgr.post_peer_reply("taskmaster-pa", "comp-a", "comp-peer", 100).is_none(), "still running");
+        assert!(mgr.post_peer_reply("taskmaster-pa", "comp-a", "comp-gone", 100).is_none());
+        let long = "word ".repeat(200);
+        mgr.update_session("comp-peer", |s| {
+            s.status = "done".into();
+            s.final_reply = long.clone();
+        });
+        let mut rx = mgr.subscribe_stream();
+        let posted = mgr.post_peer_reply("taskmaster-pa", "comp-a", "comp-peer", 100).unwrap();
+        assert_eq!(posted.title.as_deref(), Some("Reply from Scout"));
+        assert_eq!(posted.origin, "bot");
+        assert!(posted.task.is_empty() && posted.final_reply.contains(long.trim()), "{}", posted.final_reply);
+        let card = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|(_, e)| e.card).unwrap();
+        assert_eq!(card.payload["messages"][0]["text"], "Find the cheapest flight");
+        assert_eq!(card.payload["from_route"], "/?bot=taskmaster-pa&turn=comp-a");
+    }
+
+    #[test]
     fn handoff_prevents_loops_and_enforces_depth_limit() {
         let mgr = ComputerTeamManager::new_ephemeral();
         assert!(mgr.check_handoff_allowed("s1", "bot-a", "bot-b", 0).is_ok());
@@ -8929,6 +9501,7 @@ for line in sys.stdin:
                 asides: Vec::new(),
                 steers: Vec::new(),
                 status_line: String::new(),
+                recovery: Default::default(),
             },
             origin: default_origin(),
             title: None,

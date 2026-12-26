@@ -445,6 +445,7 @@ test("interrupted turns offer Carry on, paused turns note auto-retry, and peer t
           provider: "claude",
           sentence: "Paused because the service reached a rate limit.",
           reset: "14:30",
+          retry_at_unix: NOW + 3600,
         },
         created_at: NOW - 200,
       }),

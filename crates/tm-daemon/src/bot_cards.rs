@@ -861,6 +861,74 @@ impl BotTasksStore {
         }
         closed
     }
+
+    /// Mark any open (`working` or `waiting`) tracked tasks for the given sessions as `"stopped"`.
+    pub fn stop_for_sessions(&self, session_ids: &[String]) -> usize {
+        if session_ids.is_empty() {
+            return 0;
+        }
+        let ids: HashSet<&str> = session_ids.iter().map(String::as_str).collect();
+        let now = unix_now();
+        let mut stopped = 0usize;
+        let mut guard = self.tasks.lock().unwrap();
+        for task in guard.iter_mut() {
+            if ids.contains(task.session_id.as_str())
+                && matches!(task.status.as_str(), "working" | "waiting")
+            {
+                task.status = "stopped".into();
+                task.updated_at = now;
+                stopped += 1;
+            }
+        }
+        if stopped > 0 {
+            self.persist_locked(&guard);
+        }
+        stopped
+    }
+
+    /// Reconcile every open (`working` or `waiting`) tracked task against the current session
+    /// statuses and the set of sessions that actually have a live worker or active listener.
+    /// Ensures no task stays `"working"` without a live session.
+    pub fn reconcile_with_sessions(
+        &self,
+        session_statuses: &std::collections::HashMap<String, String>,
+        live_session_ids: &HashSet<String>,
+    ) -> usize {
+        let now = unix_now();
+        let mut changed = 0usize;
+        let mut guard = self.tasks.lock().unwrap();
+        for task in guard.iter_mut() {
+            if !matches!(task.status.as_str(), "working" | "waiting") {
+                continue;
+            }
+            let session_status = session_statuses.get(&task.session_id).map(String::as_str);
+            let is_live = live_session_ids.contains(&task.session_id);
+            // A job that is just starting has its task before it has a worker.
+            if !is_live
+                && matches!(session_status, None | Some("running"))
+                && now.saturating_sub(task.created_at) < 10
+                && !live_session_ids.is_empty()
+            {
+                continue;
+            }
+            let desired = match (session_status, is_live) {
+                (Some("running"), true) => "working",
+                (Some("paused" | "needs_human"), true) => "waiting",
+                (Some("done"), _) => "done",
+                (Some("failed"), _) => "failed",
+                _ => "stopped",
+            };
+            if task.status != desired {
+                task.status = desired.into();
+                task.updated_at = now;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.persist_locked(&guard);
+        }
+        changed
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -102,7 +102,7 @@ button:disabled {
 /* BotMark character state motion (layered HTML wrappers so WebKit composites transforms). */
 .tm-bot-mark {
   position: relative;
-  display: inline-block;
+  display: block;
   width: var(--mark-size, 32px);
   height: var(--mark-size, 32px);
   aspect-ratio: 1 / 1;

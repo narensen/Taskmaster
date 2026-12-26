@@ -136,6 +136,7 @@ function registerMark(el: HTMLElement, rest: boolean, eyes: HTMLSpanElement | nu
 function unregisterMark(el: HTMLElement) {
   const entry = tracked.get(el);
   entry?.eyes?.classList.remove("is-blinking");
+  el.classList.remove("is-offscreen");
   tracked.delete(el);
   observer?.unobserve(el);
   if (!hasRestingMarks()) stopBlinkSchedule();
@@ -188,6 +189,7 @@ export const BotMark = memo(function BotMark({
   size = 32,
   label,
   deleted = false,
+  markRef,
   mouthRef,
 }: {
   bot?: Pick<Bot, "id" | "name" | "model_3d" | "avatar" | "colors"> | null;
@@ -197,6 +199,7 @@ export const BotMark = memo(function BotMark({
   size?: number;
   label?: string;
   deleted?: boolean;
+  markRef?: RefObject<HTMLSpanElement | null>;
   mouthRef?: RefObject<HTMLSpanElement | null>;
 }) {
   const rootRef = useRef<HTMLSpanElement>(null);
@@ -211,6 +214,11 @@ export const BotMark = memo(function BotMark({
     return () => unregisterMark(el);
   }, [active, isRest]);
 
+  const setRootRef = (el: HTMLSpanElement | null) => {
+    rootRef.current = el;
+    if (markRef) markRef.current = el;
+  };
+
   const named = {
     role: label ? "img" : undefined,
     "aria-label": label,
@@ -219,7 +227,14 @@ export const BotMark = memo(function BotMark({
 
   if (deleted) {
     return (
-      <svg className="tm-bot-mark is-stopped" viewBox="0 0 24 24" width={size} height={size} {...named}>
+      <svg
+        className="tm-bot-mark is-stopped"
+        viewBox="0 0 24 24"
+        width={size}
+        height={size}
+        style={{ "--mark-size": `${size}px` } as CSSProperties}
+        {...named}
+      >
         <circle cx="12" cy="12" r="8.6" fill="none" stroke="currentColor" strokeOpacity="0.4" strokeWidth="1.5" strokeDasharray="2.5 2.5" />
         <line x1="8.5" y1="12" x2="10.8" y2="12" stroke="currentColor" strokeOpacity="0.5" strokeWidth="1.4" strokeLinecap="round" />
         <line x1="13.2" y1="12" x2="15.5" y2="12" stroke="currentColor" strokeOpacity="0.5" strokeWidth="1.4" strokeLinecap="round" />
@@ -244,7 +259,7 @@ export const BotMark = memo(function BotMark({
 
   return (
     <span
-      ref={rootRef}
+      ref={setRootRef}
       className={`tm-bot-mark is-${state}`}
       data-bot-state={state}
       data-character={shape}

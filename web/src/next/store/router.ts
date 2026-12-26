@@ -3,7 +3,7 @@ import { crossesAppBoundary } from "../routes";
 import { DEFAULT_BOT_ID } from "./selectors";
 
 export type NextLocation =
-  | { view: "room"; botId: string | null; sessionId: string | null; pageId: string | null }
+  | { view: "room"; botId: string | null; sessionId: string | null; pageId: string | null; focusSeq: number }
   | { view: "needs" }
   | { view: "promises"; focusRoutineId: string | null }
   | { view: "settings"; section: string | null };
@@ -15,14 +15,18 @@ function notify() {
 }
 
 let cachedHref = "";
-let cachedLoc: NextLocation = { view: "room", botId: null, sessionId: null, pageId: null };
+let focusSeqCounter = 0;
+let cachedFocusSeq = 0;
+let cachedLoc: NextLocation = { view: "room", botId: null, sessionId: null, pageId: null, focusSeq: 0 };
 
 function parseLocation(): NextLocation {
   const href = window.location.pathname + window.location.search;
-  if (href === cachedHref) return cachedLoc;
+  if (href === cachedHref && cachedFocusSeq === focusSeqCounter) return cachedLoc;
   cachedHref = href;
+  cachedFocusSeq = focusSeqCounter;
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
   const params = new URLSearchParams(window.location.search);
+  const turnOrSession = params.get("turn")?.trim() || params.get("session")?.trim() || null;
 
   if (path === "/needs") {
     cachedLoc = { view: "needs" };
@@ -37,24 +41,29 @@ function parseLocation(): NextLocation {
     cachedLoc = {
       view: "room",
       botId: id || DEFAULT_BOT_ID,
-      sessionId: params.get("session"),
+      sessionId: turnOrSession,
       pageId: params.get("page"),
+      focusSeq: focusSeqCounter,
     };
   } else {
-    // `/` and legacy `/?bot=<id>`
+    // `/` and `/?bot=<id>&turn=<session_id>`
     const qBot = params.get("bot")?.trim() || null;
     cachedLoc = {
       view: "room",
       botId: qBot,
-      sessionId: params.get("session"),
+      sessionId: turnOrSession,
       pageId: params.get("page"),
+      focusSeq: focusSeqCounter,
     };
   }
   return cachedLoc;
 }
 
 if (typeof window !== "undefined") {
-  window.addEventListener("popstate", notify);
+  window.addEventListener("popstate", () => {
+    focusSeqCounter += 1;
+    notify();
+  });
 }
 
 export function go(to: string, replace = false) {
@@ -64,9 +73,17 @@ export function go(to: string, replace = false) {
     return;
   }
   const current = window.location.pathname + window.location.search;
-  if (to === current) return;
+  const hasTurnParam = /[?&](?:turn|session)=/.test(to);
+  if (to === current) {
+    if (hasTurnParam) {
+      focusSeqCounter += 1;
+      notify();
+    }
+    return;
+  }
   if (replace) window.history.replaceState(null, "", to);
   else window.history.pushState(null, "", to);
+  if (!replace && hasTurnParam) focusSeqCounter += 1;
   notify();
 }
 

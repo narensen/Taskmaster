@@ -55,6 +55,59 @@
 }
 .tm-dayline-readout-title { color: var(--ink); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 
+/* Quiet wait strip under the day line */
+.tm-wait-strip {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--rule);
+  padding: 6px 0;
+}
+.tm-wait-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.tm-wait-summary:hover { color: var(--ink); }
+.tm-wait-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+  padding-left: 18px;
+}
+.tm-wait-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 28px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+.tm-wait-row.is-unreachable .tm-wait-text { color: var(--ink-secondary); }
+.tm-wait-copy {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.tm-wait-text { color: var(--ink-secondary); }
+.tm-wait-checked { color: var(--muted); }
+.tm-wait-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.tm-wait-action {
+  padding: 4px 6px;
+  font-size: var(--text-xs);
+}
+
 /* Transcript */
 /* Short conversations rest on the composer instead of hanging from the top. */
 .tm-room-scroll {
@@ -69,6 +122,12 @@
 .tm-turn { display: flex; flex-direction: column; gap: 12px; animation: tm-turn-in var(--dur-fast) var(--ease-out); }
 /* Settled turns clip at their edge. The room at the sides keeps focus rings whole. */
 .tm-turn { margin-inline: -6px; padding-inline: 6px; }
+.tm-turn.is-marked {
+  background: var(--room-tint);
+  border-radius: var(--radius-md);
+  padding-block: 8px;
+  transition: background-color var(--dur-mid) var(--ease-out);
+}
 .tm-turn.is-active { contain: layout style; }
 .tm-turn.is-active .tm-md > * { contain: layout style; }
 .tm-turn.is-settled { animation: none; content-visibility: auto; contain-intrinsic-size: auto 480px; }
@@ -77,6 +136,16 @@
 .tm-origin-divider { display: flex; align-items: center; gap: 12px; margin: 4px 0; }
 .tm-origin-line { flex: 1; height: 1px; background: var(--rule); }
 .tm-origin-label { font-size: var(--text-xs); color: var(--muted); text-align: center; }
+.tm-peer-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--bot-accent-ink);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 
 /* The bot speaks first: it stands at the start of its own message, with nothing from the person above. */
 .tm-bot-first { display: flex; align-items: center; gap: 9px; font-size: var(--text-sm); color: var(--muted); }
@@ -231,4 +300,6 @@ button.tm-checked:hover { color: var(--ink); }
   .tm-user-turn { max-width: 90%; }
   .tm-reply-copy { opacity: 1; }
   button.tm-checked { min-height: 44px; }
+  .tm-wait-row { flex-wrap: wrap; row-gap: 4px; }
+  .tm-wait-action { min-height: 36px; }
 }

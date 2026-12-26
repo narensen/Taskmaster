@@ -13,7 +13,7 @@ const RealDate = Date;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const define = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 
-let dir, bundle, store, selectNeeds, server, sources;
+let dir, bundle, store, selectNeeds, plainPreview, resolvePeerSession, waitRoomText, QUEUED_MESSAGES_KEY, server, sources, keptStorage;
 before(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), "tm-store-"));
   bundle = path.join(dir, "store.mjs");
@@ -28,7 +28,9 @@ before(async () => {
         load: (id) =>
           id === ENTRY
             ? `export { store } from ${JSON.stringify(path.join(HERE, "clientStore.ts"))};
-               export { selectNeeds } from ${JSON.stringify(path.join(HERE, "selectors.ts"))};`
+               export { selectNeeds } from ${JSON.stringify(path.join(HERE, "selectors.ts"))};
+               export { plainPreview, resolvePeerSession, waitRoomText } from ${JSON.stringify(path.join(HERE, "humanize.ts"))};
+               export { QUEUED_MESSAGES_KEY } from ${JSON.stringify(path.join(HERE, "storeCore.ts"))};`
             : null,
       },
     ],
@@ -38,8 +40,9 @@ before(async () => {
 after(() => rm(dir, { recursive: true, force: true }));
 
 beforeEach(async () => {
-  const kept = new Map();
-  const storage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+  keptStorage = new Map();
+  const storage = { getItem: (k) => keptStorage.get(k) ?? null, setItem: (k, v) => keptStorage.set(k, v), removeItem: (k) => keptStorage.delete(k) };
+  const winEvents = new EventTarget();
   define("localStorage", storage);
   define("sessionStorage", storage);
   define("document", Object.assign(new EventTarget(), { hidden: false, visibilityState: "visible" }));
@@ -47,21 +50,82 @@ beforeEach(async () => {
   define("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   define("requestAnimationFrame", (f) => setTimeout(f, 16));
   define("cancelAnimationFrame", clearTimeout);
+  define("addEventListener", winEvents.addEventListener.bind(winEvents));
+  define("removeEventListener", winEvents.removeEventListener.bind(winEvents));
+  define("dispatchEvent", winEvents.dispatchEvent.bind(winEvents));
   define("window", globalThis);
 
-  server = { sessions: [], full: {}, inbox: [], cards: {}, routines: [], hold: null, failDetails: false };
+  server = {
+    sessions: [],
+    full: {},
+    inbox: [],
+    cards: {},
+    routines: [],
+    waits: [],
+    waitsStatus: 200,
+    waitsEtag: null,
+    waitsRequests: 0,
+    deletedWaits: [],
+    sentTasks: [],
+    offline: false,
+    hold: null,
+    failDetails: false,
+  };
   sources = [];
-  define("fetch", async (url) => {
+  define("fetch", async (url, init) => {
+    if (server.offline) throw new TypeError("network down");
+    const method = (init?.method ?? "GET").toUpperCase();
     const p = new URL(String(url), "http://tm.test").pathname;
     const bot = p.match(/^\/api\/bots\/(\w+)\/cards$/);
     const answer = p.match(/^\/api\/bots\/(\w+)\/cards\/(\w+)/);
     const detail = p.match(/^\/api\/computer\/sessions\/(\w+)$/);
+    const delWait = p.match(/^\/api\/computer\/waits\/([^/]+)$/);
     let json = {};
-    if (p === "/api/bots") json = { bots: [], avatars: [], capabilities: [], default_bot_id: "a" };
-    else if (p === "/api/computer/sessions") json = { sessions: server.sessions };
+    if (p === "/api/health") json = { ok: true };
+    else if (p === "/api/bots") json = { bots: [], avatars: [], capabilities: [], default_bot_id: "a" };
+    else if (p === "/api/computer/sessions" && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      server.sentTasks.push(body);
+      if (server.refuse) return new Response(JSON.stringify({ error: server.refuse }), { status: 400 });
+      if (server.loseAnswer) throw new TypeError("connection dropped");
+      const created = {
+        id: `sent-${server.sentTasks.length}`,
+        bot_id: body.bot_id ?? "a",
+        bot_name: body.bot_id ?? "a",
+        bot_avatar: "",
+        origin: "user",
+        task: body.task,
+        harness: "c",
+        model: "m",
+        status: "done",
+        created_at: 2000 + server.sentTasks.length,
+        agents: [],
+        steps: [],
+        stream_text: "",
+        stream_thought: "",
+        final_reply: `Reply to ${body.task}`,
+      };
+      server.full[created.id] = created;
+      server.sessions.push({ ...created, agent_count: 0, step_count: 0 });
+      json = created;
+    } else if (p === "/api/computer/sessions") json = { sessions: server.sessions };
     else if (p === "/api/inbox/bots") json = { bots: [], cards: server.inbox, open_count: 0, watch_runs: [] };
     else if (p === "/api/computer/routines") json = { routines: server.routines };
-    else if (bot) json = { cards: server.cards[bot[1]] ?? [] };
+    else if (p === "/api/computer/waits") {
+      server.waitsRequests += 1;
+      if (server.waitsStatus === 404) return new Response("", { status: 404 });
+      const inm = init?.headers?.["if-none-match"] ?? init?.headers?.["If-None-Match"];
+      if (server.waitsEtag && inm === server.waitsEtag) {
+        return new Response(null, { status: 304, headers: { etag: server.waitsEtag } });
+      }
+      const headers = { "content-type": "application/json" };
+      if (server.waitsEtag) headers.etag = server.waitsEtag;
+      return new Response(JSON.stringify({ waits: server.waits }), { status: 200, headers });
+    } else if (delWait && method === "DELETE") {
+      server.deletedWaits.push(delWait[1]);
+      server.waits = server.waits.map((w) => (w.id === delWait[1] ? { ...w, status: "cancelled" } : w));
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    } else if (bot) json = { cards: server.cards[bot[1]] ?? [] };
     else if (answer) {
       const done = { ...server.cards[answer[1]].find((c) => c.id === answer[2]), status: "answered" };
       server.cards[answer[1]] = server.cards[answer[1]].map((c) => (c.id === done.id ? done : c));
@@ -70,6 +134,7 @@ beforeEach(async () => {
     } else if (p.endsWith("/pages")) json = { pages: [] };
     else if (detail) {
       if (server.failDetails) throw new TypeError("network");
+      if (!server.full[detail[1]]) return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
       json = server.full[detail[1]];
     }
     const body = JSON.stringify(json);
@@ -100,7 +165,7 @@ beforeEach(async () => {
       }
     },
   );
-  ({ store, selectNeeds } = await import(`${pathToFileURL(bundle)}?${crypto.randomUUID()}`));
+  ({ store, selectNeeds, plainPreview, resolvePeerSession, waitRoomText, QUEUED_MESSAGES_KEY } = await import(`${pathToFileURL(bundle)}?${crypto.randomUUID()}`));
 });
 afterEach(() => {
   store.stop();
@@ -254,4 +319,147 @@ test("reading a stream does not keep its text from the listeners", async () => {
   await sleep(40);
   assert.equal(told, 1);
   assert.equal(store.getStream("s").text, "last words");
+});
+
+test("waits 404 is treated as empty and ETag 304 keeps the same waits reference", async () => {
+  server.waitsStatus = 404;
+  await open("a");
+  assert.deepEqual(store.getState().waits, []);
+  assert.equal(store.getState().error, null);
+
+  server.waitsStatus = 200;
+  server.waitsEtag = '"w-1"';
+  server.waits = [
+    {
+      id: "w1",
+      bot_id: "a",
+      kind: "t3_thread",
+      target_id: "t-1",
+      title: "Fix login",
+      status: "waiting",
+      created_at: 1000,
+      last_checked_at: 1020,
+      link: "https://t3.example/t-1",
+    },
+  ];
+  await store.refreshWaits(true);
+  const firstRef = store.getState().waits;
+  assert.equal(firstRef.length, 1);
+  await store.refreshWaits();
+  assert.equal(store.getState().waits, firstRef);
+
+  await store.cancelWait("w1");
+  assert.deepEqual(server.deletedWaits, ["w1"]);
+  assert.equal(store.getState().waits[0]?.status, "cancelled");
+});
+
+test("a needs_human run that settles to done elsewhere clears Needs you on the next poll", async () => {
+  put("s", "a", { status: "needs_human", handoff: { id: "h", reason: "confirm" } });
+  await open("a");
+  assert.deepEqual(needs(), ["handoff:s"]);
+  put("s", "a", { status: "done", handoff: null, final_reply: "Done elsewhere." });
+  await poll();
+  assert.deepEqual(needs(), []);
+});
+
+test("messages typed while offline are persisted, survive reload, and send once on return", async () => {
+  await open("a");
+  server.offline = true;
+  const ok = await store.sendMessage("a", "Check the deploy");
+  assert.equal(ok, true);
+  assert.equal(store.getState().reconnecting, true);
+  assert.equal(store.getState().queuedMessages.length, 1);
+  assert.ok(keptStorage.get(QUEUED_MESSAGES_KEY)?.includes("Check the deploy"));
+
+  // Simulate a page reload by importing a fresh store instance sharing the same localStorage.
+  store.stop();
+  const reloaded = await import(`${pathToFileURL(bundle)}?${crypto.randomUUID()}`);
+  store = reloaded.store;
+  assert.equal(store.getState().queuedMessages.length, 1);
+
+  // Daemon comes back; trigger start + concurrent flush calls and verify it sends exactly once.
+  server.offline = false;
+  store.start();
+  await Promise.all([store.flushQueuedMessages(), store.flushQueuedMessages(), sleep(80)]);
+  assert.equal(server.sentTasks.length, 1);
+  assert.equal(server.sentTasks[0].task, "Check the deploy");
+  assert.equal(store.getState().queuedMessages.length, 0);
+  assert.equal(keptStorage.get(QUEUED_MESSAGES_KEY), undefined);
+});
+
+test("a message whose answer was lost goes again under the same id", async () => {
+  await open("a");
+  server.loseAnswer = true;
+  assert.equal(await store.sendMessage("a", "Post it"), true);
+  assert.equal(store.getState().queuedMessages.length, 1);
+  server.loseAnswer = false;
+  await sleep(1200);
+  await sleep(100);
+  assert.equal(server.sentTasks.length, 2);
+  assert.ok(server.sentTasks[0].client_id);
+  assert.equal(server.sentTasks[0].client_id, server.sentTasks[1].client_id);
+  assert.equal(store.getState().queuedMessages.length, 0);
+});
+
+test("a waiting message the daemon refuses stays until the person sends it again or removes it", async () => {
+  await open("a");
+  server.offline = true;
+  await store.sendMessage("a", "One");
+  await store.sendMessage("a", "Two");
+  server.offline = false;
+  server.refuse = "No engine";
+  await sleep(1200);
+  assert.deepEqual(store.getState().queuedMessages.map((q) => [q.text, q.failed]), [["One", "No engine"], ["Two", "No engine"]]);
+  server.refuse = null;
+  const [one, two] = store.getState().queuedMessages;
+  store.resendQueued(one.id);
+  await sleep(60);
+  store.removeQueuedMessage(two.id);
+  assert.equal(store.getState().queuedMessages.length, 0);
+  assert.equal(server.sentTasks.at(-1).task, "One");
+});
+
+test("a watch started by a turn shows up when that turn ends", async () => {
+  put("s", "a", { status: "running" });
+  await open("a");
+  server.waits = [{ id: "w9", bot_id: "a", kind: "t3_thread", target_id: "t", title: "Fix", status: "waiting", created_at: 1 }];
+  live("s").emit?.("done", { kind: "done", status: "done", text: "Watching" });
+  await sleep(120);
+  assert.equal(store.getState().waits.length, 1);
+});
+
+test("ensureSessionLoaded expands loadedCountByBot for older turns and returns false when gone", async () => {
+  for (let i = 1; i <= 22; i++) {
+    put(`s${i}`, "a", { status: "done", created_at: 1000 + i, final_reply: `Reply ${i}` });
+  }
+  await open("a");
+  assert.equal(store.getState().loadedCountByBot.a, 16);
+  const found = await store.ensureSessionLoaded("a", "s2");
+  assert.equal(found, true);
+  assert.ok(store.getState().loadedCountByBot.a >= 21);
+  const missing = await store.ensureSessionLoaded("a", "does_not_exist");
+  assert.equal(missing, false);
+});
+
+test("humanize helpers strip markdown/URLs, resolve peer bots, and format wait lines", () => {
+  assert.equal(
+    plainPreview("**Check** [build](https://github.com/org/repo/actions/runs/123) and https://example.com/a/b/c", 80),
+    "Check build and example.com",
+  );
+  const peer = resolvePeerSession(
+    { origin: "peer", title: "Scout: check the logs" },
+    [{ id: "scout-bot", name: "Scout" }],
+  );
+  assert.equal(peer.peerBot?.id, "scout-bot");
+  assert.equal(peer.peerName, "Scout");
+  assert.equal(peer.suffix, ": check the logs");
+
+  assert.equal(
+    waitRoomText({ kind: "t3_thread", title: "Fix login", status: "unreachable" }),
+    "Can't reach T3 Code right now. Still trying.",
+  );
+  assert.equal(
+    waitRoomText({ kind: "t3_thread", title: "Fix login", status: "waiting" }),
+    "Watching T3 Code: Fix login",
+  );
 });

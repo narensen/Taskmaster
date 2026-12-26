@@ -140,6 +140,7 @@ function PaletteDialog({
             role="combobox"
             aria-expanded="true"
             aria-controls="tm-palette-list"
+            aria-activedescendant={items[active] ? `tm-palette-opt-${items[active]!.id}` : undefined}
             aria-label="Jump to a bot or page"
             placeholder="Jump to a bot, Needs you, Promises, Settings, Studio…"
             value={query}
@@ -170,6 +171,7 @@ function PaletteDialog({
             items.map((item, idx) => (
               <button
                 key={item.id}
+                id={`tm-palette-opt-${item.id}`}
                 type="button"
                 role="option"
                 aria-selected={idx === active}

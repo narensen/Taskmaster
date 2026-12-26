@@ -20,6 +20,8 @@ import {
   sameRoomWindow,
   selectLatestSettledReply,
   selectRoomDayLine,
+  selectRoomOpenWaits,
+  selectRoomQueuedMessages,
   selectRoomStatus,
   selectRoomTurnList,
   selectRoomWindow,
@@ -27,6 +29,7 @@ import {
   useRoomStore,
 } from "./roomSelectors";
 import { TurnItem } from "./TurnItem";
+import { WaitStrip } from "./WaitStrip";
 import "./room.css";
 
 const TalkView = lazy(() => import("../talk/TalkView"));
@@ -85,9 +88,18 @@ const LiveStatusLine = memo(function LiveStatusLine({
   return <span className="tm-room-status tm-tabular">{fallback}</span>;
 });
 
+function prefersReducedMotion(): boolean {
+  if (typeof document !== "undefined" && document.documentElement.dataset.motion === "reduced") return true;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+  return false;
+}
+
 export function RoomView({
   botId: rawBotId,
   focusSessionId,
+  focusSeq,
   focusPageId,
   resolvedTheme,
   composerRef,
@@ -96,6 +108,7 @@ export function RoomView({
 }: {
   botId: string;
   focusSessionId: string | null;
+  focusSeq: number;
   focusPageId: string | null;
   resolvedTheme: "light" | "dark";
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
@@ -104,6 +117,7 @@ export function RoomView({
 }) {
   const botId = normalizeBotId(rawBotId);
 
+  const ready = useStore((s) => s.ready);
   const bot = useStore(useCallback((s) => s.bots.find((b) => b.id === botId) ?? null, [botId]));
   const botName = bot?.name || "Taskmaster";
   const loadingOlder = useStore(useCallback((s) => Boolean(s.loadingOlderByBot[botId]), [botId]));
@@ -130,6 +144,14 @@ export function RoomView({
     useCallback((s) => selectTrailingCards(s, botId), [botId]),
     sameRefArray,
   );
+  const openWaits = useRoomStore(
+    useCallback((s) => selectRoomOpenWaits(s, botId), [botId]),
+    sameRefArray,
+  );
+  const queuedMessages = useRoomStore(
+    useCallback((s) => selectRoomQueuedMessages(s, botId), [botId]),
+    sameRefArray,
+  );
   const latestSettledReply = useStore(
     useCallback((s) => selectLatestSettledReply(s, botId, botName), [botId, botName]),
   );
@@ -137,12 +159,27 @@ export function RoomView({
   const [talking, setTalking] = useState(false);
   const endTalk = useCallback(() => setTalking(false), []);
   const [openPage, setOpenPage] = useState<BotPage | null>(null);
+  const [markedSessionId, setMarkedSessionId] = useState<string | null>(null);
+  const markTimerRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const topSentinelRef = useRef<HTMLDivElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const fillDraftRef = useRef<((next: string) => void) | null>(null);
+
+  const markTurn = useCallback((sessionId: string) => {
+    setMarkedSessionId(sessionId);
+    if (markTimerRef.current !== null) window.clearTimeout(markTimerRef.current);
+    markTimerRef.current = window.setTimeout(() => {
+      markTimerRef.current = null;
+      setMarkedSessionId(null);
+    }, 2200);
+  }, []);
+
+  useEffect(() => () => {
+    if (markTimerRef.current !== null) window.clearTimeout(markTimerRef.current);
+  }, []);
 
   const palette = useMemo(() => botPalette(bot), [bot]);
 
@@ -206,22 +243,55 @@ export function RoomView({
     return () => observer.disconnect();
   }, [botId, hasOlder, loadingOlder]);
 
-  // Scroll to bottom when new turns arrive, or jump to requested session.
-  const latestId = visibleIds[visibleIds.length - 1] ?? null;
+  // Scroll to requested turn (even if older than the initial page) and briefly mark it.
+  // If the turn is gone, open the room normally at the latest turn.
   useEffect(() => {
-    if (focusSessionId) {
-      followRef.current = false;
-      void store.ensureSessionLoaded(botId, focusSessionId).then(() => {
+    if (!focusSessionId) return;
+    if (!ready) return;
+    let cancelled = false;
+    followRef.current = false;
+    void store.ensureSessionLoaded(botId, focusSessionId).then((found) => {
+      if (cancelled) return;
+      if (!found) {
+        followRef.current = true;
+        const scroller = scrollRef.current;
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+        return;
+      }
+      requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          document.querySelector(`[data-session-id="${CSS.escape(focusSessionId)}"]`)?.scrollIntoView({ block: "center" });
+          if (cancelled) return;
+          const el = document.querySelector(`[data-session-id="${CSS.escape(focusSessionId)}"]`);
+          if (el) {
+            el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+            markTurn(focusSessionId);
+          } else {
+            followRef.current = true;
+            const scroller = scrollRef.current;
+            if (scroller) scroller.scrollTop = scroller.scrollHeight;
+          }
         });
       });
-      return;
-    }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [botId, focusSessionId, focusSeq, ready, markTurn]);
+
+  // Scroll to bottom when opening a room normally or when new turns / queued prompts arrive.
+  const latestId = visibleIds[visibleIds.length - 1] ?? null;
+  const queuedCount = queuedMessages.length;
+  const wroteRef = useRef({ focusSessionId, pendingPrompt, queuedCount });
+  useEffect(() => {
+    const was = wroteRef.current;
+    wroteRef.current = { focusSessionId, pendingPrompt, queuedCount };
+    // On an older turn, stay there until the person writes something.
+    const wrote = was.focusSessionId === focusSessionId && ((pendingPrompt && pendingPrompt !== was.pendingPrompt) || queuedCount > was.queuedCount);
+    if (focusSessionId && !wrote) return;
     followRef.current = true;
     const scroller = scrollRef.current;
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
-  }, [botId, latestId, pendingPrompt, focusSessionId]);
+  }, [botId, latestId, pendingPrompt, queuedCount, focusSessionId]);
 
   // Follow a growing reply while the person is at the end, and leave them alone once they scroll up.
   useEffect(() => {
@@ -266,16 +336,23 @@ export function RoomView({
   const jumpToSession = useCallback(
     (sessionId: string) => {
       followRef.current = false;
-      void store.ensureSessionLoaded(botId, sessionId).then(() => {
+      void store.ensureSessionLoaded(botId, sessionId).then((found) => {
+        if (!found) return;
         requestAnimationFrame(() => {
-          document.querySelector(`[data-session-id="${CSS.escape(sessionId)}"]`)?.scrollIntoView({
-            behavior: "smooth",
-            block: "center",
+          requestAnimationFrame(() => {
+            const el = document.querySelector(`[data-session-id="${CSS.escape(sessionId)}"]`);
+            if (el) {
+              el.scrollIntoView({
+                behavior: prefersReducedMotion() ? "auto" : "smooth",
+                block: "center",
+              });
+              markTurn(sessionId);
+            }
           });
         });
       });
     },
-    [botId],
+    [botId, markTurn],
   );
 
   const selectFutureRoutine = useCallback((routineId: string) => {
@@ -386,6 +463,8 @@ export function RoomView({
           onSelectFuture={selectFutureRoutine}
         />
 
+        <WaitStrip waits={openWaits} />
+
         <div className="tm-room-scroll" ref={scrollRef}>
           <div className="tm-room-column" ref={columnRef}>
             {openPage ? (
@@ -404,7 +483,7 @@ export function RoomView({
                 {openPage.summary && <p className="tm-page-sheet-summary">{openPage.summary}</p>}
                 <NextMarkdown text={openPage.markdown} />
               </div>
-            ) : visibleIds.length === 0 && !pendingPrompt ? (
+            ) : visibleIds.length === 0 && !pendingPrompt && queuedMessages.length === 0 ? (
               <div className="tm-empty-room" data-testid="empty-room">
                 <p className="tm-empty-greeting">
                   {bot?.greeting?.trim() || `Ask ${botName} to take something off your plate.`}
@@ -450,6 +529,7 @@ export function RoomView({
                     botId={botId}
                     bot={bot}
                     sessionId={sessionId}
+                    marked={markedSessionId === sessionId}
                   />
                 ))}
 
@@ -463,6 +543,27 @@ export function RoomView({
                     </div>
                   </div>
                 )}
+
+                {queuedMessages.map((q) => (
+                  <div key={q.id} className="tm-turn is-active" data-testid="queued-turn">
+                    <div className="tm-user-turn">
+                      <div className="tm-user-text">{q.text}</div>
+                    </div>
+                    <div className="tm-bot-turn">
+                      <p className="tm-notice-line">{q.failed ? `Not sent. ${q.failed}` : "Waiting to send…"}</p>
+                      <div className="tm-ask-actions">
+                        {q.failed && (
+                          <button type="button" className="tm-btn-text" onClick={() => store.resendQueued(q.id)}>
+                            Send again
+                          </button>
+                        )}
+                        <button type="button" className="tm-btn-text" onClick={() => store.removeQueuedMessage(q.id)}>
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
 
                 {trailingCards.map((card) => (
                   <CardAsk key={card.id} botId={botId} card={card} />

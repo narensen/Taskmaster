@@ -92,6 +92,7 @@ const Rail = memo(function Rail({
   activeBotId,
   activeView,
   addingBot,
+  newBotBtnRef,
   onToggleAddBot,
   onOpenPalette,
   onPick,
@@ -99,6 +100,7 @@ const Rail = memo(function Rail({
   activeBotId: string | null;
   activeView: "room" | "needs" | "promises" | "settings";
   addingBot: boolean;
+  newBotBtnRef: React.RefObject<HTMLButtonElement | null>;
   onToggleAddBot: (next: boolean) => void;
   onOpenPalette: () => void;
   onPick: () => void;
@@ -137,6 +139,7 @@ const Rail = memo(function Rail({
             <Search size={15} strokeWidth={1.7} aria-hidden />
           </button>
           <button
+            ref={newBotBtnRef}
             type="button"
             className="tm-icon-btn"
             aria-label="New bot"
@@ -152,7 +155,10 @@ const Rail = memo(function Rail({
 
       {addingBot && (
         <NewBotInline
-          onClose={() => onToggleAddBot(false)}
+          onClose={() => {
+            onToggleAddBot(false);
+            requestAnimationFrame(() => newBotBtnRef.current?.focus());
+          }}
           onCreated={() => {
             onToggleAddBot(false);
             onPick();
@@ -230,12 +236,14 @@ export function Shell() {
   const loc = useNextLocation();
   const defaultBotId = useStore((s) => s.defaultBotId);
   const error = useStore((s) => s.error);
+  const reconnecting = useStore((s) => s.reconnecting);
   const notices = useStore((s) => s.notices);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [addingBot, setAddingBot] = useState(false);
   const [mobileListOpen, setMobileListOpen] = useState(false);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const newBotBtnRef = useRef<HTMLButtonElement>(null);
   const closeWindowRef = useRef<(() => void) | null>(null);
 
   const onWindowStateChange = useCallback((fn: (() => void) | null) => {
@@ -281,6 +289,7 @@ export function Shell() {
         if (addingBot) {
           e.preventDefault();
           setAddingBot(false);
+          requestAnimationFrame(() => newBotBtnRef.current?.focus());
           return;
         }
         if (closeWindowRef.current) {
@@ -320,13 +329,20 @@ export function Shell() {
         activeBotId={activeBotId}
         activeView={loc.view}
         addingBot={addingBot}
+        newBotBtnRef={newBotBtnRef}
         onToggleAddBot={setAddingBot}
         onOpenPalette={openPalette}
         onPick={pickFromRail}
       />
 
       <main className="tm-stage" id="main-content">
-        {error && (
+        {reconnecting && (
+          <div className="tm-reconnect-bar" role="status" aria-live="polite" data-testid="reconnecting-bar">
+            Reconnecting…
+          </div>
+        )}
+
+        {error && !reconnecting && (
           <div className="tm-banner-error" role="alert">
             <span>{error}</span>
             <button type="button" className="tm-btn-text" onClick={() => void store.bootstrap()}>
@@ -340,6 +356,7 @@ export function Shell() {
             <RoomView
               botId={activeBotId}
               focusSessionId={loc.sessionId}
+              focusSeq={loc.focusSeq}
               focusPageId={loc.pageId}
               resolvedTheme={appearance.resolvedTheme}
               composerRef={composerRef}

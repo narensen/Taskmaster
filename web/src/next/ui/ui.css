@@ -206,6 +206,7 @@ button:disabled {
   text-decoration: underline;
   text-decoration-thickness: 1px;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
 }
 .tm-md-code {
   margin: 10px 0;
@@ -253,7 +254,7 @@ button:disabled {
 }
 .tm-ask-title { font-weight: 600; font-size: var(--text-base); color: var(--ink); }
 .tm-ask-body { margin: 0; color: var(--ink-secondary); font-size: var(--text-sm); }
-.tm-ask-meta { font-size: var(--text-sm); color: var(--muted); }
+.tm-ask-meta { font-size: var(--text-sm); color: var(--muted); overflow-wrap: anywhere; }
 .tm-ask-meta span { color: var(--ink-secondary); font-weight: 500; }
 .tm-ask-preview {
   margin: 0;

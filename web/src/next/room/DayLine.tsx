@@ -79,7 +79,16 @@ export const DayLine = memo(function DayLine({
 
   return (
     <div className="tm-dayline" role="group" aria-label="Today’s work and upcoming promises" data-testid="day-line">
-      <div className="tm-dayline-track" onMouseLeave={() => setActive(null)}>
+      <div
+        className="tm-dayline-track"
+        onMouseLeave={() => setActive(null)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && active !== null) {
+            e.stopPropagation();
+            setActive(null);
+          }
+        }}
+      >
         <span className="tm-dayline-lived" style={{ width: `${nowAt}%` }} aria-hidden />
         {marks.map(({ mark, at, label }) => (
           <button

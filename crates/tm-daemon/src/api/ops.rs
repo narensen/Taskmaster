@@ -1171,6 +1171,15 @@ pub(crate) struct StartComputerSessionBody {
     parent_session_id: Option<String>,
     #[serde(default)]
     attachments: Vec<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+/// One message with an id at a time: two windows may send the same waiting message at once.
+static TAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn client_id(raw: &Option<String>) -> Option<&str> {
+    raw.as_deref().map(str::trim).filter(|id| !id.is_empty() && id.len() <= 64)
 }
 
 pub(super) async fn list_computer_sessions(
@@ -1206,6 +1215,16 @@ pub(crate) async fn start_computer_session(
     if task.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "`task` is required"));
     }
+    let _taking = match client_id(&body.client_id) {
+        Some(id) => {
+            let guard = TAKING.lock().await;
+            if let Some(taken) = app.computer_team.turn_that_took(id) {
+                return ok(json!(taken));
+            }
+            Some(guard)
+        }
+        None => None,
+    };
     let bot = crate::bots::BotStore::global().resolve_or_default(body.bot_id.as_deref());
     let explicit_harness = body
         .harness
@@ -1263,6 +1282,9 @@ pub(crate) async fn start_computer_session(
             Some(bot.id),
         )
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    if let Some(id) = client_id(&body.client_id) {
+        app.computer_team.note_taken(&session.id, id);
+    }
     app.supabase.wake_sync();
     ok(json!(session))
 }
@@ -1441,6 +1463,8 @@ pub(crate) async fn ask_computer_session(
 #[derive(Deserialize)]
 pub(crate) struct SteerComputerSessionBody {
     text: String,
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 /// Steer a running job: the instruction reaches the worker with its next tool result.
@@ -1449,9 +1473,17 @@ pub(crate) async fn steer_computer_session(
     UrlPath(id): UrlPath<String>,
     Json(body): Json<SteerComputerSessionBody>,
 ) -> Reply {
-    let outcome = app.computer_team.steer(&id, body.text);
+    let _taking = TAKING.lock().await;
+    let sent_as = client_id(&body.client_id);
+    if sent_as.is_some_and(|sent| app.computer_team.turn_that_took(sent).is_some()) {
+        return ok(json!({ "outcome": "queued" }));
+    }
+    let outcome = app.computer_team.steer(&id, body.text.clone());
     if outcome == crate::computer_team::SteerOutcome::Rejected {
         return Err(fail(StatusCode::CONFLICT, "This job isn't running, so there is nothing to steer."));
+    }
+    if let Some(sent) = sent_as {
+        app.computer_team.note_taken(&id, sent);
     }
     app.supabase.wake_sync();
     ok(json!({ "outcome": outcome }))

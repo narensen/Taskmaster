@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo, useState } from "react";
-import { Check, ChevronRight, Copy, Download, ExternalLink, FileText, RotateCcw } from "lucide-react";
+import { Check, ChevronRight, Copy, Download, ExternalLink, FileText, Play, RotateCcw } from "lucide-react";
 import { api, type Bot, type ComputerSession, type SessionNotice } from "../../api";
-import { store } from "../store/clientStore";
+import { store, useStore } from "../store/clientStore";
 import {
   catchUpText,
   checkedItems,
@@ -10,10 +10,14 @@ import {
   humanizeFailure,
   isBotFirst,
   isNonUserSession,
+  isPeerSession,
   nonUserSessionLabel,
+  resolvePeerSession,
   unconfirmedNote,
   type CheckState,
 } from "../store/humanize";
+import { go } from "../store/router";
+import { DEFAULT_BOT_ID } from "../store/selectors";
 import { CardAsk, HandoffAsk, LimitAsk } from "../ui/AskView";
 import { BotMark } from "../ui/BotMark";
 import { NextMarkdown } from "../ui/NextMarkdown";
@@ -35,18 +39,22 @@ export const TurnItem = memo(function TurnItem({
   botId,
   bot,
   sessionId,
+  marked = false,
 }: {
   botId: string;
   bot: Bot | null;
   sessionId: string;
+  marked?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
+  const [carryingOn, setCarryingOn] = useState(false);
 
   // Up to ~80 mounted turns × ~6 store updates/sec; one O(1) subscription per turn via WeakMap indexes.
   const { summary, detail, cards, retrying } = useRoomStore(
     useCallback((s) => selectTurnSlice(s, botId, sessionId), [botId, sessionId]),
     sameTurnSlice,
   );
+  const bots = useStore((s) => s.bots);
 
   const turn: ComputerSession | null = detail ?? null;
   const status = turn?.status ?? summary?.status ?? "done";
@@ -60,6 +68,12 @@ export const TurnItem = memo(function TurnItem({
     return list.length === 0 ? EMPTY_CHECKS : list;
   }, [isSettled, verification]);
 
+  const peerInfo = useMemo(() => {
+    const src = turn ?? summary;
+    if (!src || !isPeerSession(src)) return null;
+    return resolvePeerSession(src, bots);
+  }, [turn, summary, bots]);
+
   if (!summary) return null;
 
   const nonUser = isNonUserSession(turn ?? summary);
@@ -69,7 +83,7 @@ export const TurnItem = memo(function TurnItem({
   const unconfirmed = status === "done" ? unconfirmedNote(verification) : null;
   const finalReply = turn?.final_reply ?? "";
   const handoff = turn?.handoff ?? summary.handoff ?? null;
-  const limit = turn?.limit ?? null;
+  const limit = turn?.limit ?? summary.limit ?? null;
   const rawError = turn?.error ?? summary.error ?? null;
 
   const copyReply = () => {
@@ -80,10 +94,21 @@ export const TurnItem = memo(function TurnItem({
     });
   };
 
+  const carryOn = async () => {
+    if (carryingOn) return;
+    setCarryingOn(true);
+    try {
+      await store.sendMessage(botId, "carry on");
+    } finally {
+      setCarryingOn(false);
+    }
+  };
+
   return (
     <article
-      className={`tm-turn ${isSettled ? "is-settled" : "is-active"} ${botFirst ? "is-bot-first" : ""}`}
+      className={`tm-turn ${isSettled ? "is-settled" : "is-active"} ${botFirst ? "is-bot-first" : ""} ${marked ? "is-marked" : ""}`}
       data-session-id={summary.id}
+      data-marked={marked ? "true" : undefined}
       data-testid={`turn-${summary.id}`}
     >
       {botFirst ? (
@@ -96,6 +121,30 @@ export const TurnItem = memo(function TurnItem({
             </time>
           ) : null}
         </header>
+      ) : peerInfo ? (
+        <div className="tm-origin-divider" data-testid="peer-divider">
+          <span className="tm-origin-line" aria-hidden />
+          <span className="tm-origin-label">
+            {"Asked by "}
+            {peerInfo.peerBot ? (
+              <button
+                type="button"
+                className="tm-peer-link"
+                onClick={() => {
+                  const target = peerInfo.peerBot!.id;
+                  go(target === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(target)}`);
+                }}
+              >
+                {peerInfo.peerName}
+              </button>
+            ) : (
+              peerInfo.peerName
+            )}
+            {peerInfo.suffix}
+            {summary.created_at ? ` · ${formatClock(summary.created_at * 1000)}` : ""}
+          </span>
+          <span className="tm-origin-line" aria-hidden />
+        </div>
       ) : nonUser ? (
         <div className="tm-origin-divider" data-testid="scheduled-divider">
           <span className="tm-origin-line" aria-hidden />
@@ -195,8 +244,26 @@ export const TurnItem = memo(function TurnItem({
           <HandoffAsk sessionId={summary.id} handoff={handoff} />
         )}
 
-        {status === "paused" && turn && limit && (
-          <LimitAsk botId={botId} session={turn} />
+        {status === "paused" && (
+          <LimitAsk botId={botId} session={turn ?? summary} />
+        )}
+
+        {status === "interrupted" && (
+          <div className="tm-ask" role="status" data-testid={`turn-interrupted-${summary.id}`}>
+            <div className="tm-ask-title">Interrupted before finishing.</div>
+            <p className="tm-ask-body">This work stopped mid-way, such as during a restart. You can ask the bot to pick it back up.</p>
+            <div className="tm-ask-actions">
+              <button
+                type="button"
+                className="tm-btn-accent"
+                disabled={carryingOn}
+                onClick={() => void carryOn()}
+              >
+                <Play size={13} strokeWidth={1.8} aria-hidden />
+                <span>{carryingOn ? "Sending…" : "Carry on"}</span>
+              </button>
+            </div>
+          </div>
         )}
 
         {status === "failed" && turn && (

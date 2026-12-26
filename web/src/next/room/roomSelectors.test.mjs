@@ -199,4 +199,20 @@ describe("roomSelectors narrow subscriptions", () => {
     assert.equal(dismissedWin.watchId, null);
     assert.equal(dismissedWin.session, null);
   });
+
+  it("reuses cached dayLine when only running sessions update and invalidates when a session settles", () => {
+    const s1 = makeSummary({ id: "s-1", bot_id: "taskmaster-pa", status: "done" });
+    const sLive = makeSummary({ id: "live-1", bot_id: "taskmaster-pa", status: "running", created_at: Math.floor(Date.now() / 1000) });
+    const stateA = makeState({ sessions: [s1, sLive] });
+    const stateB = makeState({ sessions: [s1, { ...sLive, step_count: 9 }] });
+    const stateC = makeState({ sessions: [s1, { ...sLive, status: "done" }] });
+
+    const dayA = mod.selectRoomDayLine(stateA, "taskmaster-pa");
+    const dayB = mod.selectRoomDayLine(stateB, "taskmaster-pa");
+    const dayC = mod.selectRoomDayLine(stateC, "taskmaster-pa");
+
+    assert.equal(dayA, dayB);
+    assert.notEqual(dayA, dayC);
+    assert.equal(dayC.past.length, dayA.past.length + 1);
+  });
 });

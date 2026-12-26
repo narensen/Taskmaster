@@ -148,6 +148,7 @@ const SAMPLES = [
   "Links: [web](https://example.com/a), [local](src/app.ts:42), [bad](javascript:alert(1)), https://example.com/x., www.example.org, file:///tmp/my%20file.txt, ~/notes.md, /home/user/report.txt)",
   "Inline code: `plain`, `https://example.com`, `/home/user/a.ts`, `src/foo/bar.ts:10`, **nested *em* and `code`**, ![shot](https://example.com/a.png)",
   "Plain with www.example.com and no other punctuation",
+  "HTML escape: <script>alert(1)</script> & <img src=x onerror=alert(1)> and `<b>code</b>`\n\n## <Heading & \"Title\">\n\n| Col <1> | Col & 2 |\n| --- | --- |\n| <a>x</a> | y & z |\n\n```html\n<div class=\"x\">a & b</div>\n```\n\n- <li>item</li> & [link <b>txt</b>](https://example.com/?a=1&b=2)",
   [
     "## Result 1",
     "",
@@ -244,6 +245,15 @@ describe("NextMarkdown incremental parsing", () => {
     }
     assert.ok(state.frozen.length >= 6, `expected >= 6 frozen blocks, got ${state.frozen.length}`);
     assert.ok(state.open.length <= 2, `expected <= 2 open blocks, got ${state.open.length}`);
+  });
+
+  it("escapes raw HTML in blocks and inline spans identically to one-shot rendering", () => {
+    const htmlSample = "<script>alert(1)</script>\n\n`<b>raw</b>`\n\n```html\n<img onerror=1>\n```";
+    const markup = renderToStaticMarkup(React.createElement(NextMarkdown, { text: htmlSample }));
+    assert.ok(!markup.includes("<script>"), "raw <script> must be escaped");
+    assert.ok(markup.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert.ok(markup.includes("&lt;b&gt;raw&lt;/b&gt;"));
+    assert.ok(markup.includes("&lt;img onerror=1&gt;"));
   });
 
   it("recovers cleanly on text reset or mid-text edit", () => {

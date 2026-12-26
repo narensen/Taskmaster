@@ -240,6 +240,16 @@ const MarkdownBlockView = memo(function MarkdownBlockView({ block }: { block: Md
   }
 });
 
+const FrozenMarkdownBlocks = memo(function FrozenMarkdownBlocks({ blocks }: { blocks: MdBlock[] }) {
+  return (
+    <>
+      {blocks.map((block, idx) => (
+        <MarkdownBlockView key={idx} block={block} />
+      ))}
+    </>
+  );
+});
+
 export function NextMarkdownBlocks({ blocks }: { blocks: MdBlock[] }) {
   return (
     <div className="tm-md">
@@ -258,5 +268,13 @@ export const NextMarkdown = memo(function NextMarkdown({ text }: { text: string 
     stateRef.current = parsed;
   }, [parsed]);
 
-  return <NextMarkdownBlocks blocks={parsed.blocks} />;
+  const frozenCount = parsed.frozen.length;
+  return (
+    <div className="tm-md">
+      {frozenCount > 0 && <FrozenMarkdownBlocks blocks={parsed.frozen} />}
+      {parsed.open.map((block, idx) => (
+        <MarkdownBlockView key={frozenCount + idx} block={block} />
+      ))}
+    </div>
+  );
 });

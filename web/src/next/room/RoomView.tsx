@@ -33,6 +33,22 @@ const TalkView = lazy(() => import("../talk/TalkView"));
 
 const EMPTY_PAGES: BotPage[] = [];
 
+/** Pre-blend the room tint wash into an opaque sRGB value so scrolling stays on a single opaque layer. */
+function blendRoomBg(accentHex: string, theme: "light" | "dark"): string {
+  const m = /^#?([0-9a-f]{6})$/i.exec(accentHex.trim());
+  const base = theme === "dark" ? [17, 17, 16] : [247, 246, 242];
+  if (!m) return `rgb(${base[0]}, ${base[1]}, ${base[2]})`;
+  const hex = m[1]!;
+  const ar = parseInt(hex.slice(0, 2), 16);
+  const ag = parseInt(hex.slice(2, 4), 16);
+  const ab = parseInt(hex.slice(4, 6), 16);
+  const alpha = theme === "dark" ? 0.042 : 0.032;
+  const r = Math.round(base[0]! * (1 - alpha) + ar * alpha);
+  const g = Math.round(base[1]! * (1 - alpha) + ag * alpha);
+  const b = Math.round(base[2]! * (1 - alpha) + ab * alpha);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
 /** 1 tick/sec for 1 mounted room header while running; updates only its own text node. */
 const RunningStatusText = memo(function RunningStatusText({ startUnix }: { startUnix: number }) {
   const spanRef = useRef<HTMLSpanElement>(null);
@@ -216,17 +232,26 @@ export function RoomView({
     // position for that by itself. Only going up right after real input is the person's doing.
     let last = scroller.scrollTop;
     let touched = -Infinity;
+    let cachedScrollHeight = scroller.scrollHeight;
+    let cachedClientHeight = scroller.clientHeight;
     const onInput = () => { touched = performance.now(); };
     const inputs = ["wheel", "touchmove", "pointerdown", "keydown"] as const;
     for (const name of inputs) scroller.addEventListener(name, onInput, { passive: true });
     const onScroll = () => {
       const top = scroller.scrollTop;
-      if (scroller.scrollHeight - top - scroller.clientHeight < 80) followRef.current = true;
-      else if (top < last && performance.now() - touched < 1200) followRef.current = false;
+      const dist = cachedScrollHeight - top - cachedClientHeight;
+      if (dist < 80) followRef.current = true;
+      else if (top < last && (performance.now() - touched < 1200 || scroller.scrollHeight === cachedScrollHeight)) {
+        followRef.current = false;
+      }
       last = top;
     };
     const observer = new ResizeObserver(() => {
-      if (followRef.current) scroller.scrollTop = scroller.scrollHeight;
+      cachedScrollHeight = scroller.scrollHeight;
+      cachedClientHeight = scroller.clientHeight;
+      if (followRef.current && cachedScrollHeight - scroller.scrollTop - cachedClientHeight > 1) {
+        scroller.scrollTop = cachedScrollHeight;
+      }
     });
     scroller.addEventListener("scroll", onScroll, { passive: true });
     observer.observe(scroller);
@@ -266,6 +291,7 @@ export function RoomView({
         "--bot-btn-bg": palette.buttonBg,
         "--bot-btn-ink": palette.onButton,
         "--bot-accent-ink": resolvedTheme === "dark" ? palette.accentDark : palette.accentLight,
+        "--room-painted-bg": blendRoomBg(palette.accent, resolvedTheme),
       }) as CSSProperties,
     [palette, resolvedTheme],
   );

@@ -276,10 +276,40 @@ function sameMarks(a: readonly DayMark[], b: readonly DayMark[]): boolean {
   return true;
 }
 
+const dayLineCache = new Map<
+  string,
+  {
+    settledKey: string;
+    routines: ComputerRoutine[];
+    dayBucket: number;
+    value: RoomDayLineSlice;
+  }
+>();
+
+function settledSessionsKey(sessions: ComputerSessionSummary[]): string {
+  let key = "";
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i]!;
+    if (s.status === "running" || s.status === "needs_human" || s.status === "paused") continue;
+    if (s.origin === "checkin") continue;
+    key += `${s.id}:${s.status}:${s.finished_at ?? s.created_at}:${s.title ?? ""}|`;
+  }
+  return key;
+}
+
 export function selectRoomDayLine(state: StoreState, botId: string): RoomDayLineSlice {
   const botSessions = getBotSessions(state.sessions, botId);
   const botRoutines = getBotRoutines(state.routines, botId);
-  return selectDayLine(botSessions, botRoutines, Date.now());
+  const nowMs = Date.now();
+  const dayBucket = Math.floor(nowMs / 60_000);
+  const key = settledSessionsKey(botSessions);
+  const cached = dayLineCache.get(botId);
+  if (cached && cached.settledKey === key && cached.routines === botRoutines && cached.dayBucket === dayBucket) {
+    return cached.value;
+  }
+  const value = selectDayLine(botSessions, botRoutines, nowMs);
+  dayLineCache.set(botId, { settledKey: key, routines: botRoutines, dayBucket, value });
+  return value;
 }
 
 export function sameRoomDayLine(a: RoomDayLineSlice, b: RoomDayLineSlice): boolean {

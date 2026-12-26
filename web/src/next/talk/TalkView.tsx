@@ -16,6 +16,31 @@ import "./talk.css";
 const ACK_AFTER_MS = 2200;
 const SPOKEN_LIMIT = 420;
 const POINTS = 160;
+const LEVEL_EPSILON = 0.002;
+
+function buildWavePath(phaseOffset: number): string {
+  let d = "";
+  for (let i = 0; i <= POINTS; i++) {
+    const x = i / POINTS;
+    const away = Math.abs(x - 0.5) * 2;
+    // Flat under the bot's feet, strongest beside it, calm at the edges.
+    const reach = Math.sin(Math.PI * Math.min(1, Math.max(0, (away - 0.1) / 0.8)));
+    const y = 40 + Math.sin(away * 26 + phaseOffset) * reach * 34;
+    d += `${i ? "L" : "M"}${(x * 1000).toFixed(1)} ${y.toFixed(2)}`;
+  }
+  return d;
+}
+
+const WAVE_A_D = buildWavePath(0);
+const WAVE_B_D = buildWavePath(Math.PI / 2);
+
+function isMotionReduced(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    document.documentElement.dataset.motion === "reduced" ||
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 /** The spoken part of a reply: whole sentences up to a limit. The rest is in the chat. */
 export function spokenPart(reply: string): string {
@@ -39,9 +64,13 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   const voice = useRef<VoiceController | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const pause = useRef<number | undefined>(undefined);
-  const stage = useRef<HTMLButtonElement>(null);
-  const wave = useRef<SVGPathElement>(null);
+  const markRef = useRef<HTMLSpanElement>(null);
+  const mouthRef = useRef<HTMLSpanElement>(null);
+  const baseLine = useRef<HTMLSpanElement>(null);
+  const waveA = useRef<SVGSVGElement>(null);
+  const waveB = useRef<SVGSVGElement>(null);
   const level = useRef(0);
+  const wakeAnim = useRef<(() => void) | null>(null);
   const awaiting = useRef<{ before: string | null } | null>(null);
   const alive = useRef(true);
 
@@ -110,10 +139,14 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
 
   useEffect(() => {
     alive.current = true;
+    document.documentElement.dataset.talkOpen = "true";
     const vc = new VoiceController({
       onPhase: setPhase,
       onInterim: setInterim,
-      onLevel: (n) => { level.current = n; },
+      onLevel: (n) => {
+        level.current = n;
+        if (n > LEVEL_EPSILON) wakeAnim.current?.();
+      },
       onTranscript: (text) => void heardRef.current(text),
       onError: (message) => setProblem(message),
     });
@@ -131,6 +164,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     void vc.startListening({ autoVad: true });
     return () => {
       alive.current = false;
+      delete document.documentElement.dataset.talkOpen;
       vc.dispose();
       voice.current = null;
       el?.close();
@@ -172,36 +206,113 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     return () => window.clearTimeout(t);
   }, [phase]);
 
-  // One path of 160 points, once a frame, only while this screen is open.
-  useEffect(() => {
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.motion === "reduced";
-    let frame = 0;
-    let eased = 0;
-    const tick = (t: number) => {
-      eased += (level.current - eased) * 0.22;
-      stage.current?.style.setProperty("--level", eased.toFixed(3));
-      if (!still && wave.current) {
-        let d = "";
-        for (let i = 0; i <= POINTS; i++) {
-          const x = i / POINTS;
-          const away = Math.abs(x - 0.5) * 2;
-          // Flat under the bot's feet, strongest beside it, calm at the edges.
-          const reach = Math.sin(Math.PI * Math.min(1, Math.max(0, (away - 0.1) / 0.8)));
-          const y = 40 + Math.sin(away * 26 - t / 130) * reach * eased * 34;
-          d += `${i ? "L" : "M"}${(x * 1000).toFixed(1)} ${y.toFixed(2)}`;
-        }
-        wave.current.setAttribute("d", d);
-      }
-      frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, []);
-
   const working = asked && status === "running";
   const needs = session?.status === "needs_human" && session.handoff ? session.handoff : null;
   const mood: BotMoodState =
     phase === "speaking" ? "speaking" : phase === "listening" ? "listening" : needs ? "waiting" : working || phase === "processing" ? "working" : "rest";
+  const moodRef = useRef<BotMoodState>(mood);
+  moodRef.current = mood;
+
+  // Clear any inline level transforms when switching away from listening/speaking.
+  useEffect(() => {
+    if (mood !== "listening" && mood !== "speaking" && markRef.current) {
+      markRef.current.style.transform = "";
+    }
+    if (mood !== "speaking" && mouthRef.current) {
+      mouthRef.current.style.transform = "";
+    }
+  }, [mood]);
+
+  // Demand-driven transform/opacity wave & voice bounce: runs only while audio level > 0 and page is visible.
+  useEffect(() => {
+    let frame = 0;
+    let eased = 0;
+
+    const resetVisuals = () => {
+      if (baseLine.current) baseLine.current.style.opacity = "1";
+      if (waveA.current) {
+        waveA.current.style.visibility = "hidden";
+        waveA.current.style.opacity = "0";
+        waveA.current.style.transform = "scaleY(0)";
+      }
+      if (waveB.current) {
+        waveB.current.style.visibility = "hidden";
+        waveB.current.style.opacity = "0";
+        waveB.current.style.transform = "scaleY(0)";
+      }
+      if (markRef.current) markRef.current.style.transform = "";
+      if (mouthRef.current) mouthRef.current.style.transform = "";
+    };
+
+    const stop = () => {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+    };
+
+    const tick = (t: number) => {
+      frame = 0;
+      if (document.hidden || isMotionReduced()) {
+        eased = 0;
+        resetVisuals();
+        return;
+      }
+      eased += (level.current - eased) * 0.22;
+      if (level.current <= LEVEL_EPSILON && eased < LEVEL_EPSILON) {
+        eased = 0;
+        resetVisuals();
+        return;
+      }
+      const vis = Math.min(1, eased * 5);
+      if (baseLine.current) baseLine.current.style.opacity = (1 - vis * 0.85).toFixed(3);
+      if (waveA.current) {
+        waveA.current.style.visibility = "visible";
+        waveA.current.style.opacity = vis.toFixed(3);
+        waveA.current.style.transform = `scaleY(${(Math.cos(t / 130) * eased).toFixed(4)})`;
+      }
+      if (waveB.current) {
+        waveB.current.style.visibility = "visible";
+        waveB.current.style.opacity = (vis * 0.45).toFixed(3);
+        waveB.current.style.transform = `scaleY(${(Math.sin(t / 130) * eased).toFixed(4)})`;
+      }
+      const curMood = moodRef.current;
+      if (markRef.current) {
+        if (curMood === "listening") {
+          markRef.current.style.transform = `rotate(-3deg) scale(${(1 + eased * 0.05).toFixed(4)})`;
+        } else if (curMood === "speaking") {
+          markRef.current.style.transform = `translateY(${(eased * -9).toFixed(2)}px)`;
+        } else {
+          markRef.current.style.transform = "";
+        }
+      }
+      if (mouthRef.current && curMood === "speaking") {
+        mouthRef.current.style.transform = `scaleY(${(0.2 + eased * 1.6).toFixed(4)})`;
+      }
+      frame = requestAnimationFrame(tick);
+    };
+
+    const start = () => {
+      if (frame || document.hidden || isMotionReduced()) return;
+      frame = requestAnimationFrame(tick);
+    };
+
+    wakeAnim.current = start;
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop();
+      } else if (level.current > LEVEL_EPSILON || eased > LEVEL_EPSILON) {
+        start();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      wakeAnim.current = null;
+      document.removeEventListener("visibilitychange", onVisibility);
+      stop();
+    };
+  }, []);
   const step = working ? session?.steps[session.steps.length - 1] : undefined;
   const line = needs
     ? "Needs your answer"
@@ -243,12 +354,18 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       <div className="tm-talk-heard">{interim || heard}</div>
 
       <div className="tm-talk-ground">
-        <button type="button" className="tm-talk-bot" onClick={tap} aria-label={line} ref={stage}>
-          <BotMark bot={bot} state={mood} size={220} />
+        <button type="button" className="tm-talk-bot" onClick={tap} aria-label={line}>
+          <BotMark bot={bot} state={mood} size={220} markRef={markRef} mouthRef={mouthRef} />
         </button>
-        <svg className="tm-talk-line" viewBox="0 0 1000 80" preserveAspectRatio="none" aria-hidden>
-          <path ref={wave} d="M0 40L1000 40" vectorEffect="non-scaling-stroke" />
-        </svg>
+        <div className="tm-talk-line" aria-hidden>
+          <span className="tm-talk-line-base" ref={baseLine} />
+          <svg className="tm-talk-wave" ref={waveA} viewBox="0 0 1000 80" preserveAspectRatio="none">
+            <path d={WAVE_A_D} vectorEffect="non-scaling-stroke" />
+          </svg>
+          <svg className="tm-talk-wave tm-talk-wave-echo" ref={waveB} viewBox="0 0 1000 80" preserveAspectRatio="none">
+            <path d={WAVE_B_D} vectorEffect="non-scaling-stroke" />
+          </svg>
+        </div>
       </div>
 
       <div className="tm-talk-foot">

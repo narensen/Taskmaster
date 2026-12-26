@@ -7,6 +7,7 @@
 
 pub mod oauth;
 
+use std::error::Error as _;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,6 +19,42 @@ use tm_dictionary::{Extension, Grant};
 
 const DEFAULT_T3_MCP_ENDPOINT: &str = "http://127.0.0.1:3773/mcp";
 pub const T3_CONNECTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(45);
+const LAUNCH_RECOVERY_ATTEMPTS: usize = 5;
+const LAUNCH_RECOVERY_DELAY: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum T3ErrorKind {
+    NotRunning,
+    NotAuthorized,
+    TimedOut,
+    Other,
+}
+
+pub fn classify_error(err: &anyhow::Error) -> T3ErrorKind {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("not authorized")
+        || msg.contains("denied access")
+        || msg.contains("rejected the mcp credential")
+        || msg.contains("(401)")
+        || msg.contains("(403)")
+    {
+        return T3ErrorKind::NotAuthorized;
+    }
+    if msg.contains("timed out") || msg.contains("timeout") {
+        return T3ErrorKind::TimedOut;
+    }
+    if msg.contains("not running")
+        || msg.contains("unreachable")
+        || msg.contains("connection refused")
+        || msg.contains("unavailable")
+    {
+        return T3ErrorKind::NotRunning;
+    }
+    T3ErrorKind::Other
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct T3CodeConfig {
@@ -37,8 +74,19 @@ pub struct T3CodeConfig {
     pub protocol_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_tools: Vec<String>,
+    /// Tools whose discovered `inputSchema.properties` includes `clientRequestId`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idempotent_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced_at: Option<u64>,
+}
+
+impl T3CodeConfig {
+    pub fn supports_client_request_id(&self, tool_name: &str) -> bool {
+        self.idempotent_tools.iter().any(|t| t == tool_name)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -332,8 +380,21 @@ fn discover_tools(mut cfg: T3CodeConfig) -> Result<T3CodeConfig> {
     let (_, list) = rpc(&agent, &cfg, Some(&session), 2, "tools/list", json!({}))?;
     cfg.protocol_version = Some(session.version);
     cfg.mcp_server_version = init["serverInfo"]["version"].as_str().map(str::to_owned);
-    cfg.cached_tools = list["tools"].as_array().context("Missing T3 Code tool list")?
-        .iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect();
+    let tools_arr = list["tools"].as_array().context("Missing T3 Code tool list")?;
+    cfg.cached_tools = tools_arr
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    cfg.idempotent_tools = tools_arr
+        .iter()
+        .filter_map(|t| {
+            let name = t["name"].as_str()?;
+            let has_key = t
+                .pointer("/inputSchema/properties/clientRequestId")
+                .is_some();
+            has_key.then(|| name.to_owned())
+        })
+        .collect();
     if cfg.cached_tools.is_empty() {
         bail!("No tools discovered. Check the T3 Code endpoint and token, then sync again.");
     }
@@ -463,9 +524,37 @@ struct Session {
 
 fn transport_error(error: ureq::Error) -> anyhow::Error {
     match error {
-        ureq::Error::Status(401, _) => anyhow::anyhow!("T3 Code rejected the MCP credential. Reconnect in Devices → T3 Code MCP."),
-        ureq::Error::Status(403, _) => anyhow::anyhow!("T3 Code denied access. Check the MCP permissions in T3 Code."),
-        _ => anyhow::anyhow!("T3 Code request failed. Check the endpoint and connection."),
+        ureq::Error::Status(401, _) => {
+            anyhow::anyhow!("T3 Code is not authorized (401). Reconnect in Devices → T3 Code MCP.")
+        }
+        ureq::Error::Status(403, _) => {
+            anyhow::anyhow!("T3 Code denied access (403). Check MCP permissions in Devices → T3 Code MCP.")
+        }
+        ureq::Error::Status(code, _) => {
+            anyhow::anyhow!("T3 Code returned HTTP {code}. Check T3 Code and try again.")
+        }
+        ureq::Error::Transport(t) => {
+            let msg = t.to_string().to_ascii_lowercase();
+            let is_timeout = msg.contains("timed out")
+                || msg.contains("timeout")
+                || matches!(
+                    t.source()
+                        .and_then(|s| s.downcast_ref::<std::io::Error>())
+                        .map(|e| e.kind()),
+                    Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+                );
+            if is_timeout {
+                anyhow::anyhow!("T3 Code timed out waiting for a reply. Check T3 Code or try again.")
+            } else if matches!(
+                t.kind(),
+                ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns
+            ) || msg.contains("connection refused")
+            {
+                anyhow::anyhow!("T3 Code is not running or its MCP server is unreachable. Open T3 Code and check Devices → T3 Code MCP.")
+            } else {
+                anyhow::anyhow!("T3 Code request failed: {t}")
+            }
+        }
     }
 }
 
@@ -518,29 +607,28 @@ fn initialize(agent: &ureq::Agent, cfg: &T3CodeConfig) -> Result<(Session, Value
 }
 
 pub fn call_t3_mcp_tool(tool_name: &str, arguments: Value) -> Result<Value> {
-    call_with_config(&load_config(), tool_name, arguments)
+    call_with_config_timeout(&load_config(), tool_name, arguments, READ_TIMEOUT)
 }
 
 fn call_with_config(cfg: &T3CodeConfig, name: &str, arguments: Value) -> Result<Value> {
+    call_with_config_timeout(cfg, name, arguments, READ_TIMEOUT)
+}
+
+fn call_with_config_timeout(
+    cfg: &T3CodeConfig,
+    name: &str,
+    arguments: Value,
+    timeout: Duration,
+) -> Result<Value> {
     parse_host_port(&cfg.endpoint).context("Invalid MCP endpoint")?;
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(20)).build();
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(timeout).build();
     let (session, _) = initialize(&agent, cfg)?;
     let (_, result) = rpc(&agent, cfg, Some(&session), 2, "tools/call", json!({ "name": name, "arguments": arguments }))?;
     if result["isError"] == true || result["ok"] == false { bail!("T3 Code rejected the requested tool call."); }
     Ok(result)
 }
 
-/// Look up T3 Code's `projectId` for a local repo path via `t3_project_list`.
-fn resolve_t3_project_id(project_path: &str, environment_id: Option<&str>) -> Result<String> {
-    let target = project_path.trim().trim_end_matches('/');
-    if target.is_empty() {
-        bail!("Select a T3 Code project.");
-    }
-    let mut args = json!({ "limit": 50 });
-    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
-        args["environmentId"] = json!(env_id);
-    }
-    let raw = read_tool("t3_project_list", args)?;
+fn extract_mcp_payload(raw: &Value) -> Value {
     let text_blob = raw
         .get("content")
         .and_then(Value::as_array)
@@ -548,40 +636,189 @@ fn resolve_t3_project_id(project_path: &str, environment_id: Option<&str>) -> Re
         .and_then(|c| c.get("text"))
         .and_then(Value::as_str)
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let inner = raw.get("structuredContent").or(text_blob.as_ref()).unwrap_or(&raw);
+    raw.get("structuredContent")
+        .cloned()
+        .or(text_blob)
+        .unwrap_or_else(|| raw.clone())
+}
+
+fn read_tool_with_config(cfg: &T3CodeConfig, name: &str, args: Value) -> Result<Value> {
+    if cfg.cached_tools.iter().any(|n| n == "tool_call") && !cfg.cached_tools.iter().any(|n| n == name) {
+        call_with_config_timeout(cfg, "tool_call", json!({ "name": name, "arguments": args }), READ_TIMEOUT)
+    } else {
+        call_with_config_timeout(cfg, name, args, READ_TIMEOUT)
+    }
+}
+
+/// Match a T3 Code project by exact path, then exact name, then unique partial name.
+/// Returns candidate names if ambiguous.
+fn resolve_t3_project_id_with_config(
+    cfg: &T3CodeConfig,
+    project_query: &str,
+    environment_id: Option<&str>,
+) -> Result<String> {
+    let target = project_query.trim().trim_end_matches('/');
+    if target.is_empty() {
+        bail!("Select a T3 Code project.");
+    }
+    let mut args = json!({ "limit": 50 });
+    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+        args["environmentId"] = json!(env_id);
+    }
+    let raw = read_tool_with_config(cfg, "t3_project_list", args)?;
+    let inner = extract_mcp_payload(&raw);
     let list = inner
         .get("projects")
         .or_else(|| inner.get("items"))
-        .and_then(Value::as_array).context("Missing T3 Code project list.")?;
-    let target_name = Path::new(target)
+        .and_then(Value::as_array)
+        .context("Missing T3 Code project list.")?;
+
+    struct ProjectInfo {
+        id: String,
+        name: String,
+        path: String,
+    }
+    let projects: Vec<ProjectInfo> = list
+        .iter()
+        .filter_map(|item| {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("projectId"))
+                .and_then(Value::as_str)?
+                .to_string();
+            let path = item
+                .get("workspaceRoot")
+                .or_else(|| item.get("cwd"))
+                .or_else(|| item.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_string();
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    Path::new(&path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&id)
+                        .to_string()
+                });
+            Some(ProjectInfo { id, name, path })
+        })
+        .collect();
+
+    // 1. Exact path match.
+    if let Some(p) = projects.iter().find(|p| !p.path.is_empty() && p.path == target) {
+        return Ok(p.id.clone());
+    }
+
+    // 2. Exact name match (either against full query or its path basename).
+    let target_lower = target.to_ascii_lowercase();
+    let target_basename = Path::new(target)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let mut matches = Vec::new();
-    for item in list {
-        let id = item
-            .get("id")
-            .or_else(|| item.get("projectId"))
-            .and_then(Value::as_str);
-        let p = item
-            .get("workspaceRoot")
-            .or_else(|| item.get("cwd"))
-            .or_else(|| item.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim_end_matches('/');
-        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-        if let Some(id) = id {
-            if p == target { return Ok(id.to_string()); }
-            if p.is_empty() && !target_name.is_empty() && name.eq_ignore_ascii_case(target_name) {
-                matches.push(id);
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let exact_name: Vec<&ProjectInfo> = projects
+        .iter()
+        .filter(|p| {
+            let nl = p.name.to_ascii_lowercase();
+            nl == target_lower || (!target_basename.is_empty() && nl == target_basename)
+        })
+        .collect();
+    if exact_name.len() == 1 {
+        return Ok(exact_name[0].id.clone());
+    }
+    if exact_name.len() > 1 {
+        let names = exact_name.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+        bail!("Multiple T3 Code projects match `{target}`: {names}. Specify which one you want.");
+    }
+
+    // 3. Unique partial name (or path) match.
+    let partial: Vec<&ProjectInfo> = projects
+        .iter()
+        .filter(|p| {
+            p.name.to_ascii_lowercase().contains(&target_lower)
+                || (!p.path.is_empty() && p.path.to_ascii_lowercase().contains(&target_lower))
+        })
+        .collect();
+    match partial.as_slice() {
+        [only] => Ok(only.id.clone()),
+        [] => bail!("No T3 Code project matched `{target}`. Check the project name or path."),
+        many => {
+            let names = many
+                .iter()
+                .take(8)
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("Multiple T3 Code projects match `{target}`: {names}. Specify which one you want.");
+        }
+    }
+}
+
+/// Default to the most recently used T3 Code project when the person named none.
+fn resolve_most_recent_t3_project_id(
+    cfg: &T3CodeConfig,
+    environment_id: Option<&str>,
+) -> Option<String> {
+    let mut args = json!({ "limit": 5, "allProjects": true });
+    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+        args["environmentId"] = json!(env_id);
+    }
+    if let Ok(raw) = read_tool_with_config(cfg, "t3_thread_list", args) {
+        let inner = extract_mcp_payload(&raw);
+        if let Some(items) = inner
+            .get("threads")
+            .or_else(|| inner.get("items"))
+            .and_then(Value::as_array)
+        {
+            for item in items {
+                if let Some(pid) = item
+                    .get("projectId")
+                    .or_else(|| item.get("project_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(pid.to_string());
+                }
             }
         }
     }
-    match matches.as_slice() {
-        [id] => Ok(id.to_string()),
-        _ => bail!("Could not match the selected project in T3 Code. Check the project and environment."),
+    if let Some(ref saved) = cfg.last_project_id
+        && !saved.trim().is_empty()
+    {
+        return Some(saved.clone());
     }
+    let mut pargs = json!({ "limit": 20 });
+    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+        pargs["environmentId"] = json!(env_id);
+    }
+    if let Ok(raw) = read_tool_with_config(cfg, "t3_project_list", pargs) {
+        let inner = extract_mcp_payload(&raw);
+        if let Some(list) = inner
+            .get("projects")
+            .or_else(|| inner.get("items"))
+            .and_then(Value::as_array)
+            && let Some(first) = list.first()
+            && let Some(id) = first
+                .get("id")
+                .or_else(|| first.get("projectId"))
+                .and_then(Value::as_str)
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_t3_project_id(project_path: &str, environment_id: Option<&str>) -> Result<String> {
+    resolve_t3_project_id_with_config(&load_config(), project_path, environment_id)
 }
 
 fn derive_thread_title(req: &T3PromptRequest) -> String {
@@ -597,131 +834,350 @@ fn derive_thread_title(req: &T3PromptRequest) -> String {
     }
 }
 
-/// Dispatch once. Never change the clipboard or replay an uncertain delivery.
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_thread_timestamp_unix(item: &Value) -> Option<u64> {
+    for key in ["createdAt", "created_at", "updatedAt", "updated_at"] {
+        if let Some(v) = item.get(key) {
+            if let Some(n) = v.as_u64() {
+                return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+            }
+            if let Some(s) = v.as_str()
+                && let Some(ts) = crate::time::parse_rfc3339(s)
+            {
+                return Some(ts);
+            }
+        }
+    }
+    None
+}
+
+fn find_launched_thread(
+    cfg: &T3CodeConfig,
+    project_id: Option<&str>,
+    environment_id: Option<&str>,
+    expected_title: &str,
+    started_at_unix: u64,
+) -> Option<(String, Option<String>)> {
+    let want = expected_title.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    let min_ts = started_at_unix.saturating_sub(15);
+
+    let check_items = |raw: &Value| -> Option<(String, Option<String>)> {
+        let inner = extract_mcp_payload(raw);
+        let items = inner
+            .get("threads")
+            .or_else(|| inner.get("matches"))
+            .or_else(|| inner.get("items"))
+            .or_else(|| inner.get("results"))
+            .and_then(Value::as_array)?;
+        for item in items {
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if title != want {
+                continue;
+            }
+            if let Some(ts) = parse_thread_timestamp_unix(item)
+                && ts < min_ts
+            {
+                continue;
+            }
+            if let Some(id) = item
+                .get("threadId")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let link = item.get("link").and_then(Value::as_str).map(str::to_string);
+                return Some((id.to_string(), link));
+            }
+        }
+        None
+    };
+
+    // 1. Check project thread list.
+    let mut list_args = json!({ "limit": 20 });
+    if let Some(pid) = project_id {
+        list_args["projectId"] = json!(pid);
+    } else {
+        list_args["allProjects"] = json!(true);
+    }
+    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+        list_args["environmentId"] = json!(env_id);
+    }
+    if let Ok(raw) = read_tool_with_config(cfg, "t3_thread_list", list_args)
+        && let Some(found) = check_items(&raw)
+    {
+        return Some(found);
+    }
+
+    // 2. Also check thread search by title.
+    let mut search_args = json!({ "query": expected_title, "limit": 10 });
+    if let Some(pid) = project_id {
+        search_args["projectId"] = json!(pid);
+    }
+    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+        search_args["environmentId"] = json!(env_id);
+    }
+    if let Ok(raw) = read_tool_with_config(cfg, "t3_thread_search", search_args)
+        && let Some(found) = check_items(&raw)
+    {
+        return Some(found);
+    }
+
+    None
+}
+
+fn extract_launch_result(raw: &Value) -> Result<Option<(String, Option<String>)>> {
+    if raw.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+        bail!("T3 Code rejected the coding request.");
+    }
+    let inner = extract_mcp_payload(raw);
+    if inner["ok"] == false {
+        bail!("T3 Code declined the coding request.");
+    }
+    let thread_id = inner
+        .get("threadId")
+        .or_else(|| inner.get("thread_id"))
+        .or_else(|| inner.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let link = inner.get("link").and_then(Value::as_str).map(str::to_string);
+    Ok(thread_id.map(|id| (id, link)))
+}
+
+/// Dispatch a prompt to T3 Code. Passes `clientRequestId` when supported by the tool schema,
+/// recovers uncertain launches by checking list + search over ~30s, and retries once ONLY when
+/// idempotency (`clientRequestId`) is supported.
 pub fn dispatch_prompt(req: &T3PromptRequest, default_project: Option<&Path>) -> Result<T3PromptResult> {
+    let cfg = sync_if_version_changed()?;
+    dispatch_prompt_with_config(
+        &cfg,
+        req,
+        default_project,
+        LAUNCH_TIMEOUT,
+        LAUNCH_RECOVERY_ATTEMPTS,
+        LAUNCH_RECOVERY_DELAY,
+    )
+}
+
+pub(crate) fn dispatch_prompt_with_config(
+    cfg: &T3CodeConfig,
+    req: &T3PromptRequest,
+    default_project: Option<&Path>,
+    launch_timeout: Duration,
+    recovery_attempts: usize,
+    recovery_delay: Duration,
+) -> Result<T3PromptResult> {
     let goal = req.goal.trim();
     if goal.is_empty() {
         bail!("`goal` is required for t3_code_prompt");
     }
     let crafted_prompt = craft_t3_prompt(req, default_project);
-    let cfg = sync_if_version_changed()?;
+    let client_request_id = format!(
+        "tm-{}",
+        crate::secret::random_hex(8).unwrap_or_else(|_| format!("{}", unix_now_secs()))
+    );
 
-    if is_mcp_reachable() {
-        // Continue an existing/selected T3 Code thread via `t3_thread_send`.
-        if let Some(tid) = req.thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let mut send_args = json!({
-                "threadId": tid,
-                "message": crafted_prompt,
-                "mode": req
-                    .send_mode
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| matches!(*s, "auto" | "queue" | "steer" | "restart"))
-                    .unwrap_or("auto"),
-            });
-            if let Some(env_id) = req.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                send_args["environmentId"] = json!(env_id);
-            }
-            let mcp_res = dispatch_once(&cfg, "t3_thread_send", send_args);
-            match mcp_res {
-                Ok(raw) if !raw.get("isError").and_then(Value::as_bool).unwrap_or(false) => {
-                    let text_blob = raw
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.first())
-                        .and_then(|c| c.get("text"))
-                        .and_then(Value::as_str)
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                    let inner = raw.get("structuredContent").or(text_blob.as_ref()).unwrap_or(&raw);
-                    if inner["ok"] == false { bail!("T3 Code declined the coding request."); }
-                    let link = inner.get("link").and_then(Value::as_str).map(str::to_string);
-                    return Ok(T3PromptResult {
-                        ok: true,
-                        mode: "mcp_send".to_string(),
-                        crafted_prompt,
-                        thread_id: Some(tid.to_string()),
-                        link,
-                        raw: Some(raw),
-                        note: None,
-                    });
-                }
-                Ok(_) => bail!("T3 Code rejected the thread update."),
-                Err(e) => return Err(e.context("Delivery unconfirmed. Check the thread before resending.")),
-            }
-        }
-
-        let mut launch_args = json!({
-            "title": derive_thread_title(req),
+    // Continue an existing/selected T3 Code thread via `t3_thread_send`.
+    if let Some(tid) = req.thread_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut send_args = json!({
+            "threadId": tid,
             "message": crafted_prompt,
+            "mode": req
+                .send_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| matches!(*s, "auto" | "queue" | "steer" | "restart"))
+                .unwrap_or("auto"),
         });
-        let target_proj = req
-            .project_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| default_project.and_then(|p| p.to_str()));
-        if let Some(proj) = target_proj {
-            let pid = resolve_t3_project_id(proj, req.environment_id.as_deref())?;
-            launch_args["projectId"] = json!(pid);
-        }
-        if let Some(ws) = req.workspace_strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            launch_args["workspaceStrategy"] = json!({ "type": ws });
+        if cfg.supports_client_request_id("t3_thread_send") {
+            send_args["clientRequestId"] = json!(client_request_id);
         }
         if let Some(env_id) = req.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            launch_args["environmentId"] = json!(env_id);
+            send_args["environmentId"] = json!(env_id);
         }
-        if let Some(model) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
-            launch_args["modelSelection"] = json!({ "model": model });
-        }
-
-        let mcp_res = dispatch_once(&cfg, "t3_thread_launch", launch_args);
+        let mcp_res = dispatch_once_with_timeout(cfg, "t3_thread_send", send_args, SEND_TIMEOUT);
         match mcp_res {
-            Ok(raw) => {
-                let is_err = raw.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                if !is_err {
-                    let text_blob = raw
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.first())
-                        .and_then(|c| c.get("text"))
-                        .and_then(Value::as_str)
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                    let inner = raw.get("structuredContent").or(text_blob.as_ref()).unwrap_or(&raw);
-                    if inner["ok"] == false { bail!("T3 Code declined the coding request."); }
-                    let thread_id = inner
-                        .get("threadId")
-                        .or_else(|| inner.get("thread_id"))
-                        .or_else(|| inner.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    if thread_id.as_deref().is_none_or(|id| id.trim().is_empty()) { bail!("Launch unconfirmed. Check T3 Code before retrying."); }
-                    let link = inner
-                        .get("link")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    return Ok(T3PromptResult {
-                        ok: true,
-                        mode: "mcp".to_string(),
-                        crafted_prompt,
-                        thread_id,
-                        link,
-                        raw: Some(raw),
-                        note: None,
-                    });
+            Ok(raw) if !raw.get("isError").and_then(Value::as_bool).unwrap_or(false) => {
+                let inner = extract_mcp_payload(&raw);
+                if inner["ok"] == false {
+                    bail!("T3 Code declined the coding request.");
                 }
+                let link = inner.get("link").and_then(Value::as_str).map(str::to_string);
+                return Ok(T3PromptResult {
+                    ok: true,
+                    mode: "mcp_send".to_string(),
+                    crafted_prompt,
+                    thread_id: Some(tid.to_string()),
+                    link,
+                    raw: Some(raw),
+                    note: None,
+                });
             }
-            Err(e) => return Err(e.context("Launch unconfirmed. Check T3 Code before retrying.")),
+            Ok(_) => bail!("T3 Code rejected the thread update."),
+            Err(e) => {
+                if matches!(classify_error(&e), T3ErrorKind::NotAuthorized | T3ErrorKind::NotRunning) {
+                    return Err(e);
+                }
+                return Err(e.context("Delivery unconfirmed. Check the thread before resending."));
+            }
         }
     }
-    bail!("T3 Code is unavailable. Check the app and connection in Devices.")
+
+    let title = derive_thread_title(req);
+    let mut launch_args = json!({
+        "title": title,
+        "message": crafted_prompt,
+    });
+    let resolved_pid = if let Some(proj) = req
+        .project_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(resolve_t3_project_id_with_config(cfg, proj, req.environment_id.as_deref())?)
+    } else {
+        // Default to the most recently used T3 project if the person named none.
+        resolve_most_recent_t3_project_id(cfg, req.environment_id.as_deref()).or_else(|| {
+            default_project
+                .and_then(|p| p.to_str())
+                .and_then(|p| resolve_t3_project_id_with_config(cfg, p, req.environment_id.as_deref()).ok())
+        })
+    };
+    if let Some(ref pid) = resolved_pid {
+        launch_args["projectId"] = json!(pid);
+    }
+    let has_idempotency = cfg.supports_client_request_id("t3_thread_launch");
+    if has_idempotency {
+        launch_args["clientRequestId"] = json!(client_request_id);
+    }
+    if let Some(ws) = req.workspace_strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        launch_args["workspaceStrategy"] = json!({ "type": ws });
+    }
+    if let Some(env_id) = req.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        launch_args["environmentId"] = json!(env_id);
+    }
+    if let Some(model) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        launch_args["modelSelection"] = json!({ "model": model });
+    }
+
+    let launch_started_unix = unix_now_secs();
+    let first_err = match dispatch_once_with_timeout(cfg, "t3_thread_launch", launch_args.clone(), launch_timeout) {
+        Ok(raw) => match extract_launch_result(&raw)? {
+            Some((tid, link)) => {
+                return Ok(T3PromptResult {
+                    ok: true,
+                    mode: "mcp".to_string(),
+                    crafted_prompt,
+                    thread_id: Some(tid),
+                    link,
+                    raw: Some(raw),
+                    note: None,
+                });
+            }
+            None => anyhow::anyhow!("T3 Code returned no thread id for the launch."),
+        },
+        Err(e) => {
+            if matches!(classify_error(&e), T3ErrorKind::NotAuthorized | T3ErrorKind::NotRunning) {
+                return Err(e);
+            }
+            e
+        }
+    };
+
+    // Uncertain launch: automatically check list + search for the thread over ~30s.
+    let attempts = recovery_attempts.max(1);
+    for attempt in 0..attempts {
+        if let Some((found_id, found_link)) = find_launched_thread(
+            cfg,
+            resolved_pid.as_deref(),
+            req.environment_id.as_deref(),
+            &title,
+            launch_started_unix,
+        ) {
+            return Ok(T3PromptResult {
+                ok: true,
+                mode: "mcp".to_string(),
+                crafted_prompt,
+                thread_id: Some(found_id),
+                link: found_link,
+                raw: None,
+                note: Some("Confirmed started after delayed response.".to_string()),
+            });
+        }
+        if attempt + 1 < attempts && !recovery_delay.is_zero() {
+            std::thread::sleep(recovery_delay);
+        }
+    }
+
+    // Not found after recovery window: retry once ONLY if idempotency (`clientRequestId`) is supported.
+    if has_idempotency {
+        if let Ok(raw) = dispatch_once_with_timeout(cfg, "t3_thread_launch", launch_args, launch_timeout)
+            && let Ok(Some((tid, link))) = extract_launch_result(&raw)
+        {
+            return Ok(T3PromptResult {
+                ok: true,
+                mode: "mcp".to_string(),
+                crafted_prompt,
+                thread_id: Some(tid),
+                link,
+                raw: Some(raw),
+                note: Some("Started on idempotent retry.".to_string()),
+            });
+        }
+        if let Some((found_id, found_link)) = find_launched_thread(
+            cfg,
+            resolved_pid.as_deref(),
+            req.environment_id.as_deref(),
+            &title,
+            launch_started_unix,
+        ) {
+            return Ok(T3PromptResult {
+                ok: true,
+                mode: "mcp".to_string(),
+                crafted_prompt,
+                thread_id: Some(found_id),
+                link: found_link,
+                raw: None,
+                note: Some("Confirmed started after idempotent retry.".to_string()),
+            });
+        }
+    }
+
+    Err(first_err.context("Launch unconfirmed: T3 Code did not confirm the new thread. Check T3 Code before retrying."))
 }
 
 // A transport failure may arrive after the server accepted the message.
+#[cfg(test)]
 fn dispatch_once(cfg: &T3CodeConfig, name: &str, args: Value) -> Result<Value> {
+    dispatch_once_with_timeout(cfg, name, args, SEND_TIMEOUT)
+}
+
+fn dispatch_once_with_timeout(
+    cfg: &T3CodeConfig,
+    name: &str,
+    args: Value,
+    timeout: Duration,
+) -> Result<Value> {
     if cfg.cached_tools.iter().any(|t| t == name) {
-        call_with_config(cfg, name, args)
+        call_with_config_timeout(cfg, name, args, timeout)
     } else if cfg.cached_tools.iter().any(|t| t == "tool_call") {
-        call_with_config(cfg, "tool_call", json!({ "name": name, "arguments": args }))
+        call_with_config_timeout(cfg, "tool_call", json!({ "name": name, "arguments": args }), timeout)
     } else {
         bail!("Sync T3 Code in Devices before sending a prompt.")
     }
@@ -836,18 +1292,232 @@ pub fn read_thread(thread_id: &str, environment_id: Option<&str>) -> Result<Valu
     read_tool("t3_thread_read", args)
 }
 
-/// A short, explicit request can be answered with a single read-only MCP call.
-/// Leave compound instructions to the bot so their additional intent is preserved.
-pub fn wants_workspace(task: &str) -> bool {
+/// Probe a T3 Code thread once for the daemon wait loop.
+pub fn probe_thread(thread_id: &str, environment_id: Option<&str>) -> crate::waits::ProbeResult {
+    probe_thread_with_config(&load_config(), thread_id, environment_id)
+}
+
+pub(crate) fn probe_thread_with_config(
+    cfg: &T3CodeConfig,
+    thread_id: &str,
+    environment_id: Option<&str>,
+) -> crate::waits::ProbeResult {
+    let mut args = json!({ "threadId": thread_id });
+    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+        args["environmentId"] = json!(env_id);
+    }
+    let raw = match read_tool_with_config(cfg, "t3_thread_read", args) {
+        Ok(v) => v,
+        Err(err) => {
+            return crate::waits::ProbeResult::Unreachable {
+                reason: format!("{err:#}"),
+            };
+        }
+    };
+    let inner = extract_mcp_payload(&raw);
+    let thread = inner.get("thread").unwrap_or(&inner);
+    let state = thread
+        .get("status")
+        .or_else(|| thread.get("state"))
+        .or_else(|| inner.get("status"))
+        .or_else(|| thread.get("latestRunStatus"))
+        .and_then(Value::as_str)
+        .unwrap_or("running")
+        .to_ascii_lowercase();
+    let link = thread
+        .get("link")
+        .or_else(|| inner.get("link"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let last_message = extract_last_thread_message(thread).or_else(|| extract_last_thread_message(&inner));
+
+    match state.as_str() {
+        "completed" | "done" | "finished" => crate::waits::ProbeResult::Finished {
+            state,
+            last_message,
+            link,
+        },
+        "failed" | "error" | "aborted" | "cancelled" => crate::waits::ProbeResult::Failed {
+            state,
+            last_message,
+            link,
+        },
+        "needs_input" | "waiting_input" | "waiting_for_user" | "approval" | "blocked" | "paused" => {
+            crate::waits::ProbeResult::NeedsYou {
+                state,
+                last_message,
+                link,
+            }
+        }
+        "idle" => {
+            let run_status = thread
+                .get("latestRunStatus")
+                .or_else(|| inner.get("latestRunStatus"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if run_status == "failed" || run_status == "error" {
+                crate::waits::ProbeResult::Failed {
+                    state: run_status,
+                    last_message,
+                    link,
+                }
+            } else if run_status == "completed" || run_status == "done" || last_message.is_some() {
+                crate::waits::ProbeResult::Finished {
+                    state: "completed".into(),
+                    last_message,
+                    link,
+                }
+            } else {
+                crate::waits::ProbeResult::Running { state, link }
+            }
+        }
+        _ => crate::waits::ProbeResult::Running { state, link },
+    }
+}
+
+fn extract_last_thread_message(obj: &Value) -> Option<String> {
+    if let Some(arr) = obj.get("messages").and_then(Value::as_array) {
+        for msg in arr.iter().rev() {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "user" {
+                continue;
+            }
+            if let Some(txt) = msg
+                .get("text")
+                .or_else(|| msg.get("content"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(txt.to_string());
+            }
+        }
+    }
+    for key in ["lastMessage", "latestMessage", "summary", "error"] {
+        if let Some(txt) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(txt.to_string());
+        }
+    }
+    None
+}
+
+pub fn plain_thread_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "running" | "working" | "in_progress" | "queued" | "starting" => "running",
+        "completed" | "done" | "finished" => "done",
+        "failed" | "error" | "aborted" | "cancelled" => "failed",
+        "needs_input" | "waiting_input" | "waiting_for_user" | "approval" | "blocked" | "paused" => {
+            "needs input"
+        }
+        _ => "idle",
+    }
+}
+
+pub fn format_thread_markdown_line(title: &str, status: &str, link: Option<&str>) -> String {
+    let clean_title = title.replace(['\n', '\r', '[', ']'], " ").trim().to_string();
+    let label = if clean_title.is_empty() {
+        "Untitled thread".to_string()
+    } else {
+        clean_title
+    };
+    let status_word = plain_thread_status(status);
+    if let Some(url) = link.map(str::trim).filter(|u| {
+        u.starts_with("https://") || u.starts_with("http://") || u.starts_with("t3://")
+    }) {
+        format!("- [{label}]({url}) — {status_word}")
+    } else {
+        format!("- {label} — {status_word}")
+    }
+}
+
+fn normalize_workspace_phrase(task: &str) -> String {
     let words = task.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
     let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let words = words.strip_prefix("can you ").or_else(|| words.strip_prefix("could you ")).unwrap_or(&words);
+    let words = words
+        .strip_prefix("can you ")
+        .or_else(|| words.strip_prefix("could you "))
+        .unwrap_or(&words);
     let words = words.strip_prefix("please ").unwrap_or(words);
-    let words = words.strip_suffix(" please").unwrap_or(words);
-    matches!(words, "open t3" | "open t3 code" | "open t3code" | "open t3 mcp" |
-        "open t3 code mcp" | "open t3 via mcp" | "open t3 through mcp" |
-        "show my five most recent t3 code threads and their status" |
-        "show t3 threads" | "list t3 threads" | "show my t3 threads" | "open t3 threads")
+    words.strip_suffix(" please").unwrap_or(words).to_string()
+}
+
+/// True when the person explicitly asked to open the T3 Code desktop app.
+pub fn wants_app_open(task: &str) -> bool {
+    matches!(
+        normalize_workspace_phrase(task).as_str(),
+        "open t3" | "open t3 code" | "open t3code"
+    )
+}
+
+/// A short, explicit request can be answered directly without a full model turn.
+/// Leave compound instructions to the bot so their additional intent is preserved.
+pub fn wants_workspace(task: &str) -> bool {
+    matches!(
+        normalize_workspace_phrase(task).as_str(),
+        "open t3"
+            | "open t3 code"
+            | "open t3code"
+            | "open t3 mcp"
+            | "open t3 code mcp"
+            | "open t3 via mcp"
+            | "open t3 through mcp"
+            | "show my five most recent t3 code threads and their status"
+            | "show t3 threads"
+            | "list t3 threads"
+            | "show my t3 threads"
+            | "open t3 threads"
+    )
+}
+
+/// Open the installed T3 Code desktop app using the same detached-spawn pattern as `launch_host_desktop_app`.
+pub fn open_t3_app() -> Result<String> {
+    if cfg!(test) {
+        bail!("T3 Code desktop app is not opened during unit tests.");
+    }
+    if let Some(bin) = detect_binary() {
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.env_remove("ELECTRON_RUN_AS_NODE");
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn()
+            .with_context(|| format!("Could not launch T3 Code from `{}`", bin.display()))?;
+        return Ok("Opened T3 Code.".to_string());
+    }
+    crate::virtual_desktop::launch_host_desktop_app("T3 Code")
+        .map(|_| "Opened T3 Code.".to_string())
+        .map_err(|_| anyhow::anyhow!("Could not open T3 Code — the desktop app was not found on this machine."))
+}
+
+pub fn workspace_reply_for(task: &str) -> Result<String> {
+    if wants_app_open(task) {
+        let open_line = match open_t3_app() {
+            Ok(line) => line,
+            Err(err) => format!("Could not open T3 Code ({err})."),
+        };
+        let mut reply = open_line;
+        if let Ok(result) = list_threads(None, None, 3, None)
+            && let Some(threads) = result["threads"].as_array()
+            && !threads.is_empty()
+        {
+            for thread in threads.iter().take(3) {
+                let title = thread["title"].as_str().unwrap_or_default();
+                let status = thread["status"].as_str().unwrap_or_default();
+                let link = thread["link"].as_str();
+                reply.push('\n');
+                reply.push_str(&format_thread_markdown_line(title, status, link));
+            }
+        }
+        return Ok(reply);
+    }
+    workspace_reply()
 }
 
 pub fn workspace_reply() -> Result<String> {
@@ -856,14 +1526,13 @@ pub fn workspace_reply() -> Result<String> {
     if threads.is_empty() {
         return Ok("Connected to T3 Code over MCP. No recent threads were returned.".into());
     }
-    let mut reply = String::from("Recent T3 Code threads · MCP\n");
+    let mut reply = String::from("Recent T3 Code threads");
     for thread in threads.iter().take(5) {
-        let title = thread["title"].as_str().unwrap_or_default().replace(['\n','\r'], " ");
+        let title = thread["title"].as_str().unwrap_or_default();
         let status = thread["status"].as_str().unwrap_or_default();
-        reply.push_str(&format!("\n- {title} · {status}"));
-        if let Some(link) = thread["link"].as_str().filter(|link| link.starts_with("https://") || link.starts_with("t3://")) {
-            reply.push_str(&format!(" · {link}"));
-        }
+        let link = thread["link"].as_str();
+        reply.push('\n');
+        reply.push_str(&format_thread_markdown_line(title, status, link));
     }
     Ok(reply)
 }
@@ -1104,5 +1773,379 @@ mod tests {
 
         cfg.connector_version = Some("2.1.0".to_string());
         assert!(needs_version_sync(&cfg, Some("0.1.15")));
+    }
+
+    #[tokio::test]
+    async fn launch_timeout_then_found_via_recovery() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let created: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        let created_c = Arc::clone(&created);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = Router::new().route(
+            "/mcp",
+            post(move |Json(body): Json<Value>| {
+                let created = Arc::clone(&created_c);
+                async move {
+                    let method = body["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "initialize" => json!({"protocolVersion": "2025-06-18"}),
+                        "notifications/initialized" => json!({}),
+                        "tools/call" => {
+                            let name = body["params"]["name"].as_str().unwrap_or("");
+                            let args = &body["params"]["arguments"];
+                            match name {
+                                "t3_thread_launch" => {
+                                    // Record the thread as created, then stall past the client timeout.
+                                    let title = args["title"].as_str().unwrap_or("").to_string();
+                                    *created.lock().unwrap() = Some(("th-recovered-1".into(), title));
+                                    tokio::time::sleep(Duration::from_millis(600)).await;
+                                    json!({"ok": true, "threadId": "th-recovered-1"})
+                                }
+                                "t3_thread_list" | "t3_thread_search" => {
+                                    let items = if let Some((id, title)) = created.lock().unwrap().clone() {
+                                        vec![json!({
+                                            "id": id,
+                                            "title": title,
+                                            "status": "running",
+                                            "link": format!("t3://thread/{id}"),
+                                            "createdAt": unix_now_secs(),
+                                        })]
+                                    } else {
+                                        vec![]
+                                    };
+                                    json!({"structuredContent": {"threads": items}})
+                                }
+                                "t3_project_list" => {
+                                    json!({"structuredContent": {"projects": [{"id": "proj-1", "name": "Taskmaster", "workspaceRoot": "/tmp/taskmaster"}]}})
+                                }
+                                _ => json!({"ok": true}),
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    (
+                        [("mcp-session-id", "test-session")],
+                        Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})),
+                    )
+                }
+            }),
+        );
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        let cfg = T3CodeConfig {
+            endpoint,
+            cached_tools: vec![
+                "t3_thread_launch".into(),
+                "t3_thread_list".into(),
+                "t3_thread_search".into(),
+                "t3_project_list".into(),
+            ],
+            ..Default::default()
+        };
+        let req = T3PromptRequest {
+            goal: "Fix flaky test".into(),
+            thread_id: None,
+            send_mode: None,
+            project_path: Some("Taskmaster".into()),
+            context: None,
+            files: vec![],
+            workspace_strategy: None,
+            environment_id: None,
+            model: None,
+            title: Some("Fix flaky test".into()),
+        };
+
+        let res = tokio::task::spawn_blocking(move || {
+            dispatch_prompt_with_config(
+                &cfg,
+                &req,
+                None,
+                Duration::from_millis(150),
+                3,
+                Duration::from_millis(20),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        handle.abort();
+
+        assert!(res.ok);
+        assert_eq!(res.thread_id.as_deref(), Some("th-recovered-1"));
+        assert_eq!(res.link.as_deref(), Some("t3://thread/th-recovered-1"));
+        assert!(res.note.as_deref().unwrap_or("").contains("Confirmed started"));
+    }
+
+    #[tokio::test]
+    async fn launch_timeout_not_found_retries_once_only_when_idempotent() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let seen_keys: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_keys);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = Router::new().route(
+            "/mcp",
+            post(move |Json(body): Json<Value>| {
+                let seen = Arc::clone(&seen_c);
+                async move {
+                    let method = body["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "initialize" => json!({"protocolVersion": "2025-06-18"}),
+                        "notifications/initialized" => json!({}),
+                        "tools/call" => {
+                            let name = body["params"]["name"].as_str().unwrap_or("");
+                            let args = &body["params"]["arguments"];
+                            match name {
+                                "t3_thread_launch" => {
+                                    let key = args
+                                        .get("clientRequestId")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string);
+                                    let attempt = {
+                                        let mut guard = seen.lock().unwrap();
+                                        guard.push(key);
+                                        guard.len()
+                                    };
+                                    if attempt == 1 {
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        json!({"ok": true})
+                                    } else {
+                                        json!({"structuredContent": {"ok": true, "threadId": "th-retry-ok", "link": "t3://thread/th-retry-ok"}})
+                                    }
+                                }
+                                "t3_thread_list" | "t3_thread_search" => {
+                                    json!({"structuredContent": {"threads": []}})
+                                }
+                                _ => json!({"ok": true}),
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    (
+                        [("mcp-session-id", "test-session")],
+                        Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})),
+                    )
+                }
+            }),
+        );
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        let req = T3PromptRequest {
+            goal: "Add metric".into(),
+            thread_id: None,
+            send_mode: None,
+            project_path: None,
+            context: None,
+            files: vec![],
+            workspace_strategy: None,
+            environment_id: None,
+            model: None,
+            title: Some("Add metric".into()),
+        };
+
+        // Case 1: clientRequestId supported -> retries once with the EXACT same key.
+        let cfg_idem = T3CodeConfig {
+            endpoint: endpoint.clone(),
+            cached_tools: vec![
+                "t3_thread_launch".into(),
+                "t3_thread_list".into(),
+                "t3_thread_search".into(),
+            ],
+            idempotent_tools: vec!["t3_thread_launch".into()],
+            ..Default::default()
+        };
+        let req1 = req.clone();
+        let res1 = tokio::task::spawn_blocking(move || {
+            dispatch_prompt_with_config(
+                &cfg_idem,
+                &req1,
+                None,
+                Duration::from_millis(120),
+                2,
+                Duration::from_millis(10),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(res1.thread_id.as_deref(), Some("th-retry-ok"));
+        {
+            let keys = seen_keys.lock().unwrap();
+            assert_eq!(keys.len(), 2);
+            assert!(keys[0].is_some());
+            assert_eq!(keys[0], keys[1], "retry must reuse the exact same clientRequestId");
+        }
+
+        // Case 2: clientRequestId NOT supported -> does NOT retry; returns unconfirmed error.
+        seen_keys.lock().unwrap().clear();
+        let cfg_no_idem = T3CodeConfig {
+            endpoint,
+            cached_tools: vec![
+                "t3_thread_launch".into(),
+                "t3_thread_list".into(),
+                "t3_thread_search".into(),
+            ],
+            idempotent_tools: vec![],
+            ..Default::default()
+        };
+        let err = tokio::task::spawn_blocking(move || {
+            dispatch_prompt_with_config(
+                &cfg_no_idem,
+                &req,
+                None,
+                Duration::from_millis(120),
+                2,
+                Duration::from_millis(10),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        handle.abort();
+
+        assert!(format!("{err:#}").to_ascii_lowercase().contains("unconfirmed"));
+        assert_eq!(seen_keys.lock().unwrap().len(), 1, "must not retry launch without clientRequestId");
+    }
+
+    #[tokio::test]
+    async fn project_matching_path_exact_partial_ambiguous_and_recent_default() {
+        use axum::{Json, Router, routing::post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = Router::new().route(
+            "/mcp",
+            post(|Json(body): Json<Value>| async move {
+                let method = body["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({"protocolVersion": "2025-06-18"}),
+                    "notifications/initialized" => json!({}),
+                    "tools/call" => match body["params"]["name"].as_str().unwrap_or("") {
+                        "t3_project_list" => json!({"structuredContent": {"projects": [
+                            {"id": "p-tm", "name": "Taskmaster", "workspaceRoot": "/home/user/Taskmaster"},
+                            {"id": "p-web", "name": "web-app", "workspaceRoot": "/home/user/web-app"},
+                            {"id": "p-mob", "name": "mobile-app", "workspaceRoot": "/home/user/mobile-app"}
+                        ]}}),
+                        "t3_thread_list" => json!({"structuredContent": {"threads": [
+                            {"id": "th-recent", "projectId": "p-mob", "title": "Recent", "status": "idle"}
+                        ]}}),
+                        _ => json!({}),
+                    },
+                    _ => json!({}),
+                };
+                (
+                    [("mcp-session-id", "s1")],
+                    Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})),
+                )
+            }),
+        );
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let cfg = T3CodeConfig { endpoint, ..Default::default() };
+
+        tokio::task::spawn_blocking(move || {
+            // 1. Exact path
+            assert_eq!(resolve_t3_project_id_with_config(&cfg, "/home/user/Taskmaster/", None).unwrap(), "p-tm");
+            // 2. Exact name
+            assert_eq!(resolve_t3_project_id_with_config(&cfg, "taskmaster", None).unwrap(), "p-tm");
+            // 3. Unique partial name
+            assert_eq!(resolve_t3_project_id_with_config(&cfg, "mobile", None).unwrap(), "p-mob");
+            // 4. Ambiguous partial name returns candidate names
+            let ambig = resolve_t3_project_id_with_config(&cfg, "app", None).unwrap_err().to_string();
+            assert!(ambig.contains("web-app") && ambig.contains("mobile-app"), "got: {ambig}");
+            // 5. Most recently used project when none named
+            assert_eq!(resolve_most_recent_t3_project_id(&cfg, None).as_deref(), Some("p-mob"));
+        })
+        .await
+        .unwrap();
+        handle.abort();
+    }
+
+    #[test]
+    fn thread_list_formats_markdown_links_without_bare_urls() {
+        let line = format_thread_markdown_line(
+            "Fix [OAuth] flow",
+            "completed",
+            Some("https://t3.example.com/threads/very-long-url-id-1234567890"),
+        );
+        assert_eq!(
+            line,
+            "- [Fix  OAuth  flow](https://t3.example.com/threads/very-long-url-id-1234567890) — done"
+        );
+        assert!(!line.contains(" · https://"), "must format as markdown link, not bare URL");
+        assert!(wants_app_open("open T3 Code"));
+        assert!(!wants_app_open("list t3 threads"));
+    }
+
+    #[tokio::test]
+    async fn actionable_errors_separate_not_running_unauthorized_and_timeout() {
+        use axum::{Router, http::StatusCode, routing::post};
+
+        // 1. Unauthorized (401)
+        let l401 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep401 = format!("http://{}/mcp", l401.local_addr().unwrap());
+        let h401 = tokio::spawn(async move {
+            let app = Router::new().route("/mcp", post(|| async { StatusCode::UNAUTHORIZED }));
+            axum::serve(l401, app).await.unwrap();
+        });
+
+        // 2. Timeout
+        let lto = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let epto = format!("http://{}/mcp", lto.local_addr().unwrap());
+        let hto = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/mcp",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    StatusCode::OK
+                }),
+            );
+            axum::serve(lto, app).await.unwrap();
+        });
+
+        // 3. Not running (closed ephemeral port)
+        let lclosed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let epclosed = format!("http://{}/mcp", lclosed.local_addr().unwrap());
+        drop(lclosed);
+
+        tokio::task::spawn_blocking(move || {
+            let e1 = call_with_config_timeout(
+                &T3CodeConfig { endpoint: ep401, ..Default::default() },
+                "t3_thread_list",
+                json!({}),
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+            assert_eq!(classify_error(&e1), T3ErrorKind::NotAuthorized);
+
+            let e2 = call_with_config_timeout(
+                &T3CodeConfig { endpoint: epto, ..Default::default() },
+                "t3_thread_list",
+                json!({}),
+                Duration::from_millis(100),
+            )
+            .unwrap_err();
+            assert_eq!(classify_error(&e2), T3ErrorKind::TimedOut);
+
+            let e3 = call_with_config_timeout(
+                &T3CodeConfig { endpoint: epclosed, ..Default::default() },
+                "t3_thread_list",
+                json!({}),
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+            assert_eq!(classify_error(&e3), T3ErrorKind::NotRunning);
+        })
+        .await
+        .unwrap();
+
+        h401.abort();
+        hto.abort();
     }
 }

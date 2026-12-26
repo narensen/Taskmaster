@@ -1,5 +1,5 @@
 import type { Bot, CheckedItem, ComputerRoutine, ComputerSession, ComputerSessionSummary, FollowUp } from "../../api";
-import type { BotShape } from "./types";
+import type { BotShape, ComputerWait } from "./types";
 
 const DEFAULT_SHAPE_ACCENTS: Record<BotShape, string> = {
   chad: "#E65A24",
@@ -211,13 +211,59 @@ export function isSilentRun(s: Pick<ComputerSession, "origin" | "task" | "status
   return s.status === "done" && isNonUserSession(s) && reply.includes(SILENT) && !withoutSilentWord(reply);
 }
 
+/** True when a session was asked by another bot (`origin: "peer"` or legacy `"bot"`). */
+export function isPeerSession(s: Pick<ComputerSessionSummary, "origin">): boolean {
+  return s.origin === "peer" || s.origin === "bot";
+}
+
+export interface PeerResolution {
+  peerBot: Bot | null;
+  peerName: string;
+  /** Optional trailing text after the bot name, e.g. ": check the logs". */
+  suffix: string;
+}
+
+/** Resolve the asking bot from a peer-origin session's title so tapping the name can open its room. */
+export function resolvePeerSession(
+  s: Pick<ComputerSessionSummary, "origin" | "title">,
+  bots: Bot[],
+): PeerResolution {
+  const raw = (s.title ?? "").trim();
+  const stripped = raw.replace(/^(?:asked\s+by|from)\s+/i, "").trim();
+  if (!stripped) {
+    return { peerBot: null, peerName: "another bot", suffix: "" };
+  }
+
+  // Try exact match by name or id first, then prefix match (e.g. "Scout: check logs" or "Scout asked to ...").
+  const lower = stripped.toLowerCase();
+  const sortedBots = [...bots].sort((a, b) => b.name.length - a.name.length);
+  for (const bot of sortedBots) {
+    const name = bot.name.trim();
+    if (!name) continue;
+    const nameLower = name.toLowerCase();
+    if (lower === nameLower || lower === bot.id.toLowerCase()) {
+      return { peerBot: bot, peerName: name, suffix: "" };
+    }
+    if (lower.startsWith(nameLower)) {
+      const rest = stripped.slice(name.length);
+      if (rest === "" || /^[\s:·–—,-]/.test(rest)) {
+        return { peerBot: bot, peerName: name, suffix: rest };
+      }
+    }
+  }
+
+  return { peerBot: null, peerName: stripped, suffix: "" };
+}
+
 /** Plain label for a scheduled or bot-originated session; never returns the raw internal prompt. */
 export function nonUserSessionLabel(s: Pick<ComputerSessionSummary, "origin" | "title" | "task">): string {
   const title = s.title?.trim();
   if (s.origin === "checkin") return title || "Catch-up";
   if (title && isBotFirst(s)) return title;
-  if (s.origin === "bot") {
-    return title ? `From ${title}` : "From another bot";
+  if (isPeerSession(s)) {
+    if (!title) return "From another bot";
+    if (/^(?:asked\s+by|from)\s+/i.test(title)) return title;
+    return `Asked by ${title}`;
   }
   if (title) {
     return /^scheduled\b/i.test(title) ? title : `Scheduled: ${title}`;
@@ -236,6 +282,77 @@ export function nonUserSessionLabel(s: Pick<ComputerSessionSummary, "origin" | "
     }
   }
   return "Scheduled run";
+}
+
+/** Strip raw markdown markers and long bare URLs for single-line previews and screen-reader announcements. */
+export function plainPreview(raw: string, maxLen = 96): string {
+  if (!raw) return "";
+  let text = raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^>\s?/gm, "")
+    .replace(/https?:\/\/[^\s<>()]+/gi, (url) => extractHost(url) ?? "link")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (maxLen > 0 && text.length > maxLen) {
+    text = `${text.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+  return text;
+}
+
+export function waitKindLabel(kind?: string | null): string {
+  if (kind === "t3_thread") return "T3 Code";
+  if (kind === "coding_run") return "Coding run";
+  if (kind === "bot_job") return "Bot job";
+  return kind?.trim() || "Task";
+}
+
+export function formatCheckedAgo(unixSec: number, nowSec = Math.floor(Date.now() / 1000)): string {
+  if (!unixSec) return "";
+  const diff = Math.max(0, nowSec - unixSec);
+  if (diff < 60) return `${diff} s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)} m ago`;
+  return `${Math.floor(diff / 3600)} h ago`;
+}
+
+export function waitRoomText(wait: Pick<ComputerWait, "kind" | "title" | "status">): string {
+  const kindLabel = waitKindLabel(wait.kind);
+  const title = plainPreview(wait.title || "", 80);
+  if (wait.status === "unreachable") {
+    return `Can't reach ${kindLabel} right now. Still trying.`;
+  }
+  if (wait.status === "needs_you") {
+    return title ? `Needs you in ${kindLabel}: ${title}` : `Needs you in ${kindLabel}`;
+  }
+  return title ? `Watching ${kindLabel}: ${title}` : `Watching ${kindLabel}`;
+}
+
+export function waitStatusLabel(wait: Pick<ComputerWait, "kind" | "status">): string {
+  const kindLabel = waitKindLabel(wait.kind);
+  switch (wait.status) {
+    case "waiting":
+      return `Watching ${kindLabel}`;
+    case "unreachable":
+      return `Can't reach ${kindLabel} right now. Still trying.`;
+    case "needs_you":
+      return `Needs you in ${kindLabel}`;
+    case "finished":
+      return "Finished";
+    case "failed":
+      return "Failed";
+    case "expired":
+      return "Timed out";
+    case "cancelled":
+      return "Stopped";
+    default:
+      return wait.status;
+  }
 }
 
 function extractHost(text: string): string | null {

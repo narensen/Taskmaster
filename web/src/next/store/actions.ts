@@ -1,6 +1,7 @@
 import {
   api,
   ApiError,
+  daemonReachable,
   type Bot,
   type BotCard,
   type BotUpsertPayload,
@@ -9,28 +10,53 @@ import {
 } from "../../api";
 import { invalidateComputerSessions } from "../../computerSessions";
 import { indexSessionsByBot, normalizeBotId } from "./selectors";
-import { StoreCore } from "./storeCore";
+import { isNetworkError, StoreCore } from "./storeCore";
 import type { ScreenFrame } from "./types";
+import { cancelComputerWait } from "./waitsApi";
 
 export class NextStore extends StoreCore {
-  async sendMessage(botId: string, rawText: string, attachmentIds?: string[]): Promise<boolean> {
-    const id = normalizeBotId(botId);
-    const text = rawText.trim();
-    if (!text) return false;
+  private flushingQueue = false;
+  private inFlightQueuedIds = new Set<string>();
 
+  protected override onReconnected(): void {
+    void this.flushQueuedMessages();
+  }
+
+  private async sendDirect(
+    id: string,
+    text: string,
+    attachmentIds?: string[],
+    showPending = true,
+  ): Promise<{ ok: boolean; networkError?: boolean }> {
     const state = this.getState();
     const list = indexSessionsByBot(state.sessions).get(id) ?? [];
     const running = list.findLast((s) => (state.sessionDetails[s.id]?.status ?? s.status) === "running");
 
     // While the bot works, the same composer sends a steer.
-    if (running) return this.steerSession(running.id, text);
+    if (running) {
+      try {
+        await api.steerComputerSession(running.id, text);
+        this.pushNotice("Sent to the running work.");
+        await this.fetchSessionDetail(running.id);
+        return { ok: true };
+      } catch (err) {
+        if (isNetworkError(err)) return { ok: false, networkError: true };
+        this.pushNotice(
+          err instanceof Error ? err.message : "That note did not reach the running work. Send it again.",
+          "error",
+        );
+        return { ok: false };
+      }
+    }
 
     const bot = state.bots.find((b) => b.id === id);
     const latest = list[list.length - 1];
-    this.setState((prev) => ({
-      ...prev,
-      pendingPromptByBot: { ...prev.pendingPromptByBot, [id]: text },
-    }));
+    if (showPending) {
+      this.setState((prev) => ({
+        ...prev,
+        pendingPromptByBot: { ...prev.pendingPromptByBot, [id]: text },
+      }));
+    }
     try {
       const started = await api.startComputerSession({
         task: text,
@@ -43,15 +69,94 @@ export class NextStore extends StoreCore {
       this.upsertSessionDetail(started);
       invalidateComputerSessions();
       void this.refreshLight();
-      return true;
+      return { ok: true };
     } catch (err) {
+      if (isNetworkError(err)) return { ok: false, networkError: true };
       this.pushNotice(err instanceof Error ? err.message : "Could not send message.", "error");
-      return false;
+      return { ok: false };
     } finally {
+      if (showPending) {
+        this.setState((prev) => ({
+          ...prev,
+          pendingPromptByBot: { ...prev.pendingPromptByBot, [id]: null },
+        }));
+      }
+    }
+  }
+
+  async sendMessage(botId: string, rawText: string, attachmentIds?: string[]): Promise<boolean> {
+    const id = normalizeBotId(botId);
+    const text = rawText.trim();
+    if (!text) return false;
+
+    const offline =
+      this.getState().reconnecting ||
+      !daemonReachable() ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+    if (offline) {
+      this.enqueueMessage(id, text, attachmentIds);
+      this.setReconnecting(true);
+      return true;
+    }
+
+    const res = await this.sendDirect(id, text, attachmentIds, true);
+    if (res.ok) return true;
+    if (res.networkError) {
+      this.enqueueMessage(id, text, attachmentIds);
+      this.setReconnecting(true);
+      return true;
+    }
+    return false;
+  }
+
+  async flushQueuedMessages(): Promise<void> {
+    if (this.flushingQueue) return;
+    if (this.getState().reconnecting || !daemonReachable()) return;
+    this.flushingQueue = true;
+    try {
+      while (true) {
+        if (this.getState().reconnecting || !daemonReachable()) break;
+        const item = this.getState().queuedMessages[0];
+        if (!item) break;
+        if (this.inFlightQueuedIds.has(item.id)) break;
+        this.inFlightQueuedIds.add(item.id);
+        let res: { ok: boolean; networkError?: boolean };
+        try {
+          res = await this.sendDirect(item.botId, item.text, item.attachmentIds, false);
+        } finally {
+          this.inFlightQueuedIds.delete(item.id);
+        }
+        if (res.ok) {
+          this.removeQueuedMessage(item.id);
+        } else if (res.networkError) {
+          this.setReconnecting(true);
+          break;
+        } else {
+          // Server rejected the message with a non-network error; drop it so later queued items aren't wedged.
+          this.removeQueuedMessage(item.id);
+        }
+      }
+    } finally {
+      this.flushingQueue = false;
+    }
+  }
+
+  async cancelWait(waitId: string): Promise<boolean> {
+    const key = `wait:${waitId}`;
+    this.setBusy(key, true);
+    try {
+      await cancelComputerWait(waitId);
       this.setState((prev) => ({
         ...prev,
-        pendingPromptByBot: { ...prev.pendingPromptByBot, [id]: null },
+        waits: prev.waits.map((w) => (w.id === waitId ? { ...w, status: "cancelled" } : w)),
       }));
+      await this.refreshWaits(true);
+      return true;
+    } catch (err) {
+      this.pushNotice(err instanceof Error ? err.message : "Could not stop watching.", "error");
+      return false;
+    } finally {
+      this.setBusy(key, false);
     }
   }
 
@@ -210,7 +315,17 @@ export class NextStore extends StoreCore {
     this.setBusy(`bot:${botId}`, true);
     try {
       await api.deleteBot(botId);
+      const id = normalizeBotId(botId);
+      this.setState((prev) => {
+        if (!(id in prev.cardsByBot) && !(id in prev.pagesByBot)) return prev;
+        const cardsByBot = { ...prev.cardsByBot };
+        const pagesByBot = { ...prev.pagesByBot };
+        delete cardsByBot[id];
+        delete pagesByBot[id];
+        return { ...prev, cardsByBot, pagesByBot };
+      });
       await this.refreshBots();
+      void this.refreshLight();
       return true;
     } catch (err) {
       this.pushNotice(err instanceof Error ? err.message : "Could not delete bot.", "error");

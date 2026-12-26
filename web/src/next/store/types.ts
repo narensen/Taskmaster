@@ -9,6 +9,9 @@ import type {
   ComputerSession,
   ComputerSessionSummary,
 } from "../../api";
+import type { ComputerWait } from "./waitsApi";
+
+export type { ComputerWait, WaitKind, WaitStatus } from "./waitsApi";
 
 export type BotMoodState = "rest" | "working" | "waiting" | "stopped" | "asleep" | "listening" | "speaking";
 
@@ -75,10 +78,19 @@ export interface StoreNotice {
   tone: "info" | "error";
 }
 
+export interface QueuedMessage {
+  id: string;
+  botId: string;
+  text: string;
+  attachmentIds?: string[];
+  createdAt: number;
+}
+
 export interface StoreState {
   ready: boolean;
   loading: boolean;
   error: string | null;
+  reconnecting: boolean;
   bots: Bot[];
   avatars: AvatarPreset[];
   capabilities: BotCapabilityMeta[];
@@ -91,12 +103,14 @@ export interface StoreState {
   cardsByBot: Record<string, BotCard[]>;
   pagesByBot: Record<string, BotPage[]>;
   routines: ComputerRoutine[];
+  waits: ComputerWait[];
   computerCaps: ComputerCapabilities | null;
   liveScreen: ScreenFrame | null;
   windowDismissedFor: Record<string, string>;
   windowForcedFor: Record<string, string>;
   takingOver: boolean;
   pendingPromptByBot: Record<string, string | null>;
+  queuedMessages: QueuedMessage[];
   busyAction: Record<string, boolean>;
   notices: StoreNotice[];
 }

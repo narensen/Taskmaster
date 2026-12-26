@@ -1,7 +1,8 @@
 import type { Bot, BotCard, ComputerRoutine, ComputerSessionSummary } from "../../api";
-import { followUpTitle, formatElapsed, formatLimitReset, formatNextTime, formatClock, isNonUserSession, nonUserSessionLabel } from "./humanize";
+import { followUpTitle, formatElapsed, formatLimitReset, formatNextTime, formatClock, isNonUserSession, nonUserSessionLabel, plainPreview } from "./humanize";
 import { deepEqual, reconcileByKey, sameRefList } from "./structural";
-import type { BotMoodState, DayMark, NeedItem, StoreState } from "./types";
+import type { BotMoodState, ComputerWait, DayMark, NeedItem, StoreState } from "./types";
+import { isOpenWait } from "./waitsApi";
 
 export const DEFAULT_BOT_ID = "taskmaster-pa";
 
@@ -241,17 +242,51 @@ export function indexRoutinesByBot(routines: ComputerRoutine[]): Map<string, Com
   return map;
 }
 
-const activePromisesCache = new WeakMap<ComputerRoutine[], number>();
+const waitsByBotCache = new WeakMap<ComputerWait[], Map<string, ComputerWait[]>>();
+let lastWaitsByBot: Map<string, ComputerWait[]> | null = null;
+
+export function indexWaitsByBot(waits: ComputerWait[]): Map<string, ComputerWait[]> {
+  const hit = waitsByBotCache.get(waits);
+  if (hit) return hit;
+  const map = new Map<string, ComputerWait[]>();
+  for (const w of waits) {
+    const id = normalizeBotId(w.bot_id);
+    const bucket = map.get(id);
+    if (bucket) bucket.push(w);
+    else map.set(id, [w]);
+  }
+  if (lastWaitsByBot) {
+    for (const [id, list] of map) {
+      const prev = lastWaitsByBot.get(id);
+      if (sameRefList(prev, list)) map.set(id, prev!);
+    }
+  }
+  waitsByBotCache.set(waits, map);
+  lastWaitsByBot = map;
+  return map;
+}
+
+const activeRoutinesCache = new WeakMap<ComputerRoutine[], number>();
+const openWaitsCountCache = new WeakMap<ComputerWait[], number>();
 
 export function selectActivePromisesCount(state: StoreState): number {
-  const hit = activePromisesCache.get(state.routines);
-  if (hit !== undefined) return hit;
-  let count = 0;
-  for (const r of state.routines) {
-    if (r.enabled && !r.watch?.backoff?.paused_reason) count++;
+  let routinesCount = activeRoutinesCache.get(state.routines);
+  if (routinesCount === undefined) {
+    routinesCount = 0;
+    for (const r of state.routines) {
+      if (r.enabled && !r.watch?.backoff?.paused_reason) routinesCount++;
+    }
+    activeRoutinesCache.set(state.routines, routinesCount);
   }
-  activePromisesCache.set(state.routines, count);
-  return count;
+  let waitsCount = openWaitsCountCache.get(state.waits);
+  if (waitsCount === undefined) {
+    waitsCount = 0;
+    for (const w of state.waits) {
+      if (isOpenWait(w)) waitsCount++;
+    }
+    openWaitsCountCache.set(state.waits, waitsCount);
+  }
+  return routinesCount + waitsCount;
 }
 
 export function nextScheduledRoutine(routines: ComputerRoutine[]): ComputerRoutine | null {
@@ -290,6 +325,12 @@ function resolveNonRunningStatus(
   // A catch-up reports on the work. It is not work, so it never hides how the last job went.
   const latest = sessions.findLast((s) => s.origin !== "checkin");
   const latestStatus = latest ? (details?.[latest.id]?.status ?? latest.status) : null;
+  if (latest && latestStatus === "interrupted") {
+    return {
+      state: "stopped",
+      line: "Interrupted — ready to carry on",
+    };
+  }
   if (latest && (latestStatus === "failed" || latestStatus === "cancelled")) {
     return {
       state: "stopped",
@@ -396,15 +437,22 @@ export function selectDayLine(
     if (ms < startMs || ms > nowMs + 60_000) continue;
     const title = isNonUserSession(s)
       ? nonUserSessionLabel(s)
-      : (s.task || "Conversation").trim().slice(0, 64);
-    const status = s.status === "failed" ? "failed" : s.status === "cancelled" ? "stopped" : "done";
+      : plainPreview(s.task || "Conversation", 64) || "Conversation";
+    const status = s.status === "failed" ? "failed" : s.status === "cancelled" || s.status === "interrupted" ? "stopped" : "done";
     past.push({
       id: `past:${s.id}`,
       side: "past",
       atMs: ms,
       timeLabel: formatClock(ms),
       title,
-      detail: status === "done" ? `Finished at ${formatClock(ms)}` : status === "failed" ? `Stopped at ${formatClock(ms)}` : `Cancelled at ${formatClock(ms)}`,
+      detail:
+        status === "done"
+          ? `Finished at ${formatClock(ms)}`
+          : status === "failed"
+            ? `Stopped at ${formatClock(ms)}`
+            : s.status === "interrupted"
+              ? `Interrupted at ${formatClock(ms)}`
+              : `Cancelled at ${formatClock(ms)}`,
       status,
       sessionId: s.id,
     });

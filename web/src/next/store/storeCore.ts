@@ -1,5 +1,7 @@
 import {
   api,
+  ApiError,
+  daemonReachable,
   type BotCard,
   type BotPage,
   type ComputerSession,
@@ -11,14 +13,69 @@ import { fetchComputerSessions, invalidateComputerSessions } from "../../compute
 import { isSilentRun, withoutSilentWord } from "./humanize";
 import { DEFAULT_BOT_ID, indexSessionsByBot, normalizeBotId } from "./selectors";
 import { deepEqual, reconcileByKey } from "./structural";
-import type { ScreenFrame, StoreState, StreamSlice } from "./types";
+import type { QueuedMessage, ScreenFrame, StoreState, StreamSlice } from "./types";
+import { fetchComputerWaits, isOpenWait } from "./waitsApi";
 
 export const PAGE_SIZE = 16;
+export const QUEUED_MESSAGES_KEY = "taskmaster.next.queuedMessages.v1";
+const WAITS_POLL_MS = 15_000;
+const RECONNECT_FIRST_MS = 1_000;
+const RECONNECT_MAX_MS = 15_000;
+
+function readPersistedQueue(): QueuedMessage[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(QUEUED_MESSAGES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: QueuedMessage[] = [];
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as QueuedMessage).id === "string" &&
+        typeof (item as QueuedMessage).botId === "string" &&
+        typeof (item as QueuedMessage).text === "string" &&
+        (item as QueuedMessage).text.trim()
+      ) {
+        const q = item as QueuedMessage;
+        out.push({
+          id: q.id,
+          botId: normalizeBotId(q.botId),
+          text: q.text,
+          attachmentIds: Array.isArray(q.attachmentIds) ? q.attachmentIds.filter((a) => typeof a === "string") : undefined,
+          createdAt: typeof q.createdAt === "number" ? q.createdAt : Date.now(),
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writePersistedQueue(list: QueuedMessage[]) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    if (list.length === 0) localStorage.removeItem(QUEUED_MESSAGES_KEY);
+    else localStorage.setItem(QUEUED_MESSAGES_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota / private mode failures.
+  }
+}
+
+export function isNetworkError(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status === 0;
+  if (err instanceof TypeError) return true;
+  return !daemonReachable();
+}
 
 const INITIAL_STATE: StoreState = {
   ready: false,
   loading: false,
   error: null,
+  reconnecting: false,
   bots: [],
   avatars: [],
   capabilities: [],
@@ -31,12 +88,14 @@ const INITIAL_STATE: StoreState = {
   cardsByBot: {},
   pagesByBot: {},
   routines: [],
+  waits: [],
   computerCaps: null,
   liveScreen: null,
   windowDismissedFor: {},
   windowForcedFor: {},
   takingOver: false,
   pendingPromptByBot: {},
+  queuedMessages: [],
   busyAction: {},
   notices: [],
 };
@@ -208,14 +267,32 @@ export class StoreCore {
   private refreshLightInFlight: Promise<void> | null = null;
   private refreshLightQueued = false;
   private pollTimer: number | null = null;
+  private waitsTimer: ReturnType<typeof setInterval> | null = null;
+  private waitsEtag: string | null = null;
+  private waitsLastFetchedAt = 0;
+  private waitsInFlight: Promise<void> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectDelayMs = RECONNECT_FIRST_MS;
+  private probingHealth = false;
   private screenTimer: number | null = null;
   private onVisible: (() => void) | null = null;
+  private onConnectionChange: ((ev: Event) => void) | null = null;
+  private onOnline: (() => void) | null = null;
+  private onOffline: (() => void) | null = null;
   private activeRoomBotId: string | null = null;
   screenHash: string | undefined;
   private watched: string | null = null;
   private started = false;
   /** Runs that looked and found nothing. Only the full session says so, and the list keeps sending them. */
   private silent = new Set<string>();
+
+  constructor() {
+    const persisted = readPersistedQueue();
+    const down = !daemonReachable();
+    if (persisted.length > 0 || down) {
+      this.state = { ...INITIAL_STATE, queuedMessages: persisted, reconnecting: down };
+    }
+  }
 
   getState = (): StoreState => this.state;
 
@@ -451,9 +528,101 @@ export class StoreCore {
     });
   }
 
+  protected onReconnected(): void {
+    // Subclass overrides to flush queued messages.
+  }
+
+  protected setReconnecting(next: boolean) {
+    if (next) {
+      this.setState((prev) => (prev.reconnecting && prev.error === null ? prev : { ...prev, reconnecting: true, error: null }));
+      this.scheduleHealthProbe(false);
+    } else {
+      this.clearReconnectTimer();
+      this.reconnectDelayMs = RECONNECT_FIRST_MS;
+      const wasDown = this.state.reconnecting;
+      if (wasDown || this.state.error !== null) {
+        this.setState((prev) => ({ ...prev, reconnecting: false, error: null }));
+      }
+      if (wasDown) {
+        if (!this.state.ready) void this.bootstrap();
+        else void this.refreshLight();
+        this.onReconnected();
+      }
+    }
+  }
+
+  private clearReconnectTimer() {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleHealthProbe(immediate: boolean) {
+    if (!this.started || !this.state.reconnecting) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this.probingHealth) return;
+    if (immediate) {
+      this.clearReconnectTimer();
+      void this.probeHealth();
+      return;
+    }
+    if (this.reconnectTimer !== null) return;
+    const wait = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(RECONNECT_MAX_MS, this.reconnectDelayMs * 2);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.probeHealth();
+    }, wait);
+  }
+
+  private async probeHealth() {
+    if (!this.started || !this.state.reconnecting || this.probingHealth) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    this.probingHealth = true;
+    try {
+      await api.health();
+      this.setReconnecting(false);
+    } catch {
+      if (this.started && this.state.reconnecting) {
+        this.scheduleHealthProbe(false);
+      }
+    } finally {
+      this.probingHealth = false;
+    }
+  }
+
+  protected enqueueMessage(botId: string, text: string, attachmentIds?: string[]): QueuedMessage {
+    const item: QueuedMessage = {
+      id: typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+      botId: normalizeBotId(botId),
+      text,
+      attachmentIds: attachmentIds?.length ? [...attachmentIds] : undefined,
+      createdAt: Date.now(),
+    };
+    const next = [...this.state.queuedMessages, item];
+    writePersistedQueue(next);
+    this.setState({ queuedMessages: next });
+    return item;
+  }
+
+  protected removeQueuedMessage(id: string) {
+    const cur = this.state.queuedMessages;
+    if (!cur.some((q) => q.id === id)) return;
+    const next = cur.filter((q) => q.id !== id);
+    writePersistedQueue(next);
+    this.setState({ queuedMessages: next });
+  }
+
   start() {
     if (this.started) return;
     this.started = true;
+    const persisted = readPersistedQueue();
+    if (persisted.length > 0 && this.state.queuedMessages.length === 0) {
+      this.setState({ queuedMessages: persisted });
+    }
     void this.bootstrap();
     this.onVisible = () => {
       if (document.visibilityState === "hidden") {
@@ -469,13 +638,43 @@ export class StoreCore {
           this.cancelStreamFlush();
           this.flushStreamFrame();
         }
-        void this.refreshLight();
+        if (this.state.reconnecting) {
+          this.reconnectDelayMs = RECONNECT_FIRST_MS;
+          this.scheduleHealthProbe(true);
+        } else {
+          void this.refreshLight();
+          if (this.state.waits.some(isOpenWait) && Date.now() - this.waitsLastFetchedAt >= WAITS_POLL_MS) {
+            void this.refreshWaits();
+          }
+        }
       }
     };
     document.addEventListener("visibilitychange", this.onVisible);
+    this.onConnectionChange = (ev: Event) => {
+      const up = Boolean((ev as CustomEvent<boolean>).detail);
+      this.setReconnecting(!up);
+    };
+    this.onOnline = () => {
+      if (this.state.reconnecting) {
+        this.reconnectDelayMs = RECONNECT_FIRST_MS;
+        this.scheduleHealthProbe(true);
+      }
+    };
+    this.onOffline = () => {
+      this.setReconnecting(true);
+    };
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("taskmaster-connection", this.onConnectionChange);
+      window.addEventListener("online", this.onOnline);
+      window.addEventListener("offline", this.onOffline);
+    }
+    if (!daemonReachable() || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+      this.setReconnecting(true);
+    }
     this.pollTimer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void this.refreshLight();
+      if (document.visibilityState === "visible" && !this.state.reconnecting) void this.refreshLight();
     }, 10_000);
+    this.syncWaitsPolling();
   }
 
   stop() {
@@ -484,10 +683,23 @@ export class StoreCore {
       document.removeEventListener("visibilitychange", this.onVisible);
       this.onVisible = null;
     }
+    if (typeof window.removeEventListener === "function") {
+      if (this.onConnectionChange) window.removeEventListener("taskmaster-connection", this.onConnectionChange);
+      if (this.onOnline) window.removeEventListener("online", this.onOnline);
+      if (this.onOffline) window.removeEventListener("offline", this.onOffline);
+    }
+    this.onConnectionChange = null;
+    this.onOnline = null;
+    this.onOffline = null;
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.waitsTimer !== null) {
+      clearInterval(this.waitsTimer);
+      this.waitsTimer = null;
+    }
+    this.clearReconnectTimer();
     this.cancelStreamFlush();
     this.pendingStreamText.clear();
     this.pendingStreamEvents.clear();
@@ -496,16 +708,67 @@ export class StoreCore {
     this.activeStreams.clear();
   }
 
+  /**
+   * Poll `/api/computer/waits` only while at least one wait is open, at most every 15 s, paused when hidden.
+   * Frequency x cardinality: <= 1 request / 15 s (0 when no open waits or tab hidden) x waits count (~1-10), ETag/304.
+   */
+  private syncWaitsPolling() {
+    const hasOpen = this.started && this.state.waits.some(isOpenWait);
+    if (hasOpen && this.waitsTimer === null) {
+      this.waitsTimer = setInterval(() => {
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+        if (this.state.reconnecting) return;
+        void this.refreshWaits();
+      }, WAITS_POLL_MS);
+    } else if (!hasOpen && this.waitsTimer !== null) {
+      clearInterval(this.waitsTimer);
+      this.waitsTimer = null;
+    }
+  }
+
+  async refreshWaits(force = false): Promise<void> {
+    if (this.waitsInFlight && !force) {
+      await this.waitsInFlight;
+      return;
+    }
+    const run = (async () => {
+      try {
+        const res = await fetchComputerWaits(force ? null : this.waitsEtag);
+        this.waitsLastFetchedAt = Date.now();
+        if (res.etag !== null) this.waitsEtag = res.etag;
+        if (!res.notModified && res.waits !== null) {
+          const incoming = res.waits;
+          this.setState((prev) => {
+            const waits = reconcileByKey(prev.waits, incoming, idKey);
+            return waits === prev.waits ? prev : { ...prev, waits };
+          });
+        }
+        this.syncWaitsPolling();
+      } catch {
+        // Keep current waits on transient error.
+      }
+    })();
+    this.waitsInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.waitsInFlight === run) this.waitsInFlight = null;
+    }
+  }
+
   async bootstrap() {
     this.setState({ loading: true, error: null });
     try {
-      const [botsRes, sessRes, inboxRes, routinesRes, capsRes] = await Promise.all([
+      const [botsRes, sessRes, inboxRes, routinesRes, capsRes, waitsRes] = await Promise.all([
         api.bots(),
         fetchComputerSessions(true),
         api.botInbox(0).catch(() => ({ bots: [], cards: [], open_count: 0, watch_runs: [] })),
         api.computerRoutines().catch(() => ({ routines: [] })),
         api.computerStatus().catch(() => null),
+        fetchComputerWaits(null).catch(() => ({ waits: [], etag: null, notModified: false })),
       ]);
+      this.waitsLastFetchedAt = Date.now();
+      if (waitsRes.etag !== null) this.waitsEtag = waitsRes.etag;
       const heardSessions = this.heard(sessRes.sessions);
       const nextDefaultBot = botsRes.default_bot_id || DEFAULT_BOT_ID;
       this.setState((prev) => ({
@@ -513,6 +776,7 @@ export class StoreCore {
         ready: true,
         loading: false,
         error: null,
+        reconnecting: false,
         bots: reconcileByKey(prev.bots, botsRes.bots, idKey),
         avatars: reconcileByKey(prev.avatars, botsRes.avatars, idKey),
         capabilities: reconcileByKey(prev.capabilities, botsRes.capabilities, idKey),
@@ -520,16 +784,24 @@ export class StoreCore {
         sessions: reconcileByKey(prev.sessions, heardSessions, idKey),
         inboxCards: reconcileByKey(prev.inboxCards, inboxRes.cards, cardKey),
         routines: reconcileByKey(prev.routines, routinesRes.routines, idKey),
+        waits: waitsRes.waits ? reconcileByKey(prev.waits, waitsRes.waits, idKey) : prev.waits,
         computerCaps: deepEqual(prev.computerCaps, capsRes) ? prev.computerCaps : capsRes,
       }));
+      this.syncWaitsPolling();
       this.syncLiveSubscriptions(sessRes.sessions);
       if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId);
+      if (this.state.queuedMessages.length > 0) this.onReconnected();
     } catch (err) {
-      this.setState({
-        ready: true,
-        loading: false,
-        error: err instanceof Error ? err.message : "Could not reach Taskmaster.",
-      });
+      if (isNetworkError(err)) {
+        this.setState({ ready: true, loading: false, error: null });
+        this.setReconnecting(true);
+      } else {
+        this.setState({
+          ready: true,
+          loading: false,
+          error: err instanceof Error ? err.message : "Could not reach Taskmaster.",
+        });
+      }
     }
   }
 
@@ -561,6 +833,16 @@ export class StoreCore {
           return { ...prev, sessions, inboxCards, routines };
         });
         this.syncLiveSubscriptions(sessRes.sessions);
+        // Re-fetch details whose status changed on the daemon (e.g. needs_human -> done elsewhere)
+        // so Needs you counts and room turns never stay stale.
+        const staleDetailIds: string[] = [];
+        for (const s of heardSessions) {
+          const detail = this.state.sessionDetails[s.id];
+          if (detail && detail.status !== s.status) {
+            staleDetailIds.push(s.id);
+          }
+        }
+        if (staleDetailIds.length > 0) void this.fetchSessionDetails(staleDetailIds);
         if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId);
         if (inboxRes) this.refreshAnsweredElsewhere(inboxRes.cards);
       } catch {
@@ -684,18 +966,27 @@ export class StoreCore {
     this.upsertSessionDetails(fetched, { clearLoadingOlderForBot: id });
   }
 
-  async ensureSessionLoaded(botId: string, sessionId: string) {
+  async ensureSessionLoaded(botId: string, sessionId: string): Promise<boolean> {
     const id = normalizeBotId(botId);
-    const list = indexSessionsByBot(this.state.sessions).get(id) ?? [];
-    const idx = list.findIndex((s) => s.id === sessionId);
-    if (idx >= 0) {
+    const expandFor = (sid: string): boolean => {
+      const list = indexSessionsByBot(this.state.sessions).get(id) ?? [];
+      const idx = list.findIndex((s) => s.id === sid);
+      if (idx < 0) return false;
       const needed = list.length - idx;
       const cur = this.state.loadedCountByBot[id] ?? PAGE_SIZE;
       if (needed > cur) {
         this.setState((prev) => ({ ...prev, loadedCountByBot: { ...prev.loadedCountByBot, [id]: needed } }));
       }
+      return true;
+    };
+
+    const inList = expandFor(sessionId);
+    const full = await this.fetchSessionDetail(sessionId);
+    if (full) {
+      expandFor(full.id);
+      return true;
     }
-    await this.fetchSessionDetail(sessionId);
+    return inList;
   }
 
   private fetchRawSession(sessionId: string): Promise<ComputerSession | null> {

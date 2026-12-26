@@ -1173,8 +1173,12 @@ pub(crate) struct StartComputerSessionBody {
     attachments: Vec<String>,
 }
 
-pub(super) async fn list_computer_sessions(State(app): State<Arc<App>>) -> Reply {
-    ok(json!({ "sessions": app.computer_team.list() }))
+pub(super) async fn list_computer_sessions(
+    State(app): State<Arc<App>>,
+    headers: axum::http::HeaderMap,
+) -> Reply {
+    let (etag, bytes) = app.computer_team.list_cached_json();
+    super::json_bytes_reply(&headers, Some(&etag), bytes)
 }
 
 #[derive(Debug, Deserialize, Default)]

@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { prefs, setPrefs, usePrefs } from "../../prefs";
 
 export type NextThemePref = "system" | "light" | "dark";
@@ -50,29 +50,44 @@ function subscribeTheme(cb: () => void) {
   return () => listeners.delete(cb);
 }
 
+const darkMedia = typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+const reducedMedia = typeof window !== "undefined" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+
 function subscribeMedia(cb: () => void) {
-  const m = window.matchMedia("(prefers-color-scheme: dark)");
-  m.addEventListener("change", cb);
-  return () => m.removeEventListener("change", cb);
+  darkMedia?.addEventListener("change", cb);
+  return () => darkMedia?.removeEventListener("change", cb);
+}
+
+function getSystemDark() {
+  return darkMedia?.matches ?? false;
 }
 
 function subscribeReducedMotion(cb: () => void) {
-  const m = window.matchMedia("(prefers-reduced-motion: reduce)");
-  m.addEventListener("change", cb);
-  return () => m.removeEventListener("change", cb);
+  reducedMedia?.addEventListener("change", cb);
+  return () => reducedMedia?.removeEventListener("change", cb);
+}
+
+function getSystemReduced() {
+  return reducedMedia?.matches ?? false;
+}
+
+function setMotion(motion: boolean) {
+  setPrefs({ motion });
+}
+
+function setDensity(density: "comfortable" | "compact") {
+  setPrefs({ density });
+}
+
+function setTextSize(size: 14 | 15 | 16) {
+  setPrefs({ fontScale: size });
 }
 
 export function useAppearance() {
   const p = usePrefs();
   const themePref = useSyncExternalStore(subscribeTheme, getNextThemePref);
-  const systemDark = useSyncExternalStore(
-    subscribeMedia,
-    () => window.matchMedia("(prefers-color-scheme: dark)").matches,
-  );
-  const systemReduced = useSyncExternalStore(
-    subscribeReducedMotion,
-    () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
-  );
+  const systemDark = useSyncExternalStore(subscribeMedia, getSystemDark);
+  const systemReduced = useSyncExternalStore(subscribeReducedMotion, getSystemReduced);
   const resolvedTheme: "light" | "dark" =
     themePref === "system" ? (systemDark ? "dark" : "light") : themePref;
   const reducedMotion = !p.motion || systemReduced;
@@ -89,16 +104,19 @@ export function useAppearance() {
       ?.setAttribute("content", resolvedTheme === "dark" ? "#111110" : "#F7F6F2");
   }, [resolvedTheme, p.density, reducedMotion, textSize]);
 
-  return {
-    themePref,
-    resolvedTheme,
-    motion: p.motion,
-    reducedMotion,
-    density: p.density,
-    textSize,
-    setThemePref: setNextThemePref,
-    setMotion: (motion: boolean) => setPrefs({ motion }),
-    setDensity: (density: "comfortable" | "compact") => setPrefs({ density }),
-    setTextSize: (size: 14 | 15 | 16) => setPrefs({ fontScale: size }),
-  };
+  return useMemo(
+    () => ({
+      themePref,
+      resolvedTheme,
+      motion: p.motion,
+      reducedMotion,
+      density: p.density,
+      textSize,
+      setThemePref: setNextThemePref,
+      setMotion,
+      setDensity,
+      setTextSize,
+    }),
+    [themePref, resolvedTheme, p.motion, reducedMotion, p.density, textSize],
+  );
 }

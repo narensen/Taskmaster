@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Bell, CalendarClock, Code2, Plus, Search, Settings, X } from "lucide-react";
+import type { Bot } from "../api";
 import { typing } from "../keys";
 import { MOD } from "../desktop";
 import { NeedsView } from "./needs/NeedsView";
@@ -9,21 +10,85 @@ import { RoomView } from "./room/RoomView";
 import { SettingsView } from "./settings/SettingsView";
 import { useAppearance } from "./store/appearance";
 import { store, useStore } from "./store/clientStore";
-import { botPalette } from "./store/humanize";
+import { botPalette, formatElapsed } from "./store/humanize";
 import { go, useNextLocation } from "./store/router";
 import {
   DEFAULT_BOT_ID,
-  indexRoutinesByBot,
-  indexSessionsByBot,
-  selectBotStatus,
-  selectNeeds,
+  selectActivePromisesCount,
+  selectBotRailStatus,
+  selectNeedsCount,
 } from "./store/selectors";
 import { BotMark } from "./ui/BotMark";
 import { CrashGuard } from "./ui/CrashGuard";
 import { Palette } from "./ui/Palette";
 import "./shell.css";
 
-function Rail({
+/** Shared 1 s clock active only while at least one working bot is shown in the rail. */
+const clockListeners = new Set<() => void>();
+let clockTimer: number | null = null;
+let clockSec = Math.floor(Date.now() / 1000);
+
+function subscribeClock(cb: () => void) {
+  if (clockListeners.size === 0) {
+    clockSec = Math.floor(Date.now() / 1000);
+    clockTimer = window.setInterval(() => {
+      clockSec = Math.floor(Date.now() / 1000);
+      for (const listener of clockListeners) listener();
+    }, 1000);
+  }
+  clockListeners.add(cb);
+  return () => {
+    clockListeners.delete(cb);
+    if (clockListeners.size === 0 && clockTimer !== null) {
+      window.clearInterval(clockTimer);
+      clockTimer = null;
+    }
+  };
+}
+
+function getClockSec() {
+  return clockSec;
+}
+
+const WorkingElapsed = memo(function WorkingElapsed({ startedAt }: { startedAt: number }) {
+  const nowSec = useSyncExternalStore(subscribeClock, getClockSec);
+  return <>Working for {formatElapsed(nowSec - startedAt)}</>;
+});
+
+const RailBotRow = memo(function RailBotRow({
+  bot,
+  isCurrent,
+  onOpen,
+}: {
+  bot: Bot;
+  isCurrent: boolean;
+  onOpen: (id: string) => void;
+}) {
+  const selectStatus = useCallback((s: Parameters<typeof selectBotRailStatus>[0]) => selectBotRailStatus(s, bot.id), [bot.id]);
+  const status = useStore(selectStatus);
+  const pal = botPalette(bot);
+
+  return (
+    <button
+      type="button"
+      className={`tm-rail-bot ${isCurrent ? "is-current" : ""}`}
+      style={isCurrent ? ({ "--rail-bot-accent": pal.accent } as React.CSSProperties) : undefined}
+      aria-current={isCurrent ? "page" : undefined}
+      onClick={() => onOpen(bot.id)}
+      data-testid={`rail-bot-${bot.id}`}
+    >
+      <BotMark bot={bot} state={status.state} size={24} />
+      <span className="tm-rail-bot-copy">
+        <span className="tm-rail-bot-name">{bot.name}</span>
+        <span className="tm-rail-bot-state tm-tabular">
+          {status.runningStartedAt !== null ? <WorkingElapsed startedAt={status.runningStartedAt} /> : status.line}
+        </span>
+      </span>
+    </button>
+  );
+});
+
+const Rail = memo(function Rail({
   activeBotId,
   activeView,
   addingBot,
@@ -39,44 +104,16 @@ function Rail({
   onPick: () => void;
 }) {
   const bots = useStore((s) => s.bots);
-  const sessions = useStore((s) => s.sessions);
-  const details = useStore((s) => s.sessionDetails);
-  const routines = useStore((s) => s.routines);
-  const needs = useStore(selectNeeds);
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const needsCount = useStore(selectNeedsCount);
+  const activePromises = useStore(selectActivePromisesCount);
 
-  const anyRunning = useMemo(
-    () => sessions.some((s) => (details[s.id]?.status ?? s.status) === "running"),
-    [sessions, details],
+  const openBot = useCallback(
+    (id: string) => {
+      onPick();
+      go(id === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(id)}`);
+    },
+    [onPick],
   );
-
-  useEffect(() => {
-    if (!anyRunning) return;
-    const t = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => window.clearInterval(t);
-  }, [anyRunning]);
-
-  const sessionsByBot = useMemo(() => indexSessionsByBot(sessions), [sessions]);
-  const routinesByBot = useMemo(() => indexRoutinesByBot(routines), [routines]);
-  const needsByBot = useMemo(() => {
-    const map = new Map<string, typeof needs>();
-    for (const n of needs) {
-      const list = map.get(n.botId);
-      if (list) list.push(n);
-      else map.set(n.botId, [n]);
-    }
-    return map;
-  }, [needs]);
-
-  const activePromises = useMemo(
-    () => routines.filter((r) => r.enabled && !r.watch?.backoff?.paused_reason).length,
-    [routines],
-  );
-
-  const openBot = (id: string) => {
-    onPick();
-    go(id === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(id)}`);
-  };
 
   return (
     <aside className="tm-rail" aria-label="Taskmaster navigation" data-testid="shell-rail">
@@ -124,32 +161,14 @@ function Rail({
       )}
 
       <nav className="tm-rail-bots" aria-label="Bots">
-        {bots.map((bot) => {
-          const botSessions = sessionsByBot.get(bot.id) ?? [];
-          const botRoutines = routinesByBot.get(bot.id) ?? [];
-          const botNeeds = needsByBot.get(bot.id) ?? [];
-          const status = selectBotStatus(botSessions, botRoutines, botNeeds, nowSec, details);
-          const isCurrent = activeView === "room" && activeBotId === bot.id;
-          const pal = botPalette(bot);
-
-          return (
-            <button
-              key={bot.id}
-              type="button"
-              className={`tm-rail-bot ${isCurrent ? "is-current" : ""}`}
-              style={isCurrent ? ({ "--rail-bot-accent": pal.accent } as React.CSSProperties) : undefined}
-              aria-current={isCurrent ? "page" : undefined}
-              onClick={() => openBot(bot.id)}
-              data-testid={`rail-bot-${bot.id}`}
-            >
-              <BotMark bot={bot} state={status.state} size={24} />
-              <span className="tm-rail-bot-copy">
-                <span className="tm-rail-bot-name">{bot.name}</span>
-                <span className="tm-rail-bot-state tm-tabular">{status.line}</span>
-              </span>
-            </button>
-          );
-        })}
+        {bots.map((bot) => (
+          <RailBotRow
+            key={bot.id}
+            bot={bot}
+            isCurrent={activeView === "room" && activeBotId === bot.id}
+            onOpen={openBot}
+          />
+        ))}
       </nav>
 
       <div className="tm-rail-divider" role="separator" />
@@ -164,9 +183,9 @@ function Rail({
         >
           <Bell size={15} strokeWidth={1.7} aria-hidden />
           <span className="tm-rail-link-label">Needs you</span>
-          {needs.length > 0 && (
+          {needsCount > 0 && (
             <span className="tm-rail-count tm-tabular" data-testid="rail-needs-count">
-              {needs.length}
+              {needsCount}
             </span>
           )}
         </button>
@@ -204,7 +223,7 @@ function Rail({
       </div>
     </aside>
   );
-}
+});
 
 export function Shell() {
   const appearance = useAppearance();
@@ -283,6 +302,19 @@ export function Shell() {
 
   const activeBotId = loc.view === "room" ? (loc.botId || defaultBotId || DEFAULT_BOT_ID) : null;
 
+  useEffect(() => {
+    store.setVisibleRoomBot(activeBotId);
+  }, [activeBotId]);
+
+  const openPalette = useCallback(() => setPaletteOpen(true), []);
+  const closePalette = useCallback(() => setPaletteOpen(false), []);
+  const pickFromRail = useCallback(() => setMobileListOpen(false), []);
+  const openMobileList = useCallback(() => setMobileListOpen(true), []);
+  const openNewBotFromPalette = useCallback(() => {
+    setAddingBot(true);
+    setMobileListOpen(true);
+  }, []);
+
   return (
     <div
       className={`tm-shell ${mobileListOpen ? "is-mobile-list" : ""}`}
@@ -293,8 +325,8 @@ export function Shell() {
         activeView={loc.view}
         addingBot={addingBot}
         onToggleAddBot={setAddingBot}
-        onOpenPalette={() => setPaletteOpen(true)}
-        onPick={() => setMobileListOpen(false)}
+        onOpenPalette={openPalette}
+        onPick={pickFromRail}
       />
 
       <main className="tm-stage" id="main-content">
@@ -315,26 +347,26 @@ export function Shell() {
               focusPageId={loc.pageId}
               resolvedTheme={appearance.resolvedTheme}
               composerRef={composerRef}
-              onMobileBack={() => setMobileListOpen(true)}
+              onMobileBack={openMobileList}
               onWindowStateChange={onWindowStateChange}
             />
           )}
 
           {loc.view === "needs" && (
-            <NeedsView onMobileBack={() => setMobileListOpen(true)} />
+            <NeedsView onMobileBack={openMobileList} />
           )}
 
           {loc.view === "promises" && (
             <PromisesView
               focusRoutineId={loc.focusRoutineId}
-              onMobileBack={() => setMobileListOpen(true)}
+              onMobileBack={openMobileList}
             />
           )}
 
           {loc.view === "settings" && (
             <SettingsView
               section={loc.section}
-              onMobileBack={() => setMobileListOpen(true)}
+              onMobileBack={openMobileList}
             />
           )}
         </CrashGuard>
@@ -342,11 +374,8 @@ export function Shell() {
 
       <Palette
         open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        onNewBot={() => {
-          setAddingBot(true);
-          setMobileListOpen(true);
-        }}
+        onClose={closePalette}
+        onNewBot={openNewBotFromPalette}
       />
 
       {notices.length > 0 && (

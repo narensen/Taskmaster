@@ -15,6 +15,7 @@ import {
 } from "../../desktop";
 import { APPROVAL_MODES } from "../../format";
 import { store } from "../store/clientStore";
+import { BackgroundSection } from "./BackgroundSection";
 import {
   SectionEmpty,
   SectionError,
@@ -261,6 +262,7 @@ export function AdvancedSection() {
 
   return (
     <div className="tm-settings-section-body" data-testid="settings-advanced">
+      <BackgroundSection />
       {loading ? (
         <SectionLoading label="Loading advanced settings…" />
       ) : error && !settings ? (

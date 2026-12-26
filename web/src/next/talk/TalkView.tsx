@@ -18,21 +18,21 @@ const SPOKEN_LIMIT = 420;
 const POINTS = 160;
 const LEVEL_EPSILON = 0.002;
 
-function buildWavePath(phaseOffset: number): string {
+const FLAT = "M0 40L1000 40";
+
+/** 160 points, once a frame, only while there is sound. */
+function wavePath(t: number, level: number): string {
   let d = "";
   for (let i = 0; i <= POINTS; i++) {
     const x = i / POINTS;
     const away = Math.abs(x - 0.5) * 2;
     // Flat under the bot's feet, strongest beside it, calm at the edges.
     const reach = Math.sin(Math.PI * Math.min(1, Math.max(0, (away - 0.1) / 0.8)));
-    const y = 40 + Math.sin(away * 26 + phaseOffset) * reach * 34;
+    const y = 40 + Math.sin(away * 26 - t / 130) * reach * level * 34;
     d += `${i ? "L" : "M"}${(x * 1000).toFixed(1)} ${y.toFixed(2)}`;
   }
   return d;
 }
-
-const WAVE_A_D = buildWavePath(0);
-const WAVE_B_D = buildWavePath(Math.PI / 2);
 
 function isMotionReduced(): boolean {
   if (typeof window === "undefined") return false;
@@ -66,9 +66,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   const pause = useRef<number | undefined>(undefined);
   const markRef = useRef<HTMLSpanElement>(null);
   const mouthRef = useRef<HTMLSpanElement>(null);
-  const baseLine = useRef<HTMLSpanElement>(null);
-  const waveA = useRef<SVGSVGElement>(null);
-  const waveB = useRef<SVGSVGElement>(null);
+  const wave = useRef<SVGPathElement>(null);
   const level = useRef(0);
   const wakeAnim = useRef<(() => void) | null>(null);
   const awaiting = useRef<{ before: string | null } | null>(null);
@@ -223,23 +221,13 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     }
   }, [mood]);
 
-  // Demand-driven transform/opacity wave & voice bounce: runs only while audio level > 0 and page is visible.
+  // The wave, the bounce and the mouth follow the voice. Nothing runs in silence or in a hidden window.
   useEffect(() => {
     let frame = 0;
     let eased = 0;
 
     const resetVisuals = () => {
-      if (baseLine.current) baseLine.current.style.opacity = "1";
-      if (waveA.current) {
-        waveA.current.style.visibility = "hidden";
-        waveA.current.style.opacity = "0";
-        waveA.current.style.transform = "scaleY(0)";
-      }
-      if (waveB.current) {
-        waveB.current.style.visibility = "hidden";
-        waveB.current.style.opacity = "0";
-        waveB.current.style.transform = "scaleY(0)";
-      }
+      wave.current?.setAttribute("d", FLAT);
       if (markRef.current) markRef.current.style.transform = "";
       if (mouthRef.current) mouthRef.current.style.transform = "";
     };
@@ -253,7 +241,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
 
     const tick = (t: number) => {
       frame = 0;
-      if (document.hidden || isMotionReduced()) {
+      if (document.hidden) {
         eased = 0;
         resetVisuals();
         return;
@@ -264,18 +252,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
         resetVisuals();
         return;
       }
-      const vis = Math.min(1, eased * 5);
-      if (baseLine.current) baseLine.current.style.opacity = (1 - vis * 0.85).toFixed(3);
-      if (waveA.current) {
-        waveA.current.style.visibility = "visible";
-        waveA.current.style.opacity = vis.toFixed(3);
-        waveA.current.style.transform = `scaleY(${(Math.cos(t / 130) * eased).toFixed(4)})`;
-      }
-      if (waveB.current) {
-        waveB.current.style.visibility = "visible";
-        waveB.current.style.opacity = (vis * 0.45).toFixed(3);
-        waveB.current.style.transform = `scaleY(${(Math.sin(t / 130) * eased).toFixed(4)})`;
-      }
+      if (!isMotionReduced()) wave.current?.setAttribute("d", wavePath(t, eased));
       const curMood = moodRef.current;
       if (markRef.current) {
         if (curMood === "listening") {
@@ -293,7 +270,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     };
 
     const start = () => {
-      if (frame || document.hidden || isMotionReduced()) return;
+      if (frame || document.hidden) return;
       frame = requestAnimationFrame(tick);
     };
 
@@ -357,15 +334,9 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
         <button type="button" className="tm-talk-bot" onClick={tap} aria-label={line}>
           <BotMark bot={bot} state={mood} size={220} markRef={markRef} mouthRef={mouthRef} />
         </button>
-        <div className="tm-talk-line" aria-hidden>
-          <span className="tm-talk-line-base" ref={baseLine} />
-          <svg className="tm-talk-wave" ref={waveA} viewBox="0 0 1000 80" preserveAspectRatio="none">
-            <path d={WAVE_A_D} vectorEffect="non-scaling-stroke" />
-          </svg>
-          <svg className="tm-talk-wave tm-talk-wave-echo" ref={waveB} viewBox="0 0 1000 80" preserveAspectRatio="none">
-            <path d={WAVE_B_D} vectorEffect="non-scaling-stroke" />
-          </svg>
-        </div>
+        <svg className="tm-talk-line" viewBox="0 0 1000 80" preserveAspectRatio="none" aria-hidden>
+          <path ref={wave} d={FLAT} vectorEffect="non-scaling-stroke" />
+        </svg>
       </div>
 
       <div className="tm-talk-foot">

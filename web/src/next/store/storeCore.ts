@@ -62,9 +62,7 @@ interface PendingSessionOp {
 interface UpsertOptions {
   fromStreamEvent?: boolean;
   fromSnapshot?: boolean;
-  deferBackgroundRunning?: boolean;
   clearLoadingOlderForBot?: string;
-  initLoadedCountForBot?: { botId: string; count: number };
   cards?: BotCard[];
   pages?: BotPage[];
 }
@@ -200,20 +198,19 @@ export class StoreCore {
   private activeStreams = new Map<string, () => void>();
   private pendingStreamText = new Map<string, PendingTextOp[]>();
   private pendingStreamEvents = new Map<string, PendingSessionOp[]>();
-  /** Detail-only updates for off-screen bots, promoted when their room opens or status changes. */
-  private shadowDetails = new Map<string, ComputerSession>();
   private streamFlushRaf: number | null = null;
   private streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private inflightSessionFetch = new Map<string, Promise<ComputerSession | null>>();
   private inflightBotWork = new Map<string, Promise<void>>();
+  /** Bots whose cards changed since their last request went out. Its answer is already old. */
+  private staleBotWork = new Set<string>();
+  private notifiedMinute = 0;
   private refreshLightInFlight: Promise<void> | null = null;
   private refreshLightQueued = false;
   private pollTimer: number | null = null;
   private screenTimer: number | null = null;
   private onVisible: (() => void) | null = null;
   private activeRoomBotId: string | null = null;
-  /** undefined before any room/shell sets visibility; null on non-room views; botId when a room is visible. */
-  private visibleRoomBot: string | null | undefined = undefined;
   screenHash: string | undefined;
   private watched: string | null = null;
   private started = false;
@@ -228,12 +225,13 @@ export class StoreCore {
   };
 
   getStream = (sessionId: string): StreamSlice => {
-    this.drainPendingText(sessionId, false);
+    // Text nobody watches waits in the queue. Text somebody watches waits for the frame, which tells them all.
+    if (!this.streamListeners.has(sessionId)) this.drainPendingText(sessionId, false);
     return this.streams.get(sessionId) ?? EMPTY_STREAM;
   };
 
   subscribeStream = (sessionId: string, listener: () => void): (() => void) => {
-    this.drainPendingText(sessionId, false);
+    this.drainPendingText(sessionId, true);
     let set = this.streamListeners.get(sessionId);
     if (!set) {
       set = new Set();
@@ -245,34 +243,6 @@ export class StoreCore {
       if (set && set.size === 0) this.streamListeners.delete(sessionId);
     };
   };
-
-  setVisibleRoomBot(botId: string | null) {
-    const normalized = botId === null ? null : normalizeBotId(botId);
-    this.visibleRoomBot = normalized;
-    if (normalized !== null) {
-      this.activeRoomBotId = normalized;
-      const promoted = this.takeShadowForBot(normalized);
-      if (promoted.length > 0) this.upsertSessionDetails(promoted, { fromStreamEvent: true });
-    }
-  }
-
-  private isBackgroundBot(botId?: string | null): boolean {
-    if (this.visibleRoomBot === undefined) return false;
-    if (this.visibleRoomBot === null) return true;
-    return normalizeBotId(botId) !== this.visibleRoomBot;
-  }
-
-  private takeShadowForBot(botId: string): ComputerSession[] {
-    if (this.shadowDetails.size === 0) return [];
-    const list: ComputerSession[] = [];
-    for (const [sid, session] of this.shadowDetails) {
-      if (normalizeBotId(session.bot_id) === botId) {
-        this.shadowDetails.delete(sid);
-        list.push(session);
-      }
-    }
-    return list;
-  }
 
   setState(updater: Partial<StoreState> | ((prev: StoreState) => StoreState)) {
     if (typeof updater === "function") {
@@ -329,7 +299,6 @@ export class StoreCore {
 
   protected dropSessionStream(sessionId: string) {
     this.pendingStreamEvents.delete(sessionId);
-    this.shadowDetails.delete(sessionId);
     this.clearStream(sessionId);
     this.closeStream(sessionId);
   }
@@ -389,7 +358,7 @@ export class StoreCore {
 
   /**
    * Flush all pending text deltas (for subscribed streams) and non-text stream events in one frame.
-   * Frequency x cardinality: <= 1 frame x (1 visible stream + active-room non-text events).
+   * Frequency x cardinality: <= 1 frame x (1 visible stream + the runs with events, ~4).
    */
   private flushStreamFrame = () => {
     this.streamFlushRaf = null;
@@ -416,8 +385,7 @@ export class StoreCore {
 
     for (let b = 0; b < batches.length; b++) {
       const [sessionId, ops] = batches[b]!;
-      const hadShadow = this.shadowDetails.has(sessionId);
-      const start = this.shadowDetails.get(sessionId) ?? this.state.sessionDetails[sessionId];
+      const start = this.state.sessionDetails[sessionId];
       if (!start) {
         for (let i = 0; i < ops.length; i++) {
           const op = ops[i]!;
@@ -442,10 +410,7 @@ export class StoreCore {
         if (eff.terminal) terminal = true;
       }
 
-      if (cur !== start || hadShadow) {
-        this.shadowDetails.delete(sessionId);
-        updatedSessions.push(cur);
-      }
+      if (cur !== start) updatedSessions.push(cur);
       if (needsRefresh || terminal) {
         refreshes.push({ sessionId, botId: normalizeBotId(cur.bot_id), terminal });
       }
@@ -526,7 +491,6 @@ export class StoreCore {
     this.cancelStreamFlush();
     this.pendingStreamText.clear();
     this.pendingStreamEvents.clear();
-    this.shadowDetails.clear();
     this.stopScreenPolling();
     for (const close of this.activeStreams.values()) close();
     this.activeStreams.clear();
@@ -559,9 +523,7 @@ export class StoreCore {
         computerCaps: deepEqual(prev.computerCaps, capsRes) ? prev.computerCaps : capsRes,
       }));
       this.syncLiveSubscriptions(sessRes.sessions);
-      if (this.activeRoomBotId && this.visibleRoomBot !== null) {
-        void this.loadRoom(this.activeRoomBotId, { includeInbox: false });
-      }
+      if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId);
     } catch (err) {
       this.setState({
         ready: true,
@@ -585,21 +547,22 @@ export class StoreCore {
           api.computerRoutines().catch(() => null),
         ]);
         const heardSessions = this.heard(sessRes.sessions);
-        let roomNeedsRefresh = false;
         this.setState((prev) => {
           const sessions = reconcileByKey(prev.sessions, heardSessions, idKey);
           const inboxCards = inboxRes ? reconcileByKey(prev.inboxCards, inboxRes.cards, cardKey) : prev.inboxCards;
           const routines = routinesRes ? reconcileByKey(prev.routines, routinesRes.routines, idKey) : prev.routines;
-          if (sessions !== prev.sessions || inboxCards !== prev.inboxCards) roomNeedsRefresh = true;
-          if (sessions === prev.sessions && inboxCards === prev.inboxCards && routines === prev.routines) {
+          // Lines such as "tomorrow at 09:00" age while nothing else changes.
+          const minute = Math.floor(Date.now() / 60_000);
+          const aged = minute !== this.notifiedMinute;
+          this.notifiedMinute = minute;
+          if (!aged && sessions === prev.sessions && inboxCards === prev.inboxCards && routines === prev.routines) {
             return prev;
           }
           return { ...prev, sessions, inboxCards, routines };
         });
         this.syncLiveSubscriptions(sessRes.sessions);
-        if (this.activeRoomBotId && this.visibleRoomBot !== null && roomNeedsRefresh) {
-          void this.loadRoom(this.activeRoomBotId, { includeInbox: false });
-        }
+        if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId);
+        if (inboxRes) this.refreshAnsweredElsewhere(inboxRes.cards);
       } catch {
         // Keep current state on background poll hiccup.
       }
@@ -643,65 +606,58 @@ export class StoreCore {
     });
   }
 
-  async refreshBotWork(botId: string, opts?: { includeInbox?: boolean }) {
-    const id = normalizeBotId(botId);
-    const includeInbox = opts?.includeInbox !== false;
-    const inflightKey = `${id}:${includeInbox ? "1" : "0"}`;
-    const existing = this.inflightBotWork.get(inflightKey);
-    if (existing) return existing;
+  /** A card still open here and gone from the inbox was answered on another screen. One pass over open cards per poll. */
+  private refreshAnsweredElsewhere(inbox: BotCard[]) {
+    const open = new Set(inbox.map(cardKey));
+    for (const [botId, cards] of Object.entries(this.state.cardsByBot)) {
+      if (botId === this.activeRoomBotId) continue;
+      if (cards.some((c) => c.status === "open" && !open.has(cardKey(c)))) void this.refreshBotWork(botId);
+    }
+  }
 
-    const req = (async () => {
+  /** One request at a time for each bot. A call or a card that arrives meanwhile makes it ask again. */
+  refreshBotWork(botId: string): Promise<void> {
+    const id = normalizeBotId(botId);
+    this.staleBotWork.add(id);
+    const running = this.inflightBotWork.get(id);
+    if (running) return running;
+    const req = this.runBotWork(id).finally(() => this.inflightBotWork.delete(id));
+    this.inflightBotWork.set(id, req);
+    return req;
+  }
+
+  private async runBotWork(id: string) {
+    while (this.staleBotWork.delete(id)) {
       const [cardsRes, pagesRes, inboxRes] = await Promise.all([
         api.botCards(id).catch(() => null),
         api.botPages(id).catch(() => null),
-        includeInbox ? api.botInbox(0).catch(() => null) : Promise.resolve(null),
+        api.botInbox(0).catch(() => null),
       ]);
+      if (this.staleBotWork.has(id)) continue;
       this.setState((prev) => {
-        let cardsByBot = prev.cardsByBot;
-        if (cardsRes) {
-          const prevCards = prev.cardsByBot[id];
-          if (prevCards !== undefined || cardsRes.cards.length > 0) {
-            const nextCards = reconcileByKey(prevCards ?? [], cardsRes.cards, cardKey);
-            if (nextCards !== prevCards) cardsByBot = { ...prev.cardsByBot, [id]: nextCards };
-          }
-        }
-        let pagesByBot = prev.pagesByBot;
-        if (pagesRes) {
-          const prevPages = prev.pagesByBot[id];
-          if (prevPages !== undefined || pagesRes.pages.length > 0) {
-            const nextPages = reconcileByKey(prevPages ?? [], pagesRes.pages, idKey);
-            if (nextPages !== prevPages) pagesByBot = { ...prev.pagesByBot, [id]: nextPages };
-          }
-        }
+        const cards = cardsRes ? reconcileByKey(prev.cardsByBot[id] ?? [], cardsRes.cards, cardKey) : undefined;
+        const pages = pagesRes ? reconcileByKey(prev.pagesByBot[id] ?? [], pagesRes.pages, idKey) : undefined;
+        const cardsByBot =
+          cards && cards !== prev.cardsByBot[id] ? { ...prev.cardsByBot, [id]: cards } : prev.cardsByBot;
+        const pagesByBot =
+          pages && pages !== prev.pagesByBot[id] ? { ...prev.pagesByBot, [id]: pages } : prev.pagesByBot;
         const inboxCards = inboxRes ? reconcileByKey(prev.inboxCards, inboxRes.cards, cardKey) : prev.inboxCards;
         if (cardsByBot === prev.cardsByBot && pagesByBot === prev.pagesByBot && inboxCards === prev.inboxCards) {
           return prev;
         }
         return { ...prev, cardsByBot, pagesByBot, inboxCards };
       });
-    })();
-    this.inflightBotWork.set(inflightKey, req);
-    try {
-      await req;
-    } finally {
-      if (this.inflightBotWork.get(inflightKey) === req) this.inflightBotWork.delete(inflightKey);
     }
   }
 
-  async loadRoom(botId: string, opts?: { includeInbox?: boolean }) {
+  async loadRoom(botId: string) {
     const id = normalizeBotId(botId);
     this.activeRoomBotId = id;
-    this.visibleRoomBot = id;
     const count = this.state.loadedCountByBot[id] ?? PAGE_SIZE;
-    const promoted = this.takeShadowForBot(id);
-    const needInitCount = this.state.loadedCountByBot[id] === undefined;
-    if (promoted.length > 0 || needInitCount) {
-      this.upsertSessionDetails(promoted, {
-        fromStreamEvent: true,
-        initLoadedCountForBot: needInitCount ? { botId: id, count } : undefined,
-      });
+    if (this.state.loadedCountByBot[id] === undefined) {
+      this.setState((prev) => ({ ...prev, loadedCountByBot: { ...prev.loadedCountByBot, [id]: count } }));
     }
-    void this.refreshBotWork(id, opts);
+    void this.refreshBotWork(id);
     const list = indexSessionsByBot(this.state.sessions).get(id) ?? [];
     const missing = list
       .slice(-count)
@@ -730,11 +686,6 @@ export class StoreCore {
 
   async ensureSessionLoaded(botId: string, sessionId: string) {
     const id = normalizeBotId(botId);
-    const shadow = this.shadowDetails.get(sessionId);
-    if (shadow) {
-      this.shadowDetails.delete(sessionId);
-      this.upsertSessionDetails([shadow], { fromStreamEvent: true });
-    }
     const list = indexSessionsByBot(this.state.sessions).get(id) ?? [];
     const idx = list.findIndex((s) => s.id === sessionId);
     if (idx >= 0) {
@@ -771,12 +722,9 @@ export class StoreCore {
     return out;
   }
 
-  async fetchSessionDetails(
-    sessionIds: string[],
-    opts?: { deferBackgroundRunning?: boolean },
-  ): Promise<ComputerSession[]> {
+  async fetchSessionDetails(sessionIds: string[]): Promise<ComputerSession[]> {
     const fetched = await this.fetchRawSessions(sessionIds);
-    if (fetched.length > 0) this.upsertSessionDetails(fetched, opts);
+    if (fetched.length > 0) this.upsertSessionDetails(fetched);
     return fetched;
   }
 
@@ -810,22 +758,24 @@ export class StoreCore {
    */
   protected upsertSessionDetails(rawList: ComputerSession[], opts?: UpsertOptions) {
     const clearBot = opts?.clearLoadingOlderForBot;
-    const initLoaded = opts?.initLoadedCountForBot;
     const extraCards = opts?.cards;
     const extraPages = opts?.pages;
     if (
       rawList.length === 0 &&
       !clearBot &&
-      !initLoaded &&
       (!extraCards || extraCards.length === 0) &&
       (!extraPages || extraPages.length === 0)
     ) {
       return;
     }
 
+    for (const card of extraCards ?? []) {
+      const id = normalizeBotId(card.bot_id);
+      if (this.inflightBotWork.has(id)) this.staleBotWork.add(id);
+    }
+
     const silentIds: string[] = [];
     const kept: ComputerSession[] = [];
-    const deferredBackground: ComputerSession[] = [];
 
     for (const raw of rawList) {
       if (isSilentRun(raw)) {
@@ -836,19 +786,6 @@ export class StoreCore {
       }
       const cleanReply = raw.final_reply ? withoutSilentWord(raw.final_reply) : raw.final_reply;
       const full = cleanReply !== raw.final_reply ? { ...raw, final_reply: cleanReply } : raw;
-
-      // Running background sessions already in state.sessions stay in shadowDetails
-      // until their room opens or their visible summary changes.
-      if (opts?.deferBackgroundRunning && full.status === "running" && this.isBackgroundBot(full.bot_id)) {
-        const idx = sessionIndexOf(this.state.sessions).get(full.id);
-        const existingSummary = idx !== undefined ? this.state.sessions[idx] : undefined;
-        if (existingSummary && !visibleSummaryChanged(existingSummary, full)) {
-          this.shadowDetails.set(full.id, full);
-          deferredBackground.push(full);
-          continue;
-        }
-      }
-      this.shadowDetails.delete(full.id);
       kept.push(full);
     }
 
@@ -856,7 +793,6 @@ export class StoreCore {
       silentIds.length > 0 ||
       kept.length > 0 ||
       clearBot ||
-      initLoaded ||
       (extraCards && extraCards.length > 0) ||
       (extraPages && extraPages.length > 0)
     ) {
@@ -938,11 +874,6 @@ export class StoreCore {
             ? { ...prev.loadingOlderByBot, [clearBot]: false }
             : prev.loadingOlderByBot;
 
-        const nextLoadedCount =
-          initLoaded && prev.loadedCountByBot[initLoaded.botId] === undefined
-            ? { ...prev.loadedCountByBot, [initLoaded.botId]: initLoaded.count }
-            : prev.loadedCountByBot;
-
         if (
           nextSessions === prev.sessions &&
           nextDetails === prev.sessionDetails &&
@@ -950,8 +881,7 @@ export class StoreCore {
           nextCardsByBot === prev.cardsByBot &&
           nextInboxCards === prev.inboxCards &&
           nextPagesByBot === prev.pagesByBot &&
-          nextLoadingOlder === prev.loadingOlderByBot &&
-          nextLoadedCount === prev.loadedCountByBot
+          nextLoadingOlder === prev.loadingOlderByBot
         ) {
           return prev;
         }
@@ -965,13 +895,11 @@ export class StoreCore {
           inboxCards: nextInboxCards,
           pagesByBot: nextPagesByBot,
           loadingOlderByBot: nextLoadingOlder,
-          loadedCountByBot: nextLoadedCount,
         };
       });
     }
 
     for (const full of kept) this.syncStreamForSession(full, opts);
-    for (const full of deferredBackground) this.syncStreamForSession(full, opts);
   }
 
   mergeCard(card: BotCard) {
@@ -1021,7 +949,7 @@ export class StoreCore {
       if (s.status === "running") {
         liveIds.add(s.id);
         this.ensureStream(s.id);
-        if (typeof EventSource === "undefined" && !this.state.sessionDetails[s.id] && !this.shadowDetails.has(s.id)) {
+        if (typeof EventSource === "undefined" && !this.state.sessionDetails[s.id]) {
           missingDetailIds.push(s.id);
         }
       } else if ((s.status === "needs_human" || s.status === "paused") && !this.state.sessionDetails[s.id]) {
@@ -1029,13 +957,10 @@ export class StoreCore {
       }
     }
     if (missingDetailIds.length > 0) {
-      void this.fetchSessionDetails(missingDetailIds, { deferBackgroundRunning: true });
+      void this.fetchSessionDetails(missingDetailIds);
     }
     for (const id of this.activeStreams.keys()) {
       if (!liveIds.has(id)) this.closeStream(id);
-    }
-    for (const id of Array.from(this.shadowDetails.keys())) {
-      if (!liveIds.has(id)) this.shadowDetails.delete(id);
     }
   }
 
@@ -1043,7 +968,7 @@ export class StoreCore {
     if (this.activeStreams.has(sessionId)) return;
 
     // SSE pushes an initial `snapshot`; only fall back to HTTP GET if SSE errors or doesn't deliver one promptly.
-    let gotSnapshot = Boolean(this.state.sessionDetails[sessionId] || this.shadowDetails.has(sessionId));
+    let gotSnapshot = Boolean(this.state.sessionDetails[sessionId]);
     let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
     const clearFallback = () => {
       if (fallbackTimer !== null) {
@@ -1053,9 +978,9 @@ export class StoreCore {
     };
     const fetchFallback = () => {
       clearFallback();
-      if (gotSnapshot || this.state.sessionDetails[sessionId] || this.shadowDetails.has(sessionId)) return;
+      if (gotSnapshot || this.state.sessionDetails[sessionId]) return;
       gotSnapshot = true;
-      void this.fetchSessionDetails([sessionId], { deferBackgroundRunning: true });
+      void this.fetchSessionDetails([sessionId]);
     };
     if (!gotSnapshot && typeof EventSource !== "undefined") {
       fallbackTimer = setTimeout(fetchFallback, SNAPSHOT_FALLBACK_MS);
@@ -1066,9 +991,15 @@ export class StoreCore {
         gotSnapshot = true;
         clearFallback();
         this.pendingStreamText.delete(sessionId);
+        // A snapshot carries the run so far. Cards and pages are not in it, so they are applied first.
+        const queued = this.pendingStreamEvents.get(sessionId);
         this.pendingStreamEvents.delete(sessionId);
-        this.shadowDetails.delete(sessionId);
-        this.upsertSessionDetails([snap], { fromSnapshot: true, deferBackgroundRunning: true });
+        const kept = queued?.filter(({ eventName, data }) => {
+          const kind = String(data.kind ?? data.type ?? eventName);
+          return kind === "card" || kind === "page";
+        });
+        if (kept?.length) this.applyEventBatches([[sessionId, kept]]);
+        this.upsertSessionDetails([snap], { fromSnapshot: true });
         if (snap.status !== "running") {
           invalidateComputerSessions();
           void this.refreshLight();
@@ -1113,19 +1044,7 @@ export class StoreCore {
           return;
         }
 
-        // Detail-only events for off-screen bots fold into shadowDetails with zero React work.
-        if (kind !== "card" && kind !== "page") {
-          const base = this.shadowDetails.get(sessionId) ?? this.state.sessionDetails[sessionId];
-          if (base && this.isBackgroundBot(base.bot_id)) {
-            const eff = applySessionStreamOp(base, eventName, data);
-            if (!eff.card && !eff.page && !eff.needsRefresh && !eff.terminal) {
-              if (eff.next !== base) this.shadowDetails.set(sessionId, eff.next);
-              return;
-            }
-          }
-        }
-
-        // Active-room non-text events (and cross-bot cards/pages) batch into the shared frame flush.
+        // Other events, every bot's, batch into the shared frame flush.
         let queue = this.pendingStreamEvents.get(sessionId);
         if (!queue) {
           queue = [];

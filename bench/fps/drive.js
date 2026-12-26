@@ -24,6 +24,23 @@
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(box, text);
     box.dispatchEvent(new Event("input", { bubbles: true }));
   };
+  // A pretend microphone with a voice that rises and falls, so the line, the body and the meter all move.
+  const scene_talk = async () => {
+    const node = { connect() {}, disconnect() {} };
+    window.AudioWorkletNode = undefined;
+    window.AudioContext = window.webkitAudioContext = class {
+      state = "running"; currentTime = 0; destination = node;
+      resume() { return Promise.resolve(); } close() { return Promise.resolve(); }
+      createMediaStreamSource() { return node; } createGain() { return { ...node, gain: { value: 1 } }; }
+      createAnalyser() { return { ...node, fftSize: 256, getByteTimeDomainData(b) { const v = 14 + 10 * Math.sin(performance.now() / 180); for (let i = 0; i < b.length; i++) b[i] = 128 + (i % 2 ? v : -v); } }; }
+    };
+    Object.defineProperty(navigator, "mediaDevices", { value: { getUserMedia: async () => ({ getTracks: () => [], getAudioTracks: () => [] }) }, configurable: true });
+    $('[data-testid="talk-btn"]').click();
+    await sleep(900);
+    const wave = $(".tm-talk path[vector-effect]"), from = wave?.getAttribute("d");
+    await scene("talk", 2500);
+    if (wave?.getAttribute("d") === from) report({ error: "the talk line did not move" });
+  };
   try {
     report({ first_paint_ms: Math.round(performance.getEntriesByType("paint").find((p) => p.name === "first-contentful-paint")?.startTime ?? 0) });
     await until(() => document.querySelectorAll('[data-testid="bot-reply"]').length >= 12);
@@ -69,9 +86,7 @@
     report({ switch_ms: hops });
     await fetch("/bench/stream-off", { method: "POST" });
     await sleep(600);
-    $('[data-testid="talk-btn"]').click();
-    await sleep(900);
-    await scene("talk", 2500);
+    await scene_talk();
   } catch (e) { report({ error: String(e && e.stack || e) }); }
   report({ done: true });
 })();

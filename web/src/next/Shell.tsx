@@ -302,10 +302,6 @@ export function Shell() {
 
   const activeBotId = loc.view === "room" ? (loc.botId || defaultBotId || DEFAULT_BOT_ID) : null;
 
-  useEffect(() => {
-    store.setVisibleRoomBot(activeBotId);
-  }, [activeBotId]);
-
   const openPalette = useCallback(() => setPaletteOpen(true), []);
   const closePalette = useCallback(() => setPaletteOpen(false), []);
   const pickFromRail = useCallback(() => setMobileListOpen(false), []);

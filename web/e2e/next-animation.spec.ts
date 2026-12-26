@@ -22,7 +22,7 @@ test("resting bot marks do not run infinite eye animations and reduced motion ov
   expect(reducedDur!).toBeLessThan(0.001);
 });
 
-test("talk screen pauses background marks, keeps wave path static, and stops rAF when idle", async ({ openFixture, page }) => {
+test("talk screen pauses background marks, and stops drawing in silence", async ({ openFixture, page }) => {
   await page.addInitScript(() => {
     const w = window as unknown as { __rafCalls: number };
     w.__rafCalls = 0;
@@ -41,19 +41,11 @@ test("talk screen pauses background marks, keeps wave path static, and stops rAF
   await expect(talk).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.dataset.talkOpen)).toBe("true");
 
-  // Wave SVG paths are precomputed and never mutated frame-to-frame.
-  const initialPaths = await talk.locator(".tm-talk-wave path").evaluateAll((els) => els.map((e) => e.getAttribute("d")));
-  expect(initialPaths.length).toBe(2);
-  expect(initialPaths.every((d) => typeof d === "string" && d.startsWith("M"))).toBe(true);
-
   await page.waitForTimeout(250);
   const before = await page.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
   await page.waitForTimeout(400);
   const after = await page.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
   expect(after - before).toBeLessThan(5);
-
-  const laterPaths = await talk.locator(".tm-talk-wave path").evaluateAll((els) => els.map((e) => e.getAttribute("d")));
-  expect(laterPaths).toEqual(initialPaths);
 
   await page.getByRole("button", { name: "End conversation" }).click();
   await expect(talk).toHaveCount(0);

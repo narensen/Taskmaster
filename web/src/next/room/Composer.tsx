@@ -104,7 +104,6 @@ export const Composer = memo(function Composer({
   const prevDraftRef = useRef("");
   const lastHeightRef = useRef(0);
   const baseHeightRef = useRef(0);
-  const widthRef = useRef(0);
 
   useEffect(() => {
     if (!fillDraftRef) return;
@@ -120,7 +119,7 @@ export const Composer = memo(function Composer({
   }, []);
 
   // 1 mounted composer × ~25 keystrokes/sec while typing.
-  // Skip layout reads on short single-line input and skip resetting to "auto" while growing.
+  // One height read each, and no reset to "auto" while the text only grows.
   useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
@@ -135,20 +134,8 @@ export const Composer = memo(function Composer({
       return;
     }
 
-    if (baseHeightRef.current === 0) {
-      baseHeightRef.current = el.clientHeight || 26;
-      widthRef.current = el.clientWidth || 0;
-    }
-
+    if (baseHeightRef.current === 0) baseHeightRef.current = el.clientHeight || 26;
     const base = baseHeightRef.current;
-    if (
-      lastHeightRef.current <= base &&
-      widthRef.current > 0 &&
-      !draft.includes("\n") &&
-      draft.length * 10 < widthRef.current
-    ) {
-      return;
-    }
 
     const grew = draft.length >= prev.length && draft.startsWith(prev);
     if (grew || lastHeightRef.current <= base) {

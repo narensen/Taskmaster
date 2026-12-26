@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint --deny-warnings --ignore-pattern src/vendor src e2e vite.config.ts",
     "typecheck": "tsc -b",
+    "test:unit": "node --test \"src/next/**/*.test.mjs\"",
     "preview": "vite preview",
     "e2e": "npm run build && cargo build -p tm-daemon --example ui_fixture --manifest-path ../Cargo.toml && playwright test",
     "e2e:only": "playwright test",

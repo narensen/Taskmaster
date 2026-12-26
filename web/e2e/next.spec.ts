@@ -889,3 +889,53 @@ test("Promises shows who a bot waits for, and Stop waiting ends it", async ({ op
   await expect(page.getByText("Stopped waiting for Priya.")).toBeVisible();
   await expect(page.getByTestId("promise-r1")).toBeVisible();
 });
+
+test("the bot menu is whole and its items can be tapped", async ({ openFixture, page }) => {
+  await mockBotApi(page);
+  await openFixture("/bot/scout-bot");
+  await page.getByRole("button", { name: "Options for Scout" }).click();
+  for (const item of await page.getByRole("menuitem").all()) await item.click({ trial: true });
+  await page.getByRole("menuitem").first().click();
+  await expect(page.getByLabel("Bot name")).toBeVisible();
+});
+
+test("the composer grows with wide letters and after the window gets narrow", async ({ openFixture, page }) => {
+  await mockBotApi(page);
+  await openFixture("/");
+  const box = page.getByTestId("composer-input");
+  const hidden = () => box.evaluate((el) => el.scrollHeight - el.clientHeight);
+  await box.fill("W".repeat(60));
+  expect(await hidden()).toBeLessThanOrEqual(0);
+  await box.fill("");
+  await box.pressSequentially("hello");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await box.pressSequentially(" and a few more words that wrap on a phone");
+  expect(await hidden()).toBeLessThanOrEqual(0);
+});
+
+test("a block that finishes while a reply streams stays the same element", async ({ openFixture, page }) => {
+  await mockBotApi(page, { sessions: [makeSession({ id: "live-1", status: "running", final_reply: "", stream_text: "" })] });
+  await page.addInitScript(() => {
+    const w = window as unknown as { __say: (text: string) => void; EventSource: unknown };
+    w.EventSource = class {
+      l: Record<string, ((e: { data: string }) => void)[]> = {};
+      constructor() {
+        w.__say = (text) => this.l.text_delta?.forEach((f) => f({ data: JSON.stringify({ kind: "text_delta", text }) }));
+      }
+      addEventListener(type: string, f: (e: { data: string }) => void) {
+        (this.l[type] ??= []).push(f);
+      }
+      close() {}
+    };
+  });
+  await openFixture("/");
+  const say = (text: string) => page.evaluate((t) => (window as unknown as { __say: (text: string) => void }).__say(t), text);
+  const reply = page.getByTestId("live-stream-reply");
+  await expect(page.getByTestId("live-work")).toBeVisible();
+  await say("First words");
+  await expect(reply).toContainText("First words");
+  await reply.locator(".tm-md-p").first().evaluate((el) => el.setAttribute("data-kept", "yes"));
+  await say(".\n\nSecond block.\n\nThird");
+  await expect(reply).toContainText("Third");
+  await expect(reply.locator("[data-kept]")).toHaveText("First words.");
+});

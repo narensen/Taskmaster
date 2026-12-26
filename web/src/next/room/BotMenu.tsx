@@ -30,6 +30,7 @@ export const BotMenu = memo(function BotMenu({
   const [color, setColor] = useState(() => botPalette(bot).accent);
   const [saving, setSaving] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setName(bot.name);
@@ -37,6 +38,12 @@ export const BotMenu = memo(function BotMenu({
     setShape(resolveBotShape(bot));
     setColor(botPalette(bot).accent);
   }, [bot]);
+
+  // Never leave a bot's menu open after switching to another room.
+  useEffect(() => {
+    setOpen(false);
+    setPanel(null);
+  }, [bot.id]);
 
   useEffect(() => {
     if (!open) return;
@@ -51,6 +58,18 @@ export const BotMenu = memo(function BotMenu({
         e.stopPropagation();
         setOpen(false);
         setPanel(null);
+        requestAnimationFrame(() => triggerRef.current?.focus());
+        return;
+      }
+      if (panel === null && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        const items = Array.from(wrapRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
+        if (items.length === 0) return;
+        e.preventDefault();
+        const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+        const next = e.key === "ArrowDown"
+          ? (cur + 1 + items.length) % items.length
+          : (cur <= 0 ? items.length - 1 : cur - 1);
+        items[next]?.focus();
       }
     };
     window.addEventListener("pointerdown", onPointer);
@@ -59,7 +78,7 @@ export const BotMenu = memo(function BotMenu({
       window.removeEventListener("pointerdown", onPointer);
       window.removeEventListener("keydown", onKey);
     };
-  }, [open]);
+  }, [open, panel]);
 
   const close = () => {
     setOpen(false);
@@ -120,6 +139,7 @@ export const BotMenu = memo(function BotMenu({
   return (
     <div className="tm-menu-wrap" ref={wrapRef}>
       <button
+        ref={triggerRef}
         type="button"
         className="tm-icon-btn"
         aria-label={`Options for ${bot.name}`}

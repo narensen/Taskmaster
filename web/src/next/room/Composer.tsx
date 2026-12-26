@@ -214,6 +214,12 @@ export const Composer = memo(function Composer({
     if (ok) setAttached([]);
     else setDraft(text);
     setSending(false);
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (!active || active === document.body || active === inputRef.current) {
+        inputRef.current?.focus();
+      }
+    });
   };
 
   const onFormSubmit = (e: FormEvent) => {

@@ -1,22 +1,26 @@
 import { useCallback, useRef, useSyncExternalStore } from "react";
 import type { BotCard, ComputerRoutine, ComputerSession, ComputerSessionSummary } from "../../api";
 import { store } from "../store/clientStore";
-import { isBotFirst, nonUserSessionLabel } from "../store/humanize";
+import { isBotFirst, nonUserSessionLabel, plainPreview } from "../store/humanize";
 import {
   indexRoutinesByBot,
   indexSessionsByBot,
+  indexWaitsByBot,
   normalizeBotId,
   selectBotStatus,
   selectDayLine,
   selectNeeds,
 } from "../store/selectors";
-import type { BotMoodState, DayMark, NeedItem, ScreenFrame, StoreState } from "../store/types";
+import type { BotMoodState, ComputerWait, DayMark, NeedItem, QueuedMessage, ScreenFrame, StoreState } from "../store/types";
+import { isOpenWait } from "../store/waitsApi";
 
 export const EMPTY_SESSIONS: ComputerSessionSummary[] = [];
 export const EMPTY_ROUTINES: ComputerRoutine[] = [];
 export const EMPTY_CARDS: BotCard[] = [];
 export const EMPTY_NEEDS: NeedItem[] = [];
 export const EMPTY_STRINGS: string[] = [];
+export const EMPTY_WAITS: ComputerWait[] = [];
+export const EMPTY_QUEUED: QueuedMessage[] = [];
 
 // WeakMap indexes are built at most once per store array reference (store updates ~6x/s during
 // 4-bot streaming) so each mounted TurnItem lookup stays O(1).
@@ -327,6 +331,19 @@ export function selectTrailingCards(state: StoreState, botId: string): BotCard[]
   return trailing.length === 0 ? EMPTY_CARDS : trailing;
 }
 
+export function selectRoomOpenWaits(state: StoreState, botId: string): ComputerWait[] {
+  const list = indexWaitsByBot(state.waits).get(botId);
+  if (!list || list.length === 0) return EMPTY_WAITS;
+  const open = list.filter(isOpenWait);
+  return open.length === 0 ? EMPTY_WAITS : open;
+}
+
+export function selectRoomQueuedMessages(state: StoreState, botId: string): QueuedMessage[] {
+  if (state.queuedMessages.length === 0) return EMPTY_QUEUED;
+  const list = state.queuedMessages.filter((q) => q.botId === botId);
+  return list.length === 0 ? EMPTY_QUEUED : list;
+}
+
 export function selectLatestSettledReply(state: StoreState, botId: string, botName: string): string {
   const botSessions = getBotSessions(state.sessions, botId);
   const last = botSessions[botSessions.length - 1];
@@ -334,7 +351,7 @@ export function selectLatestSettledReply(state: StoreState, botId: string, botNa
   const detail = state.sessionDetails[last.id];
   if (detail?.status === "done" && detail.final_reply) {
     const lead = isBotFirst(detail) ? `, ${nonUserSessionLabel(detail)}` : " replied";
-    return `${botName || "Bot"}${lead}: ${detail.final_reply.slice(0, 180)}`;
+    return `${botName || "Bot"}${lead}: ${plainPreview(detail.final_reply, 180)}`;
   }
   return "";
 }

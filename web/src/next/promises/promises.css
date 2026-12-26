@@ -107,6 +107,7 @@
   margin: 0;
   font-size: var(--text-sm);
   color: var(--ink-secondary);
+  overflow-wrap: anywhere;
 }
 
 .tm-promise-meta {

@@ -132,9 +132,11 @@ export const LiveWork = memo(function LiveWork({ turn }: { turn: ComputerSession
   const waiting = turn.status === "needs_human" || turn.status === "paused";
   const verb = waiting
     ? "Waiting after"
-    : turn.status === "cancelled" || turn.status === "failed"
-      ? "Stopped"
-      : "Done";
+    : turn.status === "interrupted"
+      ? "Interrupted"
+      : turn.status === "cancelled" || turn.status === "failed"
+        ? "Stopped"
+        : "Done";
   const receipt = waiting
     ? stepCount > 0
       ? `${verb} ${stepWord}`

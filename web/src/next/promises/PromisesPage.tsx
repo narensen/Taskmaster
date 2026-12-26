@@ -1,10 +1,22 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { ArrowLeft, ArrowUpRight, Pause, Play, Trash2, X } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, ExternalLink, Pause, Play, Trash2, X } from "lucide-react";
 import type { Bot, ComputerRoutine, FollowUp } from "../../api";
 import { store, useStore } from "../store/clientStore";
-import { followUpPlace, followUpTitle, followUpUntil, formatNextTime, humanizeSchedule } from "../store/humanize";
+import {
+  followUpPlace,
+  followUpTitle,
+  followUpUntil,
+  formatCheckedAgo,
+  formatNextTime,
+  humanizeSchedule,
+  plainPreview,
+  waitKindLabel,
+  waitStatusLabel,
+} from "../store/humanize";
 import { go } from "../store/router";
 import { DEFAULT_BOT_ID, normalizeBotId, selectBotMap, selectBotName } from "../store/selectors";
+import type { ComputerWait } from "../store/types";
+import { isOpenWait } from "../store/waitsApi";
 import { BotMark } from "../ui/BotMark";
 import "./promises.css";
 
@@ -77,6 +89,120 @@ function FollowUpRow({
   );
 }
 
+function WaitRow({
+  wait,
+  bot,
+  botName,
+  onOpenTurn,
+}: {
+  wait: ComputerWait;
+  bot: Bot | null;
+  botName: string;
+  onOpenTurn: (botId: string, sessionId: string) => void;
+}) {
+  const busy = useStore((s) => Boolean(s.busyAction[`wait:${wait.id}`]));
+  const open = isOpenWait(wait);
+  const title = plainPreview(wait.title || waitKindLabel(wait.kind), 100);
+  const outcome = wait.outcome?.trim() ? plainPreview(wait.outcome, 240) : null;
+  const statusLine = waitStatusLabel(wait);
+  const checkedText =
+    open && wait.status !== "unreachable" && wait.last_checked_at
+      ? `Checked ${formatCheckedAgo(wait.last_checked_at)}`
+      : null;
+  const deadlineText =
+    open && wait.deadline
+      ? `Stops ${formatNextTime(new Date(wait.deadline * 1000).toISOString())}`
+      : null;
+  const markState =
+    wait.status === "waiting" || wait.status === "needs_you"
+      ? "waiting"
+      : wait.status === "finished"
+        ? "rest"
+        : "stopped";
+  const link = wait.link?.trim() || null;
+  const externalLink = Boolean(link && /^https?:\/\//i.test(link));
+
+  return (
+    <li
+      className={`tm-promise-row ${open ? "" : "is-paused"}`}
+      data-wait-id={wait.id}
+      data-testid={`promise-wait-${wait.id}`}
+    >
+      <div className="tm-promise-main">
+        <div className="tm-promise-head">
+          <BotMark bot={bot} deleted={!bot} state={markState} size={20} />
+          <span className="tm-promise-name">{title}</span>
+          <span className="tm-promise-owner">{botName}</span>
+        </div>
+
+        {outcome && <p className="tm-promise-desc">{outcome}</p>}
+
+        <div className="tm-promise-meta tm-tabular">
+          <span>{statusLine}</span>
+          {checkedText && (
+            <>
+              <span>·</span>
+              <span>{checkedText}</span>
+            </>
+          )}
+          {deadlineText && (
+            <>
+              <span>·</span>
+              <span>{deadlineText}</span>
+            </>
+          )}
+          {link && (
+            <>
+              <span>·</span>
+              {link.startsWith("/") ? (
+                <button type="button" className="tm-inline-link" onClick={() => go(link)}>
+                  Open <ExternalLink size={12} aria-hidden />
+                </button>
+              ) : (
+                <a
+                  className="tm-inline-link"
+                  href={link}
+                  target={externalLink ? "_blank" : undefined}
+                  rel={externalLink ? "noreferrer" : undefined}
+                >
+                  Open <ExternalLink size={12} aria-hidden />
+                </a>
+              )}
+            </>
+          )}
+          {wait.session_id && bot && (
+            <>
+              <span>·</span>
+              <button
+                type="button"
+                className="tm-inline-link"
+                onClick={() => onOpenTurn(normalizeBotId(wait.bot_id), wait.session_id!)}
+              >
+                Open turn <ArrowUpRight size={12} aria-hidden />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {open && (
+        <div className="tm-promise-actions">
+          <button
+            type="button"
+            className="tm-btn-text"
+            disabled={busy}
+            aria-label={`Stop watching ${title}`}
+            onClick={() => void store.cancelWait(wait.id)}
+          >
+            <X size={13} aria-hidden />
+            <span>{busy ? "Stopping…" : "Stop"}</span>
+          </button>
+        </div>
+      )}
+    </li>
+  );
+}
+
 export function PromisesPage({
   focusRoutineId,
   onMobileBack,
@@ -88,6 +214,7 @@ export function PromisesPage({
   const bots = useStore((s) => s.bots);
   const defaultBotId = useStore((s) => s.defaultBotId);
   const routines = useStore((s) => s.routines);
+  const waits = useStore((s) => s.waits);
   const busyAction = useStore((s) => s.busyAction);
   const botMap = useMemo(() => selectBotMap(bots), [bots]);
 
@@ -99,6 +226,7 @@ export function PromisesPage({
 
   useEffect(() => {
     void store.refreshRoutines();
+    void store.refreshWaits();
   }, []);
 
   useEffect(() => {
@@ -111,13 +239,18 @@ export function PromisesPage({
     });
   }, [focusRoutineId, routines.length]);
 
-  const activeCount = useMemo(
+  const openWaits = useMemo(() => waits.filter(isOpenWait).sort((a, b) => b.created_at - a.created_at), [waits]);
+  const settledWaits = useMemo(() => waits.filter((w) => !isOpenWait(w)).sort((a, b) => b.created_at - a.created_at), [waits]);
+
+  const activeRoutineCount = useMemo(
     () => routines.filter((r) => r.enabled && !r.watch?.backoff?.paused_reason).length,
     [routines],
   );
+  const activeCount = activeRoutineCount + openWaits.length;
 
   const endedCount = useMemo(() => routines.filter((r) => r.follow_up && !r.enabled).length, [routines]);
-  const pausedCount = routines.length - activeCount - endedCount;
+  const pausedCount = routines.length - activeRoutineCount - endedCount;
+  const totalItems = routines.length + waits.length;
 
   const onCreate = async (e: FormEvent) => {
     e.preventDefault();
@@ -136,7 +269,7 @@ export function PromisesPage({
 
   const openBotRoom = (botId: string, sessionId?: string | null) => {
     const base = botId === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(botId)}`;
-    go(sessionId ? `${base}?session=${encodeURIComponent(sessionId)}` : base);
+    go(sessionId ? `${base}?turn=${encodeURIComponent(sessionId)}` : base);
   };
 
   return (
@@ -154,7 +287,7 @@ export function PromisesPage({
           <div className="tm-page-titles">
             <h1>Promises</h1>
             <p className="tm-page-sub">
-              {routines.length === 0
+              {totalItems === 0
                 ? "Follow-ups, routines and watches your bots keep."
                 : pausedCount === 0 ? `${activeCount} running.` : `${activeCount} running, ${pausedCount} paused.`}
             </p>
@@ -208,7 +341,7 @@ export function PromisesPage({
             )}
           </form>
 
-          {routines.length === 0 ? (
+          {totalItems === 0 ? (
             <div className="tm-page-empty" data-testid="promises-empty">
               <p>No promises scheduled yet.</p>
               <p className="tm-page-empty-sub">
@@ -217,6 +350,19 @@ export function PromisesPage({
             </div>
           ) : (
             <ul className="tm-promises-list" data-testid="promises-list">
+              {openWaits.map((w) => {
+                const botId = normalizeBotId(w.bot_id);
+                return (
+                  <WaitRow
+                    key={`wait:${w.id}`}
+                    wait={w}
+                    bot={botMap.get(botId) ?? null}
+                    botName={selectBotName(botMap, botId, ready)}
+                    onOpenTurn={openBotRoom}
+                  />
+                );
+              })}
+
               {routines.map((r) => {
                 const botId = normalizeBotId(r.bot_id);
                 const bot = botMap.get(botId) ?? null;
@@ -253,7 +399,7 @@ export function PromisesPage({
                       </div>
 
                       {r.prompt && r.prompt.trim() !== r.name.trim() && (
-                        <p className="tm-promise-desc">{r.prompt}</p>
+                        <p className="tm-promise-desc">{plainPreview(r.prompt, 240)}</p>
                       )}
 
                       <div className="tm-promise-meta tm-tabular">
@@ -334,6 +480,19 @@ export function PromisesPage({
                       )}
                     </div>
                   </li>
+                );
+              })}
+
+              {settledWaits.map((w) => {
+                const botId = normalizeBotId(w.bot_id);
+                return (
+                  <WaitRow
+                    key={`wait:${w.id}`}
+                    wait={w}
+                    bot={botMap.get(botId) ?? null}
+                    botName={selectBotName(botMap, botId, ready)}
+                    onOpenTurn={openBotRoom}
+                  />
                 );
               })}
             </ul>

@@ -94,11 +94,20 @@ export function LimitAsk({
   const busy = useStore((s) => Boolean(s.busyAction[`retry:${session.id}`]));
   const reset = formatLimitReset(session.limit);
   const isAuth = session.limit?.kind === "auth";
+  const isPaused = session.status === "paused";
+  const bodyText =
+    reset && isPaused
+      ? `Resets ${reset}. The bot will retry by itself.`
+      : reset
+        ? `Resets ${reset}.`
+        : isPaused
+          ? "The bot will retry by itself."
+          : null;
 
   return (
     <div className="tm-ask" data-testid={`limit-ask-${session.id}`}>
       <div className="tm-ask-title">{session.limit?.sentence || "Paused because the service reached a limit."}</div>
-      {reset && <p className="tm-ask-body">Resets {reset}.</p>}
+      {bodyText && <p className="tm-ask-body">{bodyText}</p>}
       <div className="tm-ask-actions">
         <a href="/providers" className="tm-btn-subtle">
           {isAuth ? "Sign in or switch" : "Switch"}

@@ -214,6 +214,16 @@
   overflow: hidden;
 }
 
+.tm-reconnect-bar {
+  flex-shrink: 0;
+  padding: 7px 24px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-align: center;
+  border-bottom: 1px solid var(--rule);
+}
+
 .tm-banner-error {
   display: flex;
   align-items: center;

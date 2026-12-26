@@ -18,7 +18,7 @@ export function NeedsPage({ onMobileBack }: { onMobileBack: () => void }) {
 
   const openRoom = (botId: string, sessionId?: string | null) => {
     const base = botId === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(botId)}`;
-    go(sessionId ? `${base}?session=${encodeURIComponent(sessionId)}` : base);
+    go(sessionId ? `${base}?turn=${encodeURIComponent(sessionId)}` : base);
   };
 
   return (

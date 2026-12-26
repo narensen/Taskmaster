@@ -392,6 +392,65 @@ pub(crate) fn is_pure_small_talk(task: &str) -> bool {
     )
 }
 
+/// Small models that tell talk from work well enough, best first (`bench/local-chat`). Others
+/// still answer a plain greeting; they do not get to decide what counts as talk.
+const TRUSTED_LOCAL: &[&str] = &["qwen3.5:4b"];
+
+fn trusted_local(model: &str) -> bool {
+    let low = model.to_ascii_lowercase();
+    TRUSTED_LOCAL.iter().any(|m| low.starts_with(m))
+}
+
+/// Short talk the local model may be asked about. A question from the bot rules it out: "ok" is
+/// then an answer to something, and belongs to the engine that asked. So are a few words said
+/// right after work ("nothing happened"), which only the engine that did it can place.
+fn maybe_talk(task: &str, last_reply: &str, after_work: bool, bot: &crate::bots::Bot, cfg: &ComputerSettings) -> bool {
+    let tail: String = last_reply.chars().rev().take(240).collect();
+    cfg.fast_chat_enabled
+        && cfg.fast_chat_fallback
+        && !bot.is_t3_assistant()
+        && task.chars().count() <= 200
+        && !task.contains(['\n', '@'])
+        && !tail.contains('?')
+        && !(after_work && task.split_whitespace().count() <= 4)
+        && is_plain_conversation(task)
+}
+
+fn answered_locally(s: &ComputerSession) -> bool {
+    s.model.as_deref().is_some_and(|m| m.starts_with("ollama/"))
+}
+
+/// Ask the local model whether the words alone are enough to answer. Anything unclear, slow or
+/// missing is work.
+fn local_says_talk_blocking(task: &str, preferred: &str) -> bool {
+    let Some(model) = resolve_fast_ollama_model_blocking(preferred).filter(|m| trusted_local(m)) else { return false };
+    let _gpu = reserve_chat_gpu(&LOCAL_GPU, &CHAT_REQUESTED);
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(4)).build();
+    let payload = json!({
+        "model": model, "stream": false, "think": false, "keep_alive": "10m",
+        // Qwen ships with a penalty on repeated words, which here punishes the right answer.
+        "options": { "temperature": 0, "presence_penalty": 0, "num_predict": 4, "num_ctx": 4096 },
+        "messages": triage_messages(task)
+    });
+    agent.post(&format!("{}/api/chat", ollama_base_url())).send_json(payload).ok()
+        .and_then(|r| r.into_json::<Value>().ok())
+        .is_some_and(|v| v["message"]["content"].as_str().is_some_and(|said| said.trim().eq_ignore_ascii_case("talk")))
+}
+
+/// The instruction, then each "message -> label" line of the file as a turn already answered.
+/// Examples given as turns sort far better than the same examples written in the instruction.
+fn triage_messages(task: &str) -> Vec<Value> {
+    let file = include_str!("local_triage.txt");
+    let system: Vec<&str> = file.lines().filter(|l| !l.contains(" -> ")).collect();
+    let mut messages = vec![json!({ "role": "system", "content": system.join("\n").trim() })];
+    for (said, kind) in file.lines().filter_map(|l| l.split_once(" -> ")) {
+        messages.push(json!({ "role": "user", "content": said }));
+        messages.push(json!({ "role": "assistant", "content": kind }));
+    }
+    messages.push(json!({ "role": "user", "content": task }));
+    messages
+}
+
 /// Detect when a local small-talk reply falsely claims to have performed, checked, or scheduled
 /// an action despite having zero tools.
 pub(crate) fn local_reply_claims_action(reply: &str) -> bool {
@@ -2653,6 +2712,14 @@ impl ComputerTeamManager {
         let history_ctx = if open_t3 { String::new() } else {
             self.build_history_context(&bot.id, parent_session_id.as_deref(), &id)
         };
+        let ask_local = !local && !needs_job && !open_t3 && chain_depth == 0 && attachments.is_empty() && session.origin == default_origin() && {
+            // Only the engine's own last turn can leave a question or work behind. The local model's
+            // small talk may end in a question of its own.
+            let last = parent_session_id.as_deref().and_then(|pid| self.get(pid)).filter(|s| !answered_locally(s));
+            let after_work = last.as_ref().is_some_and(|s| !s.steps.is_empty() || s.status != "done");
+            let said = last.map(|s| s.final_reply).unwrap_or_default();
+            maybe_talk(&task, &said, after_work, &bot, &load_computer_settings())
+        };
         let mgr = Arc::clone(self);
         let run_id = id.clone();
         let is_virtual = crate::virtual_desktop::active_virtual_display().is_some();
@@ -2672,6 +2739,10 @@ impl ComputerTeamManager {
         // GUI actions. Instead `spawn_agent_event_collector` starts it lazily only when a Host
         // desktop GUI tool (`computer_screen`/`computer_act`/`computer_inspect_point`/`computer_macro`) runs.
         let join = tokio::spawn(async move {
+            let local = local || (ask_local && {
+                let said = task.clone();
+                tokio::task::spawn_blocking(move || local_says_talk_blocking(&said, &load_computer_settings().fast_chat_model)).await.unwrap_or(false)
+            });
             let outcome = if open_t3 {
                 mgr.open_t3_workspace(&run_id, bot.has_capability("code")).await
             } else {
@@ -4538,16 +4609,32 @@ impl Extension for SteerAware {
             }
         }
         let is_t3_prompt = tm_dictionary::strip_dict_prefix(name) == "t3_code_prompt";
+        let mut send_args = args.clone();
         if is_t3_prompt {
             if grant.page != "main" {
                 return Some(mcp_err("Only the coordinating bot can send a T3 Code prompt."));
             }
-            let project_label = args
-                .get("project_path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Most recently used T3 project");
+            let text_arg = |key: &str| {
+                args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+            };
+            // A new thread is approved for a named project, and launched in that same one.
+            let project_line = if text_arg("thread_id").is_some() {
+                String::new()
+            } else {
+                let (named, env_id) = (text_arg("project_path"), text_arg("environment_id"));
+                let found = tokio::task::spawn_blocking(move || {
+                    crate::t3_code::target_project(named.as_deref(), env_id.as_deref(), None)
+                })
+                .await;
+                match found {
+                    Ok(Ok(project)) => {
+                        send_args["project_path"] = json!(if project.path.is_empty() { &project.id } else { &project.path });
+                        format!("Project: {}\n", project.name)
+                    }
+                    Ok(Err(err)) => return Some(mcp_err(&format!("{err:#}"))),
+                    Err(err) => return Some(mcp_err(&err.to_string())),
+                }
+            };
             let goal_raw = args.get("goal").and_then(Value::as_str).unwrap_or("").trim();
             let title_label = args
                 .get("title")
@@ -4573,7 +4660,7 @@ impl Extension for SteerAware {
                 });
             let prompt_preview: String = goal_raw.chars().take(600).collect();
             let instructions = format!(
-                "Project: {project_label}\nTitle: {title_label}\nPrompt: {prompt_preview}"
+                "{project_line}Title: {title_label}\nPrompt: {prompt_preview}"
             );
             let decision = self.manager.wait_for_human(&self.session_id, "main", HumanHandoffPrompt {
                 agent_name: "T3 Code".into(),
@@ -4595,7 +4682,7 @@ impl Extension for SteerAware {
                 Err(err) => return Some(mcp_err(&format!("{err:#}"))),
             }
         }
-        let mut out = self.inner.call(grant, name, args).await?;
+        let mut out = self.inner.call(grant, name, &send_args).await?;
         if is_t3_prompt
             && out.get("isError").and_then(Value::as_bool) != Some(true)
             && let Some(text) = out.pointer("/content/0/text").and_then(Value::as_str)
@@ -5417,64 +5504,24 @@ impl Extension for TeamTools {
                 });
                 self.manager.emit_card(&peer_session_id, peer_card);
 
+                // Watched by the daemon, so the answer comes back however long it takes and even
+                // when Taskmaster restarts in between.
+                let watch = || {
+                    crate::waits::register_wait(crate::waits::NewWait {
+                        bot_id: self.current_bot_id.clone(),
+                        session_id: self.session_id.clone(),
+                        kind: "bot_job".into(),
+                        target_id: peer_session_id.clone(),
+                        environment_id: None,
+                        title: format!("{peer_name}: {}", crate::notify::clean_task_title(task_brief)),
+                        link: Some(peer_route.clone()),
+                        deadline: None,
+                    })
+                };
                 if !wait {
-                    let mgr = Arc::clone(&self.manager);
-                    let from_bot_id = self.current_bot_id.clone();
-                    let from_session_id = self.session_id.clone();
-                    let from_name_bg = from_name.clone();
-                    let peer_id_bg = picked.id.clone();
-                    let peer_name_bg = peer_name.clone();
-                    let peer_sid_bg = peer_session_id.clone();
-                    let from_route_bg = from_route.clone();
-                    let peer_route_bg = peer_route.clone();
-                    let task_brief_bg = task_brief.to_string();
-                    tokio::spawn(async move {
-                        let (status, reply_text) = wait_for_peer_session(&mgr, &peer_sid_bg, &mut stream_rx).await;
-                        let posted = mgr.post_bot_message(
-                            Some(&from_bot_id),
-                            Origin::bot(format!("Reply from {peer_name_bg}")),
-                            format!(
-                                "**{peer_name_bg}** ({status}):\n{reply_text}"
-                            ),
-                            unix_now(),
-                        );
-                        let summary_line = format!(
-                            "{from_name_bg} asked {peer_name_bg}: {}",
-                            crate::notify::clean_task_title(&task_brief_bg)
-                        );
-                        let card = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
-                            id: String::new(),
-                            bot_id: from_bot_id,
-                            session_id: Some(posted.id.clone()),
-                            kind: "team".into(),
-                            created_at: unix_now(),
-                            status: "answered".into(),
-                            prompt: summary_line.clone(),
-                            options: Vec::new(),
-                            multi: false,
-                            allow_custom: false,
-                            allow_skip: false,
-                            payload: json!({
-                                "summary": summary_line,
-                                "from_session_id": from_session_id,
-                                "from_route": from_route_bg,
-                                "peer_bot_id": peer_id_bg,
-                                "peer_bot_name": peer_name_bg,
-                                "peer_session_id": peer_sid_bg,
-                                "peer_route": peer_route_bg,
-                                "status": status,
-                                "messages": [
-                                    { "from": from_name_bg, "to": peer_name_bg, "at": unix_now(), "text": task_brief_bg },
-                                    { "from": peer_name_bg, "to": from_name_bg, "at": unix_now(), "text": reply_text },
-                                ],
-                            }),
-                            answer: None,
-                            answered_by: None,
-                            answered_at: None,
-                            audit_log: Vec::new(),
-                        });
-                        mgr.emit_card(&posted.id, card);
-                    });
+                    if let Err(err) = watch() {
+                        return Some(mcp_err(&format!("{peer_name} has started, but its answer can't be watched: {err:#}")));
+                    }
                     return Some(mcp_ok(
                         &json!({
                             "started": true,
@@ -5490,7 +5537,13 @@ impl Extension for TeamTools {
                     ));
                 }
 
-                let (status, report_str) = wait_for_peer_session(&self.manager, &peer_session_id, &mut stream_rx).await;
+                let Some((status, report_str)) = wait_for_peer_session(&self.manager, &peer_session_id, &mut stream_rx).await else {
+                    let note = match watch() {
+                        Ok(_) => format!("{peer_name} is still working. Its answer will be posted in this chat when it is done. Tell the user that and end your turn; do not wait or ask again."),
+                        Err(_) => format!("{peer_name} is still working in its own chat. Tell the user to look there."),
+                    };
+                    return Some(mcp_ok(&json!({ "still_working": true, "peer_route": peer_route, "note": note }).to_string()));
+                };
                 let summary_line = format!(
                     "{from_name} asked {peer_name}: {}",
                     crate::notify::clean_task_title(task_brief)
@@ -5657,6 +5710,69 @@ impl ComputerTeamManager {
         chains.insert(peer_session_id.to_string(), next);
     }
 
+    /// Post what another bot answered in the chat of the bot that asked, with a card that leads to
+    /// the other chat. `None` when that job is gone or not finished.
+    pub(crate) fn post_peer_reply(
+        &self,
+        from_bot_id: &str,
+        from_session_id: &str,
+        peer_session_id: &str,
+        now_unix: u64,
+    ) -> Option<ComputerSession> {
+        let peer = self.get(peer_session_id)?;
+        let (peer_id, peer_name) = (peer.bot_id.clone(), peer.bot_name.clone());
+        // The first line of the task only says who asked.
+        let asked = peer.task.split_once('\n').map_or(peer.task.as_str(), |(_, rest)| rest).to_string();
+        let (status, reply) = peer_outcome(peer)?;
+        let from_name = crate::bots::BotStore::global().resolve_or_default(Some(from_bot_id)).name;
+        let text = if status == "done" {
+            format!("**{peer_name}** answered:\n\n{reply}")
+        } else {
+            format!("**{peer_name}** ({status}):\n\n{reply}")
+        };
+        let posted = self.post_bot_message(
+            Some(from_bot_id),
+            Origin::bot(format!("Reply from {peer_name}")),
+            text,
+            now_unix,
+        );
+        let summary = format!("{from_name} asked {peer_name}: {}", crate::notify::clean_task_title(&asked));
+        let card = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+            id: String::new(),
+            bot_id: from_bot_id.to_string(),
+            session_id: Some(posted.id.clone()),
+            kind: "team".into(),
+            created_at: now_unix,
+            status: "answered".into(),
+            prompt: summary.clone(),
+            options: Vec::new(),
+            multi: false,
+            allow_custom: false,
+            allow_skip: false,
+            payload: json!({
+                "summary": summary,
+                "from_bot_id": from_bot_id,
+                "from_session_id": from_session_id,
+                "from_route": format!("/?bot={from_bot_id}&turn={from_session_id}"),
+                "peer_bot_id": peer_id,
+                "peer_bot_name": peer_name,
+                "peer_session_id": peer_session_id,
+                "peer_route": format!("/?bot={peer_id}&turn={peer_session_id}"),
+                "status": status,
+                "messages": [
+                    { "from": from_name, "to": peer_name, "at": now_unix, "text": asked },
+                    { "from": peer_name, "to": from_name, "at": now_unix, "text": reply },
+                ],
+            }),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            audit_log: Vec::new(),
+        });
+        self.emit_card(&posted.id, card);
+        Some(posted)
+    }
+
     /// Emit at most one honest, plain-text alert for a non-inline session completion or wait.
     pub(crate) fn emit_session_alert(&self, snap: &ComputerSession) -> bool {
         if snap.is_inline {
@@ -5697,48 +5813,47 @@ impl ComputerTeamManager {
     }
 }
 
+/// What a finished bot job came to: a plain word for how it ended, and its words. `None` while it
+/// is still going or waiting for the person.
+fn peer_outcome(s: ComputerSession) -> Option<(String, String)> {
+    let ended = match s.status.as_str() {
+        "done" if s.verification.as_ref().is_some_and(|v| !v.verified) => "not confirmed",
+        "done" => "done",
+        "failed" => "could not finish",
+        "cancelled" => "stopped",
+        _ => return None,
+    };
+    let reply = Some(s.final_reply)
+        .filter(|r| !r.trim().is_empty())
+        .or(s.error)
+        .unwrap_or_else(|| "It ended without an answer.".into());
+    Some((ended.into(), reply))
+}
+
+/// Wait up to ten minutes for a peer's turn. `None` means it is still going.
 async fn wait_for_peer_session(
     mgr: &ComputerTeamManager,
     peer_session_id: &str,
     stream_rx: &mut broadcast::Receiver<(String, ComputerStreamEvent)>,
-) -> (String, String) {
-    let extract = |s: ComputerSession| {
-        let reply = if !s.final_reply.trim().is_empty() {
-            s.final_reply
-        } else {
-            s.error.unwrap_or_else(|| "Completed with no reply.".into())
-        };
-        (s.status, reply)
-    };
-    if let Some(s) = mgr.get(peer_session_id)
-        && !matches!(s.status.as_str(), "running" | "needs_human" | "paused")
-    {
-        return extract(s);
-    }
+) -> Option<(String, String)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     loop {
-        match tokio::time::timeout_at(deadline, stream_rx.recv()).await {
-            Ok(Ok((sid, ev))) if sid == peer_session_id && ev.kind == "done" => {
-                if let Some(s) = mgr.get(peer_session_id) {
-                    return extract(s);
-                }
-                return (
-                    ev.status.unwrap_or_else(|| "done".into()),
-                    ev.text.unwrap_or_default(),
-                );
-            }
-            Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                if let Some(s) = mgr.get(peer_session_id)
-                    && !matches!(s.status.as_str(), "running" | "needs_human" | "paused")
-                {
-                    return extract(s);
-                }
-            }
-            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => {
-                if let Some(s) = mgr.get(peer_session_id) {
-                    return extract(s);
-                }
-                return ("timeout".into(), "Timed out waiting for peer bot.".into());
+        if let Some(ended) = mgr.get(peer_session_id).and_then(peer_outcome) {
+            return Some(ended);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        // Every session's words pass through here, so only this one's end is looked at. The
+        // check every 15 seconds covers an end that was missed.
+        let look_again = deadline.min(now + Duration::from_secs(15));
+        loop {
+            match tokio::time::timeout_at(look_again, stream_rx.recv()).await {
+                Ok(Ok((sid, ev))) if sid == peer_session_id && ev.kind == "done" => break,
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => break,
+                Ok(Err(broadcast::error::RecvError::Closed)) => return None,
             }
         }
     }
@@ -8333,7 +8448,7 @@ for line in sys.stdin:
     guard: None,
         };
         let grant = Grant { run: "t3-confirm".into(), page: "main".into(), unit: String::new() };
-        let args = json!({"goal": "review fixture"});
+        let args = json!({"goal": "review fixture", "thread_id": "th-1"});
         for choice in ["Deny", "Allow once", "continue"] {
             let (out, ()) = tokio::join!(biased;
                 wrapped.call(&grant, "t3_code_prompt", &args),
@@ -8566,6 +8681,18 @@ for line in sys.stdin:
         }
         assert!(local_conversation("hello", &bot, &cfg));
         assert!(local_conversation("thanks so much!", &bot, &cfg));
+        assert!(maybe_talk("i finished my exams!", "Good luck today.", false, &bot, &cfg));
+        assert!(!maybe_talk("ok cool", "Shall I book the table for two?", false, &bot, &cfg), "an answer to the bot's question is not small talk");
+        assert!(!maybe_talk("nothing happened", "Sent the file.", true, &bot, &cfg), "a few words after work are about the work");
+        assert!(maybe_talk("nothing happened", "Good morning.", false, &bot, &cfg));
+        let sorted = triage_messages("hi there");
+        assert!(sorted.len() > 10 && sorted[1]["role"] == "user" && sorted[2]["role"] == "assistant");
+        assert!(!sorted[0]["content"].as_str().unwrap().contains(" -> "));
+        assert_eq!(sorted.last().unwrap()["content"], "hi there");
+        assert!(!maybe_talk("check my mail", "", false, &bot, &cfg));
+        cfg.fast_chat_fallback = false;
+        assert!(!maybe_talk("i finished my exams!", "", false, &bot, &cfg), "local-only chat never asks whether to use a provider");
+        assert!(trusted_local("qwen3.5:4b-q4_K_M") && !trusted_local("llama3.2:3b"));
     }
 
     #[test]
@@ -8631,13 +8758,13 @@ for line in sys.stdin:
 
             let items = crate::notify::list_inbox();
             assert_eq!(items.len(), 1);
-            assert!(items[0].title.starts_with("Could not finish:"));
+            assert!(items[0].title.starts_with("Please check:"));
             assert!(!items[0].title.to_ascii_lowercase().contains("finished"));
             assert_eq!(items[0].detail, "I couldn't confirm the booking.");
             assert_eq!(items[0].route.as_deref(), Some(format!("/?bot={}&turn={}", unverified.bot_id, unverified.id).as_str()));
 
             let note = push_rx.try_recv().unwrap();
-            assert_eq!(note.body, "Open Taskmaster to see what happened.");
+            assert_eq!(note.body, "Open Taskmaster to check the result.");
             assert_eq!(note.path, format!("/?bot={}&turn={}", unverified.bot_id, unverified.id));
         });
         let _ = std::fs::remove_dir_all(&dir);
@@ -8854,6 +8981,7 @@ for line in sys.stdin:
         let path = dir.join("history.json");
         let mgr = ComputerTeamManager::new_with_history_path(Some(path.clone()));
         mgr.insert_test_running_session("comp-a");
+        *mgr.order.lock().unwrap() = vec!["comp-a".into()];
         mgr.note_taken("comp-a", "msg-1");
         assert_eq!(mgr.turn_that_took("msg-1").unwrap().id, "comp-a");
         assert!(mgr.turn_that_took("msg-2").is_none());

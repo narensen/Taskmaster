@@ -439,6 +439,10 @@ pub struct ComputerRoutine {
     /// Engines already attempted for the current failed run so failover moves across allowed engines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tried_harnesses: Vec<String>,
+    /// The engine standing in for `harness` until this run ends. The person's own choice of
+    /// engine and model stays as it was for the next run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     #[serde(default)]
@@ -507,6 +511,7 @@ impl Default for ComputerRoutine {
             harness: None,
             model: None,
             tried_harnesses: Vec::new(),
+            stand_in: None,
             parent_session_id: None,
             chain_depth: 0,
             created_by: default_creator(),
@@ -1937,6 +1942,7 @@ pub fn record_routine_success_at(path: &Path, id: &str, session_id: Option<&str>
             r.last_error = None;
             r.failure_notified = false;
             r.tried_harnesses.clear();
+            r.stand_in = None;
             r.last_succeeded_at = Some(crate::time::rfc3339(now_unix));
             changed = true;
         }
@@ -2046,8 +2052,9 @@ where
         // the same broken engine.
         let moved_engine = if let Some(rest_secs) = failover_rest {
             let failed_engine = r
-                .harness
+                .stand_in
                 .as_deref()
+                .or(r.harness.as_deref())
                 .map(canonical_provider_name)
                 .filter(|s| !s.is_empty());
             if let Some(ref eng) = failed_engine {
@@ -2063,8 +2070,7 @@ where
 
         let outcome = if let Some(next_eng) = moved_engine {
             let retry_at = now_unix.saturating_add(5);
-            r.harness = Some(next_eng.clone());
-            r.model = None;
+            r.stand_in = Some(next_eng.clone());
             r.retry_at_unix = Some(retry_at);
             r.last_status = Some("retrying".into());
             r.next_run_at = Some(crate::time::rfc3339(retry_at));
@@ -2087,6 +2093,8 @@ where
         } else {
             r.retry_at_unix = None;
             r.last_status = Some("failed".into());
+            r.tried_harnesses.clear();
+            r.stand_in = None;
             if r.failure_notified {
                 RoutineFailureAction::AlreadyNotified
             } else {
@@ -3020,12 +3028,12 @@ async fn execute_claimed_routine_with_options(
         }
     }
 
-    let preferred_harness = routine.harness.as_deref().map(canonical_provider_name);
+    let preferred_harness = routine.stand_in.as_deref().or(routine.harness.as_deref()).map(canonical_provider_name);
     let mut harness_id = canonical_provider_name(&crate::computer_team::resolve_default_harness(
         &project,
         preferred_harness.as_deref(),
     ));
-    let mut chosen_model = routine.model.clone();
+    let mut chosen_model = routine.model.clone().filter(|_| routine.stand_in.is_none());
     // Proactively move away from a missing or resting engine before starting the turn.
     if !cfg!(test) {
         let now_unix = SystemTime::now()
@@ -5042,8 +5050,9 @@ mod tests {
         assert!(matches!(act1, RoutineFailureAction::RetryScheduled { .. }));
         let after1 = list_routines_at(&rpath, &now);
         let r1 = after1.iter().find(|r| r.id == saved.id).unwrap();
-        assert_eq!(r1.harness.as_deref(), Some("codex"));
-        assert_eq!(r1.model, None, "old engine model must be cleared on failover");
+        assert_eq!(r1.stand_in.as_deref(), Some("codex"));
+        assert_eq!(r1.harness.as_deref(), Some("claude"), "the chosen engine is kept for the next run");
+        assert_eq!(r1.model.as_deref(), Some("claude-sonnet-4-6"));
         assert!(r1.tried_harnesses.iter().any(|t| t == "claude"));
         assert_eq!(r1.last_status.as_deref(), Some("retrying"));
 
@@ -5060,7 +5069,7 @@ mod tests {
         assert!(matches!(act2, RoutineFailureAction::RetryScheduled { .. }));
         let after2 = list_routines_at(&rpath, &now);
         let r2 = after2.iter().find(|r| r.id == saved.id).unwrap();
-        assert_eq!(r2.harness.as_deref(), Some("agy"));
+        assert_eq!(r2.stand_in.as_deref(), Some("agy"));
 
         // Third engine signed out -> no allowed engines left, notifies failure once.
         let act3 = handle_routine_failure_with_selector(
@@ -5073,6 +5082,9 @@ mod tests {
             selector,
         );
         assert_eq!(act3, RoutineFailureAction::NotifiedFailure);
+        let after3 = list_routines_at(&rpath, &now);
+        let r3 = after3.iter().find(|r| r.id == saved.id).unwrap();
+        assert!(r3.stand_in.is_none() && r3.tried_harnesses.is_empty(), "the next run starts on the chosen engine");
         let after3 = list_routines_at(&rpath, &now);
         let r3 = after3.iter().find(|r| r.id == saved.id).unwrap();
         assert_eq!(r3.last_status.as_deref(), Some("failed"));

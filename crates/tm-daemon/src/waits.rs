@@ -146,6 +146,10 @@ pub struct WaitEntry {
     pub unreachable_since: Option<u64>,
     #[serde(default)]
     pub unreachable_notified: bool,
+    /// The person was already told that this one needs them. Cleared when it runs again, so each
+    /// new question is reported once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked: bool,
 }
 
 fn default_poll_secs() -> u64 {
@@ -154,7 +158,7 @@ fn default_poll_secs() -> u64 {
 
 impl WaitEntry {
     pub fn is_open(&self) -> bool {
-        matches!(self.status.as_str(), "waiting" | "unreachable")
+        matches!(self.status.as_str(), "waiting" | "unreachable" | "needs_you")
     }
 
     pub fn to_api_item(&self) -> WaitApiItem {
@@ -318,6 +322,20 @@ fn shorten(raw: &str, max_chars: usize) -> String {
     out
 }
 
+/// The address in a link, whether it came plain or as `[title](address)`, when it is of a kind the
+/// app can open.
+pub(crate) fn link_target(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let url = match raw.rfind("](") {
+        Some(at) if raw.starts_with('[') && raw.ends_with(')') => raw[at + 2..raw.len() - 1].trim(),
+        _ => raw,
+    };
+    let known = ["https://", "http://", "t3://", "t3-thread://"].iter().any(|k| url.starts_with(k))
+        || (url.starts_with('/') && !url.starts_with("//"));
+    (known && !url.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '(' | ')')))
+        .then(|| url.to_string())
+}
+
 fn format_title_with_link(title: &str, link: Option<&str>) -> String {
     let clean_title = title.replace(['\n', '\r', '[', ']'], " ").trim().to_string();
     let label = if clean_title.is_empty() {
@@ -325,12 +343,27 @@ fn format_title_with_link(title: &str, link: Option<&str>) -> String {
     } else {
         clean_title
     };
-    if let Some(url) = link.map(str::trim).filter(|u| {
-        u.starts_with("https://") || u.starts_with("http://") || u.starts_with("t3://")
-    }) {
+    if let Some(url) = link.and_then(link_target).filter(|u| !u.starts_with('/')) {
         format!("[{label}]({url})")
     } else {
         label
+    }
+}
+
+fn report(w: &WaitEntry, notify_kind: &str, label: &str, text: Option<&str>) -> WaitReport {
+    let (message, short_detail) = build_report_message(&w.title, w.link.as_deref(), label, text);
+    WaitReport {
+        wait_id: w.id.clone(),
+        bot_id: w.bot_id.clone(),
+        session_id: w.session_id.clone(),
+        kind: w.kind.clone(),
+        target_id: w.target_id.clone(),
+        title: w.title.clone(),
+        status: w.status.clone(),
+        notify_kind: notify_kind.into(),
+        message,
+        short_detail,
+        link: w.link.clone(),
     }
 }
 
@@ -345,8 +378,8 @@ fn build_report_message(
         .map(|m| shorten(m, MAX_OUTCOME_CHARS))
         .filter(|s| !s.is_empty());
     let message = match &snippet {
-        Some(text) => format!("{linked} — {status_label}.\n\n{text}"),
-        None => format!("{linked} — {status_label}."),
+        Some(text) => format!("{linked} {status_label}.\n\n{text}"),
+        None => format!("{linked} {status_label}."),
     };
     let short_detail = match &snippet {
         Some(text) => format!("{status_label}: {text}"),
@@ -389,6 +422,7 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         .filter(|&d| d > now_unix)
         .unwrap_or_else(|| now_unix.saturating_add(DEFAULT_DEADLINE_SECS));
 
+    let link = req.link.as_deref().and_then(link_target);
     let _g = wait_lock().lock().unwrap();
     let mut items = read_waits_locked(path);
     if let Some(existing) = items.iter_mut().find(|w| {
@@ -401,8 +435,8 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         if !title.is_empty() {
             existing.title = title;
         }
-        if req.link.is_some() {
-            existing.link = req.link;
+        if link.is_some() {
+            existing.link = link;
         }
         if deadline > existing.deadline {
             existing.deadline = deadline;
@@ -430,12 +464,13 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         deadline,
         status: "waiting".into(),
         outcome: String::new(),
-        link: req.link,
+        link,
         reported_at: None,
         next_check_at: now_unix.saturating_add(INITIAL_POLL_SECS),
         check_interval_secs: INITIAL_POLL_SECS,
         unreachable_since: None,
         unreachable_notified: false,
+        asked: false,
     };
     items.push(entry.clone());
     trim_waits(&mut items);
@@ -590,25 +625,7 @@ where
                 w.outcome = "Expired without finishing.".into();
                 if w.reported_at.is_none() {
                     w.reported_at = Some(now_unix);
-                    let (msg, detail) = build_report_message(
-                        &w.title,
-                        w.link.as_deref(),
-                        "expired",
-                        Some("Stopped watching after reaching the deadline."),
-                    );
-                    reports.push(WaitReport {
-                        wait_id: w.id.clone(),
-                        bot_id: w.bot_id.clone(),
-                        session_id: w.session_id.clone(),
-                        kind: w.kind.clone(),
-                        target_id: w.target_id.clone(),
-                        title: w.title.clone(),
-                        status: "expired".into(),
-                        notify_kind: "wait_expired".into(),
-                        message: msg,
-                        short_detail: detail,
-                        link: w.link.clone(),
-                    });
+                    reports.push(report(w, "wait_expired", "is still not finished", Some("I stopped watching it.")));
                 }
                 changed = true;
                 continue;
@@ -659,18 +676,31 @@ where
             let Some(result) = probe_results.get(&key) else {
                 continue;
             };
+            let before = w.clone();
             w.last_checked_at = Some(now_unix);
-            changed = true;
+            if !matches!(result, ProbeResult::Unreachable { .. }) {
+                w.unreachable_since = None;
+                w.unreachable_notified = false;
+            }
+            if let ProbeResult::Running { link: Some(u), .. }
+            | ProbeResult::Finished { link: Some(u), .. }
+            | ProbeResult::Failed { link: Some(u), .. }
+            | ProbeResult::NeedsYou { link: Some(u), .. } = result
+            {
+                w.link = Some(u.clone());
+            }
+            let outcome = |said: &Option<String>, other: &str| {
+                said.as_deref()
+                    .map(|m| shorten(m, MAX_OUTCOME_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| other.to_string())
+            };
             match result {
-                ProbeResult::Running { state, link } => {
-                    if let Some(u) = link {
-                        w.link = Some(u.clone());
-                    }
-                    let state_changed = w.last_state != *state || w.status == "unreachable";
+                ProbeResult::Running { state, .. } => {
+                    let state_changed = w.last_state != *state || w.status != "waiting";
                     w.status = "waiting".into();
                     w.last_state = state.clone();
-                    w.unreachable_since = None;
-                    w.unreachable_notified = false;
+                    w.asked = false;
                     w.check_interval_secs = if state_changed {
                         INITIAL_POLL_SECS
                     } else {
@@ -678,129 +708,45 @@ where
                     };
                     w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
                 }
-                ProbeResult::Finished {
-                    state,
-                    last_message,
-                    link,
-                } => {
-                    if let Some(u) = link {
-                        w.link = Some(u.clone());
-                    }
+                ProbeResult::Finished { state, last_message, .. } => {
                     w.status = "finished".into();
                     w.last_state = state.clone();
-                    w.unreachable_since = None;
-                    w.unreachable_notified = false;
-                    w.outcome = last_message
-                        .as_deref()
-                        .map(|m| shorten(m, MAX_OUTCOME_CHARS))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| state.clone());
+                    w.outcome = outcome(last_message, state);
                     if w.reported_at.is_none() {
                         w.reported_at = Some(now_unix);
-                        let (msg, detail) = build_report_message(
-                            &w.title,
-                            w.link.as_deref(),
-                            "finished",
-                            last_message.as_deref(),
-                        );
-                        reports.push(WaitReport {
-                            wait_id: w.id.clone(),
-                            bot_id: w.bot_id.clone(),
-                            session_id: w.session_id.clone(),
-                            kind: w.kind.clone(),
-                            target_id: w.target_id.clone(),
-                            title: w.title.clone(),
-                            status: "finished".into(),
-                            notify_kind: "run_finished".into(),
-                            message: msg,
-                            short_detail: detail,
-                            link: w.link.clone(),
-                        });
+                        reports.push(report(w, "run_finished", "finished", last_message.as_deref()));
                     }
                 }
-                ProbeResult::Failed {
-                    state,
-                    last_message,
-                    link,
-                } => {
-                    if let Some(u) = link {
-                        w.link = Some(u.clone());
-                    }
+                ProbeResult::Failed { state, last_message, .. } => {
                     w.status = "failed".into();
                     w.last_state = state.clone();
-                    w.unreachable_since = None;
-                    w.unreachable_notified = false;
-                    w.outcome = last_message
-                        .as_deref()
-                        .map(|m| shorten(m, MAX_OUTCOME_CHARS))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| state.clone());
+                    w.outcome = outcome(last_message, state);
                     if w.reported_at.is_none() {
                         w.reported_at = Some(now_unix);
-                        let (msg, detail) = build_report_message(
-                            &w.title,
-                            w.link.as_deref(),
-                            "failed",
-                            last_message.as_deref(),
-                        );
-                        reports.push(WaitReport {
-                            wait_id: w.id.clone(),
-                            bot_id: w.bot_id.clone(),
-                            session_id: w.session_id.clone(),
-                            kind: w.kind.clone(),
-                            target_id: w.target_id.clone(),
-                            title: w.title.clone(),
-                            status: "failed".into(),
-                            notify_kind: "promise_failed".into(),
-                            message: msg,
-                            short_detail: detail,
-                            link: w.link.clone(),
-                        });
+                        let label = match state.as_str() {
+                            "interrupted" | "cancelled" | "stopped" | "rolled_back" => "stopped",
+                            "removed" => "is gone",
+                            _ => "failed",
+                        };
+                        reports.push(report(w, "promise_failed", label, last_message.as_deref()));
                     }
                 }
-                ProbeResult::NeedsYou {
-                    state,
-                    last_message,
-                    link,
-                } => {
-                    if let Some(u) = link {
-                        w.link = Some(u.clone());
-                    }
+                // Still watched: once the person has answered, the end of it is reported too.
+                ProbeResult::NeedsYou { state, last_message, .. } => {
                     w.status = "needs_you".into();
                     w.last_state = state.clone();
-                    w.unreachable_since = None;
-                    w.unreachable_notified = false;
-                    w.outcome = last_message
-                        .as_deref()
-                        .map(|m| shorten(m, MAX_OUTCOME_CHARS))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "Needs your input.".into());
-                    if w.reported_at.is_none() {
-                        w.reported_at = Some(now_unix);
-                        let (msg, detail) = build_report_message(
-                            &w.title,
-                            w.link.as_deref(),
-                            "needs your input",
-                            last_message.as_deref(),
-                        );
-                        reports.push(WaitReport {
-                            wait_id: w.id.clone(),
-                            bot_id: w.bot_id.clone(),
-                            session_id: w.session_id.clone(),
-                            kind: w.kind.clone(),
-                            target_id: w.target_id.clone(),
-                            title: w.title.clone(),
-                            status: "needs_you".into(),
-                            notify_kind: "human_needed".into(),
-                            message: msg,
-                            short_detail: detail,
-                            link: w.link.clone(),
-                        });
+                    w.outcome = outcome(last_message, "Needs your input.");
+                    w.check_interval_secs = next_backoff_interval(w.check_interval_secs);
+                    w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
+                    if !w.asked {
+                        w.asked = true;
+                        reports.push(report(w, "human_needed", "needs your input", last_message.as_deref()));
                     }
                 }
                 ProbeResult::Unreachable { reason } => {
                     w.status = "unreachable".into();
                     w.last_state = "unreachable".into();
+                    w.outcome = shorten(reason, MAX_OUTCOME_CHARS);
                     let since = *w.unreachable_since.get_or_insert(now_unix);
                     w.check_interval_secs = next_backoff_interval(w.check_interval_secs);
                     w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
@@ -808,30 +754,27 @@ where
                         && now_unix.saturating_sub(since) >= UNREACHABLE_NOTIFY_SECS
                     {
                         w.unreachable_notified = true;
-                        let note = format!(
-                            "Still unreachable after 15 minutes ({reason}). I will keep watching until it comes back or expires."
-                        );
-                        let (msg, detail) = build_report_message(
-                            &w.title,
-                            w.link.as_deref(),
-                            "temporarily unreachable",
-                            Some(&note),
-                        );
-                        reports.push(WaitReport {
-                            wait_id: w.id.clone(),
-                            bot_id: w.bot_id.clone(),
-                            session_id: w.session_id.clone(),
-                            kind: w.kind.clone(),
-                            target_id: w.target_id.clone(),
-                            title: w.title.clone(),
-                            status: "unreachable".into(),
-                            notify_kind: "wait_unreachable".into(),
-                            message: msg,
-                            short_detail: detail,
-                            link: w.link.clone(),
-                        });
+                        reports.push(report(
+                            w,
+                            "wait_unreachable",
+                            "can't be reached",
+                            Some("I haven't been able to reach it for 15 minutes. I'm still watching and will tell you when it answers."),
+                        ));
                     }
                 }
+            }
+            // Daemon state is looked at every tick; the file is written only when something
+            // changed, or once a minute to keep "last checked" honest.
+            let same = WaitEntry {
+                last_checked_at: before.last_checked_at,
+                next_check_at: before.next_check_at,
+                check_interval_secs: before.check_interval_secs,
+                ..w.clone()
+            } == before;
+            if same && before.last_checked_at.is_some_and(|at| now_unix.saturating_sub(at) < 60) && w.kind != "t3_thread" {
+                *w = before;
+            } else {
+                changed = true;
             }
         }
         if changed {
@@ -887,12 +830,14 @@ fn probe_coding_run(app: &crate::api::App, run_id: &str) -> ProbeResult {
 
 fn probe_bot_job(app: &crate::api::App, session_id: &str) -> ProbeResult {
     let Some(session) = app.computer_team.get(session_id) else {
-        return ProbeResult::Unreachable {
-            reason: "Bot job session not found.".into(),
+        return ProbeResult::Failed {
+            state: "removed".into(),
+            last_message: Some("That chat turn was deleted.".into()),
+            link: None,
         };
     };
     let state = session.status.to_ascii_lowercase();
-    let link = Some(format!("/bots?bot={}&session={}", session.bot_id, session.id));
+    let link = Some(format!("/?bot={}&turn={}", session.bot_id, session.id));
     match state.as_str() {
         "done" | "finished" | "completed" => ProbeResult::Finished {
             state,
@@ -905,7 +850,7 @@ fn probe_bot_job(app: &crate::api::App, session_id: &str) -> ProbeResult {
             last_message: session.error.clone(),
             link,
         },
-        "needs_human" | "paused" | "limit" => {
+        "needs_human" | "interrupted" => {
             let reason = session
                 .handoff
                 .as_ref()
@@ -922,14 +867,20 @@ fn probe_bot_job(app: &crate::api::App, session_id: &str) -> ProbeResult {
 }
 
 fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
-    let origin = crate::computer_team::Origin::promise(report.title.clone());
-    app.computer_team.post_bot_message(
-        Some(&report.bot_id),
-        origin,
-        report.message.clone(),
-        now_unix,
-    );
-    let route = format!("/bots?bot={}", report.bot_id);
+    // A bot that asked another bot gets the whole answer, with a card that leads to the other chat.
+    let ended = matches!(report.status.as_str(), "finished" | "failed");
+    let posted = (report.kind == "bot_job" && ended)
+        .then(|| app.computer_team.post_peer_reply(&report.bot_id, &report.session_id, &report.target_id, now_unix))
+        .flatten()
+        .unwrap_or_else(|| {
+            app.computer_team.post_bot_message(
+                Some(&report.bot_id),
+                crate::computer_team::Origin::promise(report.title.clone()),
+                report.message.clone(),
+                now_unix,
+            )
+        });
+    let route = format!("/?bot={}&turn={}", report.bot_id, posted.id);
     let project = app.project();
     crate::notify::notify_once(
         Some(&project),
@@ -1098,6 +1049,66 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    fn job_wait(path: &Path, now: u64) {
+        register_wait_at(
+            path,
+            NewWait {
+                bot_id: "chad".into(),
+                session_id: "comp-1".into(),
+                kind: "bot_job".into(),
+                target_id: "comp-9".into(),
+                environment_id: None,
+                title: "Book dinner".into(),
+                link: Some("[Book dinner](/?bot=muse&turn=comp-9)".into()),
+                deadline: None,
+            },
+            now,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_question_is_reported_once_and_the_end_is_still_reported() {
+        let path = temp_waits_file("asks");
+        job_wait(&path, 1_000);
+        let asks = |_: &TargetKey| ProbeResult::NeedsYou { state: "needs_human".into(), last_message: Some("Which table?".into()), link: None };
+        let runs = |_: &TargetKey| ProbeResult::Running { state: "running".into(), link: None };
+        let kinds = |r: Vec<WaitReport>| r.into_iter().map(|r| r.status).collect::<Vec<_>>();
+        assert_eq!(kinds(tick_due_waits_at(&path, 1_005, asks).unwrap()), ["needs_you"]);
+        assert!(tick_due_waits_at(&path, 1_010, asks).unwrap().is_empty());
+        assert!(list_waits_at(&path)[0].is_open());
+        assert!(tick_due_waits_at(&path, 1_015, runs).unwrap().is_empty());
+        assert_eq!(kinds(tick_due_waits_at(&path, 1_020, asks).unwrap()), ["needs_you"], "a second question is told too");
+        let done = |_: &TargetKey| ProbeResult::Finished { state: "done".into(), last_message: Some("Booked.".into()), link: None };
+        assert_eq!(kinds(tick_due_waits_at(&path, 1_025, done).unwrap()), ["finished"]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn watching_a_running_job_does_not_rewrite_the_file_every_tick() {
+        let path = temp_waits_file("quiet");
+        job_wait(&path, 1_000);
+        let runs = |_: &TargetKey| ProbeResult::Running { state: "running".into(), link: None };
+        tick_due_waits_at(&path, 1_005, runs).unwrap();
+        for at in (1_010..1_060).step_by(5) {
+            tick_due_waits_at(&path, at, runs).unwrap();
+            assert_eq!(list_waits_at(&path)[0].last_checked_at, Some(1_005));
+        }
+        tick_due_waits_at(&path, 1_070, runs).unwrap();
+        assert_eq!(list_waits_at(&path)[0].last_checked_at, Some(1_070));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn links_come_plain_or_as_markdown_and_unknown_kinds_are_dropped() {
+        assert_eq!(link_target("[Fix [it]](t3-thread://local/th-1)").as_deref(), Some("t3-thread://local/th-1"));
+        assert_eq!(link_target(" https://app.t3.codes/threads/1 ").as_deref(), Some("https://app.t3.codes/threads/1"));
+        assert_eq!(link_target("/?bot=muse&turn=comp-9").as_deref(), Some("/?bot=muse&turn=comp-9"));
+        for bad in ["javascript:alert(1)", "[x](javascript:alert)", "//evil.example", "file:///etc/passwd", ""] {
+            assert_eq!(link_target(bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn two_waits_sharing_one_target_make_one_request() {
         let path = temp_waits_file("dedup");
@@ -1200,8 +1211,8 @@ mod tests {
         // Verify exact API payload contract & ETag
         with_test_waits_path(Some(path.clone()), || {
             let (etag1, bytes1) = list_waits_cached_json();
-            let (etag2, _) = list_waits_cached_json();
-            assert_eq!(etag1, etag2);
+            // The revision is shared by every test in the process, so another one may write in between.
+            assert!((0..50).any(|_| list_waits_cached_json().0 == list_waits_cached_json().0));
             let parsed: Value = serde_json::from_slice(&bytes1).unwrap();
             let arr = parsed["waits"].as_array().unwrap();
             assert_eq!(arr.len(), 2);

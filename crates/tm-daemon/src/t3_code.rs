@@ -650,42 +650,41 @@ fn read_tool_with_config(cfg: &T3CodeConfig, name: &str, args: Value) -> Result<
     }
 }
 
-/// Match a T3 Code project by exact path, then exact name, then unique partial name.
-/// Returns candidate names if ambiguous.
-fn resolve_t3_project_id_with_config(
-    cfg: &T3CodeConfig,
-    project_query: &str,
-    environment_id: Option<&str>,
-) -> Result<String> {
-    let target = project_query.trim().trim_end_matches('/');
-    if target.is_empty() {
-        bail!("Select a T3 Code project.");
-    }
-    let mut args = json!({ "limit": 50 });
-    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
-        args["environmentId"] = json!(env_id);
-    }
-    let raw = read_tool_with_config(cfg, "t3_project_list", args)?;
-    let inner = extract_mcp_payload(&raw);
-    let list = inner
-        .get("projects")
-        .or_else(|| inner.get("items"))
-        .and_then(Value::as_array)
-        .context("Missing T3 Code project list.")?;
+/// A project as T3 Code lists it. `title` is the name shown there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct T3Project {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
 
-    struct ProjectInfo {
-        id: String,
-        name: String,
-        path: String,
-    }
-    let projects: Vec<ProjectInfo> = list
-        .iter()
-        .filter_map(|item| {
-            let id = item
-                .get("id")
-                .or_else(|| item.get("projectId"))
-                .and_then(Value::as_str)?
-                .to_string();
+/// Every T3 Code project, at most 10 pages of 100. One call per coding request, never polled.
+fn t3_projects(cfg: &T3CodeConfig, environment_id: Option<&str>) -> Result<Vec<T3Project>> {
+    let mut out: Vec<T3Project> = Vec::new();
+    let mut cursor: Option<Value> = None;
+    for _ in 0..10 {
+        let mut args = json!({ "limit": 100 });
+        if let Some(c) = cursor.take() {
+            args["cursor"] = c;
+        }
+        if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+            args["environmentId"] = json!(env_id);
+        }
+        let raw = read_tool_with_config(cfg, "t3_project_list", args)?;
+        let inner = extract_mcp_payload(&raw);
+        let list = inner
+            .get("projects")
+            .or_else(|| inner.get("items"))
+            .and_then(Value::as_array)
+            .context("Missing T3 Code project list.")?;
+        let before = out.len();
+        for item in list {
+            let Some(id) = item.get("id").or_else(|| item.get("projectId")).and_then(Value::as_str) else {
+                continue;
+            };
+            if out.iter().any(|p| p.id == id) {
+                continue;
+            }
             let path = item
                 .get("workspaceRoot")
                 .or_else(|| item.get("cwd"))
@@ -694,26 +693,73 @@ fn resolve_t3_project_id_with_config(
                 .unwrap_or("")
                 .trim_end_matches('/')
                 .to_string();
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
+            let name = ["title", "name"]
+                .iter()
+                .filter_map(|k| item.get(*k).and_then(Value::as_str))
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    Path::new(&path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&id)
-                        .to_string()
-                });
-            Some(ProjectInfo { id, name, path })
-        })
-        .collect();
+                .find(|s| !s.is_empty())
+                .or_else(|| Path::new(&path).file_name().and_then(|s| s.to_str()))
+                .unwrap_or(id)
+                .to_string();
+            out.push(T3Project { id: id.to_string(), name, path });
+        }
+        cursor = inner.get("nextCursor").filter(|c| !c.is_null()).cloned();
+        if cursor.is_none() || out.len() == before {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The project a new thread will open in, by its real name, so the person approves a place and
+/// the launch goes to that same place. The most recently used one stands in when none was named.
+pub fn target_project(
+    project: Option<&str>,
+    environment_id: Option<&str>,
+    default_project: Option<&Path>,
+) -> Result<T3Project> {
+    target_project_with_config(&load_config(), project, environment_id, default_project)
+}
+
+fn target_project_with_config(
+    cfg: &T3CodeConfig,
+    project: Option<&str>,
+    environment_id: Option<&str>,
+    default_project: Option<&Path>,
+) -> Result<T3Project> {
+    let id = match project.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(named) => return pick_project(&t3_projects(cfg, environment_id)?, named),
+        None => resolve_most_recent_t3_project_id(cfg, environment_id),
+    };
+    let projects = t3_projects(cfg, environment_id)?;
+    if let Some(found) = id.and_then(|id| projects.iter().find(|p| p.id == id)) {
+        return Ok(found.clone());
+    }
+    default_project
+        .and_then(Path::to_str)
+        .and_then(|p| pick_project(&projects, p).ok())
+        .context("Say which T3 Code project this belongs to.")
+}
+
+/// Match a T3 Code project by id or exact path, then exact name, then unique partial name.
+/// Returns candidate names if ambiguous.
+fn resolve_t3_project_id_with_config(
+    cfg: &T3CodeConfig,
+    project_query: &str,
+    environment_id: Option<&str>,
+) -> Result<String> {
+    Ok(pick_project(&t3_projects(cfg, environment_id)?, project_query)?.id)
+}
+
+fn pick_project(projects: &[T3Project], project_query: &str) -> Result<T3Project> {
+    let target = project_query.trim().trim_end_matches('/');
+    if target.is_empty() {
+        bail!("Select a T3 Code project.");
+    }
 
     // 1. Exact path match.
-    if let Some(p) = projects.iter().find(|p| !p.path.is_empty() && p.path == target) {
-        return Ok(p.id.clone());
+    if let Some(p) = projects.iter().find(|p| (!p.path.is_empty() && p.path == target) || p.id == target) {
+        return Ok(p.clone());
     }
 
     // 2. Exact name match (either against full query or its path basename).
@@ -723,7 +769,7 @@ fn resolve_t3_project_id_with_config(
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let exact_name: Vec<&ProjectInfo> = projects
+    let exact_name: Vec<&T3Project> = projects
         .iter()
         .filter(|p| {
             let nl = p.name.to_ascii_lowercase();
@@ -731,7 +777,7 @@ fn resolve_t3_project_id_with_config(
         })
         .collect();
     if exact_name.len() == 1 {
-        return Ok(exact_name[0].id.clone());
+        return Ok(exact_name[0].clone());
     }
     if exact_name.len() > 1 {
         let names = exact_name.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -739,7 +785,7 @@ fn resolve_t3_project_id_with_config(
     }
 
     // 3. Unique partial name (or path) match.
-    let partial: Vec<&ProjectInfo> = projects
+    let partial: Vec<&T3Project> = projects
         .iter()
         .filter(|p| {
             p.name.to_ascii_lowercase().contains(&target_lower)
@@ -747,7 +793,7 @@ fn resolve_t3_project_id_with_config(
         })
         .collect();
     match partial.as_slice() {
-        [only] => Ok(only.id.clone()),
+        [only] => Ok((*only).clone()),
         [] => bail!("No T3 Code project matched `{target}`. Check the project name or path."),
         many => {
             let names = many
@@ -900,7 +946,7 @@ fn find_launched_thread(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let link = item.get("link").and_then(Value::as_str).map(str::to_string);
+                let link = item.get("link").and_then(Value::as_str).and_then(crate::waits::link_target);
                 return Some((id.to_string(), link));
             }
         }
@@ -956,7 +1002,7 @@ fn extract_launch_result(raw: &Value) -> Result<Option<(String, Option<String>)>
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    let link = inner.get("link").and_then(Value::as_str).map(str::to_string);
+    let link = inner.get("link").and_then(Value::as_str).and_then(crate::waits::link_target);
     Ok(thread_id.map(|id| (id, link)))
 }
 
@@ -1018,7 +1064,7 @@ pub(crate) fn dispatch_prompt_with_config(
                 if inner["ok"] == false {
                     bail!("T3 Code declined the coding request.");
                 }
-                let link = inner.get("link").and_then(Value::as_str).map(str::to_string);
+                let link = inner.get("link").and_then(Value::as_str).and_then(crate::waits::link_target);
                 return Ok(T3PromptResult {
                     ok: true,
                     mode: "mcp_send".to_string(),
@@ -1251,7 +1297,7 @@ pub fn list_threads(
                 .and_then(Value::as_str)
                 .unwrap_or("idle")
                 .to_string();
-            let link = it.get("link").and_then(Value::as_str).map(str::to_string);
+            let link = it.get("link").and_then(Value::as_str).and_then(crate::waits::link_target);
             let updated_at = it
                 .get("updatedAt")
                 .or_else(|| it.get("updated_at"))
@@ -1302,7 +1348,7 @@ pub(crate) fn probe_thread_with_config(
     thread_id: &str,
     environment_id: Option<&str>,
 ) -> crate::waits::ProbeResult {
-    let mut args = json!({ "threadId": thread_id });
+    let mut args = json!({ "threadId": thread_id, "limit": 5, "maxCharsPerItem": 600 });
     if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
         args["environmentId"] = json!(env_id);
     }
@@ -1328,17 +1374,28 @@ pub(crate) fn probe_thread_with_config(
         .get("link")
         .or_else(|| inner.get("link"))
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .and_then(crate::waits::link_target);
+    let asking = thread.get("pendingRequestCount").and_then(Value::as_u64);
+    let still_busy = thread.get("blockedOnThreadWait").and_then(Value::as_bool) == Some(true)
+        || thread.get("pendingBackgroundTasks").is_some_and(|t| {
+            t.as_array().is_some_and(|a| !a.is_empty()) || t.as_u64().is_some_and(|n| n > 0)
+        });
 
     let last_message = extract_last_thread_message(thread).or_else(|| extract_last_thread_message(&inner));
 
+    if asking.is_some_and(|n| n > 0) {
+        return crate::waits::ProbeResult::NeedsYou { state, last_message, link };
+    }
     match state.as_str() {
+        // The turn ended, but the thread is watching something and will carry on by itself.
+        "completed" | "idle" | "waiting" if still_busy => crate::waits::ProbeResult::Running { state, link },
+        "waiting" if asking.is_none() => crate::waits::ProbeResult::NeedsYou { state, last_message, link },
         "completed" | "done" | "finished" => crate::waits::ProbeResult::Finished {
             state,
             last_message,
             link,
         },
-        "failed" | "error" | "aborted" | "cancelled" => crate::waits::ProbeResult::Failed {
+        "failed" | "error" | "aborted" | "cancelled" | "interrupted" | "rolled_back" => crate::waits::ProbeResult::Failed {
             state,
             last_message,
             link,
@@ -1378,6 +1435,17 @@ pub(crate) fn probe_thread_with_config(
 }
 
 fn extract_last_thread_message(obj: &Value) -> Option<String> {
+    // T3 Code sends `items`, newest last; the thread's own words are `assistant_message`.
+    if let Some(said) = obj.get("items").and_then(Value::as_array).and_then(|items| {
+        items
+            .iter()
+            .rev()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("assistant_message"))
+            .filter_map(|i| i.get("text").and_then(Value::as_str).map(str::trim))
+            .find(|t| !t.is_empty())
+    }) {
+        return Some(said.to_string());
+    }
     if let Some(arr) = obj.get("messages").and_then(Value::as_array) {
         for msg in arr.iter().rev() {
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
@@ -1410,10 +1478,11 @@ fn extract_last_thread_message(obj: &Value) -> Option<String> {
 
 pub fn plain_thread_status(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "running" | "working" | "in_progress" | "queued" | "starting" => "running",
+        "running" | "working" | "in_progress" | "queued" | "preparing" | "starting" => "running",
         "completed" | "done" | "finished" => "done",
-        "failed" | "error" | "aborted" | "cancelled" => "failed",
-        "needs_input" | "waiting_input" | "waiting_for_user" | "approval" | "blocked" | "paused" => {
+        "failed" | "error" | "aborted" => "failed",
+        "cancelled" | "interrupted" | "rolled_back" => "stopped",
+        "needs_input" | "waiting" | "waiting_input" | "waiting_for_user" | "approval" | "blocked" | "paused" => {
             "needs input"
         }
         _ => "idle",
@@ -1428,9 +1497,7 @@ pub fn format_thread_markdown_line(title: &str, status: &str, link: Option<&str>
         clean_title
     };
     let status_word = plain_thread_status(status);
-    if let Some(url) = link.map(str::trim).filter(|u| {
-        u.starts_with("https://") || u.starts_with("http://") || u.starts_with("t3://")
-    }) {
+    if let Some(url) = link.and_then(crate::waits::link_target).filter(|u| !u.starts_with('/')) {
         format!("- [{label}]({url}) — {status_word}")
     } else {
         format!("- {label} — {status_word}")
@@ -2029,7 +2096,7 @@ mod tests {
                     "notifications/initialized" => json!({}),
                     "tools/call" => match body["params"]["name"].as_str().unwrap_or("") {
                         "t3_project_list" => json!({"structuredContent": {"projects": [
-                            {"id": "p-tm", "name": "Taskmaster", "workspaceRoot": "/home/user/Taskmaster"},
+                            {"id": "p-tm", "title": "Taskmaster Desktop", "workspaceRoot": "/home/user/Taskmaster"},
                             {"id": "p-web", "name": "web-app", "workspaceRoot": "/home/user/web-app"},
                             {"id": "p-mob", "name": "mobile-app", "workspaceRoot": "/home/user/mobile-app"}
                         ]}}),
@@ -2053,18 +2120,78 @@ mod tests {
             // 1. Exact path
             assert_eq!(resolve_t3_project_id_with_config(&cfg, "/home/user/Taskmaster/", None).unwrap(), "p-tm");
             // 2. Exact name
-            assert_eq!(resolve_t3_project_id_with_config(&cfg, "taskmaster", None).unwrap(), "p-tm");
+            assert_eq!(resolve_t3_project_id_with_config(&cfg, "taskmaster desktop", None).unwrap(), "p-tm");
             // 3. Unique partial name
             assert_eq!(resolve_t3_project_id_with_config(&cfg, "mobile", None).unwrap(), "p-mob");
             // 4. Ambiguous partial name returns candidate names
             let ambig = resolve_t3_project_id_with_config(&cfg, "app", None).unwrap_err().to_string();
             assert!(ambig.contains("web-app") && ambig.contains("mobile-app"), "got: {ambig}");
+            assert_eq!(resolve_t3_project_id_with_config(&cfg, "p-web", None).unwrap(), "p-web");
+            // The approval card names the place the launch will really use.
+            let target = target_project_with_config(&cfg, None, None, None).unwrap();
+            assert_eq!((target.id.as_str(), target.name.as_str()), ("p-mob", "mobile-app"));
             // 5. Most recently used project when none named
             assert_eq!(resolve_most_recent_t3_project_id(&cfg, None).as_deref(), Some("p-mob"));
         })
         .await
         .unwrap();
         handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_reads_a_thread_the_way_t3_code_sends_it() {
+        use axum::{Json, Router, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = Router::new().route(
+            "/mcp",
+            post(|Json(body): Json<Value>| async move {
+                let result = if body["method"] == "tools/call" {
+                    // The thread id spells out the case: status, open requests, background work.
+                    let id = body["params"]["arguments"]["threadId"].as_str().unwrap_or("").to_string();
+                    let part: Vec<&str> = id.split('/').collect();
+                    let tasks = if part[2] == "busy" { json!([{ "id": "t1" }]) } else { json!([]) };
+                    let reply = json!({
+                        "thread": {
+                            "threadId": id, "title": "Fix login", "status": part[0],
+                            "link": "[Fix login](t3-thread://local/th-1)",
+                            "pendingRequestCount": part[1].parse::<u64>().unwrap(),
+                            "blockedOnThreadWait": false, "pendingBackgroundTasks": tasks
+                        },
+                        "items": [
+                            { "type": "assistant_message", "text": "Looking." },
+                            { "type": "assistant_message", "text": "Fixed and tested." },
+                            { "type": "user_message", "text": "thanks" }
+                        ]
+                    });
+                    json!({ "content": [{ "type": "text", "text": reply.to_string() }] })
+                } else {
+                    json!({ "protocolVersion": "2025-06-18" })
+                };
+                ([("mcp-session-id", "s1")], Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result })))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let cfg = T3CodeConfig { endpoint, ..Default::default() };
+        tokio::task::spawn_blocking(move || {
+            use crate::waits::ProbeResult as P;
+            let probe = |id: &str| probe_thread_with_config(&cfg, id, None);
+            match probe("completed/0/free") {
+                P::Finished { last_message, link, .. } => {
+                    assert_eq!(last_message.as_deref(), Some("Fixed and tested."));
+                    assert_eq!(link.as_deref(), Some("t3-thread://local/th-1"));
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(matches!(probe("completed/0/busy"), P::Running { .. }), "background work means it carries on");
+            assert!(matches!(probe("waiting/1/free"), P::NeedsYou { .. }));
+            assert!(matches!(probe("running/2/free"), P::NeedsYou { .. }));
+            assert!(matches!(probe("waiting/0/free"), P::Running { .. }));
+            assert!(matches!(probe("interrupted/0/free"), P::Failed { .. }));
+            assert!(matches!(probe("queued/0/free"), P::Running { .. }));
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

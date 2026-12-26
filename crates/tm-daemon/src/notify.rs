@@ -236,10 +236,11 @@ pub fn format_bot_alert(
     reply_or_error: &str,
 ) -> Option<BotAlert> {
     let (kind, prefix, push_body) = match (status, verified) {
+        // It ended normally, but nothing on screen confirmed the result.
         ("done", Some(false)) => (
-            "bot_failed",
-            "Could not finish",
-            "Open Taskmaster to see what happened.",
+            "bot_done",
+            "Please check",
+            "Open Taskmaster to check the result.",
         ),
         ("done", _) => (
             "bot_done",
@@ -932,12 +933,12 @@ mod tests {
             "**I couldn't confirm** the reservation. Please check OpenTable.",
         )
         .unwrap();
-        assert_eq!(unverified.kind, "bot_failed");
-        assert!(unverified.title.starts_with("Could not finish:"));
+        assert_eq!(unverified.kind, "bot_done");
+        assert!(unverified.title.starts_with("Please check:"));
         assert!(!unverified.title.to_ascii_lowercase().contains("finished"));
         assert_eq!(unverified.body, "I couldn't confirm the reservation.");
         assert_eq!(unverified.route, "/?bot=taskmaster-pa&turn=comp-a1b2");
-        assert_eq!(unverified.push_body, "Open Taskmaster to see what happened.");
+        assert_eq!(unverified.push_body, "Open Taskmaster to check the result.");
 
         let done = format_bot_alert(
             "taskmaster-pa",

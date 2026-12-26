@@ -487,6 +487,8 @@ test("RunView nests parallel child subagents under their parent with live bar an
   await expect(detail.getByRole("heading", { name: "Frontend UX Researcher" })).toBeVisible();
   await page.getByTestId("subagent-back").click();
   await expect(liveBar).toBeVisible();
+  // The run is read again whenever its stream ends, so one read can still be open when the page closes.
+  await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
 

@@ -6,13 +6,13 @@ A frame has 5 ms. Read `fps`, `p95`, `worst` and `cpu` (the web process's share 
 
 `--cpu` paints on the processor, as the app does after its web view crashed. `--cap60` leaves out the app's vblank stand-in and shows WebKit's own 60 Hz timer.
 
-| Baseline, 26 Dec 2026 | fps | p50 | p95 | worst | cpu |
+| 26 Dec 2026 | fps before | fps after | p95 after | cpu before | cpu after |
 | --- | --- | --- | --- | --- | --- |
-| idle | 200 | 5 | 5 | 7 | 20 |
-| scroll | 133 | 7 | 11 | 49 | 110 |
-| type | 181 | 5 | 10 | 23 | 56 |
-| stream | 134 | 7 | 11 | 50 | 115 |
-| stream+scroll | 115 | 8 | 16 | 26 | 119 |
-| talk | 141 | 7 | 9 | 21 | 113 |
+| idle | 200 | 200 | 5 | 23 | 18 |
+| scroll | 119 | 127-140 | 13 | 105 | 97 |
+| type | 180 | 195 | 7 | 60 | 35 |
+| stream | 112 | 183-186 | 10 | 110 | 72 |
+| stream+scroll | 88 | 124-133 | 11 | 115 | 90 |
+| talk, with a voice | 114 | 132-140 | 9 | 117 | 107 |
 
-Before that day every scene ran at 62 or less.
+A repaint of this size takes 7 to 8 ms in the web view, whatever is drawn, so scenes that repaint every frame stop near 130. What only the compositor moves runs at 200. Before `vblank.rs` every scene ran at 62 or less.

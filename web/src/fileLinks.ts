@@ -1,5 +1,8 @@
 import { api, server, token } from "./api";
-import { toast } from "./overlay";
+
+function notify(title: string, detail: string, ms: number) {
+  void import("./overlay").then(({ toast }) => toast(title, detail, ms));
+}
 
 export function mobileDownloads() {
   return matchMedia("(max-width: 800px), (pointer: coarse)").matches ||
@@ -34,12 +37,12 @@ export async function downloadPath(raw: string) {
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   } catch (err) {
-    toast("Could not download file", err instanceof Error ? err.message : String(err), 4500);
+    notify("Could not download file", err instanceof Error ? err.message : String(err), 4500);
   }
 }
 
 export function openLinkedFile(path: string) {
   if (mobileDownloads()) return void downloadPath(path);
   void api.openComputerFile(path).catch(err =>
-    toast("Could not open path", err instanceof Error ? err.message : String(err), 3500));
+    notify("Could not open path", err instanceof Error ? err.message : String(err), 3500));
 }

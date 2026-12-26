@@ -22,8 +22,39 @@ if (window.location.pathname === "/settings" && (new URLSearchParams(window.loca
 
 const root = document.getElementById("root")!;
 
-if (isNextRoute(window.location.pathname)) {
-  void import("./next/entry").then(({ mountNext }) => mountNext(root));
-} else {
-  void import("./legacyEntry").then(({ mountLegacy }) => mountLegacy(root));
-}
+const load = isNextRoute(window.location.pathname)
+  ? import("./next/entry").then(({ mountNext }) => mountNext(root))
+  : import("./legacyEntry").then(({ mountLegacy }) => mountLegacy(root));
+
+void load.catch((err: unknown) => {
+  const detail = err instanceof Error ? err.message : String(err);
+  root.innerHTML = "";
+  const box = document.createElement("div");
+  box.className = "tm-boot";
+  box.setAttribute("role", "alert");
+  box.setAttribute("data-testid", "crash-guard");
+  const stage = document.createElement("div");
+  stage.className = "tm-boot-stage";
+  const title = document.createElement("div");
+  title.className = "tm-boot-wordmark";
+  title.textContent = "This screen stopped working";
+  const sub = document.createElement("div");
+  sub.className = "tm-boot-sub";
+  sub.textContent = "Your bots and chats are safe. Reload to carry on.";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "Reload";
+  btn.style.cssText =
+    "padding:8px 16px;border-radius:8px;border:1px solid var(--tm-boot-line);background:var(--tm-boot-ink);color:var(--tm-boot-bg);font:inherit;cursor:pointer";
+  btn.addEventListener("click", () => window.location.reload());
+  stage.append(title, sub, btn);
+  if (detail) {
+    const pre = document.createElement("pre");
+    pre.className = "tm-boot-sub";
+    pre.style.cssText = "max-width:480px;white-space:pre-wrap;margin:0";
+    pre.textContent = detail;
+    stage.append(pre);
+  }
+  box.append(stage);
+  root.append(box);
+});

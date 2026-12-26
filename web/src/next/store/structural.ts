@@ -55,27 +55,6 @@ export function reconcileByKey<T>(
   return changed ? out : prev;
 }
 
-/** Reuse unchanged positional entries and keep the previous array reference when nothing changed. */
-export function reconcileList<T>(
-  prev: T[],
-  next: T[],
-  equal: (a: T, b: T) => boolean = deepEqual,
-): T[] {
-  if (prev === next) return prev;
-  if (prev.length === 0 && next.length === 0) return prev;
-  if (prev.length === 0) return next;
-  const out: T[] = [];
-  let changed = prev.length !== next.length;
-  for (let i = 0; i < next.length; i++) {
-    const item = next[i]!;
-    const existing = prev[i];
-    const chosen = existing !== undefined && equal(existing, item) ? existing : item;
-    out.push(chosen);
-    if (!changed && chosen !== existing) changed = true;
-  }
-  return changed ? out : prev;
-}
-
 /** True when two arrays hold the exact same item references in the same order. */
 export function sameRefList<T>(a: readonly T[] | undefined, b: readonly T[]): boolean {
   if (!a || a.length !== b.length) return false;

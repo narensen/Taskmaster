@@ -10,7 +10,7 @@ import { applyComputerStreamEvent, subscribeComputerStream } from "../../compute
 import { fetchComputerSessions, invalidateComputerSessions } from "../../query";
 import { isSilentRun, withoutSilentWord } from "./humanize";
 import { DEFAULT_BOT_ID, indexSessionsByBot, normalizeBotId } from "./selectors";
-import { deepEqual, reconcileByKey, reconcileList } from "./structural";
+import { deepEqual, reconcileByKey } from "./structural";
 import type { ScreenFrame, StoreState, StreamSlice } from "./types";
 
 export const PAGE_SIZE = 16;
@@ -43,6 +43,8 @@ const INITIAL_STATE: StoreState = {
 
 const EMPTY_STREAM: StreamSlice = { text: "", thought: "" };
 const BG_TEXT_COMPACT_THRESHOLD = 256;
+const HIDDEN_FLUSH_MS = 50;
+const SNAPSHOT_FALLBACK_MS = 150;
 
 const cardKey = (c: BotCard) => `${normalizeBotId(c.bot_id)}:${c.id}`;
 const idKey = <T extends { id: string }>(item: T) => item.id;
@@ -65,6 +67,18 @@ interface UpsertOptions {
   initLoadedCountForBot?: { botId: string; count: number };
   cards?: BotCard[];
   pages?: BotPage[];
+}
+
+const sessionIndexCache = new WeakMap<ComputerSessionSummary[], Map<string, number>>();
+
+/** O(1) id -> index lookup cached per sessions array reference. */
+function sessionIndexOf(sessions: ComputerSessionSummary[]): Map<string, number> {
+  const hit = sessionIndexCache.get(sessions);
+  if (hit) return hit;
+  const map = new Map<string, number>();
+  for (let i = 0; i < sessions.length; i++) map.set(sessions[i]!.id, i);
+  sessionIndexCache.set(sessions, map);
+  return map;
 }
 
 function summaryFromDetail(full: ComputerSession, existing?: ComputerSessionSummary): ComputerSessionSummary {
@@ -142,6 +156,42 @@ function applySessionStreamOp(
   return applyComputerStreamEvent(cur, eventName, data);
 }
 
+function mergeCardsIntoState(
+  prevCardsByBot: Record<string, BotCard[]>,
+  prevInboxCards: BotCard[],
+  cards: BotCard[],
+): { cardsByBot: Record<string, BotCard[]>; inboxCards: BotCard[] } {
+  let cardsByBot = prevCardsByBot;
+  let inboxCards = prevInboxCards;
+  for (const card of cards) {
+    const botId = normalizeBotId(card.bot_id);
+    const existing = cardsByBot[botId] ?? [];
+    const nextBot = reconcileByKey(existing, [...existing.filter((c) => c.id !== card.id), card], cardKey);
+    if (nextBot !== existing || cardsByBot[botId] === undefined) {
+      cardsByBot = { ...cardsByBot, [botId]: nextBot };
+    }
+    const filtered = inboxCards.filter((c) => !(c.id === card.id && normalizeBotId(c.bot_id) === botId));
+    inboxCards = reconcileByKey(inboxCards, card.status === "open" ? [...filtered, card] : filtered, cardKey);
+  }
+  return { cardsByBot, inboxCards };
+}
+
+function mergePagesIntoState(
+  prevPagesByBot: Record<string, BotPage[]>,
+  pages: BotPage[],
+): Record<string, BotPage[]> {
+  let pagesByBot = prevPagesByBot;
+  for (const page of pages) {
+    const botId = normalizeBotId(page.bot_id);
+    const existing = pagesByBot[botId] ?? [];
+    const nextPages = reconcileByKey(existing, [page, ...existing.filter((p) => p.id !== page.id)], idKey);
+    if (nextPages !== existing || pagesByBot[botId] === undefined) {
+      pagesByBot = { ...pagesByBot, [botId]: nextPages };
+    }
+  }
+  return pagesByBot;
+}
+
 export class StoreCore {
   private state: StoreState = INITIAL_STATE;
   private listeners = new Set<() => void>();
@@ -150,7 +200,7 @@ export class StoreCore {
   private activeStreams = new Map<string, () => void>();
   private pendingStreamText = new Map<string, PendingTextOp[]>();
   private pendingStreamEvents = new Map<string, PendingSessionOp[]>();
-  /** Detail-only updates for bots whose room is not on screen, promoted when opened or on status change. */
+  /** Detail-only updates for off-screen bots, promoted when their room opens or status changes. */
   private shadowDetails = new Map<string, ComputerSession>();
   private streamFlushRaf: number | null = null;
   private streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -201,7 +251,8 @@ export class StoreCore {
     this.visibleRoomBot = normalized;
     if (normalized !== null) {
       this.activeRoomBotId = normalized;
-      this.flushShadowForBot(normalized);
+      const promoted = this.takeShadowForBot(normalized);
+      if (promoted.length > 0) this.upsertSessionDetails(promoted, { fromStreamEvent: true });
     }
   }
 
@@ -221,11 +272,6 @@ export class StoreCore {
       }
     }
     return list;
-  }
-
-  private flushShadowForBot(botId: string) {
-    const list = this.takeShadowForBot(botId);
-    if (list.length > 0) this.upsertSessionDetails(list, { fromStreamEvent: true });
   }
 
   setState(updater: Partial<StoreState> | ((prev: StoreState) => StoreState)) {
@@ -251,14 +297,10 @@ export class StoreCore {
 
   private heard(sessions: ComputerSessionSummary[]): ComputerSessionSummary[] {
     if (this.silent.size === 0) return sessions;
-    let dropped = false;
     for (let i = 0; i < sessions.length; i++) {
-      if (this.silent.has(sessions[i]!.id)) {
-        dropped = true;
-        break;
-      }
+      if (this.silent.has(sessions[i]!.id)) return sessions.filter((s) => !this.silent.has(s.id));
     }
-    return dropped ? sessions.filter((s) => !this.silent.has(s.id)) : sessions;
+    return sessions;
   }
 
   setBusy(key: string, busy: boolean) {
@@ -326,10 +368,11 @@ export class StoreCore {
 
   private scheduleStreamFlush() {
     if (this.streamFlushRaf !== null || this.streamFlushTimer !== null) return;
-    if (typeof globalThis.requestAnimationFrame === "function") {
+    const hidden = typeof document !== "undefined" && document.hidden;
+    if (!hidden && typeof globalThis.requestAnimationFrame === "function") {
       this.streamFlushRaf = globalThis.requestAnimationFrame(this.flushStreamFrame);
     } else {
-      this.streamFlushTimer = setTimeout(this.flushStreamFrame, 0);
+      this.streamFlushTimer = setTimeout(this.flushStreamFrame, hidden ? HIDDEN_FLUSH_MS : 0);
     }
   }
 
@@ -345,8 +388,8 @@ export class StoreCore {
   }
 
   /**
-   * Flush all pending text deltas (for subscribed streams only) and non-text stream events in one frame.
-   * Frequency x cardinality: <= 1 animation frame x (1 visible stream + active-room non-text events).
+   * Flush all pending text deltas (for subscribed streams) and non-text stream events in one frame.
+   * Frequency x cardinality: <= 1 frame x (1 visible stream + active-room non-text events).
    */
   private flushStreamFrame = () => {
     this.streamFlushRaf = null;
@@ -448,7 +491,21 @@ export class StoreCore {
     this.started = true;
     void this.bootstrap();
     this.onVisible = () => {
-      if (document.visibilityState === "visible") void this.refreshLight();
+      if (document.visibilityState === "hidden") {
+        // requestAnimationFrame pauses in hidden windows; flush any queued rAF batch immediately.
+        if (this.streamFlushRaf !== null) {
+          this.cancelStreamFlush();
+          this.flushStreamFrame();
+        }
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        if (this.streamFlushTimer !== null) {
+          this.cancelStreamFlush();
+          this.flushStreamFrame();
+        }
+        void this.refreshLight();
+      }
     };
     document.addEventListener("visibilitychange", this.onVisible);
     this.pollTimer = window.setInterval(() => {
@@ -528,17 +585,19 @@ export class StoreCore {
           api.computerRoutines().catch(() => null),
         ]);
         const heardSessions = this.heard(sessRes.sessions);
+        let roomNeedsRefresh = false;
         this.setState((prev) => {
           const sessions = reconcileByKey(prev.sessions, heardSessions, idKey);
           const inboxCards = inboxRes ? reconcileByKey(prev.inboxCards, inboxRes.cards, cardKey) : prev.inboxCards;
           const routines = routinesRes ? reconcileByKey(prev.routines, routinesRes.routines, idKey) : prev.routines;
+          if (sessions !== prev.sessions || inboxCards !== prev.inboxCards) roomNeedsRefresh = true;
           if (sessions === prev.sessions && inboxCards === prev.inboxCards && routines === prev.routines) {
             return prev;
           }
           return { ...prev, sessions, inboxCards, routines };
         });
         this.syncLiveSubscriptions(sessRes.sessions);
-        if (this.activeRoomBotId && this.visibleRoomBot !== null) {
+        if (this.activeRoomBotId && this.visibleRoomBot !== null && roomNeedsRefresh) {
           void this.loadRoom(this.activeRoomBotId, { includeInbox: false });
         }
       } catch {
@@ -644,7 +703,9 @@ export class StoreCore {
     }
     void this.refreshBotWork(id, opts);
     const list = indexSessionsByBot(this.state.sessions).get(id) ?? [];
-    const missing = list.slice(-count).filter((s) => !this.state.sessionDetails[s.id]);
+    const missing = list
+      .slice(-count)
+      .filter((s) => !this.state.sessionDetails[s.id] && !this.activeStreams.has(s.id));
     if (missing.length > 0) {
       await this.fetchSessionDetails(missing.map((s) => s.id));
     }
@@ -706,9 +767,7 @@ export class StoreCore {
     const unique = sessionIds.length === 1 ? sessionIds : Array.from(new Set(sessionIds));
     const settled = await Promise.all(unique.map((id) => this.fetchRawSession(id)));
     const out: ComputerSession[] = [];
-    for (const item of settled) {
-      if (item) out.push(item);
-    }
+    for (const item of settled) if (item) out.push(item);
     return out;
   }
 
@@ -729,6 +788,20 @@ export class StoreCore {
 
   upsertSessionDetail(raw: ComputerSession) {
     this.upsertSessionDetails([raw]);
+  }
+
+  private syncStreamForSession(full: ComputerSession, opts?: UpsertOptions) {
+    if (full.status === "running") {
+      if (opts?.fromSnapshot) {
+        this.setStream(full.id, { text: full.stream_text ?? "", thought: full.stream_thought ?? "" });
+      } else if (!opts?.fromStreamEvent && !this.streams.has(full.id) && !this.pendingStreamText.has(full.id)) {
+        this.setStream(full.id, { text: full.stream_text ?? "", thought: full.stream_thought ?? "" });
+      }
+      this.ensureStream(full.id);
+    } else {
+      this.clearStream(full.id);
+      this.closeStream(full.id);
+    }
   }
 
   /**
@@ -757,20 +830,18 @@ export class StoreCore {
     for (const raw of rawList) {
       if (isSilentRun(raw)) {
         this.silent.add(raw.id);
-        this.shadowDetails.delete(raw.id);
-        this.pendingStreamEvents.delete(raw.id);
-        this.clearStream(raw.id);
-        this.closeStream(raw.id);
+        this.dropSessionStream(raw.id);
         silentIds.push(raw.id);
         continue;
       }
       const cleanReply = raw.final_reply ? withoutSilentWord(raw.final_reply) : raw.final_reply;
       const full = cleanReply !== raw.final_reply ? { ...raw, final_reply: cleanReply } : raw;
 
-      // Running background sessions already represented in state.sessions stay in shadowDetails
-      // until their room opens or their status/needs change.
+      // Running background sessions already in state.sessions stay in shadowDetails
+      // until their room opens or their visible summary changes.
       if (opts?.deferBackgroundRunning && full.status === "running" && this.isBackgroundBot(full.bot_id)) {
-        const existingSummary = this.state.sessions.find((s) => s.id === full.id);
+        const idx = sessionIndexOf(this.state.sessions).get(full.id);
+        const existingSummary = idx !== undefined ? this.state.sessions[idx] : undefined;
         if (existingSummary && !visibleSummaryChanged(existingSummary, full)) {
           this.shadowDetails.set(full.id, full);
           deferredBackground.push(full);
@@ -792,7 +863,7 @@ export class StoreCore {
       this.setState((prev) => {
         let nextDetails = prev.sessionDetails;
         let detailsCopied = false;
-        const ensureDetailsCopy = () => {
+        const copyDetails = () => {
           if (!detailsCopied) {
             nextDetails = { ...prev.sessionDetails };
             detailsCopied = true;
@@ -801,25 +872,19 @@ export class StoreCore {
 
         for (const sid of silentIds) {
           if (sid in nextDetails) {
-            ensureDetailsCopy();
+            copyDetails();
             delete nextDetails[sid];
           }
         }
 
         let nextSessions = silentIds.length > 0 ? this.heard(prev.sessions) : prev.sessions;
         let sessionsCopied = nextSessions !== prev.sessions;
-        let indexById: Map<string, number> | null = null;
-        const ensureIndex = () => {
-          if (!indexById) {
-            indexById = new Map<string, number>();
-            for (let i = 0; i < nextSessions.length; i++) indexById.set(nextSessions[i]!.id, i);
-          }
-          return indexById;
-        };
-        const ensureSessionsCopy = () => {
+        let indexById = sessionIndexOf(nextSessions);
+        const copySessions = () => {
           if (!sessionsCopied) {
             nextSessions = nextSessions.slice();
             sessionsCopied = true;
+            indexById = new Map(indexById);
           }
         };
 
@@ -827,21 +892,23 @@ export class StoreCore {
 
         for (const full of kept) {
           const prevDetail = nextDetails[full.id];
-          if (!prevDetail || (prevDetail !== full && !deepEqual(prevDetail, full))) {
-            ensureDetailsCopy();
+          const detailChanged =
+            !prevDetail ||
+            (prevDetail !== full && (opts?.fromStreamEvent || !deepEqual(prevDetail, full)));
+          if (detailChanged) {
+            copyDetails();
             nextDetails[full.id] = full;
           }
 
-          const idx = ensureIndex().get(full.id);
+          const idx = indexById.get(full.id);
           if (idx === undefined) {
-            ensureSessionsCopy();
-            const summary = summaryFromDetail(full);
-            ensureIndex().set(full.id, nextSessions.length);
-            nextSessions.push(summary);
+            copySessions();
+            indexById.set(full.id, nextSessions.length);
+            nextSessions.push(summaryFromDetail(full));
           } else {
             const existing = nextSessions[idx]!;
             if (visibleSummaryChanged(existing, full)) {
-              ensureSessionsCopy();
+              copySessions();
               nextSessions[idx] = summaryFromDetail(full, existing);
             }
           }
@@ -858,43 +925,23 @@ export class StoreCore {
         let nextCardsByBot = prev.cardsByBot;
         let nextInboxCards = prev.inboxCards;
         if (extraCards && extraCards.length > 0) {
-          for (const card of extraCards) {
-            const botId = normalizeBotId(card.bot_id);
-            const existing = nextCardsByBot[botId] ?? [];
-            const nextBot = reconcileByKey(existing, [...existing.filter((c) => c.id !== card.id), card], cardKey);
-            if (nextBot !== existing || nextCardsByBot[botId] === undefined) {
-              nextCardsByBot = { ...nextCardsByBot, [botId]: nextBot };
-            }
-            const filtered = nextInboxCards.filter((c) => !(c.id === card.id && normalizeBotId(c.bot_id) === botId));
-            nextInboxCards = reconcileByKey(
-              nextInboxCards,
-              card.status === "open" ? [...filtered, card] : filtered,
-              cardKey,
-            );
-          }
+          const merged = mergeCardsIntoState(nextCardsByBot, nextInboxCards, extraCards);
+          nextCardsByBot = merged.cardsByBot;
+          nextInboxCards = merged.inboxCards;
         }
 
-        let nextPagesByBot = prev.pagesByBot;
-        if (extraPages && extraPages.length > 0) {
-          for (const page of extraPages) {
-            const botId = normalizeBotId(page.bot_id);
-            const existing = nextPagesByBot[botId] ?? [];
-            const nextPages = reconcileList(existing, [page, ...existing.filter((p) => p.id !== page.id)]);
-            if (nextPages !== existing || nextPagesByBot[botId] === undefined) {
-              nextPagesByBot = { ...nextPagesByBot, [botId]: nextPages };
-            }
-          }
-        }
+        const nextPagesByBot =
+          extraPages && extraPages.length > 0 ? mergePagesIntoState(prev.pagesByBot, extraPages) : prev.pagesByBot;
 
-        let nextLoadingOlder = prev.loadingOlderByBot;
-        if (clearBot && prev.loadingOlderByBot[clearBot]) {
-          nextLoadingOlder = { ...prev.loadingOlderByBot, [clearBot]: false };
-        }
+        const nextLoadingOlder =
+          clearBot && prev.loadingOlderByBot[clearBot]
+            ? { ...prev.loadingOlderByBot, [clearBot]: false }
+            : prev.loadingOlderByBot;
 
-        let nextLoadedCount = prev.loadedCountByBot;
-        if (initLoaded && prev.loadedCountByBot[initLoaded.botId] === undefined) {
-          nextLoadedCount = { ...prev.loadedCountByBot, [initLoaded.botId]: initLoaded.count };
-        }
+        const nextLoadedCount =
+          initLoaded && prev.loadedCountByBot[initLoaded.botId] === undefined
+            ? { ...prev.loadedCountByBot, [initLoaded.botId]: initLoaded.count }
+            : prev.loadedCountByBot;
 
         if (
           nextSessions === prev.sessions &&
@@ -923,28 +970,8 @@ export class StoreCore {
       });
     }
 
-    for (const full of kept) {
-      if (full.status === "running") {
-        if (opts?.fromSnapshot) {
-          this.setStream(full.id, { text: full.stream_text ?? "", thought: full.stream_thought ?? "" });
-        } else if (!opts?.fromStreamEvent && !this.streams.has(full.id) && !this.pendingStreamText.has(full.id)) {
-          this.setStream(full.id, { text: full.stream_text ?? "", thought: full.stream_thought ?? "" });
-        }
-        this.ensureStream(full.id);
-      } else {
-        this.clearStream(full.id);
-        this.closeStream(full.id);
-      }
-    }
-
-    for (const full of deferredBackground) {
-      if (opts?.fromSnapshot) {
-        this.setStream(full.id, { text: full.stream_text ?? "", thought: full.stream_thought ?? "" });
-      } else if (!opts?.fromStreamEvent && !this.streams.has(full.id) && !this.pendingStreamText.has(full.id)) {
-        this.setStream(full.id, { text: full.stream_text ?? "", thought: full.stream_thought ?? "" });
-      }
-      this.ensureStream(full.id);
-    }
+    for (const full of kept) this.syncStreamForSession(full, opts);
+    for (const full of deferredBackground) this.syncStreamForSession(full, opts);
   }
 
   mergeCard(card: BotCard) {
@@ -994,7 +1021,9 @@ export class StoreCore {
       if (s.status === "running") {
         liveIds.add(s.id);
         this.ensureStream(s.id);
-        if (!this.state.sessionDetails[s.id] && !this.shadowDetails.has(s.id)) missingDetailIds.push(s.id);
+        if (typeof EventSource === "undefined" && !this.state.sessionDetails[s.id] && !this.shadowDetails.has(s.id)) {
+          missingDetailIds.push(s.id);
+        }
       } else if ((s.status === "needs_human" || s.status === "paused") && !this.state.sessionDetails[s.id]) {
         missingDetailIds.push(s.id);
       }
@@ -1013,8 +1042,29 @@ export class StoreCore {
   private ensureStream(sessionId: string) {
     if (this.activeStreams.has(sessionId)) return;
 
+    // SSE pushes an initial `snapshot`; only fall back to HTTP GET if SSE errors or doesn't deliver one promptly.
+    let gotSnapshot = Boolean(this.state.sessionDetails[sessionId] || this.shadowDetails.has(sessionId));
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearFallback = () => {
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+    const fetchFallback = () => {
+      clearFallback();
+      if (gotSnapshot || this.state.sessionDetails[sessionId] || this.shadowDetails.has(sessionId)) return;
+      gotSnapshot = true;
+      void this.fetchSessionDetails([sessionId], { deferBackgroundRunning: true });
+    };
+    if (!gotSnapshot && typeof EventSource !== "undefined") {
+      fallbackTimer = setTimeout(fetchFallback, SNAPSHOT_FALLBACK_MS);
+    }
+
     const close = subscribeComputerStream(sessionId, {
       onSnapshot: (snap) => {
+        gotSnapshot = true;
+        clearFallback();
         this.pendingStreamText.delete(sessionId);
         this.pendingStreamEvents.delete(sessionId);
         this.shadowDetails.delete(sessionId);
@@ -1025,6 +1075,7 @@ export class StoreCore {
           void this.refreshBotWork(normalizeBotId(snap.bot_id));
         }
       },
+      onError: fetchFallback,
       onEvent: (eventName, data) => {
         const kind = String(data.kind ?? data.type ?? eventName);
 
@@ -1074,7 +1125,7 @@ export class StoreCore {
           }
         }
 
-        // Active-room non-text events (and cross-bot cards/pages) batch into the shared animation frame.
+        // Active-room non-text events (and cross-bot cards/pages) batch into the shared frame flush.
         let queue = this.pendingStreamEvents.get(sessionId);
         if (!queue) {
           queue = [];
@@ -1085,7 +1136,10 @@ export class StoreCore {
       },
     });
 
-    this.activeStreams.set(sessionId, close);
+    this.activeStreams.set(sessionId, () => {
+      clearFallback();
+      close();
+    });
   }
 
   private closeStream(sessionId: string) {

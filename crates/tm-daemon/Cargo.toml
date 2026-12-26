@@ -41,6 +41,9 @@ ring = "0.17"
 globset = "0.4"
 async-trait.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tm-commons = { path = "../tm-commons" }
 

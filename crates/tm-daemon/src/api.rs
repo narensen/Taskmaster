@@ -1278,7 +1278,11 @@ async fn cors(request: Request, next: Next) -> Response {
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("authorization, content-type, idempotency-key, x-taskmaster-project, x-tm-csrf"),
+        HeaderValue::from_static("authorization, content-type, idempotency-key, if-none-match, x-taskmaster-project, x-tm-csrf"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("etag"),
     );
     headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
     response
@@ -1336,6 +1340,40 @@ pub(crate) type Reply = Result<Response, ApiError>;
 
 pub(crate) fn ok(body: Value) -> Reply {
     Ok(Json(body).into_response())
+}
+
+pub(crate) fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| raw == etag || raw.split(',').any(|part| part.trim() == etag))
+}
+
+pub(crate) fn json_bytes_reply(
+    headers: &HeaderMap,
+    etag: Option<&str>,
+    bytes: axum::body::Bytes,
+) -> Reply {
+    if let Some(tag) = etag
+        && etag_matches(headers, tag)
+    {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [(header::ETAG, tag), (header::CACHE_CONTROL, "no-cache")],
+        )
+            .into_response());
+    }
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(tag) = etag {
+        builder = builder
+            .header(header::ETAG, tag)
+            .header(header::CACHE_CONTROL, "no-cache");
+    }
+    Ok(builder
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
 fn accepted(body: Value) -> Reply {

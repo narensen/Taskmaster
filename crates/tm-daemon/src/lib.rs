@@ -102,6 +102,7 @@ pub mod scout;
 pub mod settling;
 pub mod suggest;
 pub mod voice;
+pub mod waits;
 pub mod watch_engine;
 pub mod workflows;
 pub mod retention;

@@ -436,6 +436,9 @@ pub struct ComputerRoutine {
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Engines already attempted for the current failed run so failover moves across allowed engines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried_harnesses: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     #[serde(default)]
@@ -503,6 +506,7 @@ impl Default for ComputerRoutine {
             mode: default_routine_mode(),
             harness: None,
             model: None,
+            tried_harnesses: Vec::new(),
             parent_session_id: None,
             chain_depth: 0,
             created_by: default_creator(),
@@ -1932,6 +1936,7 @@ pub fn record_routine_success_at(path: &Path, id: &str, session_id: Option<&str>
             r.retry_at_unix = None;
             r.last_error = None;
             r.failure_notified = false;
+            r.tried_harnesses.clear();
             r.last_succeeded_at = Some(crate::time::rfc3339(now_unix));
             changed = true;
         }
@@ -1950,8 +1955,47 @@ pub enum RoutineFailureAction {
     NotFound,
 }
 
+/// Returns a rest duration (in seconds) when a scheduled turn failed because its engine is
+/// missing, signed out, or at its rate/quota/credit limit and should move to another engine.
+fn engine_failover_rest_secs(raw_error: &str) -> Option<u64> {
+    let low = raw_error.to_ascii_lowercase();
+    if low.contains("timed out after") {
+        return None;
+    }
+    if low.contains("not installed")
+        || low.contains("not found on path")
+        || low.contains("no such file or directory")
+        || low.contains("unknown provider")
+    {
+        return Some(600);
+    }
+    if low.contains("sign in")
+        || low.contains("signed out")
+        || low.contains("logged out")
+        || low.contains("unauthorized")
+        || low.contains("authentication")
+        || low.contains("invalid api key")
+        || low.contains("401")
+    {
+        return Some(600);
+    }
+    if low.contains("rate limit")
+        || low.contains("quota")
+        || low.contains("out of credit")
+        || low.contains("insufficient_quota")
+        || low.contains("too many requests")
+        || low.contains("429")
+        || low.contains("reached its limit")
+    {
+        return Some(1800);
+    }
+    None
+}
+
 /// Handle a failed scheduled run (failed to start or session ended as failed):
-/// retry once after 2 minutes (`RETRY_DELAY_SECS`), then notify the person once in plain words.
+/// if the failure is due to a missing, signed-out, or rate/quota-limited engine, move to
+/// another allowed engine via `bot_threads::next_engine`; otherwise retry once after 2 minutes
+/// (`RETRY_DELAY_SECS`), then notify the person once in plain words.
 pub fn handle_routine_failure_at(
     path: &Path,
     id: &str,
@@ -1960,7 +2004,31 @@ pub fn handle_routine_failure_at(
     now_unix: u64,
     project: Option<&Path>,
 ) -> RoutineFailureAction {
+    handle_routine_failure_with_selector(
+        path,
+        id,
+        session_id,
+        raw_error,
+        now_unix,
+        project,
+        crate::bot_threads::next_engine,
+    )
+}
+
+pub(crate) fn handle_routine_failure_with_selector<F>(
+    path: &Path,
+    id: &str,
+    session_id: Option<&str>,
+    raw_error: &str,
+    now_unix: u64,
+    project: Option<&Path>,
+    next_engine_fn: F,
+) -> RoutineFailureAction
+where
+    F: Fn(&[String], u64) -> Option<String>,
+{
     let reason = plain_failure_reason(raw_error);
+    let failover_rest = engine_failover_rest_secs(raw_error);
     let mut notify_info: Option<(String, String, Option<String>, bool)> = None;
     let action = {
         let _g = routine_lock().lock().unwrap();
@@ -1972,7 +2040,40 @@ pub fn handle_routine_failure_at(
             r.last_run_id = Some(sid.to_string());
         }
         r.last_error = Some(reason.clone());
-        let outcome = if r.retry_count == 0 {
+
+        // If the engine itself is unavailable (missing, signed out, or at its limit),
+        // rest it and move the scheduled turn to another allowed engine rather than retrying
+        // the same broken engine.
+        let moved_engine = if let Some(rest_secs) = failover_rest {
+            let failed_engine = r
+                .harness
+                .as_deref()
+                .map(canonical_provider_name)
+                .filter(|s| !s.is_empty());
+            if let Some(ref eng) = failed_engine {
+                crate::bot_threads::rest(eng, now_unix.saturating_add(rest_secs));
+                if !r.tried_harnesses.iter().any(|t| canonical_provider_name(t) == *eng) {
+                    r.tried_harnesses.push(eng.clone());
+                }
+            }
+            next_engine_fn(&r.tried_harnesses, now_unix)
+        } else {
+            None
+        };
+
+        let outcome = if let Some(next_eng) = moved_engine {
+            let retry_at = now_unix.saturating_add(5);
+            r.harness = Some(next_eng.clone());
+            r.model = None;
+            r.retry_at_unix = Some(retry_at);
+            r.last_status = Some("retrying".into());
+            r.next_run_at = Some(crate::time::rfc3339(retry_at));
+            crate::log::note(&format!(
+                "scheduler: `{}` engine unavailable ({reason}); moving to `{next_eng}`",
+                r.name
+            ));
+            RoutineFailureAction::RetryScheduled { retry_at_unix: retry_at }
+        } else if r.retry_count == 0 && failover_rest.is_none() {
             let retry_at = now_unix.saturating_add(RETRY_DELAY_SECS);
             r.retry_count = 1;
             r.retry_at_unix = Some(retry_at);
@@ -1991,10 +2092,11 @@ pub fn handle_routine_failure_at(
             } else {
                 r.failure_notified = true;
                 let title = format!("Could not finish \"{}\"", r.name);
-                let detail = format!(
-                    "\"{}\" was not done after retrying once: {reason}",
-                    r.name
-                );
+                let detail = if failover_rest.is_some() {
+                    format!("\"{}\" could not run on any available engine: {reason}", r.name)
+                } else {
+                    format!("\"{}\" was not done after retrying once: {reason}", r.name)
+                };
                 let route = routine_notify_route(r, session_id);
                 notify_info = Some((title, detail, route, r.notify));
                 RoutineFailureAction::NotifiedFailure
@@ -2919,10 +3021,34 @@ async fn execute_claimed_routine_with_options(
     }
 
     let preferred_harness = routine.harness.as_deref().map(canonical_provider_name);
-    let harness_id = canonical_provider_name(&crate::computer_team::resolve_default_harness(
+    let mut harness_id = canonical_provider_name(&crate::computer_team::resolve_default_harness(
         &project,
         preferred_harness.as_deref(),
     ));
+    let mut chosen_model = routine.model.clone();
+    // Proactively move away from a missing or resting engine before starting the turn.
+    if !cfg!(test) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let unavailable = crate::bot_threads::resting(&harness_id, now_unix)
+            || tm_harness::sandbox::resolve_binary(&harness_id).is_err();
+        if unavailable {
+            let mut tried = routine.tried_harnesses.clone();
+            if !tried.iter().any(|t| canonical_provider_name(t) == harness_id) {
+                tried.push(harness_id.clone());
+            }
+            if let Some(next) = crate::bot_threads::next_engine(&tried, now_unix) {
+                crate::log::note(&format!(
+                    "scheduler: `{}` engine `{harness_id}` unavailable; starting on `{next}`",
+                    routine.name
+                ));
+                harness_id = next;
+                chosen_model = None;
+            }
+        }
+    }
     let macro_note = routine
         .macro_name
         .as_deref()
@@ -2955,7 +3081,7 @@ async fn execute_claimed_routine_with_options(
     let model = crate::computer_team::model_if_still_offered(
         None,
         &harness_id,
-        routine.model.clone().or_else(|| crate::computer_team::resolve_default_model(None)),
+        chosen_model.or_else(|| crate::computer_team::resolve_default_model(None)),
     )
     .await;
     let session = match team.start_for_bot_from(
@@ -3430,6 +3556,8 @@ pub async fn relay_computer_routine(
 pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
     // One-time startup pass redacting pre-existing session and daemon logs in place.
     tokio::task::spawn_blocking(crate::computer_logs::run_one_time_log_redaction_cleanup);
+    // Single background wait loop for T3 threads, coding runs, and bot jobs (zero model calls while waiting).
+    crate::waits::spawn_runner(app.clone());
     tokio::spawn(async move {
         // Brief startup settle so HTTP listener and local providers finish warming.
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3612,12 +3740,17 @@ impl Extension for ScheduleTools {
                 }
                 vec![json!({
                     "name": "computer_schedule",
-                    "description": "Schedule yourself for a future one-shot task (`schedule_once`, e.g. 'in 20m', 'tomorrow 09:00', '18:30', or ISO timestamp), watch for a reply (`follow_up` with `who`, `about`, `where`, `until` — read-only checks at most every 30m; ONLY set when the user asked or agreed), OR create/manage recurring Computer routines (`create_routine`, `list`, `toggle`, `delete`, `run_now`).",
+                    "description": "Manage waits, one-shot tasks, follow-ups, and recurring routines. For 'tell me when X finishes' (a T3 Code thread, coding run, or bot job), ALWAYS use `wait_for` — the daemon watches it with zero model calls and reports back once when done. NEVER chain `schedule_once` checks to poll a run or thread (no polling chains). Also supports `cancel_wait`, `schedule_once` (e.g. 'in 20m', 'tomorrow 09:00', '18:30'), `follow_up` (read-only reply checks at most every 30m; ONLY when asked), `create_routine`, `list` (includes active waits), `toggle`, `delete`, and `run_now`.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["action"],
                         "properties": {
-                            "action": { "type": "string", "enum": ["schedule_once", "create_routine", "follow_up", "list", "toggle", "delete", "run_now"] },
+                            "action": { "type": "string", "enum": ["wait_for", "cancel_wait", "schedule_once", "create_routine", "follow_up", "list", "toggle", "delete", "run_now"] },
+                            "kind": { "type": "string", "enum": ["t3_thread", "coding_run", "bot_job"], "description": "For wait_for: target type ('t3_thread', 'coding_run', or 'bot_job')" },
+                            "target_id": { "type": "string", "description": "For wait_for: exact T3 thread ID, coding run ID, or bot session ID" },
+                            "query": { "type": "string", "description": "For wait_for: optional title query to resolve target_id when not known" },
+                            "environment_id": { "type": "string", "description": "For wait_for (t3_thread): optional remote environment ID" },
+                            "deadline": { "type": "string", "description": "For wait_for: optional deadline (e.g. '6h', 'tomorrow 09:00', ISO datetime; defaults to 24h)" },
                             "name": { "type": "string", "description": "Short descriptive title" },
                             "prompt": { "type": "string", "description": "Complete self-contained instructions to execute when triggered" },
                             "when": { "type": "string", "description": "For schedule_once: '20m', '2h', 'tomorrow 09:00', '17:30', or ISO datetime" },
@@ -3632,7 +3765,7 @@ impl Extension for ScheduleTools {
                             "macro_name": { "type": "string", "description": "Optional saved computer_macro name" },
                             "notify": { "type": "boolean", "description": "Send desktop notification when finished or needing input (default true)" },
                             "new_thread": { "type": "boolean", "description": "Start a brand-new session instead of continuing current thread context (default false)" },
-                            "id": { "type": "string", "description": "Routine ID for toggle / delete / run_now" },
+                            "id": { "type": "string", "description": "Routine ID (for toggle / delete / run_now) or wait ID (for cancel_wait)" },
                             "enabled": { "type": "boolean", "description": "True/false for toggle" }
                         }
                     }
@@ -3792,11 +3925,127 @@ pub(crate) fn handle_computer_schedule_at(
     match action {
         "list" => {
             let items = list_routines_at(path, now);
+            let waits: Vec<crate::waits::WaitApiItem> = crate::waits::list_waits()
+                .into_iter()
+                .map(|w| w.to_api_item())
+                .collect();
             Ok(json!({
                 "ok": true,
                 "now_local": format_local_clock(now),
                 "count": items.len(),
                 "routines": items,
+                "waits": waits,
+            }))
+        }
+        "wait_for" => {
+            let kind_raw = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("t3_thread");
+            let kind = crate::waits::normalize_kind(kind_raw)?;
+            let env_id = args
+                .get("environment_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let query = args
+                .get("query")
+                .or_else(|| args.get("title"))
+                .or_else(|| args.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut target_id = args
+                .get("target_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut title = args
+                .get("name")
+                .or_else(|| args.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_default();
+            let mut link = args
+                .get("link")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if target_id.is_none() && kind == "t3_thread" {
+                let found = crate::t3_code::list_threads(None, query, 10, env_id.as_deref())?;
+                let first = found
+                    .get("threads")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .context("No matching T3 Code thread found to wait on.")?;
+                target_id = first.get("id").and_then(Value::as_str).map(str::to_string);
+                if title.is_empty() {
+                    title = first
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                }
+                if link.is_none() {
+                    link = first.get("link").and_then(Value::as_str).map(str::to_string);
+                }
+            }
+            let target_id = target_id.context("`target_id` (or a matching `query` for a T3 thread) is required for wait_for")?;
+            let deadline_unix = if let Some(raw_dl) = args
+                .get("deadline")
+                .or_else(|| args.get("until"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (ts, _) = parse_future_when(Some(raw_dl), None, now, MIN_USER_ONCE_DELAY_SECS)?;
+                Some(ts)
+            } else {
+                None
+            };
+            let resolved_bot_id = args
+                .get("bot_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(bot_id)
+                .unwrap_or_else(|| crate::bots::DEFAULT_BOT_ID.to_string());
+            let wait = crate::waits::register_wait(crate::waits::NewWait {
+                bot_id: resolved_bot_id,
+                session_id: session_id.to_string(),
+                kind,
+                target_id,
+                environment_id: env_id,
+                title,
+                link,
+                deadline: deadline_unix,
+            })?;
+            Ok(json!({
+                "ok": true,
+                "now_local": format_local_clock(now),
+                "wait": wait.to_api_item(),
+                "note": "Watching in the background with no model calls. You will be notified once when it finishes, fails, or needs input."
+            }))
+        }
+        "cancel_wait" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("`id` is required for cancel_wait")?;
+            let cancelled = crate::waits::cancel_wait(id)?
+                .with_context(|| format!("wait `{id}` not found"))?;
+            Ok(json!({
+                "ok": true,
+                "wait": cancelled.to_api_item(),
             }))
         }
         "follow_up" => {
@@ -4742,6 +4991,161 @@ mod tests {
             let (etag2, bytes2) = list_routines_cached_json();
             assert_ne!(etag1, etag2);
             assert!(String::from_utf8_lossy(&bytes2).contains("After external edit"));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oneshot_missing_engine_moves_to_another_allowed_engine() {
+        let dir = std::env::temp_dir().join(format!(
+            "tm-rt-failover-{}",
+            crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpath = dir.join("computer-routines.json");
+        let now = WallClock::from_unix_offset(1_700_000_000, 0, "UTC");
+
+        let saved = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Check T3 run".into(),
+                kind: "once".into(),
+                schedule: "in 5m".into(),
+                run_at_unix: Some(now.unix_secs + 300),
+                prompt: "Check status".into(),
+                harness: Some("claude".into()),
+                model: Some("claude-sonnet-4-6".into()),
+                ..Default::default()
+            },
+            &now,
+        )
+        .unwrap();
+
+        // Fail with "`claude` is not installed" -> must move to another allowed engine ("codex"),
+        // clear the incompatible model, and schedule a fast retry rather than retrying claude.
+        let selector = |tried: &[String], _now: u64| -> Option<String> {
+            ["claude", "codex", "agy"]
+                .iter()
+                .find(|c| !tried.iter().any(|t| canonical_provider_name(t) == **c))
+                .map(|s| s.to_string())
+        };
+        let act1 = handle_routine_failure_with_selector(
+            &rpath,
+            &saved.id,
+            Some("comp-fail-1"),
+            "`claude` is not installed: not found on PATH",
+            now.unix_secs + 305,
+            None,
+            selector,
+        );
+        assert!(matches!(act1, RoutineFailureAction::RetryScheduled { .. }));
+        let after1 = list_routines_at(&rpath, &now);
+        let r1 = after1.iter().find(|r| r.id == saved.id).unwrap();
+        assert_eq!(r1.harness.as_deref(), Some("codex"));
+        assert_eq!(r1.model, None, "old engine model must be cleared on failover");
+        assert!(r1.tried_harnesses.iter().any(|t| t == "claude"));
+        assert_eq!(r1.last_status.as_deref(), Some("retrying"));
+
+        // Second engine hits rate limit -> moves to third allowed engine ("agy").
+        let act2 = handle_routine_failure_with_selector(
+            &rpath,
+            &saved.id,
+            Some("comp-fail-2"),
+            "429 rate limit exceeded",
+            now.unix_secs + 315,
+            None,
+            selector,
+        );
+        assert!(matches!(act2, RoutineFailureAction::RetryScheduled { .. }));
+        let after2 = list_routines_at(&rpath, &now);
+        let r2 = after2.iter().find(|r| r.id == saved.id).unwrap();
+        assert_eq!(r2.harness.as_deref(), Some("agy"));
+
+        // Third engine signed out -> no allowed engines left, notifies failure once.
+        let act3 = handle_routine_failure_with_selector(
+            &rpath,
+            &saved.id,
+            Some("comp-fail-3"),
+            "401 unauthorized: please sign in again",
+            now.unix_secs + 325,
+            None,
+            selector,
+        );
+        assert_eq!(act3, RoutineFailureAction::NotifiedFailure);
+        let after3 = list_routines_at(&rpath, &now);
+        let r3 = after3.iter().find(|r| r.id == saved.id).unwrap();
+        assert_eq!(r3.last_status.as_deref(), Some("failed"));
+        assert!(r3.failure_notified);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_schedule_wait_for_list_and_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "tm-rt-waittool-{}",
+            crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpath = dir.join("computer-routines.json");
+        let wpath = dir.join("computer-waits.json");
+        let now = WallClock::from_unix_offset(1_700_000_000, 0, "UTC");
+        let cfg = crate::computer_team::ComputerSettings::default();
+
+        crate::waits::with_test_waits_path(Some(wpath), || {
+            let created = handle_computer_schedule_at(
+                &rpath,
+                &now,
+                "wait_for",
+                &json!({
+                    "kind": "t3_thread",
+                    "target_id": "th-99",
+                    "name": "Refactor auth",
+                    "deadline": "6h"
+                }),
+                "codex",
+                None,
+                "comp-1",
+                Some("chad".into()),
+                0,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(created["ok"], true);
+            let wid = created["wait"]["id"].as_str().unwrap().to_string();
+            assert_eq!(created["wait"]["target_id"], "th-99");
+            assert_eq!(created["wait"]["status"], "waiting");
+
+            let listed = handle_computer_schedule_at(
+                &rpath,
+                &now,
+                "list",
+                &json!({}),
+                "codex",
+                None,
+                "comp-1",
+                Some("chad".into()),
+                0,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(listed["waits"].as_array().unwrap().len(), 1);
+
+            let cancelled = handle_computer_schedule_at(
+                &rpath,
+                &now,
+                "cancel_wait",
+                &json!({ "id": wid }),
+                "codex",
+                None,
+                "comp-1",
+                Some("chad".into()),
+                0,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(cancelled["wait"]["status"], "cancelled");
         });
 
         let _ = std::fs::remove_dir_all(&dir);

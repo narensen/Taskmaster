@@ -916,6 +916,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/routines/{id}/remove", post(ops::remove_computer_routine))
         .route("/api/computer/routines/{id}/run", post(ops::run_computer_routine))
         .route("/api/computer/routines/{id}/relay", post(ops::relay_computer_routine))
+        .route("/api/computer/waits", get(crate::waits::api_list_waits))
+        .route("/api/computer/waits/{id}", axum::routing::delete(crate::waits::api_delete_wait))
         .route("/api/computer/settings", get(ops::get_computer_settings).post(ops::update_computer_settings))
         .route("/api/computer/macros", get(ops::list_computer_macros))
         .route("/api/computer/macros/{name}/run", post(ops::run_computer_macro))

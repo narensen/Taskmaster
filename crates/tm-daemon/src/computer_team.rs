@@ -2713,8 +2713,20 @@ impl ComputerTeamManager {
         if !allowed {
             anyhow::bail!("Enable coding access for this bot to use T3 Code MCP.");
         }
-        let result = tokio::task::spawn_blocking(crate::t3_code::workspace_reply).await?;
-        self.record_step(id, "main", "t3_code_threads", "Read recent T3 Code threads via MCP".into(), result.is_ok());
+        let task = self.get(id).map(|s| s.task).unwrap_or_default();
+        let is_open_app = crate::t3_code::wants_app_open(&task);
+        let result = tokio::task::spawn_blocking(move || crate::t3_code::workspace_reply_for(&task)).await?;
+        self.record_step(
+            id,
+            "main",
+            if is_open_app { "open_t3_app" } else { "t3_code_threads" },
+            if is_open_app {
+                "Open T3 Code and read recent threads".into()
+            } else {
+                "Read recent T3 Code threads via MCP".into()
+            },
+            result.is_ok(),
+        );
         let reply = result?;
         self.update_session(id, |s| {
             s.status = "done".into();
@@ -3422,8 +3434,9 @@ impl ComputerTeamManager {
         let dexter_available = crate::dexter::is_installed() || crate::dexter::is_server_running();
         let t3_code_doc = if t3_enabled {
             "             - **T3 Code Coding Workspace (`t3_code_threads`, `t3_code_read`, `t3_code_prompt`, `t3_code_status`, `t3_code_environments`):**\n\
-               • For T3 Code use only the built-in MCP tools, even when Computer is off. Opening T3 means listing threads. Call the requested tool directly. Use `t3_code_status` only for connection checks. Never use shell scripts, read credentials or open a website to access T3. If authorization fails, direct the user to Devices → T3 Code MCP.\n\
-               • Use `t3_code_threads` to list/search previous T3 Code threads and `t3_code_read` to inspect any thread. To continue working on an existing/selected thread, call `t3_code_prompt(thread_id='<id>', goal='...')`; to start fresh, omit `thread_id`. If delivery is uncertain, do not resend. Ask the user to check the thread or refresh the token in Devices. A launched thread is not proof of completed work.\n"
+               • For T3 Code use only the built-in MCP tools, even when Computer is off. Call the requested tool directly. Use `t3_code_status` only for connection checks. Never use shell scripts, read credentials, or open a website to access T3. If authorization fails, direct the user to Devices → T3 Code MCP.\n\
+               • To launch a new thread or send to an existing one, call `t3_code_prompt` directly without asking preparatory questions first — the single approval card carries the project, title, and prompt and asks the person to approve once. Omit `project_path` to default to the most recently used T3 project. A confirmed launch or send automatically registers a background wait so Taskmaster reports back when it finishes.\n\
+               • For any \"tell me when X finishes\" request, call `computer_schedule(action='wait_for', kind='t3_thread', ...)` — never chain `schedule_once` checks. Format thread lists as markdown links `[title](link)` with a plain status word; never paste bare long URLs.\n"
         } else {
             ""
         };
@@ -4500,15 +4513,49 @@ impl Extension for SteerAware {
                 return Some(mcp_err(&format!("The user took control and returned it. The pending action was skipped. Inspect the new screen before continuing. User note: {}", decision.note.unwrap_or_default())));
             }
         }
-        if tm_dictionary::strip_dict_prefix(name) == "t3_code_prompt" {
+        let is_t3_prompt = tm_dictionary::strip_dict_prefix(name) == "t3_code_prompt";
+        if is_t3_prompt {
             if grant.page != "main" {
                 return Some(mcp_err("Only the coordinating bot can send a T3 Code prompt."));
             }
+            let project_label = args
+                .get("project_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Most recently used T3 project");
+            let goal_raw = args.get("goal").and_then(Value::as_str).unwrap_or("").trim();
+            let title_label = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    args.get("thread_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|tid| format!("Continue thread {tid}"))
+                })
+                .unwrap_or_else(|| {
+                    goal_raw
+                        .lines()
+                        .next()
+                        .unwrap_or("New T3 Code thread")
+                        .chars()
+                        .take(72)
+                        .collect()
+                });
+            let prompt_preview: String = goal_raw.chars().take(600).collect();
+            let instructions = format!(
+                "Project: {project_label}\nTitle: {title_label}\nPrompt: {prompt_preview}"
+            );
             let decision = self.manager.wait_for_human(&self.session_id, "main", HumanHandoffPrompt {
                 agent_name: "T3 Code".into(),
                 category: "confirmation".into(),
                 reason: "Allow this coding request to run in T3 Code?".into(),
-                instructions: args.to_string(),
+                instructions,
                 options: vec!["Allow once".into(), "Deny".into()],
             }).await;
             if !decision.resume || decision.note.as_deref() != Some("Allow once") {
@@ -4525,6 +4572,60 @@ impl Extension for SteerAware {
             }
         }
         let mut out = self.inner.call(grant, name, args).await?;
+        if is_t3_prompt
+            && out.get("isError").and_then(Value::as_bool) != Some(true)
+            && let Some(text) = out.pointer("/content/0/text").and_then(Value::as_str)
+            && let Ok(parsed) = serde_json::from_str::<Value>(text)
+            && parsed.get("ok").and_then(Value::as_bool) == Some(true)
+            && let Some(tid) = parsed
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let bot_id = self
+                .manager
+                .get(&self.session_id)
+                .map(|s| s.bot_id)
+                .unwrap_or_else(|| crate::bots::DEFAULT_BOT_ID.to_string());
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    args.get("goal")
+                        .and_then(Value::as_str)
+                        .unwrap_or(tid)
+                        .lines()
+                        .next()
+                        .unwrap_or(tid)
+                        .chars()
+                        .take(72)
+                        .collect()
+                });
+            let link = parsed
+                .get("link")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let env_id = args
+                .get("environment_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let _ = crate::waits::register_wait(crate::waits::NewWait {
+                bot_id,
+                session_id: self.session_id.clone(),
+                kind: "t3_thread".into(),
+                target_id: tid.to_string(),
+                environment_id: env_id,
+                title,
+                link,
+                deadline: None,
+            });
+        }
         if let Some((browser, gate)) = &self.guard {
             gate.evidence.note(tool, args, &out);
             if let Some(press) = press {

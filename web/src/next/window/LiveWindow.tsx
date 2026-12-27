@@ -1,9 +1,10 @@
-import { useMemo, useState, type FormEvent, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { CornerDownLeft, Hand, X } from "lucide-react";
 import type { ComputerSession } from "../../api";
 import { store, useStore } from "../store/clientStore";
 import { collectPlainSteps } from "../room/LiveWork";
 import type { ScreenFrame } from "../store/types";
+import { FramePresenter, LiveScreenClient } from "./screenStream";
 import "./window.css";
 
 export function LiveWindow({
@@ -18,11 +19,71 @@ export function LiveWindow({
   onClose: () => void;
 }) {
   const takingOver = useStore((s) => s.takingOver);
+  const takingOverRef = useRef(takingOver);
+  takingOverRef.current = takingOver;
+
   const [typeText, setTypeText] = useState("");
   const [clickMark, setClickMark] = useState<{ x: number; y: number } | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+
+  const imgRef = useRef<HTMLImageElement>(null);
+  const clientRef = useRef<LiveScreenClient | null>(null);
+  const presenterRef = useRef<FramePresenter | null>(null);
+  const initialFrameRef = useRef(frame);
+  initialFrameRef.current = frame;
+
+  // Stream frames directly onto the <img> via Blob + Object URL + Image.decode() off the hot path.
+  // Zero store writes and zero RoomView/LiveWindow re-renders per frame.
+  useEffect(() => {
+    const presenter = new FramePresenter({
+      onSwap: (url) => {
+        if (imgRef.current) imgRef.current.src = url;
+      },
+    });
+    presenterRef.current = presenter;
+
+    // Seed immediately from the initial frame so there is no blank flash before the stream's first chunk.
+    const seed = initialFrameRef.current;
+    if (seed?.data) {
+      presenter.present({ mime: seed.mime, data: seed.data, info: seed.info, hash: seed.hash });
+    }
+
+    const client = new LiveScreenClient({
+      sessionId: session.id,
+      getWatch: () => !takingOverRef.current,
+      onFrame: (next) => presenter.present(next),
+      onReconnectingChange: setReconnecting,
+    });
+    clientRef.current = client;
+    client.start();
+
+    return () => {
+      client.stop();
+      if (clientRef.current === client) clientRef.current = null;
+      presenter.dispose();
+      if (presenterRef.current === presenter) presenterRef.current = null;
+    };
+  }, [session.id]);
 
   // Newest first, at most eight lines, rebuilt only when the session itself changes.
   const steps = useMemo(() => collectPlainSteps(session).slice(-8).reverse(), [session]);
+
+  const runAction = (body: Record<string, unknown>) => {
+    const actionToken = clientRef.current?.beginAction();
+    void store.sendScreenAction({ ...body, session_id: session.id }).then((next) => {
+      if (next?.data) {
+        clientRef.current?.pushImmediateFrame(
+          {
+            mime: next.mime,
+            data: next.data,
+            info: next.info,
+            hash: next.hash,
+          },
+          actionToken,
+        );
+      }
+    });
+  };
 
   const onImageClick = (e: MouseEvent<HTMLImageElement>) => {
     if (!takingOver) return;
@@ -34,12 +95,12 @@ export function LiveWindow({
     window.setTimeout(() => setClickMark(null), 500);
     const nx = Math.max(0, Math.min(999, Math.round((px / 100) * 1000)));
     const ny = Math.max(0, Math.min(999, Math.round((py / 100) * 1000)));
-    void store.sendScreenAction({
+    runAction({
       action: "click",
       coord_space: "normalized",
       x: nx,
       y: ny,
-      wait_after: 0.3,
+      wait_after: 0.05,
       capture_after: true,
     });
   };
@@ -49,7 +110,7 @@ export function LiveWindow({
     if (!typeText) return;
     const payload = typeText;
     setTypeText("");
-    void store.sendScreenAction({ action: "type", text: payload, wait_after: 0.25, capture_after: true });
+    runAction({ action: "type", text: payload, wait_after: 0.05, capture_after: true });
   };
 
   const handleToggleControl = () => {
@@ -68,7 +129,19 @@ export function LiveWindow({
     >
       <header className="tm-window-head">
         <div className="tm-window-meta">
-          <span className="tm-window-title">{takingOver ? "You are in control" : "Live view"}</span>
+          <span className="tm-window-title">
+            {takingOver ? "You are in control" : "Live view"}
+            {reconnecting && (
+              <span
+                className="tm-window-reconnecting"
+                role="status"
+                aria-live="polite"
+                data-testid="live-window-reconnecting"
+              >
+                {" "}· Reconnecting…
+              </span>
+            )}
+          </span>
           {steps[0] && <span className="tm-window-sub">{steps[0]}</span>}
         </div>
         <div className="tm-window-actions">
@@ -99,7 +172,7 @@ export function LiveWindow({
       <div className="tm-window-stage">
         <div className="tm-window-frame">
           <img
-            src={`data:${frame.mime};base64,${frame.data}`}
+            ref={imgRef}
             alt="The bot’s screen"
             className={takingOver ? "is-interactive" : undefined}
             onClick={onImageClick}
@@ -141,7 +214,7 @@ export function LiveWindow({
             className="tm-icon-btn"
             aria-label="Press Enter on screen"
             title="Press Enter"
-            onClick={() => void store.sendScreenAction({ action: "key", key: "Return", capture_after: true })}
+            onClick={() => runAction({ action: "key", key: "Return", wait_after: 0.05, capture_after: true })}
           >
             <CornerDownLeft size={15} strokeWidth={1.7} aria-hidden />
           </button>

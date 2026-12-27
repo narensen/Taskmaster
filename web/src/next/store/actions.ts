@@ -454,7 +454,6 @@ export class NextStore extends StoreCore {
             : { ...prev.windowForcedFor, [id]: "" },
       };
     });
-    this.stopScreenPolling();
   }
 
   reopenWindow(botId: string, sessionId: string) {
@@ -477,9 +476,8 @@ export class NextStore extends StoreCore {
     });
   }
 
-  startTakeOver(sessionId: string) {
+  startTakeOver(_sessionId?: string) {
     this.setState({ takingOver: true });
-    this.startScreenPolling(sessionId);
   }
 
   async handBack(session?: ComputerSession | null) {
@@ -492,22 +490,22 @@ export class NextStore extends StoreCore {
     }
   }
 
-  async sendScreenAction(body: Record<string, unknown>): Promise<void> {
+  async sendScreenAction(body: Record<string, unknown>): Promise<ScreenFrame | null> {
     try {
       const res = await api.computerAct(body);
       if (res.screen?.data) {
-        const frame: ScreenFrame = {
+        return {
           mime: res.screen.mime,
           data: res.screen.data,
           info: res.screen.info,
           hash: res.screen.hash,
-          sessionId: this.getState().liveScreen?.sessionId,
+          sessionId: typeof body.session_id === "string" ? body.session_id : this.getState().liveScreen?.sessionId,
         };
-        this.screenHash = frame.hash;
-        this.setState({ liveScreen: frame });
       }
+      return null;
     } catch (err) {
       this.pushNotice(err instanceof Error ? err.message : "Screen action failed.", "error");
+      return null;
     }
   }
 }

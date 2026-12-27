@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 const DESKTOP_SETTINGS_FILE: &str = "desktop.json";
 const DESKTOP_TOKEN_FILE: &str = "desktop.token";
+const WEBVIEW_LOG_FILE: &str = "webview.log";
 const AUTOSTART_FILE: &str = "dev.taskmaster.desktop.desktop";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,6 +89,20 @@ pub fn token_path() -> PathBuf {
         .or_else(|| non_empty_env("USERPROFILE"))
         .map(PathBuf::from);
     token_path_from(xdg.as_deref(), home.as_deref())
+}
+
+pub fn webview_log_path_from(xdg_state_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    state_root_from(xdg_state_home, home)
+        .join("taskmaster")
+        .join(WEBVIEW_LOG_FILE)
+}
+
+pub fn webview_log_path() -> PathBuf {
+    let xdg = non_empty_env("XDG_STATE_HOME").map(PathBuf::from);
+    let home = non_empty_env("HOME")
+        .or_else(|| non_empty_env("USERPROFILE"))
+        .map(PathBuf::from);
+    webview_log_path_from(xdg.as_deref(), home.as_deref())
 }
 
 pub fn autostart_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
@@ -277,6 +292,14 @@ mod tests {
         assert_eq!(
             autostart_path_from(None, Some(home)),
             PathBuf::from("/tmp/fake-home/.config/autostart/dev.taskmaster.desktop.desktop")
+        );
+        assert_eq!(
+            webview_log_path_from(Some(Path::new("/tmp/xdg-state")), Some(home)),
+            PathBuf::from("/tmp/xdg-state/taskmaster/webview.log")
+        );
+        assert_eq!(
+            webview_log_path_from(None, Some(home)),
+            PathBuf::from("/tmp/fake-home/.local/state/taskmaster/webview.log")
         );
     }
 

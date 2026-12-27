@@ -48,10 +48,26 @@ export const DayLine = memo(function DayLine({
   const [active, setActive] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
-  // One tick a minute for one mounted line. The marks are at most 20.
+  // One tick a minute for one mounted line while visible. The marks are at most 20.
   useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(t);
+    let timer: number | null = null;
+    const sync = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      setNow(Date.now());
+      if (timer === null) timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      if (timer !== null) window.clearInterval(timer);
+    };
   }, []);
 
   const dayStart = startOfDay(now);

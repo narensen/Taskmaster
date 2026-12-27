@@ -96,11 +96,47 @@ export function inflate(part: Part, ground: Surface | null): { geometry: BufferG
     }
   }
 
+  // How far each row reaches from its middle, for shapes that are round from above.
+  const half = new Float32Array(ny);
+  const middle = new Float32Array(ny);
+  if (part.turn) {
+    const raw: ([number, number] | null)[] = [];
+    for (let y = 0; y < ny; y++) {
+      let [l, r] = [Infinity, -Infinity];
+      for (let x = 1; x < nx - 1; x++) {
+        const i = y * nx + x;
+        if (!inside(i)) continue;
+        if (!inside(i - 1)) l = Math.min(l, x - cross(i, i - 1));
+        if (!inside(i + 1)) r = Math.max(r, x + cross(i, i + 1));
+      }
+      raw.push(r > l ? [l, r] : null);
+    }
+    for (let y = 0; y < ny; y++) {
+      let [w, m, n] = [0, 0, 0];
+      for (let d = -2; d <= 2; d++) {
+        const row = raw[y + d];
+        if (!row) continue;
+        const k = 3 - Math.abs(d);
+        w += ((row[1] - row[0]) / 2) * k; m += ((row[1] + row[0]) / 2) * k; n += k;
+      }
+      half[y] = n ? (w / n) * cell : 0;
+      middle[y] = n ? m / n : 0;
+    }
+  }
+
   // Squared height. Keeping it squared makes the slope finite at the rim.
   const puff = part.puff ?? 1;
   const cap = part.cap ?? Infinity;
   const g = h;
   for (const i of cells) {
+    if (part.turn) {
+      const y = Math.floor(i / nx);
+      const across = Math.max(1e-3, half[y]! ** 2 - (((i % nx) - middle[y]!) * cell) ** 2) * part.turn ** 2;
+      // Rounded off towards a flat top or bottom, where a turned shape alone would end in a sharp edge.
+      const over = Math.max(1e-3, h[i]! * 7);
+      g[i] = (across ** -3 + over ** -3) ** (-1 / 3);
+      continue;
+    }
     const z = puff * Math.sqrt(Math.max(0, h[i]!));
     g[i] = Number.isFinite(cap) ? (cap * Math.tanh(z / cap)) ** 2 : z * z;
   }

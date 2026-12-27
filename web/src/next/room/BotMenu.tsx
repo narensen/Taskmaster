@@ -167,6 +167,18 @@ export const BotMenu = memo(function BotMenu({
               <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("job")}>
                 Edit job
               </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="tm-menu-item"
+                data-testid="bot-menu-engine"
+                onClick={() => {
+                  close();
+                  go(`/settings/engines?bot=${encodeURIComponent(bot.id)}`);
+                }}
+              >
+                Engine &amp; model
+              </button>
               {pages.length > 0 && (
                 <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("pages")}>
                   Saved pages ({pages.length})

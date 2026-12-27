@@ -4,6 +4,29 @@ import { api, type DocArtifact } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
 import { store } from "../store/clientStore";
 
+const DRAFT_PREFIX = "taskmaster.next.draft.v1:";
+const DRAFT_SAVE_DEBOUNCE_MS = 300;
+
+function readSavedDraft(botId: string): string {
+  if (typeof localStorage === "undefined") return "";
+  try {
+    return localStorage.getItem(`${DRAFT_PREFIX}${botId}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeSavedDraft(botId: string, value: string): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const key = `${DRAFT_PREFIX}${botId}`;
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch {
+    // Ignore storage quota or private mode failures.
+  }
+}
+
 const ComposerBar = memo(function ComposerBar({
   uploading,
   isRunning,
@@ -91,7 +114,7 @@ export const Composer = memo(function Composer({
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
   fillDraftRef?: React.MutableRefObject<((next: string) => void) | null>;
 }) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => readSavedDraft(botId));
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [attached, setAttached] = useState<DocArtifact[]>([]);
@@ -101,9 +124,33 @@ export const Composer = memo(function Composer({
   const voiceRef = useRef<VoiceController | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const botIdRef = useRef(botId);
   const prevDraftRef = useRef("");
   const lastHeightRef = useRef(0);
   const baseHeightRef = useRef(0);
+
+  // Switch drafts when changing bots and persist across webview reloads (debounced off the typing hot path).
+  useEffect(() => {
+    if (botIdRef.current !== botId) {
+      writeSavedDraft(botIdRef.current, draftRef.current);
+      botIdRef.current = botId;
+      setDraft(readSavedDraft(botId));
+    }
+  }, [botId]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => writeSavedDraft(botId, draft), DRAFT_SAVE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [botId, draft]);
+
+  useEffect(() => {
+    const flush = () => writeSavedDraft(botIdRef.current, draftRef.current);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, []);
 
   useEffect(() => {
     if (!fillDraftRef) return;
@@ -210,9 +257,13 @@ export const Composer = memo(function Composer({
     setSending(true);
     const ids = attached.map((d) => d.id);
     setDraft("");
+    writeSavedDraft(botId, "");
     const ok = await store.sendMessage(botId, text, ids);
     if (ok) setAttached([]);
-    else setDraft(text);
+    else {
+      setDraft(text);
+      writeSavedDraft(botId, text);
+    }
     setSending(false);
     requestAnimationFrame(() => {
       const active = document.activeElement;

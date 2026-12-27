@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Bot } from "../../api";
-import { selectBotRailStatus } from "../store/selectors";
+import { normalizeBotId, selectBotRailStatus } from "../store/selectors";
 import { useAppearance } from "../store/appearance";
-import { useStore } from "../store/clientStore";
+import { store, useStore } from "../store/clientStore";
 import { botPalette } from "../store/humanize";
 import type { BotMoodState, DayMark } from "../store/types";
 import { BotMark } from "../ui/BotMark";
@@ -15,7 +15,21 @@ const NO_MARKS: DayMark[] = [];
 /** Tells the world what one bot is doing. Renders nothing, and wakes only when that bot changes. */
 const Pulse = memo(function Pulse({ id, world }: { id: string; world: World }) {
   const status = useStore(useCallback((s) => selectBotRailStatus(s, id), [id]));
-  useEffect(() => world.setState(id, status.state), [world, id, status.state]);
+  const running = useRef<string | null>(null);
+  useEffect(() => {
+    world.setState(id, status.state);
+    const { sessions, sessionDetails } = store.getState();
+    const mine = sessions.filter((s) => normalizeBotId(s.bot_id) === id && s.origin !== "checkin");
+    const statusOf = (s: (typeof mine)[number]) => sessionDetails[s.id]?.status ?? s.status;
+    if (status.state === "working") {
+      running.current = mine.findLast((s) => statusOf(s) === "running")?.id ?? null;
+      return;
+    }
+    // Paper flies only for a job that this page saw running and that is now done.
+    const last = mine.find((s) => s.id === running.current);
+    running.current = null;
+    if (last && statusOf(last) === "done") world.celebrate(id);
+  }, [world, id, status.state]);
   return null;
 });
 

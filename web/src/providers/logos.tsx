@@ -32,8 +32,14 @@ const MARKS: Record<string, Mark> = {
   agy: { svg: inner(agy), brand: "#60a5fa", name: "Antigravity" },
 };
 
+const LOCAL_NAMES: Record<string, string> = {
+  ollama: "Ollama (Local)",
+  lmstudio: "LM Studio (Local)",
+  vllm: "vLLM (Local)",
+};
+
 export function providerName(id: string, fallback?: string): string {
-  return fallback ?? MARKS[id]?.name ?? id;
+  return fallback ?? MARKS[id]?.name ?? LOCAL_NAMES[id] ?? id;
 }
 
 /** A provider's mark at `size` pixels. An unknown id gets a plain ring with its initial. */

@@ -8,6 +8,7 @@ import { go } from "../store/router";
 import { CardAsk } from "../ui/AskView";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { LiveWindow } from "../window/LiveWindow";
+import { LiveScreenClient } from "../window/screenStream";
 import { BotMenu } from "./BotMenu";
 import { Composer } from "./Composer";
 import { DayLine } from "./DayLine";
@@ -40,7 +41,7 @@ const TalkView = lazy(() => import("../talk/TalkView"));
 
 const EMPTY_PAGES: BotPage[] = [];
 
-/** 1 tick/sec for 1 mounted room header while running; updates only its own text node. */
+/** 1 tick/sec for 1 mounted room header while running and visible; updates only its own text node. */
 const RunningStatusText = memo(function RunningStatusText({ startUnix }: { startUnix: number }) {
   const spanRef = useRef<HTMLSpanElement>(null);
 
@@ -51,9 +52,24 @@ const RunningStatusText = memo(function RunningStatusText({ startUnix }: { start
       const next = `Working for ${formatElapsed(Math.floor(Date.now() / 1000) - startUnix)}`;
       if (el.textContent !== next) el.textContent = next;
     };
-    paint();
-    const t = window.setInterval(paint, 1000);
-    return () => window.clearInterval(t);
+    let timer: number | null = null;
+    const sync = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      paint();
+      if (timer === null) timer = window.setInterval(paint, 1000);
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      if (timer !== null) window.clearInterval(timer);
+    };
   }, [startUnix]);
 
   return (
@@ -206,12 +222,26 @@ export function RoomView({
   const { activeSessionId, session: activeWindowSession, frame: windowFrame, hasWindowFrame, windowOpen, watchId } =
     windowInfo;
 
-  // Look over the bot's shoulder only while it uses a browser or its screen, and only if the view is wanted.
+  // When a bot starts using a browser or screen before `latest_screen` arrives, open the stream
+  // just long enough to seed the first frame; once `LiveWindow` mounts, it owns the stream directly.
   useEffect(() => {
-    if (!watchId) return;
-    store.startScreenPolling(watchId);
-    return () => store.stopScreenPolling();
-  }, [watchId]);
+    if (!watchId || windowOpen) return;
+    const client = new LiveScreenClient({
+      sessionId: watchId,
+      onFrame: (next) => {
+        client.stop();
+        store.seedLiveScreen(watchId, {
+          mime: next.mime,
+          data: next.data,
+          info: next.info ?? "",
+          hash: next.hash,
+          sessionId: watchId,
+        });
+      },
+    });
+    client.start();
+    return () => client.stop();
+  }, [watchId, windowOpen]);
 
   useEffect(() => {
     if (windowOpen && activeSessionId) {
@@ -329,7 +359,7 @@ export function RoomView({
       const top = scroller.scrollTop;
       const dist = cachedScrollHeight - top - cachedClientHeight;
       if (dist < 80) followRef.current = true;
-      else if (top < last && (performance.now() - touched < 1200 || scroller.scrollHeight === cachedScrollHeight)) {
+      else if (followRef.current && top < last && (performance.now() - touched < 1200 || scroller.scrollHeight === cachedScrollHeight)) {
         followRef.current = false;
       }
       last = top;

@@ -1292,9 +1292,23 @@ pub(crate) async fn start_computer_session(
     {
         model
     } else {
-        let offered = crate::computer_team::model_if_still_offered(Some(&app.providers), &harness, model).await;
-        crate::computer_team::drop_saved_if_unlisted(&app.providers, &harness).await;
-        offered
+        // Never hold a message for a model list: check the cached list if present and refresh in
+        // the background; let the drive loop's stale-model retry handle any rejected model.
+        let list_id = crate::provider_cache::provider_id_for(&harness);
+        if let Some(report) = app.providers.cached_or_refresh(list_id)
+            && !report.models.is_empty()
+        {
+            if let Some(ref m) = model
+                && !report.models.iter().any(|c| c.id == *m)
+            {
+                crate::computer_team::forget_saved_model(&harness, m);
+                None
+            } else {
+                model
+            }
+        } else {
+            model
+        }
     };
     let parent_session_id = body
         .parent_session_id

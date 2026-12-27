@@ -78,7 +78,7 @@ impl MeetTools {
             .filter(|s| !s.is_empty())
             .unwrap_or("Taskmaster Notetaker");
 
-        let audio = tokio::task::spawn_blocking(virtual_desktop::ensure_virtual_audio)
+        let audio = virtual_desktop::spawn_blocking(virtual_desktop::ensure_virtual_audio)
             .await
             .unwrap_or_else(|_| virtual_desktop::VirtualAudioStatus {
                 active: false,
@@ -166,7 +166,7 @@ impl MeetTools {
                 let live_watch = Arc::clone(&self.live);
                 let run_watch = grant.run.clone();
                 let tag_watch = WebRole::agent_tag(grant);
-                let handle = tokio::spawn(async move {
+                let handle = tokio::spawn(virtual_desktop::in_current_target(async move {
                     let mut idle_ended_ticks = 0u32;
                     for _ in 0..3600 {
                         tokio::time::sleep(Duration::from_millis(1800)).await;
@@ -232,7 +232,7 @@ impl MeetTools {
                             idle_ended_ticks = 0;
                         }
                     }
-                });
+                }));
                 st.watcher = Some(handle.abort_handle());
             }
         }
@@ -426,7 +426,7 @@ impl MeetTools {
             .map(str::to_string);
         let auto_unmute = args.get("unmute").and_then(Value::as_bool).unwrap_or(true);
 
-        let audio = tokio::task::spawn_blocking(virtual_desktop::ensure_virtual_audio)
+        let audio = virtual_desktop::spawn_blocking(virtual_desktop::ensure_virtual_audio)
             .await
             .ok();
         if !audio.as_ref().is_some_and(|a| a.active) {
@@ -439,7 +439,7 @@ impl MeetTools {
         ));
         let text_owned = text.to_string();
         let wav_clone = tmp_wav.clone();
-        let engine = match tokio::task::spawn_blocking(move || synthesize_speech_wav(&text_owned, voice.as_deref(), &wav_clone)).await {
+        let engine = match virtual_desktop::spawn_blocking(move || synthesize_speech_wav(&text_owned, voice.as_deref(), &wav_clone)).await {
             Ok(Ok(eng)) => eng,
             Ok(Err(err)) => return mcp_err(&format!("speech synthesis failed: {err:#}")),
             Err(err) => return mcp_err(&format!("TTS task failed: {err}")),
@@ -549,7 +549,7 @@ impl MeetTools {
             (st.recording_wav.take(), st.transcript.clone(), st.transcript_path.take())
         };
 
-        tokio::task::spawn_blocking(virtual_desktop::stop_virtual_audio)
+        virtual_desktop::spawn_blocking(virtual_desktop::stop_virtual_audio)
             .await
             .ok();
 
@@ -958,7 +958,7 @@ async fn capture_and_transcribe_audio(secs: u64) -> anyhow::Result<Option<String
         return Ok(None);
     }
 
-    if let Ok(Some(txt)) = tokio::task::spawn_blocking(move || {
+    if let Ok(Some(txt)) = virtual_desktop::spawn_blocking(move || {
         transcribe_audio_bytes(&bytes, "audio/wav", "monitor.wav")
     })
     .await

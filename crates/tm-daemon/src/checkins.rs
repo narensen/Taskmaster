@@ -1840,11 +1840,6 @@ pub async fn execute_follow_up_routine(
         return Ok(None);
     }
 
-    // Start virtual desktop only when mode is virtual and browser/screen may need it.
-    if routine.mode == "virtual" && crate::virtual_desktop::active_virtual_display().is_none() {
-        let _ = tokio::task::spawn_blocking(crate::virtual_desktop::start).await;
-    }
-
     let bot = crate::bots::BotStore::global().resolve_or_default(routine.bot_id.as_deref());
     let preferred = routine
         .harness
@@ -1916,9 +1911,12 @@ pub async fn execute_follow_up_routine(
             bot_id: bot.id.clone(),
         }));
     }
-    desk.mcp.extend(ReadOnlyFollowUpExtension::new(Arc::new(
-        crate::code::Extensions(extensions),
-    )));
+    let target = crate::computer_team::turn_target(&bot, desktop_ok, Some(&routine.mode), &comp_cfg.default_mode, "");
+    let _lease = crate::virtual_desktop::ComputerLease::hold(&target);
+    desk.mcp.extend(Arc::new(crate::computer_team::OnComputer {
+        inner: ReadOnlyFollowUpExtension::new(Arc::new(crate::code::Extensions(extensions))),
+        target,
+    }));
 
     let since = crate::time::parse_rfc3339(&routine.created_at);
     let brief = build_follow_up_prompt(spec, &now, since);

@@ -2972,30 +2972,23 @@ async fn execute_claimed_routine_with_options(
         );
     }
 
-    // A silent scan must not start a desktop or switch the user’s active display.
-    match routine.mode.as_str() {
-        "virtual" => {
-            if crate::virtual_desktop::active_virtual_display().is_none() {
-                let _ = tokio::task::spawn_blocking(crate::virtual_desktop::start).await?;
-            }
-        }
-        "host" => {
-            if crate::virtual_desktop::active_virtual_display().is_some() {
-                let _ = tokio::task::spawn_blocking(|| {
-                    crate::virtual_desktop::set_mode(crate::virtual_desktop::DesktopMode::Host)
-                })
-                .await?;
-            }
-        }
-        _ => {}
-    }
-
     // Fast path: macro-only routine (no AI prompt needed).
     if routine.prompt.trim().is_empty()
         && let Some(ref mac) = routine.macro_name
     {
         let cdp = crate::browser_cdp::BrowserCdpTools::new();
-        match crate::computer_access::run_saved_macro(&cdp, mac, &json!({})).await {
+        let bot = crate::bots::BotStore::global().resolve_or_default(routine.bot_id.as_deref());
+        let default_mode = crate::computer_team::load_computer_settings().default_mode;
+        let target = crate::computer_team::turn_target(&bot, true, Some(&routine.mode), &default_mode, "");
+        let ran = {
+            let _lease = crate::virtual_desktop::ComputerLease::hold(&target);
+            let on = target.clone();
+            match tokio::task::spawn_blocking(move || on.ensure()).await? {
+                Ok(()) => crate::virtual_desktop::with_target(target, crate::computer_access::run_saved_macro(&cdp, mac, &json!({}))).await,
+                Err(err) => Err(err),
+            }
+        };
+        match ran {
             Ok(_) => {
                 if let Ok(rpath) = routines_path() {
                     let now_unix = SystemTime::now()
@@ -3093,7 +3086,7 @@ async fn execute_claimed_routine_with_options(
     )
     .await;
     let session = match team.start_for_bot_from(
-        crate::computer_team::Origin::promise(routine_title(&routine)),
+        crate::computer_team::Origin::promise(routine_title(&routine)).on_desktop(&routine.mode),
         full_prompt,
         harness_id,
         model,
@@ -3139,7 +3132,7 @@ async fn execute_claimed_routine_with_options(
     let sid_watch = sid.clone();
     tokio::spawn(async move {
         let mut notified_human = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
         // 30 polls/min (every 2s) × active scheduled sessions (at most 2 claimed/tick); O(1) map lookup.
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -3158,6 +3151,9 @@ async fn execute_claimed_routine_with_options(
             };
             match cur.status.as_str() {
                 "needs_human" => {
+                    // A question stays open until it is answered, and the work goes on after it.
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
+                    tokio::time::sleep(Duration::from_secs(8)).await;
                     record_routine_status(&rid, Some(&sid_watch), "needs_human");
                     if notify_on && !notified_human {
                         notified_human = true;
@@ -3536,7 +3532,7 @@ pub async fn relay_computer_routine(
     let sid_watch = sid.clone();
     let team_watch = Arc::clone(team);
     tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
         // 30 polls/min (every 2s) × active relayed routine sessions; O(1) map lookup.
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -3551,6 +3547,7 @@ pub async fn relay_computer_routine(
                     if other != "needs_human" {
                         break;
                     }
+                    deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
                 }
             }
         }
@@ -3604,7 +3601,9 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
             // 1. Due Computer Team routines, follow-up expiries, and daily morning catch-up.
             if let Ok(rpath) = routines_path() {
                 let statuses = app.computer_team.session_statuses();
-                let host_busy = app.computer_team.has_active_host_session();
+                // Every bot has its own computer, so a routine there no longer has to wait for work on the
+                // person's screen.
+                let host_busy = false;
                 let (claimed, expired_follow_ups) =
                     claim_due_and_expired_routines_at(&rpath, &now, &statuses, host_busy);
                 crate::checkins::tick_with_expired(&app, &rpath, &now, expired_follow_ups);

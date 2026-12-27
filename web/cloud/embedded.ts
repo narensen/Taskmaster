@@ -22,6 +22,8 @@ declare global {
       /** Optional conversation to open at boot, exact session id preserved. */
       open?: OpenSessionRequest;
     };
+    /** Closes what is open on top. Called for Android's back button. */
+    tmBack?: () => void;
     tmOpenSession?: (request: OpenSessionRequest) => void;
     tmReceive?: (message: {
       id: number;
@@ -31,6 +33,17 @@ declare global {
   }
 }
 export const host = window.tmHost;
+// The page may not leave its own address, so the phone's browser opens what a reply links to.
+// A link to a file on the computer has nothing to open here.
+addEventListener("click", (e) => {
+  const link = (e.target as Element | null)?.closest?.("a[href]");
+  if (!link) return;
+  const web = /^https?:\/\//i.test(link.getAttribute("href") ?? "");
+  if (web && !host) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (web) native("link", link.getAttribute("href"));
+}, true);
 let serial = 0;
 const pending = new Map<number, (value: unknown, error?: string) => void>();
 window.tmReceive = ({ id, value, error }) => pending.get(id)?.(value, error);

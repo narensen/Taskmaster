@@ -59,3 +59,27 @@ export function threadOf(sessions: ComputerSessionSummary[], id: string) {
   const want = root(start);
   return sessions.filter((s) => root(s) === want).sort((a, b) => a.created_at - b.created_at);
 }
+
+/** For the edge of a row: "now", "4m", "3h", then a short date. */
+export function shortAgo(ms: number, now = Date.now()) {
+  const s = Math.max(0, Math.round((now - ms) / 1000));
+  if (s < 60) return "now";
+  if (s < 3600) return Math.round(s / 60) + "m";
+  if (s < 86400) return Math.round(s / 3600) + "h";
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+/** One line on what a bot is at: its question, its step, or the last thing asked of it. */
+export function lineOf(s: ComputerSessionSummary | undefined): string {
+  if (!s) return "";
+  if (waiting(s)) return s.handoff?.reason || "Waiting for you";
+  if (s.status === "running") return s.job?.status_line || s.status_line || "Working…";
+  if (s.status === "failed") return "Couldn’t finish: " + (s.title || s.task);
+  return s.title || s.task;
+}
+
+/** What a person would call a chat: not a bot's own look round. */
+export const isChat = (s: ComputerSessionSummary) => s.origin !== "checkin";
+
+/** Runs one change on the computer at a time, and says how it went. */
+export type Act = (fn: () => Promise<unknown>, success: string) => Promise<boolean>;

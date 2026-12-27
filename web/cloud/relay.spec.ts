@@ -10,6 +10,9 @@ async function serveBuild(page: Page, origin: string) {
   }
 }
 
+/** What coming back to the page does: it asks the computer again. */
+const again = (page: Page) => page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+
 test("claim a phone, browse bots, send a task, reconnect, and handle revocation", async ({ page }) => {
   test.setTimeout(35000);
   const origin = process.env.CLOUD_TEST_ORIGIN || "https://phone.test";
@@ -214,7 +217,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await page.getByText("Connect this phone").click();
   // The directory reuses the main app's bots screen: main assistant first, then bots.
   await expect(page.getByRole("button", { name: "Chat with Taskmaster" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Chat with Scout" })).toContainText("Waiting for you");
+  await expect(page.getByRole("button", { name: "Chat with Scout" })).toContainText("Asks you");
   // Without a microphone of its own the page uses the browser's speech. Feed final transcripts through the real review and relay client.
   await page.evaluate(() => {
     Object.defineProperty(navigator, "mediaDevices", { value: { getUserMedia: async () => { throw new DOMException("No microphone", "NotFoundError"); } } });
@@ -226,7 +229,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
     }});
     Object.defineProperty(window,"speechSynthesis",{value:{cancel(){},speak(u:SpeechSynthesisUtterance){u.onend?.(new Event("end") as SpeechSynthesisEvent);}}});
   });
-  await page.getByRole("button",{name:"Voice mode"}).click();
+  await page.getByRole("button",{name:"Talk",exact:true}).click();
   const voice = page.getByRole("dialog",{name:"Voice mode"});
   await voice.getByText("Tap to speak").click();
   await expect(voice.getByText(/Send to Scout/)).toBeVisible();
@@ -249,6 +252,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
       } }),
     } });
   });
+  await page.getByRole("button", { name: /^Connections/ }).click();
   await page.getByRole("button", { name: "Bot notifications" }).click();
   await expect(page.getByText("Bot notifications on")).toBeVisible();
   // History keeps earlier conversations out of the bots home. Inbox surfaces handoffs.
@@ -264,8 +268,11 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   // Chat with Scout, send a task, and keep the draft once it starts.
   await page.getByRole("button", { name: /Bots$/ }).click();
   await page.getByRole("button", { name: "Chat with Scout" }).click();
-  await page.getByText("Provider settings").click();
-  await page.getByLabel(/Show desktop when/).check();
+  await page.getByRole("button", { name: "Chat options" }).click();
+  await page.getByRole("switch", { name: /Show desktop when/ }).click();
+  await page.getByRole("combobox", { name: "Provider" }).selectOption("codex");
+  await page.getByRole("combobox", { name: "Model" }).selectOption("example");
+  await page.keyboard.press("Escape");
   await page.getByText("Send one click").click();
   await expect(page.getByLabel(/Live stream/)).toHaveCount(0);
   await page.getByAltText("Computer desktop").click();
@@ -275,12 +282,9 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await page.getByText("Close screen").click();
   frames = 0;
   screenHashes.length = 0;
-  await page.getByRole("combobox", { name: "Provider" }).selectOption("codex");
-  await page.getByRole("combobox", { name: "Model" }).selectOption("example");
-  await page.getByText("Provider settings").click();
   await page.getByLabel("Task", { exact: true }).fill("Check fixture");
   await page.getByLabel("Send task").click();
-  await expect(page.getByText("Task started")).toBeVisible();
+  await expect(page.getByLabel("Guidance", { exact: true })).toBeVisible();
   expect(posts).toBe(1);
   await expect(page.getByText("Check fixture").first()).toBeVisible();
   await page.getByLabel("Watch desktop").click();
@@ -307,7 +311,6 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   emit!("The final answer", "typed");
   await expect(page.getByText("The final answer", { exact: true })).toHaveCount(1);
   await expect(page.getByText("The first words and more")).toHaveCount(0);
-  await expect(page.locator(".cloud-chat-head")).toHaveCSS("background-color", "rgb(18, 18, 18)");
   await expect.poll(async () => {
     const update = await page.getByText("Reading the fixture.").boundingBox();
     const composer = await page.locator(".cloud-composer").boundingBox();
@@ -321,7 +324,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   expect(claims).toBe(1);
   for (const tab of ["Inbox", "History", "Routines", "Bots"]) {
     await page.getByRole("button", { name: new RegExp(tab + "$") }).click();
-    await expect(page.getByRole("heading", { name: tab, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: tab, exact: true, level: 1 })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   }
   await page.getByRole("button", { name: /Inbox$/ }).click();
@@ -337,17 +340,21 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
     expect(page.url()).toBe(origin + "/");
   }
   expect(finishes).toBe(1);
-  await page.getByRole("button", { name: "Open Bots", exact: true }).click();
+  await page.getByRole("button", { name: "Bots", exact: true }).click();
   offline = true;
-  await page.getByLabel("Refresh").click();
-  await expect(page.getByText(/Laptop is offline/)).toBeVisible();
+  await expect(async () => {
+    await again(page);
+    await expect(page.getByText(/Laptop is offline/)).toBeVisible({ timeout: 700 });
+  }).toPass({ timeout: 8000 });
   await page.getByRole("button", { name: "Chat with Scout" }).click();
   await page.getByLabel("Task", { exact: true }).fill("Wait until online");
   await expect(page.getByLabel("Send task")).toBeDisabled();
   expect(posts).toBe(1);
   revoked = true;
-  await page.getByLabel("Refresh").click();
-  await expect(page.getByText(/Access was revoked/)).toBeVisible();
+  await expect(async () => {
+    await again(page);
+    await expect(page.getByText(/Access was revoked/)).toBeVisible({ timeout: 700 });
+  }).toPass({ timeout: 8000 });
   await expect(page.getByRole("button", { name: "Chat with Scout" })).toHaveCount(0);
 });
 
@@ -402,10 +409,11 @@ test("lite phones skip loading the 3D avatar bundle", async ({ page }) => {
   });
   await page.goto(origin + "/");
   await expect(page.getByRole("button", { name: "Chat with Taskmaster" })).toBeVisible();
-  await expect(page.locator("[data-render-mode='2d']").first()).toBeVisible();
+  await expect(page.locator(".ph-stage .ph-face")).toBeVisible();
+  await expect(page.locator(".ph-stage canvas")).toHaveCount(0);
   // Give the dynamic import time to fire if it were going to.
   await page.waitForTimeout(400);
-  expect(scripts.filter((url) => /BotScene3D/.test(url))).toEqual([]);
+  expect(scripts.filter((url) => /engine|three/.test(url))).toEqual([]);
 });
 
 test("embedded phone uses shared portraits, handles two routes and keeps projects in Devices", async ({page}) => {
@@ -433,18 +441,22 @@ test("embedded phone uses shared portraits, handles two routes and keeps project
   await page.route("https://taskmaster.invalid/", r => r.fulfill({contentType:"text/html",body:html.replace("__TM_HOST__", JSON.stringify({active:"cloud",hosts}))}));
   await page.goto("https://taskmaster.invalid/");
   await expect(page.getByRole("button",{name:"Chat with Helper"})).toBeVisible();
-  await expect(page.locator('[data-model="nova"]')).toBeVisible();
-  await expect(page.locator(".taskmaster-mark").first()).toBeVisible();
+  await expect(page.locator(".ph-row .ph-face[data-shape]")).toHaveCount(2);
   await expect(page.getByText("Retired task")).toHaveCount(0);
   await expect(page.getByText("old-project")).toHaveCount(0);
-  await expect(page.locator(".phone-t3")).toContainText("Connected");
-  await page.getByRole("button", {name:"Next bot"}).click();
-  await expect(page.getByText("2 / 2")).toBeVisible();
-  await page.getByRole("button", {name:"Voice mode"}).click();
-  await expect.poll(() => actions.includes("voice:")).toBeTruthy();
+  await page.getByRole("button", {name:/Inbox$/}).click();
+  await expect(page.getByRole("region", {name:"T3 Code"})).toContainText("connected and tools verified");
+  await page.getByRole("button", {name:"Bots", exact:true}).click();
+  // A swipe brings the next bot to the front, and Talk is then for that bot.
+  const stage = (await page.locator(".ph-stage").boundingBox())!;
+  await page.mouse.move(stage.x + 260, stage.y + 120);
+  await page.mouse.down();
+  await page.mouse.move(stage.x + 90, stage.y + 124, {steps:5});
+  await page.mouse.up();
+  await expect(page.locator(".ph-front-name")).toContainText("Helper");
+  await page.getByRole("button", {name:"Talk", exact:true}).click();
+  await expect.poll(() => actions.includes("voice:helper")).toBeTruthy();
   await expect(page.getByRole("button", {name:/PersonaPlex/})).toHaveCount(0);
-  await page.getByRole("button", {name:"More", exact:true}).click();
-  await expect(page.getByRole("button", {name:/PersonaPlex/})).toBeVisible();
   expect(await page.evaluate(() => document.body.scrollWidth <= innerWidth)).toBeTruthy();
   await page.getByRole("button",{name:"Connections · Laptop"}).click();
   await page.getByRole("switch", {name:/PersonaPlex fast start/}).click();
@@ -508,7 +520,7 @@ test("shared bottom sheets drag and dismiss with springs and reduced motion", as
     });
   });
   await page.goto(origin + "/");
-  await page.getByRole("button", { name: "Voice mode" }).click();
+  await page.getByRole("button", { name: "Talk", exact: true }).click();
   const sheet = page.locator(".task-voice");
   await expect(sheet).toBeVisible();
   await expect(sheet.locator(".sheet-grip")).toBeVisible();
@@ -558,7 +570,7 @@ test("shared bottom sheets drag and dismiss with springs and reduced motion", as
 
   // Reduced motion: same drag closes at once without a spring.
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
-  await page.getByRole("button", { name: "Voice mode" }).click();
+  await page.getByRole("button", { name: "Talk", exact: true }).click();
   await expect(sheet).toBeVisible();
   const rest2 = (await sheet.boundingBox())!;
   const grip2 = (await sheet.locator(".sheet-grip").boundingBox())!;
@@ -669,7 +681,7 @@ test("embedded phone opens the exact owning conversation from a computer session
       status: "done", final_reply: "Exact reply for the older session.", created_at: 20,
     },
   ];
-  await page.getByLabel("Refresh").click();
+  await again(page);
   await expect(page.getByText("Exact older task")).toBeVisible();
   await expect(page.getByText("Exact reply for the older session.")).toBeVisible();
   await expect(page.getByText("Newer active task")).toHaveCount(0);
@@ -717,7 +729,7 @@ test("embedded chat preserves a failed draft and recovers on retry", async ({ pa
   await page.getByRole("button", { name: "Chat with Scout" }).click();
   await page.getByLabel("Task", { exact: true }).fill("Retry me");
   await page.getByLabel("Send task").click();
-  await expect(page.getByText(/Message kept in the composer/)).toBeVisible();
+  await expect(page.getByText(/Your words are back below/)).toBeVisible();
   await expect(page.getByLabel("Task", { exact: true })).toHaveValue("Retry me");
   await page.getByLabel("Send task").click();
   await expect(page.getByLabel("Task", { exact: true })).toHaveCount(0);
@@ -793,7 +805,7 @@ test("cloud chat shares handoff options, secret notice, blocked return and reset
     wait({ id: "ho-b", category: "clarification", reason: "Question B", instructions: "Reply below" }),
     sessions[1]!,
   ];
-  await page.getByLabel("Refresh").click();
+  await again(page);
   await expect(page.getByText("Question B")).toBeVisible();
   await expect(page.getByLabel("Reply", { exact: true })).toHaveValue("");
 
@@ -802,7 +814,7 @@ test("cloud chat shares handoff options, secret notice, blocked return and reset
     wait({ id: "ho-c", category: "confirmation", reason: "Pick one", instructions: "Choose below", options: ["Alpha", "Beta"] }),
     sessions[1]!,
   ];
-  await page.getByLabel("Refresh").click();
+  await again(page);
   await expect(page.getByRole("button", { name: "Alpha" })).toBeVisible();
   await expect(page.getByLabel("Reply", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Alpha" }).click();
@@ -815,13 +827,14 @@ test("cloud chat shares handoff options, secret notice, blocked return and reset
     wait({ id: "ho-secret", category: "secret", reason: "Account password", instructions: "Enter it on the computer." }),
     sessions[1]!,
   ];
-  await page.getByLabel("Refresh").click();
+  await again(page);
   await expect(page.getByText("Enter secrets on your computer. They never pass through the relay.")).toBeVisible();
   await expect(page.getByLabel("Reply", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Return control to bot" })).toHaveCount(0);
   await expect(page.getByLabel("Watch desktop")).toBeDisabled();
   await expect(page.getByLabel("Task", { exact: true })).toBeDisabled();
-  await expect(page.getByLabel("Send task")).toBeDisabled();
+  await expect(page.getByLabel("Send task")).toHaveCount(0);
+  await expect(page.getByLabel("Talk to Scout")).toBeDisabled();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
   // Blocked steps without options return control with the matching handoff id.
@@ -829,7 +842,7 @@ test("cloud chat shares handoff options, secret notice, blocked return and reset
     wait({ id: "ho-block", category: "blocked", reason: "You have desktop control", instructions: "Make changes, then return control." }),
     sessions[1]!,
   ];
-  await page.getByLabel("Refresh").click();
+  await again(page);
   await page.getByRole("button", { name: "Return control to bot" }).click();
   await expect.poll(() => captured.filter(c => c.kind === "computer.resume").length).toBe(2);
   const returnCall = captured.filter(c => c.kind === "computer.resume").at(-1);

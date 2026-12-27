@@ -3,7 +3,9 @@ import { AudioLines } from "lucide-react";
 import { VoiceTasks, taskReport } from "../../mobile/src/voice/tasks";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { base64Of, openEars, type Ears } from "./listen";
-import { useSheetDismiss } from "./sheet";
+import type { ComputerSessionSummary } from "../../mobile/src/types";
+import { Face, type Portrait } from "./Face";
+import { Sheet } from "./Sheet";
 import { speakable, speechPieces } from "../src/voiceRouting";
 
 type Recognition = {
@@ -23,12 +25,17 @@ const VOICE_WAIT_MS = 7000;
 
 export function TaskVoice({
   client,
+  bot,
+  busyWith,
   close,
 }: {
   client: TaskmasterClient;
+  bot: Portrait;
+  /** What this bot works on now, so the talk can be about that. */
+  busyWith?: ComputerSessionSummary;
   close(): void;
 }) {
-  const [work] = useState(() => new VoiceTasks());
+  const [work] = useState(() => new VoiceTasks(bot, busyWith));
   const [draft, setDraft] = useState("");
   const [lines, setLines] = useState<string[]>([]);
   const [phase, setPhase] = useState("Ready");
@@ -42,9 +49,6 @@ export function TaskVoice({
   const meter = useRef<HTMLSpanElement>(null);
   /** The computer could not listen, or not speak, so the browser does it from here on. */
   const browser = useRef({ ears: false, voice: false });
-  const sheetRef = useRef<HTMLElement>(null);
-  const veilRef = useRef<HTMLDivElement>(null);
-  useSheetDismiss(sheetRef, veilRef, close);
   const Recognizer =
     (window as SpeechWindow).SpeechRecognition ??
     (window as SpeechWindow).webkitSpeechRecognition;
@@ -267,32 +271,19 @@ export function TaskVoice({
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "nearest" });
   }, [lines]);
+  const mood = phase === "Listening" ? "listening" : phase === "Speaking" ? "speaking" : phase === "Ready" ? "rest" : "working";
   return (
-    <div className="cloud-veil" ref={veilRef}>
-      <section
-        className="cloud-sheet task-voice"
-        role="dialog"
-        aria-label="Voice mode"
-        aria-modal="true"
-        ref={sheetRef}
-      >
-        <div className="sheet-grip" aria-hidden="true" />
-        <header>
-          <h2>Voice mode</h2>
-          <button onClick={close}>Close</button>
-        </header>
+    <Sheet title="Voice mode" className="task-voice" close={close}>
+        <div className="task-face"><Face bot={bot} size={104} state={mood} /></div>
         <div className="task-log" aria-live="polite">
           {!lines.length && (
-            <>
-              <h3>What should we work on?</h3>
-              <p>
-                Try “Review my latest changes for bugs” or “Ask Scout to
-                research train routes.” Review the task before saying “confirm”.
-              </p>
-            </>
+            <p>
+              {work.session ? bot.name + " is working. Ask how it goes, change something, or talk about anything else."
+                : "Say what you want " + bot.name + " to do, or just talk. You confirm a task before it starts."}
+            </p>
           )}
           {lines.map((line, i) => (
-            <p key={i}>{line}</p>
+            <p key={i} className={line.startsWith("You · ") ? "is-you" : undefined}>{line}</p>
           ))}
           <div ref={bottom} />
         </div>
@@ -303,7 +294,7 @@ export function TaskVoice({
           </div>
         )}
         <form
-          className="phone-create"
+          className="task-type"
           onSubmit={(e) => {
             e.preventDefault();
             void submit(draft);
@@ -317,7 +308,7 @@ export function TaskVoice({
           />
           <button disabled={!draft.trim()}>Send</button>
         </form>
-        <small>
+        <small className="task-note">
           {browser.current.ears && Recognizer
             ? "Your browser may send speech to its recognition provider."
             : "Your computer turns your speech into text."}
@@ -343,7 +334,6 @@ export function TaskVoice({
             </button>
           )}
         </div>
-      </section>
-    </div>
+    </Sheet>
   );
 }

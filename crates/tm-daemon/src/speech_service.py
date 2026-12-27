@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Resident local speech worker for Taskmaster (`faster-whisper` STT + Silero VAD + Kokoro-82M TTS).
+Resident local speech worker for Taskmaster: Cohere Transcribe 2 Nano for listening (faster-whisper when
+it is not installed), Silero VAD, and Kokoro-82M for speaking.
 
 Communicates over newline-delimited JSON on stdin/stdout so models stay warm across turns.
-All heavy imports (`faster_whisper`, `ctranslate2`, `kokoro_onnx`, `kokoro`, `torch`, `numpy`)
+All heavy imports (`transcribe_cpp`, `faster_whisper`, `ctranslate2`, `kokoro_onnx`, `kokoro`, `torch`, `numpy`)
 are loaded lazily so status probes and lightweight energy-VAD fallbacks stay dependency-free.
 """
 
@@ -23,10 +24,14 @@ from pathlib import Path
 from typing import Any, Optional
 
 DEFAULT_STT_MODEL = os.environ.get("TM_VOICE_STT_MODEL", "small.en")
+NANO_FILE = "cohere-transcribe-2.0-nano-Q8_0.gguf"
+NANO_NAME = "transcribe-2-nano"
 DEFAULT_VOICE = os.environ.get("TM_VOICE_TTS_VOICE", "af_heart")
 
 _STT_MODEL: Any = None
 _STT_NAME: Optional[str] = None
+_NANO: Any = None
+_NANO_FAILED = False
 _KOKORO_INSTANCE: Any = None
 _KOKORO_MODE: Optional[str] = None
 _VAD_MODEL: Any = None
@@ -49,6 +54,14 @@ def _data_models_dir(subdir: str) -> Path:
     else:
         root = Path.home() / ".local" / "share"
     return root / "taskmaster" / "models" / subdir
+
+
+def _nano_file() -> Optional[Path]:
+    """The weights of Nano, when it can be used. Naming a Whisper model by hand still means Whisper."""
+    if _NANO_FAILED or os.environ.get("TM_VOICE_STT_MODEL") or not _has_mod("transcribe_cpp"):
+        return None
+    path = _data_models_dir("nano") / NANO_FILE
+    return path if path.is_file() else None
 
 
 def _cuda_available() -> bool:
@@ -122,8 +135,9 @@ def _encode_wav_pcm16(samples_pcm16: bytes, sample_rate: int = 24000) -> bytes:
 
 def _detect_status() -> dict[str, Any]:
     cuda = _cuda_available()
+    has_nano = _nano_file() is not None
     has_fw = _has_mod("faster_whisper")
-    has_vad = _has_mod("silero_vad") or (_data_models_dir("vad") / "silero_vad.onnx").is_file()
+    has_vad = has_fw or _has_mod("silero_vad") or (_data_models_dir("vad") / "silero_vad.onnx").is_file()
     onnx_file, voices_file = _find_kokoro_files()
     has_kokoro_onnx = _has_mod("kokoro_onnx") and onnx_file is not None and voices_file is not None
     has_kokoro_pkg = _has_mod("kokoro")
@@ -131,15 +145,76 @@ def _detect_status() -> dict[str, Any]:
     return {
         "ok": True,
         "cuda": cuda,
-        "stt_engine": "faster-whisper" if has_fw else None,
-        "stt_model": DEFAULT_STT_MODEL if has_fw else None,
+        "stt_engine": "cohere-transcribe" if has_nano else "faster-whisper" if has_fw else None,
+        "stt_model": NANO_NAME if has_nano else DEFAULT_STT_MODEL if has_fw else None,
         "tts_engine": tts_engine,
         "tts_model": "kokoro-82m" if tts_engine else None,
         "vad_engine": "silero-vad" if has_vad else "energy-vad",
-        "loaded_stt": _STT_MODEL is not None,
+        "loaded_stt": _NANO is not None or _STT_MODEL is not None,
         "loaded_tts": _KOKORO_INSTANCE is not None,
         "kokoro_model_dir": str(_data_models_dir("kokoro")),
     }
+
+
+def _load_nano(cpu: bool = False):
+    """Nano on the graphics card when there is one, else on the processor. None when it cannot run at all."""
+    global _NANO, _NANO_FAILED
+    if _NANO is not None and not cpu:
+        return _NANO
+    path = _nano_file()
+    if path is None:
+        return None
+    import transcribe_cpp  # type: ignore
+
+    transcribe_cpp.set_log_callback(lambda *_: None)
+    _NANO = None
+    for backend in ("cpu",) if cpu else ("auto", "cpu"):
+        try:
+            model = transcribe_cpp.Model(str(path), backend=backend)
+            _NANO = (model, model.session())
+            return _NANO
+        except Exception:
+            continue
+    _NANO_FAILED = True
+    return None
+
+
+def _speech_span(audio) -> Optional[tuple[int, int]]:
+    """Where in 16 kHz sound somebody speaks, with a little room around it. None when nobody does.
+    Nano writes a sentence for pure silence, so it only ever hears what passed here."""
+    if len(audio) < 1600:
+        return None
+    if _has_mod("faster_whisper") and _has_mod("onnxruntime"):
+        try:
+            from faster_whisper.vad import VadOptions, get_speech_timestamps  # type: ignore
+
+            found = get_speech_timestamps(audio, VadOptions(threshold=0.4, min_silence_duration_ms=500, speech_pad_ms=240))
+            return (int(found[0]["start"]), int(found[-1]["end"])) if found else None
+        except Exception:
+            pass
+    loudest = max(float((audio[i : i + 1600] ** 2).mean()) ** 0.5 for i in range(0, len(audio) - 1599, 800))
+    return (0, len(audio)) if loudest > 0.008 else None
+
+
+def _nano_text(audio, language: str) -> Optional[str]:
+    """What was said, "" when nobody spoke, None when Nano cannot run and Whisper has to."""
+    import numpy as np  # type: ignore
+
+    span = _speech_span(audio)
+    if span is None:
+        return ""
+    # A very short clip has too little around the word to read it well.
+    clip = np.pad(audio[span[0] : span[1]], 1600).astype(np.float32)
+    for cpu in (False, True):
+        loaded = _load_nano(cpu)
+        if loaded is None:
+            return None
+        try:
+            return loaded[1].run(clip, language=language, transcript_style="clean").text.strip()
+        except Exception:
+            # The graphics card may be full. The processor always has room.
+            continue
+    return None
 
 
 def _whisper(device: str, compute_type: str):
@@ -245,15 +320,28 @@ def _handle_transcribe(req: dict[str, Any]) -> dict[str, Any]:
     if not audio_path or not Path(audio_path).is_file():
         return {"ok": False, "error": "audio_path missing or unreadable"}
 
-    model, model_name = _load_stt()
-    if model is None:
-        return {"ok": False, "error": "faster-whisper not installed"}
-
     language = req.get("language") or "en"
     pre_trimmed = bool(req.get("pre_trimmed", False))
     use_vad = (not pre_trimmed) and (_has_mod("onnxruntime") or _has_mod("silero_vad"))
     audio_input = _decode_audio_16k(str(audio_path))
 
+    t_stt = time.perf_counter()
+    if not isinstance(audio_input, str) and _load_nano() is not None:
+        text = _nano_text(audio_input, language)
+        if text is not None:
+            return {
+                "ok": True,
+                "text": text,
+                "engine": "cohere-transcribe",
+                "model": NANO_NAME,
+                "vad_ms": 0.0,
+                "stt_ms": round((time.perf_counter() - t_stt) * 1000.0, 2),
+                "total_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+    model, model_name = _load_stt()
+    if model is None:
+        return {"ok": False, "error": "no speech recognition installed"}
     t_stt = time.perf_counter()
     segments, _info = model.transcribe(
         audio_input,
@@ -362,7 +450,18 @@ def _handle_warmup(req: dict[str, Any]) -> dict[str, Any]:
     t0 = time.perf_counter()
     role = str(req.get("role") or "all").strip()
     if role in ("all", "stt"):
-        _load_stt()
+        if _load_nano() is None:
+            _load_stt()
+        else:
+            # A graphics card prepares itself for each new length of sound, once. Better now than at the first word.
+            import numpy as np  # type: ignore
+
+            _speech_span(np.zeros(16000, dtype=np.float32))
+            for seconds in (1, 3, 8, 20):
+                try:
+                    _NANO[1].run(np.zeros(16000 * seconds, dtype=np.float32), language="en")
+                except Exception:
+                    break
     if role in ("all", "tts"):
         _load_kokoro()
     st = _detect_status()

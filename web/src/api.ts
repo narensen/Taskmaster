@@ -4809,6 +4809,8 @@ export interface VoiceStatusView {
   resident_running?: boolean;
   stt_engine?: string | null;
   stt_model?: string | null;
+  /** Offline speech works, and a better engine can be installed. */
+  stt_upgrade?: boolean;
   tts_engine?: string | null;
   tts_model?: string | null;
   vad_engine?: string | null;

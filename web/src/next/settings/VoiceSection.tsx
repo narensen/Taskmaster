@@ -74,6 +74,16 @@ export function VoiceSection() {
     void load();
   }, [load]);
 
+  // One small question every 2 s, only while an install runs and this page is open.
+  const installState = voiceStatus?.install?.state;
+  useEffect(() => {
+    if (installState !== "installing") return;
+    const timer = window.setInterval(() => {
+      void api.voiceStatus().then(setVoiceStatus).catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [installState]);
+
   const patchSettings = async (key: string, patch: Partial<ComputerSettings>, successNote?: string) => {
     if (!settings) return;
     const previous = settings;
@@ -145,10 +155,16 @@ export function VoiceSection() {
   const savedWake = (settings?.voice_wake_word ?? "").trim();
   const wakeChanged = wakeDraft.trim() !== savedWake;
   const pauseBucket = pauseBucketOf(settings?.voice_endpoint_ms);
-  const offlineState = voiceStatus?.ready
-    ? "Ready on this computer"
-    : voiceStatus?.install?.state === "installing"
-      ? "Installing on this computer…"
+  const installing = voiceStatus?.install?.state === "installing";
+  const upgrade = Boolean(voiceStatus?.ready && voiceStatus.stt_upgrade);
+  const offlineState = installing
+    ? voiceStatus?.install?.message || "Installing on this computer…"
+    : voiceStatus?.ready
+      ? upgrade
+        ? "Ready. Cohere Transcribe 2 Nano is faster and makes about half as many mistakes. It is a 528 MB download."
+        : voiceStatus.stt_engine === "cohere-transcribe"
+          ? "Ready on this computer, with Cohere Transcribe 2 Nano"
+          : "Ready on this computer"
       : "Not installed yet, so browser dictation is used instead";
   const spokenEngineLabel =
     voiceStatus?.tts_engine || voiceStatus?.tts ? "On-device voice ready" : "Browser voice";
@@ -188,7 +204,7 @@ export function VoiceSection() {
                   </span>
                 </p>
               </div>
-              {!voiceStatus.ready && voiceStatus.install?.state !== "installing" && (
+              {(!voiceStatus.ready || upgrade) && !installing && (
                 <button
                   type="button"
                   className="tm-btn-subtle"
@@ -196,7 +212,7 @@ export function VoiceSection() {
                   onClick={() => void installOfflineVoice()}
                   data-testid="voice-install-btn"
                 >
-                  {installingVoice ? "Starting…" : "Install offline voice"}
+                  {installingVoice ? "Starting…" : upgrade ? "Get it" : "Install offline voice"}
                 </button>
               )}
             </div>

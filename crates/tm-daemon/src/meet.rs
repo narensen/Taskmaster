@@ -808,8 +808,8 @@ pub(crate) struct TranscribedAudio {
     pub stt_ms: f64,
 }
 
-/// Transcribe raw audio bytes (`wav`, `webm`, `ogg`, `mp3`, `m4a`): local resident `faster-whisper`
-/// / `whisper.cpp` first, falling back to OpenAI Whisper or Gemini Flash only when local cannot run.
+/// Transcribe raw audio bytes (`wav`, `webm`, `ogg`, `mp3`, `m4a`): the resident local worker
+/// or `whisper.cpp` first, falling back to OpenAI Whisper or Gemini Flash only when local cannot run.
 pub(crate) fn transcribe_audio_bytes_with_meta(
     bytes: &[u8],
     mime: &str,
@@ -834,7 +834,7 @@ pub(crate) fn transcribe_audio_bytes_with_opts(
         && let Some(local) = crate::voice::transcribe_local_with_opts(bytes, filename, pre_trimmed)
     {
         return Ok(TranscribedAudio {
-            text: Some(local.text),
+            text: Some(local.text).filter(|t| !t.is_empty()),
             engine: Some(local.engine),
             model: local.model,
             cloud_fallback: false,

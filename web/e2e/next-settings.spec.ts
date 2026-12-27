@@ -917,6 +917,24 @@ test("Voice: updates dictation, spoken replies, wake word, and handles empty/err
   expect(apiState.calls).toContain("bot:update:taskmaster-pa");
 });
 
+test("Voice: offers the better listener, and shows how far its download is", async ({ openFixture, page }) => {
+  await mockSettingsApi(page);
+  const voice = { engine: "faster-whisper", model: "small.en", models_dir: "", models: [], ffmpeg: true, tts: "kokoro", ready: true, stt_engine: "faster-whisper", tts_engine: "kokoro", stt_upgrade: true, install: { state: "idle" } as Record<string, string> };
+  await page.route("**/api/voice/status", (r) => r.fulfill({ json: { voice } }));
+  await page.route("**/api/voice/install", (r) => {
+    voice.install = { state: "installing", message: "Downloading speech recognition (528 MB)…" };
+    return r.fulfill({ json: { install: voice.install } });
+  });
+  await openFixture("/settings/voice");
+  const row = page.getByTestId("voice-offline-status");
+  await expect(row).toContainText("half as many mistakes");
+  await page.getByTestId("voice-install-btn").click();
+  await expect(row).toContainText("Downloading speech recognition");
+  await expect(page.getByTestId("voice-install-btn")).toHaveCount(0);
+  Object.assign(voice, { stt_engine: "cohere-transcribe", stt_upgrade: false, install: { state: "ready" } });
+  await expect(row).toContainText("with Cohere Transcribe 2 Nano", { timeout: 6000 });
+});
+
 test("Voice: empty offline state and error state with Retry recovery", async ({ openFixture, page }) => {
   const apiState = await mockSettingsApi(page, { computerSettings: "error", voiceStatus: "error" });
   await openFixture("/settings/voice");

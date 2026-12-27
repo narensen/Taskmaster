@@ -1607,9 +1607,10 @@ pub(crate) fn choose_ollama_num_ctx(
 
 const OLLAMA_INFO_CACHE_TTL: Duration = Duration::from_secs(300);
 
-fn ollama_model_info_cache() -> &'static std::sync::Mutex<HashMap<(String, String), (std::time::Instant, OllamaModelInfo)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, String), (std::time::Instant, OllamaModelInfo)>>> =
-        std::sync::OnceLock::new();
+type OllamaInfoCache = std::sync::Mutex<HashMap<(String, String), (std::time::Instant, OllamaModelInfo)>>;
+
+fn ollama_model_info_cache() -> &'static OllamaInfoCache {
+    static CACHE: std::sync::OnceLock<OllamaInfoCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -2097,6 +2098,7 @@ fn read_ollama_ndjson_stream<R: BufRead>(
     Ok(turn)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_one_round_blocking(
     profile: &NativeProviderProfile,
     api_key: Option<&str>,

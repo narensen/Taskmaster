@@ -4222,7 +4222,7 @@ impl ComputerTeamManager {
             live_agent = None;
         }
         let needs_history = resume.is_none()
-            || !lease.thread().is_some_and(|t| Some(&t.last_turn) == previous_turn.as_ref());
+            || lease.thread().is_none_or(|t| Some(&t.last_turn) != previous_turn.as_ref());
         let history_block = if !needs_history {
             String::new()
         } else {
@@ -5391,7 +5391,7 @@ fn compact_description(raw: &str, max_chars: usize, strip_parens: bool) -> Strin
     // Prefer ending at the first sentence boundary if it's informative.
     if let Some(dot) = s.find(". ")
         && dot >= 20
-        && dot + 1 <= max_chars
+        && dot < max_chars
     {
         return s[..=dot].to_string();
     }
@@ -6567,7 +6567,9 @@ struct BotPromptInput<'a> {
 }
 
 struct BotPromptParts {
+    #[cfg(test)]
     stable_prefix: String,
+    #[cfg(test)]
     dynamic_suffix: String,
     full: String,
     resumed_message: String,
@@ -6821,7 +6823,9 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
     ];
 
     BotPromptParts {
+        #[cfg(test)]
         stable_prefix,
+        #[cfg(test)]
         dynamic_suffix,
         full,
         resumed_message,
@@ -10435,8 +10439,7 @@ for line in sys.stdin:
         let dir = std::env::temp_dir().join(format!("tm-cfg-cache-{}", crate::secret::random_hex(4).unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("computer.json");
-        let mut cfg = ComputerSettings::default();
-        cfg.timeout_secs = 420;
+        let mut cfg = ComputerSettings { timeout_secs: 420, ..Default::default() };
         save_computer_settings_at(&path, cfg.clone()).unwrap();
         assert_eq!(load_computer_settings_at(&path).timeout_secs, 420);
         cfg.timeout_secs = 510;
@@ -10795,9 +10798,11 @@ for line in sys.stdin:
         );
 
         // Disable fast_chat so we measure the real bot turn path on Ollama qwen3.5:4b.
-        let mut cfg = ComputerSettings::default();
-        cfg.fast_chat_enabled = false;
-        cfg.default_mode = "virtual".into();
+        let cfg = ComputerSettings {
+            fast_chat_enabled: false,
+            default_mode: "virtual".into(),
+            ..Default::default()
+        };
         let _ = save_computer_settings(cfg);
 
         for run_idx in 1..=5 {

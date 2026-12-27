@@ -420,7 +420,7 @@ fn probe_local_provider_sync(profile: &crate::native_agent::NativeProviderProfil
     }
     let resp = agent.get(&format!("{trimmed}/models")).call().ok()?;
     let text = resp.into_string().ok()?;
-    let models = parse_local_openai_models(&text, &profile.default_model).unwrap_or_default();
+    let models = parse_local_openai_models(&text, &profile.default_model).ok()?;
     Some(models)
 }
 
@@ -1040,6 +1040,30 @@ claude-sonnet-4-6\tClaude Sonnet 4.6
         assert_eq!(models[0].id, "local-llama");
         assert!(models[0].default);
         assert_eq!(models[0].capabilities, None, "must not guess capabilities when server omits them");
+    }
+
+    #[test]
+    fn probe_local_provider_rejects_html_200_dev_server() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 29\r\n\r\n<html><body>Vite</body></html>";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let profile = crate::native_agent::NativeProviderProfile {
+            id: "lmstudio".into(),
+            name: "LM Studio (Local)".into(),
+            base_url: format!("http://{addr}/v1"),
+            local: true,
+            ..Default::default()
+        };
+        assert!(probe_local_provider_sync(&profile).is_none());
+        let _ = handle.join();
     }
 
     const CLAUDE_FIXTURE: &str = r#"{

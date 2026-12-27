@@ -1301,7 +1301,7 @@ pub(crate) async fn start_computer_session(
             if let Some(ref m) = model
                 && !report.models.iter().any(|c| c.id == *m)
             {
-                crate::bots::BotStore::global().clear_model(&harness, m);
+                crate::computer_team::forget_saved_model(&harness, m);
                 None
             } else {
                 model

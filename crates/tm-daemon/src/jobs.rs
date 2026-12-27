@@ -209,6 +209,15 @@ impl Jobs {
             if matches!(action, Action::Install | Action::Update) {
                 tm_harness::setup::forget_latest();
             }
+            let (done_kind, done_target) = {
+                let v = job.view();
+                (v.kind, v.target)
+            };
+            if done_kind == "provider" {
+                tm_harness::setup::forget_provider_status(&done_target);
+            } else if done_kind == "runtime" {
+                tm_harness::setup::forget_runtime_statuses();
+            }
             jobs.running.lock().unwrap().remove(&slot);
         });
         Ok(view)

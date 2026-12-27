@@ -31,8 +31,19 @@ use tm_harness::setup::Action;
 use super::{App, ApiError, Reply, accepted, fail, ok};
 use crate::jobs::{MAX_INPUT, StartError, Target};
 
-pub async fn overview(State(app): State<Arc<App>>) -> Reply {
-    let (providers, runtimes) = tokio::join!(tm_harness::setup::provider_statuses(), tm_harness::setup::runtime_statuses());
+pub async fn overview(State(app): State<Arc<App>>, Query(query): Query<HashMap<String, String>>) -> Reply {
+    let fresh = query.get("fresh").is_some_and(|v| v == "1" || v == "true");
+    let (providers, runtimes) = if fresh {
+        tokio::join!(
+            tm_harness::setup::provider_statuses_fresh(),
+            tm_harness::setup::runtime_statuses_fresh(),
+        )
+    } else {
+        tokio::join!(
+            tm_harness::setup::provider_statuses(),
+            tm_harness::setup::runtime_statuses(),
+        )
+    };
     ok(json!({ "providers": providers, "runtimes": runtimes, "jobs": app.jobs.latest() }))
 }
 

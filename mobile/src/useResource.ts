@@ -23,7 +23,8 @@ export function useResource<T>(load: () => Promise<T>, initial: T): Resource<T> 
     try {
       const next = await load();
       if (id !== generation.current) return;
-      setData(next);
+      // A list that came back the same is the same list, so a quiet poll redraws nothing.
+      setData((old) => JSON.stringify(old) === JSON.stringify(next) ? old : next);
       setError(null);
     } catch (err) {
       if (id === generation.current) setError(messageOf(err));

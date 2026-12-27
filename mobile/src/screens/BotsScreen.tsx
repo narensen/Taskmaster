@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   AppState,
@@ -68,6 +68,31 @@ export interface BotsScreenProps {
   repoFiles: string[];
   runContext: () => string;
 }
+
+const roles: Record<string, string> = { user: "You", aside: "Update", steer: "Guidance" };
+
+/** One message. Typing and a reply being written leave the others alone. */
+const Message = memo(function Message({ row, name, theme }: { row: BotMessageRow; name: string; theme: ThemePalette }) {
+  const isUser = row.role === "user" || row.role === "steer";
+  return (
+    <View
+      style={[
+        styles.msgCard,
+        {
+          backgroundColor: isUser ? theme.surfaceElevated : "transparent",
+          alignSelf: isUser ? "flex-end" : "stretch",
+          maxWidth: isUser ? "88%" : "100%",
+          borderBottomRightRadius: isUser ? 5 : 0,
+          borderLeftColor: theme.line,
+          borderLeftWidth: !isUser && row.role !== "assistant" ? 2 : 0,
+        },
+      ]}
+    >
+      <Text style={[styles.msgRole, { color: theme.muted }]}>{row.role === "assistant" ? name : roles[row.role] ?? row.role}</Text>
+      <Text style={[styles.msgText, { color: theme.ink }]}>{row.text}</Text>
+    </View>
+  );
+});
 
 export function BotChat({ theme, client, repoFiles, runContext, initialBot, back }: BotsScreenProps & { initialBot: BotSummary; back: () => void }) {
   const [assistant, setAssistant] = useState(false);
@@ -247,12 +272,23 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
       if (state === "active") void loadData(true);
     });
     setLiveReply(null);
+    // One open chat × every word that arrives. The screen redraws ten times a second at most.
+    let newest: BotMessageRow | null = null;
+    let drawing: ReturnType<typeof setTimeout> | undefined;
     const sub = client.subscribeBotMessages(activeBot.id, {
       onMessage: (row) => {
         // Partial text updates the footer without copying the message history.
         if (row.via === "local-stream") {
-          setLiveReply(row);
+          newest = row;
+          drawing ??= setTimeout(() => {
+            drawing = undefined;
+            setLiveReply(newest);
+          }, 100);
           return;
+        }
+        if (newest?.message_key === row.message_key) {
+          clearTimeout(drawing);
+          drawing = undefined;
         }
         setLiveReply(prev => prev?.message_key === row.message_key ? null : prev);
         setMessages((prev) =>
@@ -265,6 +301,7 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
       stopped = true;
       ++loadVersion.current;
       clearTimeout(timer);
+      clearTimeout(drawing);
       foreground.remove();
       sub.close();
     };
@@ -1199,27 +1236,7 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
             tintColor={theme.ink}
           />
         }
-        renderItem={({ item }) => {
-          const isUser = item.role === "user" || item.role === "steer";
-          return (
-            <View
-              style={[
-                styles.msgCard,
-                {
-                  backgroundColor: isUser ? theme.surfaceElevated : "transparent",
-                  alignSelf: isUser ? "flex-end" : "stretch",
-                  maxWidth: isUser ? "88%" : "100%",
-                  borderBottomRightRadius: isUser ? 5 : 0,
-                  borderLeftColor: theme.line,
-                  borderLeftWidth: !isUser && item.role !== "assistant" ? 2 : 0,
-                },
-              ]}
-            >
-              <Text style={[styles.msgRole, { color: theme.muted }]}>{item.role === "user" ? "You" : item.role === "assistant" ? activeBot.name : item.role === "aside" ? "Update" : item.role === "steer" ? "Guidance" : item.role}</Text>
-              <Text style={[styles.msgText, { color: theme.ink }]}>{item.text}</Text>
-            </View>
-          );
-        }}
+        renderItem={({ item }) => <Message row={item} name={activeBot.name} theme={theme} />}
         ListFooterComponent={
           liveReply?.bot_id === activeBot.id ? (
             <View style={styles.msgCard}>

@@ -1460,6 +1460,7 @@ test("overlapping T3 checks share tool discovery and later checks see disconnect
   assert.equal(probes,2);
 });
 
+import { LISTED, phoneSessions } from "../src/phoneSessions.ts";
 import { VoiceTasks, taskReport } from "../src/voice/tasks.ts";
 
 test("spoken requests need a fresh confirmation and dispatch exactly once", async () => {
@@ -1509,6 +1510,40 @@ test("voice tracks actual results, handoffs, failures and contextual follow-ups"
   await work.turn(client,"confirm");
   assert.deepEqual(sent,{task:"run tests",bot_id:"dev",parent_session_id:"a"});
   assert.match(taskReport({...session,status:"failed",error:"No network"}),/Task failed. No network/);
+});
+
+test("loose talk while a bot works goes to its work, and never starts another", async () => {
+  const said = [];
+  const client = {
+    talkComputerSession: async (id, text) => { said.push([id, text]); return { kind: "talk", say: "Halfway there." }; },
+    listBots: async () => [{ id: "scout", name: "Scout" }],
+    startComputerSession: async () => { throw Error("must not start"); },
+  };
+  const work = new VoiceTasks({ id: "scout", name: "Scout" }, { id: "s1", status: "running", task: "Read" });
+  assert.equal(await work.turn(client, "Which page are you on?"), "Halfway there.");
+  assert.deepEqual(said, [["s1", "Which page are you on"]]);
+  assert.match(await work.turn(client, "my password is hunter2"), /credentials/);
+  assert.equal(said.length, 1);
+  assert.match(await work.turn(client, "cancel the task"), /Cancel Read/);
+  assert.equal(said.length, 1);
+  // An older computer cannot do this. Plain talk is then left to the conversation.
+  client.talkComputerSession = async () => { throw Error("unknown remote command: computer.talk"); };
+  assert.equal(await work.turn(client, "Nice weather"), undefined);
+  // With nothing running, a request goes to the bot Talk was opened for, after a confirmation.
+  const idle = new VoiceTasks({ id: "scout", name: "Scout" });
+  assert.match(await idle.turn(client, "Find a hotel"), /^Send to Scout\. Find a hotel\?/);
+});
+
+test("the page gets the newest turns, all that still run, and none of the heavy parts", () => {
+  const all = Array.from({ length: LISTED + 50 }, (_, i) => ({ id: "s" + i, status: "done", task: "t", created_at: i, steps: ["heavy"] }));
+  all[0].status = "running";
+  all[1].status = "needs_human";
+  all.push({ id: "tick", status: "done", origin: "checkin", created_at: 1e9 });
+  const got = phoneSessions(all);
+  assert.equal(got.length, LISTED + 2);
+  assert.equal(got[0].id, "s" + (LISTED + 49));
+  assert.deepEqual(got.slice(-2).map((s) => s.id), ["s1", "s0"]);
+  assert.ok(got.every((s) => !("steps" in s)));
 });
 
 test("an ambiguous direct voice start never replays via the cloud", async () => {

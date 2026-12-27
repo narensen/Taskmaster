@@ -39,21 +39,28 @@ type Destination = (typeof primaryDestinations)[number] | (typeof codingDestinat
 const connection = { direct: "Direct", realtime: "Realtime", relay: "Cloud queue", offline: "Offline" };
 export default function App() {
   const theme = themeForScheme(useColorScheme());
+  // The bots page paints its own sky. The bars around it take the same colours, and give them back on other screens.
+  const [tint, setTint] = useState<{ top: string; bottom: string } | null>(null);
+  const top = tint?.top ?? theme.bg;
   return (
     <SafeAreaProvider>
       <Typography>
-        <SafeAreaView style={[ui.flex, { backgroundColor: theme.bg }]}>
-          <StatusBar backgroundColor={theme.bg} style={theme.mode === "dark" ? "light" : "dark"} />
-          <KeyboardAvoidingView style={ui.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-            <Devices theme={theme} />
-          </KeyboardAvoidingView>
+        <SafeAreaView edges={["top", "left", "right"]} style={[ui.flex, { backgroundColor: top }]}>
+          <StatusBar backgroundColor={top} style={theme.mode === "dark" ? "light" : "dark"} />
+          <SafeAreaView edges={["bottom"]} style={[ui.flex, { backgroundColor: tint?.bottom ?? theme.bg }]}>
+            <KeyboardAvoidingView style={ui.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+              <Devices theme={theme} onTint={setTint} />
+            </KeyboardAvoidingView>
+          </SafeAreaView>
         </SafeAreaView>
       </Typography>
     </SafeAreaProvider>
   );
 }
 
-function Devices({ theme }: { theme: ThemePalette }) {
+type Tint = (tint: { top: string; bottom: string } | null) => void;
+
+function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
   const [machines, setMachines] = useState<MachineProfile[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -159,14 +166,14 @@ function Devices({ theme }: { theme: ThemePalette }) {
     dismissFailover={() => setFailover(null)} add={() => setPairingOpen(true)}
     switchMachine={(id) => select(machines, id)}
     switchProject={(path) => select(machines.map((m) => m === active ? { ...m, activeProject: path } : m), active.id)}
-    onSession={onSession}
+    onSession={onSession} onTint={onTint}
     remove={(id) => {
       const next = machines.filter((m) => m.id !== id);
       select(next, id === active.id ? next[0]?.id ?? null : active.id);
     }} />;
 }
 
-function Workspace({ theme, machines, active, probe, failover, dismissFailover, add, switchMachine, switchProject, remove, onSession }: {
+function Workspace({ theme, machines, active, probe, failover, dismissFailover, add, switchMachine, switchProject, remove, onSession, onTint }: {
   theme: ThemePalette;
   machines: MachineProfile[];
   active: MachineProfile;
@@ -178,9 +185,12 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   switchProject: (path: string) => void;
   remove: (id: string) => void;
   onSession: (machine: MachineProfile) => void;
+  onTint: Tint;
 }) {
   const [screen, setScreen] = useState<Destination>("Bots");
   const [assistant, setAssistant] = useState<"assistant" | "persona" | "voice">();
+  /** The bot Talk was pressed on, with the work it is doing. */
+  const [talkTo, setTalkTo] = useState<{ bot: BotSummary; working?: ComputerSessionSummary }>();
   const [advanced, setAdvanced] = useState<BotSummary>();
   const [pendingOpen, setPendingOpen] = useState<SessionOpenRequest | null>(null);
   const [showCoding, setShowCoding] = useState(false);
@@ -204,8 +214,15 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const runs = useResource(useCallback(() => client.listRuns(), [client]), []);
   const approvals = useResource(useCallback(() => client.listApprovals(), [client]), []);
   const projects = useResource(useCallback(async () => (await client.listProjects()).projects, [client]), []);
-  const files = useResource(useCallback(() => client.listFiles(), [client]), []);
+  // The list of files is long, so it waits for a screen that uses it.
+  const wantsFiles = !!runId || !!advanced || (screen !== "Bots" && screen !== "Computer" && screen !== "Devices");
+  const [filesNeeded, setFilesNeeded] = useState(false);
+  if (wantsFiles && !filesNeeded) setFilesNeeded(true);
+  const files = useResource(useCallback(async () => filesNeeded ? client.listFiles() : [], [client, filesNeeded]), []);
   const decisions = useMemo(() => inboxItems(runs.data, approvals.data), [runs.data, approvals.data]);
+  const pageShown = screen === "Bots" && !runId && !advanced;
+  const shownNow = useRef(pageShown);
+  shownNow.current = pageShown;
   const seen = useRef(new Set<string>());
   const progressKeys = useRef(new Map<string, string>());
   const hostKey = `${active.id}:${active.activeProject ?? ""}`;
@@ -216,17 +233,19 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     await Promise.all([runs.refresh(), approvals.refresh()]);
   }, [runs.refresh, approvals.refresh]);
 
-  // One visible workspace × two live lists every 8 s. File indexes and projects
+  // One visible workspace × two live lists every 8 s. In front of the bots page only the approvals
+  // stay at 8 s, as they ring; the runs come every fourth time. File indexes and projects
   // update on connection changes or explicit reloads, never on a stream push.
   useEffect(() => {
     let pending = false;
+    let turn = 0;
     const poll = setInterval(async () => {
       if (pending || AppState.currentState !== "active") return;
       pending = true;
-      try { await refresh(); } finally { pending = false; }
+      try { await (shownNow.current && ++turn % 4 ? approvals.refresh() : refresh()); } finally { pending = false; }
     }, 8000);
     return () => clearInterval(poll);
-  }, [refresh]);
+  }, [refresh, approvals.refresh]);
 
   useEffect(() => {
     for (const run of runs.data.slice(0, 3)) {
@@ -284,6 +303,13 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     setPendingOpen(null);
     setScreen(next);
   };
+  const pageTint = useRef<{ top: string; bottom: string } | null>(null);
+  const tintPage = useCallback((top: string, bottom: string) => {
+    pageTint.current = { top, bottom };
+    if (shownNow.current) onTint(pageTint.current);
+  }, [onTint]);
+  useEffect(() => onTint(pageShown ? pageTint.current : null), [pageShown, onTint]);
+  useEffect(() => () => onTint(null), [onTint]);
   const clearPendingOpen = useCallback(() => setPendingOpen(null), []);
   function openComputerSession(session: ComputerSessionSummary) {
     if (!session?.id) return;
@@ -305,7 +331,17 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     if (action === "switch" && id && machines.some(m => m.id === id)) switchMachine(id);
     if (action === "menu") setMenu(true);
     if (action === "devices") navigate("Devices");
-    if (action === "persona" || action === "assistant" || action === "voice") setAssistant(action);
+    if (action === "persona" || action === "assistant") { setTalkTo(undefined); setAssistant(action); }
+    if (action === "voice") {
+      setTalkTo(undefined);
+      // Talk waits a moment to learn who it is for. If the computer is slow it opens anyway, for the main bot.
+      const known = id ? Promise.all([client.listBots(), client.listComputerSessions()]).then(([bots, sessions]) => {
+        const bot = bots.find(b => b.id === id);
+        if (bot) setTalkTo({ bot, working: sessions.find(s => (s.bot_id || "taskmaster-pa") === id && s.status === "running") });
+      }) : Promise.resolve();
+      const wait = new Promise<void>(done => setTimeout(done, 1200));
+      void Promise.race([known.catch(() => {}), wait]).then(() => setAssistant("voice"));
+    }
     if (action === "advanced" && id) void client.listBots().then(bots => {
       const bot = bots.find(b => b.id === id);
       if (bot) setAdvanced(bot);
@@ -319,7 +355,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
 
   return (
     <View style={styles.frame}>
-      {assistant && <Assistant theme={theme} client={client} autoListen={assistant === "voice"} persona={assistant === "persona"} tasks={() => setAssistant("assistant")} context={runContext} close={() => setAssistant(undefined)} />}
+      {assistant && <Assistant theme={theme} client={client} autoListen={assistant === "voice"} persona={assistant === "persona"} tasks={() => setAssistant("assistant")} talkTo={talkTo} context={runContext} close={() => setAssistant(undefined)} />}
       {!runId && screen !== "Bots" && <View style={[styles.bar, { borderColor: theme.line }]}>
         <Action theme={theme} label="Open navigation" glyph="☰" onPress={() => setMenu(true)} />
         <Pressable style={ui.flex} accessibilityLabel={`${screen}. ${context}. Choose device or project`}
@@ -330,12 +366,16 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
         {decisions.length > 0 && screen !== "Inbox" &&
           <Action theme={theme} label="Inbox" onPress={() => navigate("Inbox")} />}
       </View>}
+      {/* Kept while another screen is in front, so coming back shows the same chat at once and loads nothing. */}
+      <View style={pageShown ? ui.flex : styles.away} pointerEvents={pageShown ? "auto" : "none"}>
+        <PhoneShell client={client} theme={theme} machines={machines} action={phoneAction} shown={pageShown}
+          open={pendingOpen} onOpenConsumed={clearPendingOpen} onTint={tintPage} />
+      </View>
       {runId ? <RunDetailScreen key={runId} theme={theme} client={client} runId={runId}
         repoFiles={files.data} approvals={approvals.data} approvalError={approvals.error} onBack={() => setRunId(null)} onRefreshParent={refresh} />
       : advanced ? <BotChat theme={theme} client={client} initialBot={advanced} back={() => setAdvanced(undefined)}
           repoFiles={files.data} runContext={runContext} />
-      : screen === "Bots" ? <PhoneShell client={client} theme={theme} machines={machines} action={phoneAction}
-          open={pendingOpen} onOpenConsumed={clearPendingOpen} />
+      : screen === "Bots" ? null
       : screen === "Computer" ? <ComputerScreen theme={theme} client={client} onOpenBots={() => navigate("Bots")}
           onOpenSession={openComputerSession} />
       : screen === "Issues" ? <IssuesScreen theme={theme} client={client} onStartFixRun={async (issue) => {
@@ -357,7 +397,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
           <SafeAreaView style={[ui.flex, { backgroundColor: theme.bg }]} onAccessibilityEscape={() => setMenu(false)}>
             <ScrollView contentContainerStyle={[styles.frame, ui.list, { flex: 0 }]}>
               <View style={[ui.row, { justifyContent: "space-between" }]}>
-                <Image source={require("./assets/t-bot.png")} style={{ width: 42, height: 42, borderRadius: 12 }} />
+                <Image source={require("./assets/icon.png")} style={{ width: 42, height: 42, borderRadius: 12 }} />
                 <Text accessibilityRole="header" style={[ui.heading, ui.flex, { color: theme.ink }]}>Taskmaster</Text>
                 <Action theme={theme} label="Close navigation" glyph="×" onPress={() => setMenu(false)} />
               </View>
@@ -393,6 +433,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
 }
 
 const styles = StyleSheet.create({
+  away: { display: "none" },
   frame: { flex: 1, width: "100%", maxWidth: 820, alignSelf: "center" },
   bar: { ...ui.row, paddingLeft: 4, paddingRight: 16, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth },
   destination: { ...ui.row, minHeight: 58, justifyContent: "space-between", borderTopWidth: StyleSheet.hairlineWidth },

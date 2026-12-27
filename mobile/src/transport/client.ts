@@ -15,6 +15,7 @@ import type {
   ConnectorStatus,
   DexterStatusSummary,
   BotTask,
+  ChatHit,
   IssueSummary,
   MachineProfile,
   MobileRoutineSummary,
@@ -1089,6 +1090,18 @@ export class TaskmasterClient {
     );
   }
 
+  /** Work a bot does by itself from now on. `schedule` is a cron line in the computer's time. */
+  async createRoutine(body: { bot_id: string; name: string; schedule: string; prompt: string }): Promise<{ next_run_at?: string | null }> {
+    const payload = { ...body, kind: "cron" };
+    type Made = { routine?: { next_run_at?: string | null } };
+    const made = await this.withAutoFallback(
+      () => this.directJson<Made>("/api/computer/routines", { method: "POST", body: payload }),
+      () => this.sendRelayCommand<Made>("routine.upsert", payload),
+      true
+    );
+    return { next_run_at: made.routine?.next_run_at ?? null };
+  }
+
   async createFeedWatch(body: {
     bot_id: string;
     name: string;
@@ -1392,6 +1405,8 @@ export class TaskmasterClient {
     task: string;
     bot_id?: string;
     parent_session_id?: string;
+    /** Ids from `sendFile`. */
+    attachments?: string[];
   }, options?: {singleAttempt?: boolean}): Promise<ComputerSessionSummary> {
     // Do not replay a confirmed action if the first transport loses its response.
     return this.withAutoFallback(
@@ -1442,6 +1457,40 @@ export class TaskmasterClient {
         }),
       options?.singleAttempt
     );
+  }
+
+  /** Talk to a bot while it works: answered at once, passed on to its work, or kept for after. */
+  async talkComputerSession(sessionId: string, text: string): Promise<{ kind: "talk" | "change" | "later"; say: string }> {
+    type Said = { kind: "talk" | "change" | "later"; say: string };
+    // Sent once. A second copy could change the work twice.
+    return this.withAutoFallback(
+      () => this.directJson<Said>(`/api/computer/sessions/${encodeURIComponent(sessionId)}/talk`, { method: "POST", body: { text } }),
+      () => this.sendRelayCommand<Said>("computer.talk", { session_id: sessionId, text }, 45000),
+      true
+    );
+  }
+
+  /** Where words were said in any bot's chat, newest first. */
+  async searchChats(query: string): Promise<ChatHit[]> {
+    const { hits } = await this.withAutoFallback(
+      () => this.directJson<{ hits?: ChatHit[] }>(`/api/computer/search?q=${encodeURIComponent(query)}`),
+      () => this.sendRelayCommand<{ hits?: ChatHit[] }>("computer.search", { q: query })
+    );
+    return hits ?? [];
+  }
+
+  /** Takes back something a bot kept from a correction. */
+  async forgetLesson(memoryId: string): Promise<void> {
+    await this.withAutoFallback(
+      () => this.directJson(`/api/memories/${encodeURIComponent(memoryId)}/delete`, { method: "POST", body: {} }),
+      () => this.sendRelayCommand("memory.delete", { id: memoryId })
+    );
+  }
+
+  /** Puts a file from the phone on the computer. Direct connections only: it would not fit the relay. */
+  async sendFile(name: string, dataBase64: string): Promise<{ id: string; title: string }> {
+    if (!this.canDirect()) throw new Error("Sending files needs a direct connection to your computer.");
+    return this.directJson("/api/computer/files", { method: "POST", body: { name, data_base64: dataBase64 } });
   }
 
   async cancelComputerSession(sessionId: string, options?: {singleAttempt?: boolean}): Promise<{ ok: boolean }> {
@@ -1495,7 +1544,7 @@ export class TaskmasterClient {
         const buf = await res.arrayBuffer();
         const bytes = new Uint8Array(buf);
         let binary = "";
-        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+        for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
         const wavBase64 = btoa(binary);
         return { wavBase64, engine, cloudFallback };
       } catch (err) {

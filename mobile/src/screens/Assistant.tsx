@@ -9,6 +9,7 @@ import { VoiceTasks, taskReport } from "../voice/tasks";
 import { phoneCommand } from "../voice/assistant";
 import type { ThemePalette } from "../theme";
 import type { TaskmasterClient } from "../transport/client";
+import type { BotSummary, ComputerSessionSummary } from "../types";
 
 const date = (at: number) => new Date(at).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
 type Reminder = { id: string; label: string; at: number };
@@ -19,12 +20,14 @@ async function reminders(): Promise<Reminder[]> {
   }).sort((a, b) => a.at - b.at);
 }
 
-export function Assistant({ theme, client, context, close, tasks, autoListen = false, persona = false }: {
+export function Assistant({ theme, client, context, close, tasks, autoListen = false, persona = false, talkTo }: {
   autoListen?: boolean; persona?: boolean; tasks?: () => void;
+  /** The bot being talked to, with the work it is doing now. */
+  talkTo?: { bot: BotSummary; working?: ComputerSessionSummary };
   theme: ThemePalette; client?: TaskmasterClient; context: () => string; close: () => void;
 }) {
   const [native] = useState(getLocalVoiceNative);
-  const [work] = useState(() => new VoiceTasks());
+  const [work] = useState(() => new VoiceTasks(talkTo?.bot, talkTo?.working));
   const [draft, setDraft] = useState("");
   const [phase, setPhase] = useState("Ready");
   const [duplex, setDuplex] = useState(false);
@@ -275,7 +278,7 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
     <SafeAreaView style={{ flex: 1, backgroundColor: theme.bg }}>
       <KeyboardAvoidingView style={{ flex: 1, padding: 16, gap: 12 }} behavior="height">
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ color: theme.ink, fontSize: 24, letterSpacing: -0.5, fontWeight: "600" }}>{persona ? "PersonaPlex" : live ? "Voice mode" : "Assistant"}</Text>
+          <Text style={{ color: theme.ink, fontSize: 24, letterSpacing: -0.5, fontWeight: "600" }}>{persona ? "PersonaPlex" : talkTo ? talkTo.bot.name : live ? "Voice mode" : "Assistant"}</Text>
           {button("Close", close)}
         </View>
         {persona || duplex ? <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", gap: 22, paddingHorizontal: 8 }}>
@@ -297,7 +300,9 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
         </ScrollView> : <>
         <ScrollView ref={scroll} style={{ flex: 1 }} contentContainerStyle={{ gap: 12, paddingBottom: 14 }}
           keyboardShouldPersistTaps="handled" onContentSizeChange={() => { if (history.length) scroll.current?.scrollToEnd(); }}>
-        {!history.length && <Text style={{ color: theme.muted, fontSize: 15, lineHeight: 22 }}>{client
+        {!history.length && <Text style={{ color: theme.muted, fontSize: 15, lineHeight: 22 }}>{talkTo?.working
+          ? talkTo.bot.name + " is working. Ask how it goes, change something, or talk about anything else."
+          : client
           ? "Questions and recent work go to your computer. Your day stays private unless you share it."
           : "Alarms and reminders work on this phone. Pair your computer for chat."}</Text>}
         {live && <Pressable accessibilityRole="button" accessibilityLabel="Interrupt reply" onPress={interrupt}

@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef } from "react";
-import { AppState } from "react-native";
+import { AppState, BackHandler, Linking } from "react-native";
+import * as Haptics from "expo-haptics";
 import { WebView } from "react-native-webview";
-import type { ComputerScreenSnapshot, MachineProfile } from "../types";
+import type { ComputerScreenSnapshot, ComputerSessionSummary, MachineProfile } from "../types";
+import { phoneSession, phoneSessions } from "../phoneSessions";
 import type { TaskmasterClient, StreamSubscription } from "../transport/client";
 import type { SessionOpenRequest } from "../handoff";
 import type { ThemePalette } from "../theme";
@@ -31,7 +33,21 @@ const methods = new Set([
   "getT3CodeStatus",
   "prepareVoice",
   "converseBot",
+  "getComputerSession",
+  "talkComputerSession",
+  "searchChats",
+  "forgetLesson",
+  "createRoutine",
+  "toggleRoutine",
+  "sendFile",
 ]);
+const touches: Record<string, () => Promise<void>> = {
+  tick: () => Haptics.selectionAsync(),
+  sent: () => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light),
+  good: () => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success),
+  bad: () => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error),
+};
+const colour = /^#[0-9a-f]{6}$/i;
 
 export function PhoneShell({
   client,
@@ -40,6 +56,8 @@ export function PhoneShell({
   action,
   open,
   onOpenConsumed,
+  onTint,
+  shown = true,
 }: {
   client: TaskmasterClient;
   machines: MachineProfile[];
@@ -48,9 +66,14 @@ export function PhoneShell({
   /** Native Computer screen request to open a bot at an exact session. */
   open?: SessionOpenRequest | null;
   onOpenConsumed?: () => void;
+  /** The page's colours at the top and at the bottom, for the bars around it. */
+  onTint?: (top: string, bottom: string) => void;
+  /** False while another screen is in front. The page then asks the computer for nothing. */
+  shown?: boolean;
 }) {
   const ref = useRef<WebView>(null);
-  const sub = useRef<{ id: number; stream: StreamSubscription } | null>(null);
+  /** The chat the page follows. Its stream is closed while nobody can see the page. */
+  const sub = useRef<{ id: number; bot: string; stream?: StreamSubscription } | null>(null);
   const desktop = useRef<{ id: number; stream: StreamSubscription } | null>(null);
   const pendingFrame = useRef<{ id: number; frame: ComputerScreenSnapshot } | null>(null);
   const frameTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -59,6 +82,29 @@ export function PhoneShell({
   const bootOpen = useRef<SessionOpenRequest | null>(open ?? null).current;
   const bootAcknowledged = useRef(false);
   const pageReady = useRef(false);
+  /** How much is open on top of the page's first screen. Back closes that before it leaves the app. */
+  const depth = useRef(0);
+  const visible = useRef(shown);
+  visible.current = shown;
+  const follow = useRef((on: boolean) => {
+    const chat = sub.current;
+    if (!chat || on === !!chat.stream) return;
+    chat.stream?.close();
+    chat.stream = on ? current.current.subscribeBotMessages(chat.bot, { onMessage: (row) => reply(chat.id, row) }) : undefined;
+  }).current;
+  useEffect(() => {
+    follow(shown && AppState.currentState === "active");
+    if (!pageReady.current) return;
+    ref.current?.injectJavaScript(`window.dispatchEvent(new Event('${shown ? "pageshow" : "pagehide"}'));true;`);
+  }, [shown, follow]);
+  useEffect(() => {
+    const back = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (!depth.current || !visible.current) return false;
+      ref.current?.injectJavaScript("window.tmBack?.();true;");
+      return true;
+    });
+    return () => back.remove();
+  }, []);
   const pendingOpen = useRef<SessionOpenRequest | null>(null);
   const injectedNonce = useRef<number | null>(bootOpen?.nonce ?? null);
   function injectOpen(request: SessionOpenRequest) {
@@ -93,13 +139,18 @@ export function PhoneShell({
   useEffect(() => () => {
     desktop.current?.stream.close();
     desktop.current = null;
-    sub.current?.stream.close();
+    sub.current?.stream?.close();
     sub.current = null;
     clearPendingFrame();
   }, [client.profile.id]);
   useEffect(() => {
     const listener = AppState.addEventListener("change", state => {
-      if (state === "active") return;
+      if (state === "active") {
+        follow(visible.current);
+        if (visible.current) ref.current?.injectJavaScript("window.dispatchEvent(new Event('pageshow'));true;");
+        return;
+      }
+      follow(false);
       desktop.current?.stream.close();
       desktop.current = null;
       clearPendingFrame();
@@ -154,7 +205,16 @@ export function PhoneShell({
     const { action: name, args, id } = JSON.parse(raw);
     if (!Array.isArray(args) || typeof name !== "string") return;
     const api = current.current;
-    if (name === "watchDesktop" && Number.isSafeInteger(args[0])) {
+    if (name === "haptic") {
+      void touches[String(args[0])]?.().catch(() => {});
+    } else if (name === "depth") {
+      depth.current = Number(args[0]) || 0;
+    } else if (name === "tint") {
+      if (colour.test(args[0]) && colour.test(args[1])) onTint?.(args[0], args[1]);
+    } else if (name === "link") {
+      // Only what the person tapped in a reply, and only the web.
+      if (typeof args[0] === "string" && /^https?:\/\//i.test(args[0])) void Linking.openURL(args[0]).catch(() => {});
+    } else if (name === "watchDesktop" && Number.isSafeInteger(args[0])) {
       if (AppState.currentState !== "active") return;
       desktop.current?.stream.close();
       const watch = args[0];
@@ -167,17 +227,13 @@ export function PhoneShell({
         clearPendingFrame();
       }
     } else if (name === "subscribe") {
-      sub.current?.stream.close();
-      sub.current = {
-        id: args[1],
-        stream: api.subscribeBotMessages(args[0], {
-          onMessage: (row) => reply(args[1], row),
-        }),
-      };
+      sub.current?.stream?.close();
+      sub.current = { id: args[1], bot: args[0] };
+      follow(visible.current && AppState.currentState === "active");
     } else if (name === "unsubscribe") {
       const current = sub.current;
       if (current && current.id === args[0]) {
-        current.stream.close();
+        current.stream?.close();
         sub.current = null;
       }
     } else if (methods.has(name) && Number.isSafeInteger(id)) {
@@ -191,7 +247,7 @@ export function PhoneShell({
             name: api.profile.name,
             online: true,
             current: true,
-            sessions,
+            sessions: phoneSessions(sessions),
             bots,
             seen: Date.now(),
             synced: Date.now(),
@@ -199,7 +255,8 @@ export function PhoneShell({
         } else {
           const fn = api[name as keyof TaskmasterClient];
           if (typeof fn !== "function") throw Error("Unsupported action");
-          reply(id, await Reflect.apply(fn, api, args));
+          const value = await Reflect.apply(fn, api, args);
+          reply(id, name === "getComputerSession" ? phoneSession(value as ComputerSessionSummary) : value);
         }
       } catch (e) {
         reply(
@@ -239,6 +296,10 @@ export function PhoneShell({
         if (isApp(e.nativeEvent.url))
           void receive(e.nativeEvent.data).catch(() => {});
       }}
+      overScrollMode="never"
+      textZoom={100}
+      onRenderProcessGone={() => ref.current?.reload()}
+      onLoadStart={() => { depth.current = 0; pageReady.current = false; }}
       onLoadEnd={() => {
         pageReady.current = true;
         const pending = pendingOpen.current;

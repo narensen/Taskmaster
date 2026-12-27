@@ -6,6 +6,7 @@ import { MOD } from "../desktop";
 import { NeedsView } from "./needs/NeedsView";
 import { NewBotInline } from "./NewBotInline";
 import { PromisesView } from "./promises/PromisesView";
+import { BotMenuHost } from "./room/BotMenu";
 import { RoomView } from "./room/RoomView";
 import { SettingsView } from "./settings/SettingsView";
 import { useAppearance } from "./store/appearance";
@@ -19,6 +20,7 @@ import {
   selectNeedsCount,
 } from "./store/selectors";
 import { BotMark } from "./ui/BotMark";
+import { botMenuFrom } from "./ui/botMenuAt";
 import { CrashGuard } from "./ui/CrashGuard";
 import { Palette } from "./ui/Palette";
 import { skyFor } from "./world/sky";
@@ -104,6 +106,7 @@ const RailBotRow = memo(function RailBotRow({
       style={isCurrent ? ({ "--rail-bot-accent": pal.accent } as React.CSSProperties) : undefined}
       aria-current={isCurrent ? "page" : undefined}
       onClick={() => onOpen(bot.id)}
+      onContextMenu={(e) => botMenuFrom(bot.id, e)}
       data-testid={`rail-bot-${bot.id}`}
     >
       <BotMark bot={bot} state={status.state} size={34} />
@@ -382,6 +385,7 @@ export function Shell() {
       data-testid="next-shell"
     >
       <SkyLayers top={sky.top} low={sky.low} />
+      <BotMenuHost />
       <Rail
         activeBotId={activeBotId}
         activeView={loc.view}

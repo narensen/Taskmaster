@@ -17,7 +17,15 @@ export interface Label { id: string; x: number; y: number; shown: boolean }
 
 interface Place {
   bot: WorldBot;
+  /** Where it floats now, and the way to where it belongs: from, to and how much of that is done. */
   at: Vector3;
+  from: Vector3;
+  goal: Vector3;
+  move: number;
+  /** Goes out of sight before it takes its new place. */
+  hop: boolean;
+  /** So no two of them bob together. */
+  beat: number;
   group: Group;
   character: Character;
   built: Built;
@@ -52,7 +60,12 @@ const lampGeo = line([[0, 0.232], [0.042, 0.236], [0.064, 0.27], [0.068, 0.31], 
 const screenGeo = new PlaneGeometry(0.66, 0.42);
 const puffGeo = new SphereGeometry(1, 32, 22);
 
-/** Slots on a sunflower spiral, so any number of islands spreads evenly without touching. */
+/** Where the neighbours of the bot in front float: behind it and to the sides, so none hides it and one is always in sight. */
+const SEATS = [new Vector3(-3.5, 0.6, -13), new Vector3(3.9, 1.1, -16.5), new Vector3(-6.6, 2.4, -31)];
+/** How long an island takes to float to another place. */
+const DRIFT_S = 1.5;
+
+/** Seen from above, all of them: slots on a sunflower spiral, so any number of islands spreads evenly without touching. */
 function slot(i: number): Vector3 {
   const a = i * 2.39996;
   const d = i === 0 ? 0 : 7.2 * Math.sqrt(i + 0.4);
@@ -91,6 +104,7 @@ class World {
   private marks: DayMark[] = [];
   private onMark: ((mark: DayMark) => void) | null = null;
   private onPick: ((id: string) => void) | null = null;
+  private onMenu: ((id: string, x: number, y: number) => void) | null = null;
   private onLabels: ((labels: Label[]) => void) | null = null;
 
   private host: HTMLElement | null = null;
@@ -207,6 +221,13 @@ class World {
     this.canvas.addEventListener("webglcontextlost", (e) => e.preventDefault());
     this.canvas.addEventListener("webglcontextrestored", () => this.wake());
     this.canvas.addEventListener("pointerdown", this.down);
+    this.canvas.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const id = this.hit(e)?.id;
+      if (id) this.onMenu?.(id, e.clientX, e.clientY);
+    });
+    // Turning the island is not choosing text and not carrying a picture away.
+    for (const kind of ["mousedown", "dragstart", "selectstart"]) this.canvas.addEventListener(kind, (e) => e.preventDefault());
     this.canvas.addEventListener("pointermove", this.hover);
     window.addEventListener("pointermove", this.look, { passive: true });
     window.addEventListener("keydown", this.input, { passive: true });
@@ -269,13 +290,12 @@ class World {
       const now = bots.find((b) => b.id === id);
       if (!now || now.shape !== place.bot.shape || now.body !== place.bot.body) this.raze(id);
     }
-    bots.forEach((b, i) => this.places.get(b.id)?.group.position.copy(slot(i)));
-    bots.forEach((b, i) => this.places.get(b.id)?.at.copy(slot(i)));
     if (this.focusId && !this.places.has(this.focusId)) {
       this.ensure(this.focusId);
       this.jump();
     }
     this.fitKey = "";
+    this.arrange();
     this.dress();
     this.buildMore();
     this.wake();
@@ -299,9 +319,19 @@ class World {
   focus(id: string) {
     if (id === this.focusId) return;
     const had = this.focusId !== null && this.places.has(this.focusId);
+    const order = (of: string | null) => this.bots.findIndex((b) => b.id === of);
+    const side = order(id) < order(this.focusId) ? -1 : 1;
+    const from = this.home().clone();
     this.focusId = id;
     this.ensure(id);
-    this.lookAhead();
+    const place = this.places.get(id);
+    if (place) {
+      // One that was in sight stays where it was. One that was not waits just past the edge, on its side of the list.
+      if (had && place.show === 0) place.at.set(from.x + side * 12, 0, from.z - 6);
+      place.hop = false;
+      place.move = 1;
+    }
+    this.arrange();
     this.orbitSpeed = 0;
     if (had && !this.still) this.fly();
     else this.jump();
@@ -316,6 +346,7 @@ class World {
     if (mode === "overview") for (const b of this.bots) this.ensure(b.id);
     this.orbit = 0;
     this.orbitSpeed = 0;
+    this.arrange();
     if (this.still) this.jump();
     else this.fly();
     this.wake();
@@ -328,7 +359,10 @@ class World {
     this.wake();
   }
 
-  setPick(fn: ((id: string) => void) | null) { this.onPick = fn; }
+  setPick(fn: ((id: string) => void) | null, menu: ((id: string, x: number, y: number) => void) | null = null) {
+    this.onPick = fn;
+    this.onMenu = menu;
+  }
   setLabels(fn: ((labels: Label[]) => void) | null) { this.onLabels = fn; this.wake(); }
 
   /** Loudness of the voice, from 0 to 1. */
@@ -366,7 +400,7 @@ class World {
     const i = this.bots.findIndex((b) => b.id === id);
     const bot = this.bots[i];
     if (!bot) return;
-    const at = slot(i);
+    const at = slot(i).add(this.origin);
     const group = new Group();
     group.position.copy(at);
     const built = this.ready.get(id)?.built ?? buildIsland(bot.shape, bot.accent, bot.id);
@@ -400,9 +434,9 @@ class World {
     alarm.visible = false;
     group.add(land, drift, stand, desk, alarm);
     this.scene.add(group);
-    const place: Place = { bot, at, group, character, built, drift, shade, glow: 0, screen, alarm, state: "rest", grow: id === this.focusId || this.still ? 1 : 0, show: id === this.focusId || this.still ? 1 : 0 };
+    const place: Place = { bot, at, from: at.clone(), goal: at.clone(), move: 1, hop: false, beat: i * 1.9, group, character, built, drift, shade, glow: 0, screen, alarm, state: "rest", grow: id === this.focusId || this.still ? 1 : 0, show: id === this.focusId || this.still ? 1 : 0 };
     this.places.set(id, place);
-    this.lookAhead();
+    this.arrange();
     this.applyState(place, this.states.get(id) ?? "rest");
   }
 
@@ -556,7 +590,7 @@ class World {
     const key = `${this.bots.length}|${aspect.toFixed(3)}`;
     if (key === this.fitKey) return;
     this.fitKey = key;
-    const all = this.bots.map((_, i) => slot(i));
+    const all = this.bots.map((_, i) => slot(i).add(this.origin));
     const { mid } = this.whole;
     mid.set(0, 0, 0);
     for (const p of all) mid.addScaledVector(p, 1 / Math.max(1, all.length));
@@ -587,18 +621,52 @@ class World {
     this.whole.dist = dist;
   }
 
-  /** Up to three islands that stand well behind and to the side, nearest first. Worked out once per arrival. */
-  private lookAhead() {
+  /** What is added to the spiral, so the bot in front stays where it is when all of them come into view. */
+  private readonly origin = new Vector3();
+
+  /** Gives every island its place around the bot in front. Runs when the bot, the view or the list changes, not per frame. */
+  private arrange() {
     this.near.clear();
-    const at = this.focusId ? this.places.get(this.focusId)?.at : null;
-    if (!at) return;
-    [...this.places.values()]
-      .map((p) => ({ id: p.bot.id, d: p.at.distanceTo(at), back: at.z - p.at.z, x: Math.abs(p.at.x - at.x) }))
-      // One right behind the bot, or one so near that the pane cuts it, only gets in the way.
-      .filter((p) => p.back > 5 && p.x / (p.back + 12) > 0.13)
-      .sort((a, b) => a.d - b.d)
-      .slice(0, 3)
-      .forEach((p) => this.near.add(p.id));
+    const front = this.focusId ? this.places.get(this.focusId) : null;
+    if (!front) return;
+    const i = this.bots.findIndex((b) => b.id === this.focusId);
+    if (this.mode === "overview") {
+      this.origin.subVectors(front.at, slot(Math.max(0, i)));
+      this.fitKey = "";
+      this.bots.forEach((b, k) => b.id !== this.focusId && this.send(b.id, slot(k).add(this.origin), true));
+      return;
+    }
+    // Those next to it in the list, the earlier ones on the left.
+    const free = [...SEATS];
+    // A wide pane has room to set them further apart.
+    const apart = Math.min(1.9, Math.max(1, (Math.tan((FOV * Math.PI) / 360) * (this.width / Math.max(1, this.height))) / 0.24));
+    this.bots
+      .map((b, k) => ({ id: b.id, by: k - i }))
+      .filter((b) => b.by !== 0)
+      .sort((a, b) => Math.abs(a.by) - Math.abs(b.by) || a.by - b.by)
+      .slice(0, SEATS.length)
+      .forEach((b) => {
+        // The far one is the last to go.
+        const at = Math.max(0, free.findIndex((seat) => seat !== SEATS[2] && Math.sign(seat.x) === Math.sign(b.by)));
+        const [seat] = free.splice(at, 1);
+        this.near.add(b.id);
+        this.send(b.id, new Vector3(front.at.x + seat!.x * apart, seat!.y, front.at.z + seat!.z), false);
+      });
+  }
+
+  /** Floats an island to its place. One that would have to pass the camera goes out of sight first. */
+  private send(id: string, goal: Vector3, always: boolean) {
+    const place = this.places.get(id);
+    if (!place || (place.goal.distanceToSquared(goal) < 1e-4 && (place.hop || place.move < 1 || place.at.distanceToSquared(goal) < 1e-4))) return;
+    place.goal.copy(goal);
+    place.hop = false;
+    if (this.still || place.show === 0) {
+      place.at.copy(goal);
+      place.move = 1;
+    } else if (always || place.at.z < this.home().z - 3) {
+      place.from.copy(place.at);
+      place.move = 0;
+    } else place.hop = true;
   }
 
   private home() {
@@ -659,6 +727,7 @@ class World {
     // The picture runs on behind the list and the sheet, while the island stays centred in its own pane.
     this.camera.setViewOffset(w, h, -this.bleedX, -this.bleedY, cw, ch);
     this.camera.updateProjectionMatrix();
+    this.arrange();
     if (jumped || this.flight >= 1) this.jump();
   }
 
@@ -689,6 +758,9 @@ class World {
 
   private readonly down = (e: PointerEvent) => {
     if (e.button !== 0) return;
+    // A press here still ends typing and choosing elsewhere, as it does anywhere else.
+    window.getSelection()?.removeAllRanges();
+    (document.activeElement as HTMLElement | null)?.blur?.();
     this.drag = { x: e.clientX, moved: 0, id: e.pointerId };
     const up = (u: PointerEvent) => {
       if (u.pointerId !== e.pointerId) return;
@@ -703,7 +775,7 @@ class World {
     window.addEventListener("pointercancel", up);
   };
 
-  private hit(e: PointerEvent): { mark?: DayMark; id?: string; self?: boolean } | null {
+  private hit(e: MouseEvent): { mark?: DayMark; id?: string; self?: boolean } | null {
     const box = this.canvas.getBoundingClientRect();
     this.ray.setFromCamera(new Vector2(((e.clientX - box.left) / box.width) * 2 - 1, 1 - ((e.clientY - box.top) / box.height) * 2), this.camera);
     if (this.mode === "room") {
@@ -715,6 +787,7 @@ class World {
     }
     let best: { id: string; d: number } | null = null;
     for (const [id, place] of this.places) {
+      if (place.show < 0.5) continue;
       const p = place.at.clone();
       p.y += this.mode === "overview" ? 0.2 : 1;
       const reach = this.mode === "overview" ? 2.4 : id === this.focusId ? 1.05 : 2;
@@ -799,10 +872,10 @@ class World {
   private readonly nowEye = new Vector3();
   private readonly nowAim = new Vector3();
 
-  /** In a room only the few islands ahead are drawn, and on the way there those that were in view. */
+  /** In a room only the neighbours are drawn, and on the way there those that were in view. */
   private wanted(id: string) {
     if (id === this.focusId || this.mode === "overview") return true;
-    return this.mode === "room" ? this.near.has(id) || (this.flight < 0.4 && this.keep.has(id)) : this.flight < 0.2 && this.keep.has(id);
+    return this.mode === "room" ? (this.near.has(id) && !this.places.get(id)?.hop) || (this.flight < 0.4 && this.keep.has(id)) : this.flight < 0.2 && this.keep.has(id);
   }
 
   /** Moves everything on by `dt`. True while something needs every frame. */
@@ -853,6 +926,17 @@ class World {
       fast = true;
     }
     for (const [id, place] of this.places) {
+      if (place.hop && place.show === 0) {
+        place.at.copy(place.goal);
+        place.hop = false;
+        place.move = 1;
+      }
+      if (place.move < 1) {
+        place.move = Math.min(1, place.move + dt / DRIFT_S);
+        const m = place.move;
+        place.at.lerpVectors(place.from, place.goal, m * m * m * (m * (m * 6 - 15) + 10));
+        fast = true;
+      }
       const want = this.wanted(id) ? 1 : 0;
       if (place.show === want) continue;
       const by = dt / (want ? 0.6 : 0.4);
@@ -900,10 +984,12 @@ class World {
       if (place.grow < 1) place.grow = Math.min(1, place.grow + dt / 0.7);
       const g = (1 - (1 - place.grow) ** 4) * place.show * place.show * (3 - 2 * place.show);
       place.group.scale.setScalar(0.2 + 0.8 * g);
-      const bob = this.still ? 0 : Math.sin(now * 0.7 + place.at.x) * (here ? 0.025 : 0.09);
+      const bob = this.still ? 0 : Math.sin(now * 0.7 + place.beat) * (here ? 0.025 : 0.09);
+      place.group.position.x = place.at.x;
+      place.group.position.z = place.at.z;
       place.group.position.y = place.at.y - (1 - g) * 2.5 + bob;
       place.drift.rotation.y = this.still ? 0 : now * 0.035;
-      place.drift.position.y = this.still ? 0 : Math.sin(now * 0.5 + place.at.z) * 0.07;
+      place.drift.position.y = this.still ? 0 : Math.sin(now * 0.5 + place.beat * 2) * 0.07;
       if (id === this.lampsHome) this.lamps.position.y = place.group.position.y;
       place.character.update(now, dt, here ? this.lookX : 0, here ? this.lookY : 0, here ? this.heard : 0);
       const up = Math.min(1, place.character.height);

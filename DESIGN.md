@@ -1,16 +1,38 @@
-# Taskmaster assistant workspace
+# Taskmaster design
 
-## Bot portraits and workspace
+Every bot lives on its own small island in open air. The person looks at the island and talks to the bot on a solid sheet of paper beside it. This covers `web/src/next`; the older screens under `/runs`, `/studio` and the like keep `web/src/styles.css` until they are replaced.
 
-Bots, Routines and Inbox share a centered 900px reading area. Align page titles, controls and list edges. Separate routine and inbox records with a rule. Keep setup inline and reveal it on request. Preserve draft text when setup closes.
+## The world
 
-## Type and color
+- One WebGL canvas (`web/src/next/world/engine.ts`), loaded after the page. It moves between the room and the talk view and is never made twice.
+- An island shows only true things. The bot at the desk with a lit screen is working. The turning exclamation mark means it needs the person. Closed eyes mean asleep or stopped. Lanterns along the front edge are today's jobs, midnight on the left and midnight on the right: lit when done, pale when promised, red when failed. The sun or moon stands where the clock says.
+- Everything in the world also exists as words or buttons on the page: the day line, the status, the list. The canvas is hidden from screen readers.
+- Bots are toy vinyl: round, solid, one saved colour with a darker and a lighter tone. Their outlines live in `world/parts.ts` and match the flat drawings in `ui/characters.tsx`. Change both together.
+- Islands are painted clay, one mesh each. A bot's id decides where things grow, so its island is always the same.
 
-Use the shell's Inter stack. Page headings range from 30 to 38px, row titles from 15 to 17px. Keep secondary details at 13–14px with tabular numerals for activity. Use `--ink` for names and active work, `--muted` for supporting details and `--line` for separators. Keep controls black and white. Render bot portraits in their saved colors across the workspace. Preserve status and diff colors.
+## Colour
 
-## Interaction
+- `world/sky.ts` makes the air and the paper from the bot's own colour, in light and dark. At night every colour leans to indigo. Do not hand-pick a background.
+- Text sits on `--paper`, or on the air in the list and the day line. It never sits on the 3D picture.
+- The bot's colour marks the main action, the current choice and the day. Danger keeps its own red.
 
-- Taskmaster sits on a contrasting black or white surface. Other bots use a gallery of colorful portraits with activity, voice and edit actions. Very short phones use compact rows. Working, paused and waiting have distinct icons and text. On small screens activity moves below the description.
-- Routines separate the schedule type from filters and the list. Keep next-run timing and the enabled switch visible on each entry.
-- Inbox puts pending decisions before watch history. Distinguish empty, loading and failed requests.
-- Keep Bots, Routines, Inbox, Devices and Search within reach on phones. Use a filled selection in the desktop navigation.
+## Type
+
+Gabarito for names, page titles and greetings. Geist for everything else, at 15px, with tabular numbers for times. Ubuntu Mono for code only.
+
+## Surfaces
+
+Sheets have a 24px radius and `--lift`. Rows and small panels have 14px, controls 10px. A surface has a shadow or a border, not both, except a menu over paper. The main button has a soft moulded face (`--key-face`) and goes down when pressed.
+
+## Motion
+
+- One big move: opening a bot flies the camera to its island, the sheet swings in and the bot lands. It takes under a second and can be interrupted by picking another bot.
+- Everything else is 140 to 220 ms and says something changed.
+- Reduced motion shows each pose already reached, with no flights.
+
+## Cost
+
+- At rest the world draws 30 times a second, only the island in view and the three ahead. After 45 seconds without input, or in a window without focus, it stops unless a bot is working.
+- At most 2.4 million pixels. A machine that cannot keep up gets fewer pixels, then a still picture. A machine without a graphics card gets the flat drawing and never downloads the 3D code. Settings, Appearance, 3D islands turns it off.
+- Bots in lists are stills taken once, so lists cost nothing to scroll.
+- `python3 bench/fps/run.py` measures it in the desktop's own web view. Keep `rest` near the screen's rate and `fly` above 120.

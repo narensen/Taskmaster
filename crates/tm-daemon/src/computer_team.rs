@@ -29,6 +29,7 @@ use crate::live::Live;
 use crate::reply;
 use crate::settings::Settings;
 use crate::store::Records;
+use crate::virtual_desktop::ComputerTarget;
 use crate::web_access::WebTools;
 
 /// Turns kept for each bot. A bot's conversation does not lose turns because another bot is busy.
@@ -970,28 +971,41 @@ pub struct Notice {
     pub text: String,
 }
 
+/// How long a waiting question keeps its engine running.
+const MAX_WARM_WAIT: Duration = Duration::from_secs(15 * 60);
+
+const TERMINAL_PASSWORD_KEY: &str = "TERM_PWD_";
+
 /// Who started a turn, and what to call it when that was not a person.
 #[derive(Debug, Clone)]
 pub struct Origin {
     pub kind: &'static str,
     pub title: Option<String>,
+    /// The computer this work must use, when that was already decided: `virtual` or `host`.
+    pub desktop: Option<String>,
 }
 
 impl Origin {
     pub fn user() -> Self {
-        Self { kind: "user", title: None }
+        Self { kind: "user", title: None, desktop: None }
     }
 
     pub fn promise(title: impl Into<String>) -> Self {
-        Self { kind: "promise", title: Some(title.into()) }
+        Self { kind: "promise", title: Some(title.into()), desktop: None }
     }
 
     pub fn checkin(title: impl Into<String>) -> Self {
-        Self { kind: "checkin", title: Some(title.into()) }
+        Self { kind: "checkin", title: Some(title.into()), desktop: None }
     }
 
     pub fn bot(title: impl Into<String>) -> Self {
-        Self { kind: "bot", title: Some(title.into()) }
+        Self { kind: "bot", title: Some(title.into()), desktop: None }
+    }
+
+    /// A routine or a redirected turn that names its computer.
+    pub fn on_desktop(mut self, mode: &str) -> Self {
+        self.desktop = Some(mode.trim().to_string()).filter(|m| !m.is_empty());
+        self
     }
 }
 
@@ -1077,6 +1091,10 @@ pub struct ComputerTeamManager {
     order: Mutex<Vec<String>>,
     handles: Mutex<HashMap<String, AbortHandle>>,
     handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
+    /// Keeps the bot's computer up while its turn works. One per running turn that has its own.
+    leases: Mutex<HashMap<String, crate::virtual_desktop::ComputerLease>>,
+    /// When the engine's own time limit ends each running turn.
+    turn_ends: Mutex<HashMap<String, tokio::time::Instant>>,
     steer_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
     /// Saved launch context for quota-paused sessions so UI Resume/Switch can relaunch after wait/exit.
     paused_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
@@ -1182,6 +1200,8 @@ impl ComputerTeamManager {
             order: Mutex::new(order),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
+            leases: Mutex::default(),
+            turn_ends: Mutex::default(),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             recovery: crate::job_recovery::RecoveryState::new(),
@@ -1246,6 +1266,8 @@ impl ComputerTeamManager {
             order: Mutex::new(order),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
+            leases: Mutex::default(),
+            turn_ends: Mutex::default(),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             recovery: crate::job_recovery::RecoveryState::new(),
@@ -1665,15 +1687,44 @@ impl ComputerTeamManager {
             .collect()
     }
 
+    /// The computer `id`'s turn was given. `None` for a session nobody knows.
+    pub fn target_of(&self, id: &str) -> Option<ComputerTarget> {
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(id)?;
+        Some(match s.job.recovery.desktop.as_str() {
+            "virtual" => ComputerTarget::virtual_for(&s.bot_id),
+            // Turns from before each bot had a computer worked on whatever the daemon was set to.
+            "" => crate::virtual_desktop::legacy_default_target(),
+            _ => ComputerTarget::Host,
+        })
+    }
+
+    fn hold_computer(&self, id: &str, target: &ComputerTarget) {
+        let lease = crate::virtual_desktop::ComputerLease::hold(target);
+        // The old lease is let go outside the map's lock.
+        let old = match lease {
+            Some(lease) => self.leases.lock().unwrap().insert(id.to_string(), lease),
+            None => self.leases.lock().unwrap().remove(id),
+        };
+        drop(old);
+    }
+
+    /// The computer of the turn that is working now, newest first, for a viewer that names none.
+    pub(crate) fn working_target(&self) -> Option<ComputerTarget> {
+        let id = {
+            let sessions = self.sessions.lock().unwrap();
+            let working = sessions.values().filter(|s| matches!(s.status.as_str(), "running" | "needs_human"));
+            working.max_by_key(|s| s.created_at)?.id.clone()
+        };
+        self.target_of(&id)
+    }
+
     pub fn has_active_host_session(&self) -> bool {
-        if crate::virtual_desktop::active_virtual_display().is_some() {
-            return false;
-        }
         self.sessions
             .lock()
             .unwrap()
             .values()
-            .any(|s| s.status == "running" || s.status == "needs_human")
+            .any(|s| matches!(s.status.as_str(), "running" | "needs_human") && s.job.recovery.desktop != "virtual")
     }
 
     pub(crate) fn request_takeover(&self, id: &str, pending: bool) -> bool {
@@ -1696,6 +1747,8 @@ impl ComputerTeamManager {
 
     fn cancel_inner(&self, id: &str, stop_overlay: bool) -> bool {
         self.takeover.lock().unwrap().remove(id);
+        self.leases.lock().unwrap().remove(id);
+        self.turn_ends.lock().unwrap().remove(id);
         self.recovery.cancel_retry_timer(id);
         self.recovery.take_restored_handoff(id);
         self.paused_ctx.lock().unwrap().remove(id);
@@ -1753,11 +1806,7 @@ impl ComputerTeamManager {
             ev.status = Some("cancelled".into());
             self.emit_stream(ev);
             let elapsed_ms = unix_now().saturating_sub(snap.created_at).saturating_mul(1000);
-            let mode = if crate::virtual_desktop::active_virtual_display().is_some() {
-                "virtual"
-            } else {
-                "host"
-            };
+            let mode = self.target_of(id).unwrap_or_default().mode_str();
             crate::computer_logs::record_session(crate::computer_logs::SessionLogEntry {
                 ts: crate::time::rfc3339_now(),
                 session_id: snap.id,
@@ -2343,8 +2392,10 @@ impl ComputerTeamManager {
         let mgr = Arc::clone(self);
         let run_id = session_id.clone();
         let slots = use_recovery_slot.then(|| self.recovery.recovery_slots());
-        let is_virtual = crate::virtual_desktop::active_virtual_display().is_some();
-        let join = ctx.rt.spawn(async move {
+        let target = self.target_of(&session_id).unwrap_or_default();
+        let is_virtual = target.is_virtual();
+        self.hold_computer(&session_id, &target);
+        let join = ctx.rt.spawn(crate::virtual_desktop::with_target(target, async move {
             let _permit = match slots {
                 Some(sem) => sem.acquire_owned().await.ok(),
                 None => None,
@@ -2391,6 +2442,8 @@ impl ComputerTeamManager {
             }
             mgr.persist_history();
             mgr.takeover.lock().unwrap().remove(&run_id);
+            mgr.leases.lock().unwrap().remove(&run_id);
+            mgr.turn_ends.lock().unwrap().remove(&run_id);
             mgr.handles.lock().unwrap().remove(&run_id);
             let paused_retry_at = mgr.settle_paused(&run_id);
             if let Some(sctx) = mgr.steer_ctx.lock().unwrap().remove(&run_id)
@@ -2405,7 +2458,7 @@ impl ComputerTeamManager {
             if !is_virtual && !mgr.has_active_host_session() {
                 crate::desktop_overlay::stop();
             }
-        });
+        }));
         handles.insert(session_id.clone(), join.abort_handle());
         drop(handles);
         self.bump_list_rev();
@@ -2457,7 +2510,11 @@ impl ComputerTeamManager {
             }
         });
         let _guard = ctx.rt.enter();
-        match self.start_for_bot(
+        // A redirect is the same work, so it stays on the same computer unless the new words ask.
+        let mode = self.target_of(id).unwrap_or_default().mode_str();
+        let origin = if crate::virtual_desktop::person_asks_for_host_screen(&prompt) { Origin::user() } else { Origin::user().on_desktop(mode) };
+        match self.start_for_bot_from(
+            origin,
             prompt,
             harness_key,
             model,
@@ -2643,6 +2700,8 @@ impl ComputerTeamManager {
         self.handoffs.lock().unwrap().insert(session_id.to_string(), tx);
         crate::desktop_overlay::set_state("needs_human", &prompt.reason);
         let category = prompt.category;
+        let keep_screen = category.clone();
+        let is_password = category == "secret" && prompt.reason.starts_with(TERMINAL_PASSWORD_KEY);
         let reason = prompt.reason;
         let mut emitted_handoff: Option<HumanHandoff> = None;
         self.update_session(session_id, |s| {
@@ -2673,16 +2732,72 @@ impl ComputerTeamManager {
             "Taskmaster needs your input",
             &format!("({category}) {reason}"),
         );
-        match tokio::time::timeout(Duration::from_secs(15 * 60), rx).await {
-            Ok(Ok(decision)) => decision,
-            _ => {
-                self.handoffs.lock().unwrap().remove(session_id);
-                HandoffDecision {
-                    resume: false,
-                    note: Some("Human intervention timed out after 15 minutes.".into()),
+        tokio::pin!(rx);
+        loop {
+            let patience = self.patience(session_id);
+            match tokio::time::timeout(patience, &mut rx).await {
+                Ok(Ok(decision)) => return decision,
+                Ok(Err(_)) => return HandoffDecision { resume: false, note: Some("The question was withdrawn.".into()) },
+                Err(_) if is_password => {
+                    // The command that wants it is held open meanwhile, and the answer has no other use.
+                    self.handoffs.lock().unwrap().remove(session_id);
+                    return HandoffDecision { resume: false, note: Some("Nobody entered the password in time.".into()) };
                 }
+                Err(_) if self.park(session_id, &keep_screen) => {
+                    // The turn that asked is over and its engine is being stopped. An answer here
+                    // could only reach it as a refusal.
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    return HandoffDecision { resume: false, note: Some("The question is still open. Stop here.".into()) };
+                }
+                Err(_) => {}
             }
         }
+    }
+
+    /// How long a turn may sit on a question before it is put aside: 15 minutes, or just before the
+    /// engine's own time limit would fail the job.
+    fn patience(&self, session_id: &str) -> Duration {
+        let ends = self.turn_ends.lock().unwrap().get(session_id).copied();
+        let left = ends.map_or(MAX_WARM_WAIT, |at| at.saturating_duration_since(tokio::time::Instant::now()).saturating_sub(Duration::from_secs(20)));
+        left.clamp(Duration::from_secs(5), MAX_WARM_WAIT)
+    }
+
+    /// End a turn that waits on the person, but keep its question open. The engine, its tools and
+    /// its place in memory are freed, and the answer continues the job, as it does after a restart.
+    /// False when nothing here could continue it: then the turn goes on waiting.
+    fn park(&self, session_id: &str, category: &str) -> bool {
+        if self.recovery.launch_ctx().is_none() {
+            return false;
+        }
+        {
+            // Under the same lock an answer takes, so one of the two wins.
+            let mut handoffs = self.handoffs.lock().unwrap();
+            if handoffs.remove(session_id).is_none() {
+                return false;
+            }
+            // The old turn goes first: an answer starts the next one only when none is left.
+            if let Some(handle) = self.handles.lock().unwrap().remove(session_id) {
+                handle.abort();
+            }
+            self.recovery.register_restored_handoff(session_id.to_string());
+        }
+        self.takeover.lock().unwrap().remove(session_id);
+        self.steer_ctx.lock().unwrap().remove(session_id);
+        self.turn_ends.lock().unwrap().remove(session_id);
+        let lease = self.leases.lock().unwrap().remove(session_id);
+        if let Some(lease) = lease
+            && matches!(category, "login" | "captcha" | "payment" | "blocked")
+        {
+            // The person is being asked to do something on this very screen.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+                drop(lease);
+            });
+        }
+        crate::log::note(&format!("computer {session_id}: put aside while its question is open"));
+        self.persist_history();
+        self.reconcile_tasks();
+        true
     }
 
     fn emit_card(&self, session_id: &str, card: crate::bot_cards::Card) {
@@ -3140,6 +3255,13 @@ impl ComputerTeamManager {
         let now = unix_now();
         let mut job_state = crate::bot_jobs::JobState::default();
         job_state.recovery.project_path = Some(project.display().to_string());
+        // Asked for in this very message, or already decided. Anything a bot or a routine wrote is
+        // not the person asking for their own screen.
+        let settings = load_computer_settings();
+        let said = if origin.kind == "user" { task.as_str() } else { "" };
+        let desktop_on = bot.has_capability("computer") && crate::computer_use::computer_bot_desktop_enabled(&project);
+        let target = turn_target(&bot, desktop_on, origin.desktop.as_deref(), &settings.default_mode, said);
+        job_state.recovery.desktop = target.mode_str().into();
         let session = ComputerSession {
             id: id.clone(),
             bot_id: bot.id.clone(),
@@ -3217,7 +3339,8 @@ impl ComputerTeamManager {
         };
         let mgr = Arc::clone(self);
         let run_id = id.clone();
-        let is_virtual = crate::virtual_desktop::active_virtual_display().is_some();
+        let is_virtual = target.is_virtual();
+        self.hold_computer(&id, &target);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             self.steer_ctx.lock().unwrap().insert(
                 id.clone(),
@@ -3233,7 +3356,7 @@ impl ComputerTeamManager {
         // use chat/MCPs (`docs`, `web`, `memory`, `meet`, `browser`) without touching desktop
         // GUI actions. Instead `spawn_agent_event_collector` starts it lazily only when a Host
         // desktop GUI tool (`computer_screen`/`computer_act`/`computer_inspect_point`/`computer_macro`) runs.
-        let join = tokio::spawn(async move {
+        let join = tokio::spawn(crate::virtual_desktop::with_target(target, async move {
             let local = local || (ask_local && {
                 let said = task.clone();
                 tokio::task::spawn_blocking(move || local_says_talk_blocking(&said, &load_computer_settings().fast_chat_model)).await.unwrap_or(false)
@@ -3276,6 +3399,8 @@ impl ComputerTeamManager {
             }
             mgr.persist_history();
             mgr.takeover.lock().unwrap().remove(&run_id);
+            mgr.leases.lock().unwrap().remove(&run_id);
+            mgr.turn_ends.lock().unwrap().remove(&run_id);
             mgr.handles.lock().unwrap().remove(&run_id);
             let paused_retry_at = mgr.settle_paused(&run_id);
             if let Some(ctx) = mgr.steer_ctx.lock().unwrap().remove(&run_id)
@@ -3290,7 +3415,7 @@ impl ComputerTeamManager {
             if !is_virtual && !mgr.has_active_host_session() {
                 crate::desktop_overlay::stop();
             }
-        });
+        }));
         self.handles.lock().unwrap().insert(id, join.abort_handle());
         Ok(session)
     }
@@ -3502,11 +3627,7 @@ impl ComputerTeamManager {
         );
 
         let session_started_at = Instant::now();
-        let mode_label = if crate::virtual_desktop::active_virtual_display().is_some() {
-            "virtual".to_string()
-        } else {
-            "host".to_string()
-        };
+        let mode_label = crate::virtual_desktop::current_mode().as_str().to_string();
         let log_tracker = Arc::new(Mutex::new(SessionLogTracker::new(session_id.to_string())));
 
         let web_tools = WebTools::new(
@@ -3631,7 +3752,7 @@ impl ComputerTeamManager {
                     let sid_p = sid_pw.clone();
                     Box::pin(async move {
                         let (agent_id, _) = resolve_handoff_agent(&mgr_p, &sid_p, &agent_page);
-                        let secret_key = format!("TERM_PWD_{}", sid_p.replace('-', "_"));
+                        let secret_key = format!("{TERMINAL_PASSWORD_KEY}{}", sid_p.replace('-', "_"));
                         let decision = mgr_p
                             .wait_for_human(
                                 &sid_p,
@@ -3718,21 +3839,6 @@ impl ComputerTeamManager {
             records: records.clone(),
             chain_depth,
         });
-
-        // Only enforce bot.desktop_mode when Computer Access is actually enabled for this session.
-        if computer_desktop_enabled && history_ctx.trim().is_empty() {
-            if bot.desktop_mode == "virtual" && crate::virtual_desktop::active_virtual_display().is_none() {
-                let _ = tokio::task::spawn_blocking(|| {
-                    crate::virtual_desktop::set_mode(crate::virtual_desktop::DesktopMode::Virtual)
-                })
-                .await;
-            } else if bot.desktop_mode == "host" && crate::virtual_desktop::active_virtual_display().is_some() {
-                let _ = tokio::task::spawn_blocking(|| {
-                    crate::virtual_desktop::set_mode(crate::virtual_desktop::DesktopMode::Host)
-                })
-                .await;
-            }
-        }
 
         // Resolve and deliver pinned Bot skills + `$skill` + auto-matched skills into scratch.
         let mut active_skill_names: Vec<String> = bot.skills.clone();
@@ -3834,7 +3940,7 @@ impl ComputerTeamManager {
         let wants_desktop_ctx = computer_desktop_enabled
             || ((bot.has_capability("browser") || bot.has_capability("meet"))
                 && crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port()));
-        let live_desktop_ctx = tokio::task::spawn_blocking(move || -> String {
+        let live_desktop_ctx = crate::virtual_desktop::spawn_blocking(move || -> String {
             let mut parts = Vec::new();
             let clock = crate::scheduler::local_clock_now();
             parts.push(format!("Current local time: {}", crate::scheduler::format_local_clock(&clock)));
@@ -3896,9 +4002,9 @@ impl ComputerTeamManager {
             ""
         };
         let mode_block = if computer_desktop_enabled {
-            if let Some(vdisp) = crate::virtual_desktop::active_virtual_display() {
+            if has_virtual {
                 format!(
-                    "\n\nENVIRONMENT: Virtual Computer ({vdisp}), an isolated 1920×1080 Linux X11 desktop separate from the user's real laptop screen. It supports BOTH Virtual Chrome AND any installed Linux desktop GUI app (`code` / `VS Code`, `cursor`, `ai.opencode`, `terminal`, `files`, etc. — call `computer_act(action='list_apps')` to list all installed apps, and `open_app` / `switch_app` to launch and focus them inside {vdisp}).\n{cdp_tools_note}"
+                    "\n\nENVIRONMENT: Your own Virtual Computer, an isolated 1920×1080 Linux X11 desktop separate from the user's real laptop screen and from other bots. It starts by itself when you first use it. It supports BOTH Virtual Chrome AND any installed Linux desktop GUI app (`code` / `VS Code`, `cursor`, `ai.opencode`, `terminal`, `files`, etc. — call `computer_act(action='list_apps')` to list all installed apps, and `open_app` / `switch_app` to launch and focus them there).\n{cdp_tools_note}"
                 )
             } else if ext_ready {
                 format!(
@@ -4174,6 +4280,7 @@ impl ComputerTeamManager {
             let tracker_stream = Arc::clone(&log_tracker);
             let live_stream = Arc::clone(&live);
             let harness_id_stream = harness_c.id().to_string();
+            let (mgr_ends, sid_ends) = (Arc::clone(self), session_id.to_string());
             let host_overlay_ctx = allow_host_overlay.then(|| (Arc::clone(self), session_id.to_string()));
             async move {
                 let mut worker_task = WorkerTask {
@@ -4240,6 +4347,7 @@ impl ComputerTeamManager {
                     rx,
                 );
 
+                mgr_ends.turn_ends.lock().unwrap().insert(sid_ends, tokio::time::Instant::now() + Duration::from_secs(turn_timeout));
                 let (res, kept) = match (agent, resume) {
                     (Some(mut agent), _) => {
                         agent.rebind_gate(gate);
@@ -4514,7 +4622,7 @@ impl ComputerTeamManager {
         drop(lease);
 
         // Keep the Virtual Desktop card thumbnail synced with the latest screen after fast CDP actions.
-        let needs_ui_screen_refresh = crate::virtual_desktop::active_virtual_display().is_some()
+        let needs_ui_screen_refresh = crate::virtual_desktop::current_target().active_display().is_some()
             && matches!(&run_res, Ok(s) if s.ok)
             && self
                 .get(session_id)
@@ -4536,7 +4644,7 @@ impl ComputerTeamManager {
                 })
                 .unwrap_or(false);
         if needs_ui_screen_refresh {
-            let _ = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now).await;
+            let _ = crate::virtual_desktop::spawn_blocking(crate::computer_use::capture_screen_now).await;
         }
 
         type PlaybookLearnData = (String, bool, Vec<(String, String, bool)>);
@@ -5117,10 +5225,53 @@ struct SteerAware {
 #[async_trait::async_trait]
 impl Extension for SteerAware {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        self.inner.tools(grant)
+        crate::virtual_desktop::with_target_sync(self.target(), || self.inner.tools(grant))
+    }
+
+    /// Every tool call of the bot and its specialists comes through here, on a request of its own,
+    /// so this is where a call learns which computer it works on.
+    async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        call_on_computer(self.target(), name, self.call_on_target(grant, name, args)).await
+    }
+}
+
+/// Run one tool call against `target`, starting the bot's own computer first if the tool needs it.
+async fn call_on_computer(target: ComputerTarget, name: &str, call: impl std::future::Future<Output = Option<Value>>) -> Option<Value> {
+    if target.is_virtual() && needs_own_computer(normalize_tool_name(name)) {
+        let on = target.clone();
+        match tokio::task::spawn_blocking(move || on.ensure()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Some(mcp_err(&format!("{err:#}. The person's own screen was not used instead."))),
+            Err(err) => return Some(mcp_err(&format!("The bot's computer could not start: {err}"))),
+        }
+    }
+    crate::virtual_desktop::with_target(target, call).await
+}
+
+/// Tools of work that has no session, such as a check-in, on the computer it was given.
+pub(crate) struct OnComputer {
+    pub inner: Arc<dyn Extension>,
+    pub target: ComputerTarget,
+}
+
+#[async_trait::async_trait]
+impl Extension for OnComputer {
+    fn tools(&self, grant: &Grant) -> Vec<Value> {
+        crate::virtual_desktop::with_target_sync(self.target.clone(), || self.inner.tools(grant))
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        call_on_computer(self.target.clone(), name, self.inner.call(grant, name, args)).await
+    }
+}
+
+impl SteerAware {
+    /// One map lookup per tool call.
+    fn target(&self) -> ComputerTarget {
+        self.manager.target_of(&self.session_id).unwrap_or_else(crate::virtual_desktop::legacy_default_target)
+    }
+
+    async fn call_on_target(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
         // One lookup per desktop tool call, independent of session history.
         let tool = normalize_tool_name(name);
         if is_host_desktop_tool(tool, args) || tool == "dexter_act" || tool.starts_with("browser_") {
@@ -5229,7 +5380,16 @@ impl Extension for SteerAware {
                 Err(err) => return Some(mcp_err(&format!("{err:#}"))),
             }
         }
+        let on_page = match &self.guard {
+            Some((browser, _)) if tool == "computer_act" => browser.control_under(args).await,
+            _ => None,
+        };
         let mut out = self.inner.call(grant, name, &send_args).await?;
+        if let Some(note) = on_page
+            && let Some(content) = out.get_mut("content").and_then(Value::as_array_mut)
+        {
+            content.push(json!({ "type": "text", "text": note }));
+        }
         if is_t3_prompt
             && out.get("isError").and_then(Value::as_bool) != Some(true)
             && let Some(text) = out.pointer("/content/0/text").and_then(Value::as_str)
@@ -6468,6 +6628,25 @@ fn unwrap_tool_input(input: &Value) -> std::borrow::Cow<'_, Value> {
         return std::borrow::Cow::Borrowed(args);
     }
     std::borrow::Cow::Borrowed(input)
+}
+
+/// Tools that act on, or look at, a screen or a browser. The bot's own computer is started for
+/// them and for nothing else, so a chat does not cost a desktop.
+fn needs_own_computer(tool: &str) -> bool {
+    tool == "dexter_act"
+        || tool.starts_with("browser_")
+        || matches!(tool, "computer_screen" | "computer_act" | "computer_inspect_point" | "computer_macro" | "computer_clipboard_history" | "meet_join")
+}
+
+/// Which computer a turn works on, decided once when it starts.
+pub(crate) fn turn_target(bot: &crate::bots::Bot, desktop_on: bool, decided: Option<&str>, default_mode: &str, said: &str) -> ComputerTarget {
+    // Other systems have no second display to give, and with computer control off there is no
+    // desktop at all: only the browser the person connected.
+    if !desktop_on || !cfg!(target_os = "linux") {
+        return ComputerTarget::Host;
+    }
+    let mode = crate::virtual_desktop::resolve_turn_desktop_mode(decided, &bot.desktop_mode, default_mode, said);
+    ComputerTarget::from_mode_and_bot(mode, &bot.id)
 }
 
 fn is_host_desktop_tool(name: &str, input: &Value) -> bool {
@@ -9570,5 +9749,98 @@ for line in sys.stdin:
         after.post_bot_message(None, Origin::user(), "Hello".into(), 100);
         assert_ne!(before, after.list_cached_json().0);
         assert_ne!(before, ComputerTeamManager::new_ephemeral().list_cached_json().0);
+    }
+
+    #[test]
+    fn each_turn_is_given_its_computer_and_keeps_it() {
+        let mut bot = crate::bots::BotStore::open(None).resolve_or_default(None);
+        let pick = |bot: &crate::bots::Bot, decided: Option<&str>, default: &str, said: &str| turn_target(bot, true, decided, default, said).is_virtual();
+        let linux = cfg!(target_os = "linux");
+        bot.desktop_mode = String::new();
+        assert_eq!(pick(&bot, None, "virtual", "and now the next one"), linux, "the default holds on every message, not only the first");
+        assert!(!pick(&bot, None, "host", "x"));
+        bot.desktop_mode = "virtual".into();
+        assert_eq!(pick(&bot, None, "host", "x"), linux);
+        assert!(!turn_target(&bot, false, None, "virtual", "x").is_virtual(), "computer control is off");
+
+        // One bot's routine on the person's screen leaves another bot where it was.
+        let mgr = ComputerTeamManager::new_ephemeral();
+        for (id, bot_id, desktop) in [("a", "bot-a", "virtual"), ("b", "bot-b", "host"), ("c", "bot-c", "virtual")] {
+            mgr.insert_test_running_session(id);
+            mgr.update_session(id, |s| {
+                s.bot_id = bot_id.into();
+                s.job.recovery.desktop = desktop.into();
+            });
+        }
+        assert_eq!(mgr.target_of("a"), Some(ComputerTarget::virtual_for("bot-a")));
+        assert_eq!(mgr.target_of("b"), Some(ComputerTarget::Host));
+        assert_eq!(mgr.target_of("c"), Some(ComputerTarget::virtual_for("bot-c")));
+        assert_eq!(mgr.target_of("nobody"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_stays_open_past_fifteen_minutes() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "patient");
+        let ask = || HumanHandoffPrompt { agent_name: "Main Agent".into(), category: "confirmation".into(), reason: "Which folder?".into(), instructions: String::new(), options: vec![] };
+        // Nothing could continue the job later, so the turn itself goes on waiting.
+        let (decision, ()) = tokio::join!(mgr.wait_for_human("patient", "main", ask()), async {
+            tokio::time::sleep(Duration::from_secs(3 * 3600)).await;
+            assert_eq!(mgr.get("patient").unwrap().status, "needs_human");
+            assert!(mgr.resume_handoff("patient", Some("Invoices".into())));
+        });
+        assert!(decision.resume);
+        assert_eq!(decision.note.as_deref(), Some("Invoices"));
+
+        // A password is not kept waiting for: the command behind it is held open.
+        let secret = HumanHandoffPrompt { category: "secret".into(), reason: format!("{TERMINAL_PASSWORD_KEY}x"), ..ask() };
+        assert!(!mgr.wait_for_human("patient", "main", secret).await.resume);
+
+        // Stopping the bot ends the wait.
+        let (decision, ()) = tokio::join!(mgr.wait_for_human("patient", "main", ask()), async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert!(mgr.cancel("patient"));
+        });
+        assert!(!decision.resume);
+        assert_eq!(mgr.get("patient").unwrap().status, "cancelled");
+        worker.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_question_frees_the_engine_and_can_still_be_answered() {
+        let dir = std::env::temp_dir().join(format!("tm-park-{}", crate::secret::random_hex(4).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("store")));
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        mgr.recovery.attach_launch_ctx(crate::job_recovery::RecoveryLaunchCtx {
+            project: dir.clone(),
+            live: Arc::new(Live::new(Arc::clone(&store))),
+            records: Records::new(store),
+            rt: tokio::runtime::Handle::current(),
+        });
+        let worker = running_job(&mgr, "parked");
+        // The engine's own limit comes first, at ten minutes. It must not fail the job.
+        mgr.turn_ends.lock().unwrap().insert("parked".into(), tokio::time::Instant::now() + Duration::from_secs(600));
+        let asking = {
+            let mgr = Arc::clone(&mgr);
+            let ask = HumanHandoffPrompt { agent_name: "Main Agent".into(), category: "login".into(), reason: "Sign in to the bank".into(), instructions: String::new(), options: vec![] };
+            tokio::spawn(async move { mgr.wait_for_human("parked", "main", ask).await })
+        };
+        tokio::time::sleep(Duration::from_secs(570)).await;
+        assert!(!worker.is_finished(), "still warm");
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(worker.is_finished(), "the engine was let go before its limit");
+        let s = mgr.get("parked").unwrap();
+        assert_eq!(s.status, "needs_human");
+        assert_eq!(s.handoff.unwrap().reason, "Sign in to the bank");
+        assert!(!mgr.handles.lock().unwrap().contains_key("parked"));
+        assert!(mgr.recovery.has_restored_handoff("parked"), "an answer continues the job");
+        tokio::time::sleep(Duration::from_secs(5 * 3600)).await;
+        assert_eq!(mgr.get("parked").unwrap().status, "needs_human", "hours later it is still open");
+        assert!(mgr.cancel("parked"));
+        assert!(!mgr.recovery.has_restored_handoff("parked"));
+        assert!(!mgr.resume_handoff("parked", None), "a stopped job does not come back");
+        asking.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,6 +46,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tm-commons = { path = "../tm-commons" }
+tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.binstall]
 pkg-fmt = "tgz"

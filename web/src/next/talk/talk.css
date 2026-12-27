@@ -12,12 +12,11 @@
   overflow: hidden;
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr);
-  background: color-mix(in oklab, var(--bot-accent) 24%, var(--bg));
+  background: linear-gradient(var(--sky-top), var(--sky-low) 78%);
   color: var(--ink);
   outline: none;
   animation: tm-talk-in var(--dur-mid) var(--ease-out);
 }
-:root[data-theme="dark"] .tm-talk { background: color-mix(in oklab, var(--bot-accent) 20%, var(--bg)); }
 @keyframes tm-talk-in { from { opacity: 0; } }
 
 .tm-talk-close {
@@ -44,6 +43,14 @@
 }
 
 .tm-talk-ground { position: relative; display: grid; justify-items: center; }
+/* The bot in person. The button over it keeps the name, the focus ring and the tap. */
+.tm-talk-ground .tm-world { position: absolute; inset: 0; pointer-events: none; }
+.tm-talk-ground .tm-world-canvas { top: -50vh; height: calc(100% + 100vh); }
+:is(.tm-talk-heard, .tm-talk-foot) { position: relative; z-index: 1; }
+.tm-talk-ground .tm-world-flat { display: none; }
+.tm-talk.is-live .tm-talk-ground { width: 100%; height: clamp(260px, 54vh, 640px); align-items: center; }
+.tm-talk.is-live .tm-talk-bot { width: clamp(200px, 40vh, 420px); height: 78%; margin: 0; }
+.tm-talk.is-live .tm-talk-bot .tm-bot-mark { opacity: 0; }
 .tm-talk-bot {
   --mark: clamp(150px, 30vh, 240px);
   position: relative;

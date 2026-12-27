@@ -2031,12 +2031,16 @@ fn read_ollama_ndjson_stream<R: BufRead>(
     reader: R,
     provider_name: &str,
     events: &mpsc::Sender<HarnessEvent>,
+    timing: Option<&crate::TurnTiming>,
 ) -> Result<StreamTurn> {
     let mut turn = StreamTurn::default();
     let mut call_seq = 0usize;
     let mut saw_done = false;
     for line_res in reader.lines() {
         let line = line_res.with_context(|| format!("{provider_name} stream read interrupted"))?;
+        if let Some(t) = timing {
+            t.note_first_byte();
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2061,7 +2065,11 @@ fn stream_one_round_blocking(
     tools: &[Value],
     num_ctx: Option<u64>,
     events: &mpsc::Sender<HarnessEvent>,
+    timing: Option<&crate::TurnTiming>,
 ) -> Result<StreamTurn> {
+    if let Some(t) = timing {
+        t.note_spawned();
+    }
     if profile.kind == NativeProviderKind::OpenAiCompat && is_ollama_profile(profile) {
         // Use an idle read timeout (not a hard total-turn timeout) so a 32k prompt on a laptop GPU
         // can finish prefill + streaming without cutting off mid-answer.
@@ -2092,7 +2100,7 @@ fn stream_one_round_blocking(
             req = req.set(k, v);
         }
         let resp = req.send_json(&body).map_err(|e| format_ureq_error(&profile.name, e))?;
-        return read_ollama_ndjson_stream(BufReader::new(resp.into_reader()), &profile.name, events);
+        return read_ollama_ndjson_stream(BufReader::new(resp.into_reader()), &profile.name, events, timing);
     }
 
     let agent = ureq::AgentBuilder::new()
@@ -2127,6 +2135,9 @@ fn stream_one_round_blocking(
             let mut pending: BTreeMap<usize, PendingCall> = BTreeMap::new();
             let reader = BufReader::new(resp.into_reader());
             for line in reader.lines().map_while(Result::ok) {
+                if let Some(t) = timing {
+                    t.note_first_byte();
+                }
                 let trimmed = line.trim();
                 let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
                     continue;
@@ -2214,6 +2225,9 @@ fn stream_one_round_blocking(
             let mut current_event = String::new();
             let reader = BufReader::new(resp.into_reader());
             for line in reader.lines().map_while(Result::ok) {
+                if let Some(t) = timing {
+                    t.note_first_byte();
+                }
                 let trimmed = line.trim();
                 if let Some(ev) = trimmed.strip_prefix("event:") {
                     current_event = ev.trim().to_string();
@@ -2252,6 +2266,9 @@ fn stream_one_round_blocking(
             let mut call_seq = 0usize;
             let reader = BufReader::new(resp.into_reader());
             for line in reader.lines().map_while(Result::ok) {
+                if let Some(t) = timing {
+                    t.note_first_byte();
+                }
                 let trimmed = line.trim();
                 let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
                     continue;
@@ -2396,9 +2413,10 @@ impl NativeSession {
                 };
                 let tools = active_tools.clone();
                 let ev_tx = events.clone();
+                let turn_timing = crate::current_turn_timing();
 
                 let turn = tokio::task::spawn_blocking(move || {
-                    stream_one_round_blocking(&profile, key.as_deref(), &model, &msgs, &tools, num_ctx, &ev_tx)
+                    stream_one_round_blocking(&profile, key.as_deref(), &model, &msgs, &tools, num_ctx, &ev_tx, turn_timing.as_deref())
                 })
                 .await
                 .context("native agent HTTP thread panicked")??;
@@ -3153,7 +3171,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(16);
         // Truncated stream (partial text, no done:true) must fail.
         let truncated = "{\"model\":\"qwen3.5:4b\",\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\n";
-        let err = read_ollama_ndjson_stream(std::io::Cursor::new(truncated), "Ollama", &tx)
+        let err = read_ollama_ndjson_stream(std::io::Cursor::new(truncated), "Ollama", &tx, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("done"), "missing done chunk must error: {err}");
@@ -3173,14 +3191,14 @@ mod tests {
                 Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "idle read timeout"))
             }
         }
-        let err2 = read_ollama_ndjson_stream(BufReader::new(FailAfterFirst { sent: false }), "Ollama", &tx)
+        let err2 = read_ollama_ndjson_stream(BufReader::new(FailAfterFirst { sent: false }), "Ollama", &tx, None)
             .unwrap_err()
             .to_string();
         assert!(err2.contains("interrupted"), "read error must propagate: {err2}");
 
         // Complete stream with done:true succeeds.
         let ok_stream = "{\"message\":{\"content\":\"hello\"},\"done\":false}\n{\"done\":true,\"prompt_eval_count\":10,\"eval_count\":2}\n";
-        let turn = read_ollama_ndjson_stream(std::io::Cursor::new(ok_stream), "Ollama", &tx).unwrap();
+        let turn = read_ollama_ndjson_stream(std::io::Cursor::new(ok_stream), "Ollama", &tx, None).unwrap();
         assert_eq!(turn.text, "hello");
         assert_eq!(turn.usage.input, 10);
         assert_eq!(turn.usage.output, 2);

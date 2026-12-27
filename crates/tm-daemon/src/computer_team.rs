@@ -1110,6 +1110,7 @@ pub struct ComputerTeamManager {
     pub(crate) bot_alerts: broadcast::Sender<crate::push::Note>,
     pub(crate) local_chats: broadcast::Sender<String>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
+    last_timing_log: Mutex<Option<String>>,
 }
 
 impl Default for ComputerTeamManager {
@@ -1212,6 +1213,7 @@ impl ComputerTeamManager {
             bot_alerts: broadcast::channel(64).0,
             local_chats: broadcast::channel(32).0,
             stream_tx,
+            last_timing_log: Mutex::new(None),
         }
     }
 
@@ -1278,6 +1280,7 @@ impl ComputerTeamManager {
             bot_alerts: broadcast::channel(64).0,
             local_chats: broadcast::channel(32).0,
             stream_tx,
+            last_timing_log: Mutex::new(None),
         }
     }
 
@@ -3186,6 +3189,7 @@ impl ComputerTeamManager {
         chain_depth: u32,
         bot_id: Option<String>,
     ) -> Result<ComputerSession> {
+        let turn_timing = tm_harness::TurnTiming::new();
         let bot = crate::bots::BotStore::global().resolve_or_default(bot_id.as_deref());
         // A paused chat turn makes way for the next message. A background job keeps its retry.
         if origin.kind == "user" {
@@ -3360,7 +3364,9 @@ impl ComputerTeamManager {
         // use chat/MCPs (`docs`, `web`, `memory`, `meet`, `browser`) without touching desktop
         // GUI actions. Instead `spawn_agent_event_collector` starts it lazily only when a Host
         // desktop GUI tool (`computer_screen`/`computer_act`/`computer_inspect_point`/`computer_macro`) runs.
-        let join = tokio::spawn(crate::virtual_desktop::with_target(target, async move {
+        let join = tokio::spawn(tm_harness::with_turn_timing(
+            Arc::clone(&turn_timing),
+            crate::virtual_desktop::with_target(target, async move {
             let local = local || (ask_local && {
                 let said = task.clone();
                 tokio::task::spawn_blocking(move || local_says_talk_blocking(&said, &load_computer_settings().fast_chat_model)).await.unwrap_or(false)
@@ -3419,7 +3425,7 @@ impl ComputerTeamManager {
             if !is_virtual && !mgr.has_active_host_session() {
                 crate::desktop_overlay::stop();
             }
-        }));
+        })));
         self.handles.lock().unwrap().insert(id, join.abort_handle());
         Ok(session)
     }
@@ -3536,6 +3542,7 @@ impl ComputerTeamManager {
         handover: &str,
         evidence: &Arc<crate::outcome::Evidence>,
     ) -> Result<Attempt> {
+        let turn_timing = tm_harness::current_turn_timing().unwrap_or_else(tm_harness::TurnTiming::new);
         let mut bot = bot;
         // Scope only this turn. A T3 request must not fall back to screen,
         // shell or browser control when the connector rejects access.
@@ -3562,8 +3569,14 @@ impl ComputerTeamManager {
             let sys = format!("{bot_bio} You are talking with someone you know. Reply warmly in one to three short natural sentences, plain words, no lists or headings, unless they ask for more. You cannot do anything in this reply: never say you did, are doing or will do something, and never invent facts, plans or messages. {memory}");
             let tail: String = history_ctx.chars().rev().take(3200).collect::<String>().chars().rev().collect();
             let prompt = format!("{tail}\nUser: {task}");
+            turn_timing.note_prompt_built();
+            turn_timing.note_spawned();
             let mut started = false;
             let result = fast_local_ollama_chat(&sys, &prompt, &comp_cfg.fast_chat_model, |name, part| {
+                turn_timing.note_first_byte();
+                if part.chars().any(|c| !c.is_whitespace()) {
+                    turn_timing.note_first_word();
+                }
                 if !started {
                     started = true;
                     self.update_session(session_id, |s| s.model = Some(format!("ollama/{name}")));
@@ -3596,6 +3609,20 @@ impl ComputerTeamManager {
                     done_ev.status = Some("done".into());
                     done_ev.text = Some(clean);
                     self.emit_stream(done_ev);
+                    turn_timing.note_done();
+                    let timing_line = format_turn_timing_log(
+                        "ollama",
+                        false,
+                        false,
+                        true,
+                        sys.len() + prompt.len(),
+                        0,
+                        0,
+                        turn_timing.snapshot(),
+                        "done",
+                    );
+                    *self.last_timing_log.lock().unwrap() = Some(timing_line.clone());
+                    crate::log::note(&timing_line);
                     crate::log::note(&format!("computer {session_id}: fast-local reply via ollama/{fast_model}"));
                     return Ok(Attempt::Finished);
                 }
@@ -3929,17 +3956,23 @@ impl ComputerTeamManager {
             extensions.push(crate::flow_tools::FlowTools::new(project.clone(), live.clone()));
         }
         let combined_extensions = Arc::new(crate::code::Extensions(extensions));
-        let registered_tools: Vec<String> = combined_extensions
-            .tools(&main_grant)
-            .into_iter()
-            .filter_map(|t| t["name"].as_str().map(str::to_string))
-            .collect();
-        mcp.extend(Arc::new(SteerAware {
+        let steer_aware = Arc::new(SteerAware {
             inner: combined_extensions,
             manager: Arc::clone(self),
             session_id: session_id.to_string(),
             guard: Some((gated_browser, commit_gate)),
-        }));
+        });
+        let exposed_tools = steer_aware.tools(&main_grant);
+        let tool_count = exposed_tools.len();
+        let tool_bytes: usize = exposed_tools
+            .iter()
+            .map(|t| serde_json::to_string(t).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        let registered_tools: Vec<String> = exposed_tools
+            .into_iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        mcp.extend(steer_aware);
 
         let wants_desktop_ctx = computer_desktop_enabled
             || ((bot.has_capability("browser") || bot.has_capability("meet"))
@@ -4263,6 +4296,43 @@ impl ComputerTeamManager {
             "The rules and tools you were given at the start still apply.{awareness_block}{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{missed}{handover}\n\nUser request:\n{task}"
         );
         let brief = format!("{brief}{handover}");
+        let timing_resumed = resume.is_some();
+        let timing_warm = live_agent.is_some();
+        let timing_prompt_bytes = if timing_resumed { next_message.len() } else { brief.len() };
+        #[cfg(test)]
+        if std::env::var_os("TM_PRINT_PROMPT_SECTIONS").is_some() {
+            let secs: [(&str, usize); 24] = [
+                ("workspace_rule", workspace_rule.len()),
+                ("bot_persona_block", bot_persona_block.len()),
+                ("peer_bots_block", peer_bots_block.len()),
+                ("awareness_block", awareness_block.len()),
+                ("mode_block", mode_block.len()),
+                ("live_desktop_ctx", live_desktop_ctx.len()),
+                ("playbook_block", playbook_block.len()),
+                ("attachments_block", attachments_block.len()),
+                ("skills_catalog", skills_catalog.len()),
+                ("user_memory_block", user_memory_block.len()),
+                ("awareness_tool_doc", awareness_tool_doc.len()),
+                ("terminal_tool_doc", terminal_tool_doc.len()),
+                ("docs_tool_doc", docs_tool_doc.len()),
+                ("files_sys_doc", files_sys_doc.len()),
+                ("meet_tool_doc", meet_tool_doc.len()),
+                ("sched_tool_doc", sched_tool_doc.len()),
+                ("memory_tool_doc", memory_tool_doc.len()),
+                ("web_tool_doc", web_tool_doc.len()),
+                ("team_tool_doc", team_tool_doc.len()),
+                ("canvas_secret_doc", canvas_secret_doc.len()),
+                ("desktop_gui_doc", desktop_gui_doc.len()),
+                ("computer_rules", computer_rules.len()),
+                ("calibration_block", calibration_block.len()),
+                ("job_rules", job_rules.len()),
+            ];
+            println!("PROMPT_TOTAL bytes={} est_tok_4={} est_tok_3={}", brief.len(), brief.len().div_ceil(4), brief.len().div_ceil(3));
+            for (name, len) in secs {
+                println!("  SECTION {name:<20} bytes={len:>6} est_tok_4={:>5}", len.div_ceil(4));
+            }
+        }
+        turn_timing.note_prompt_built();
 
         let turn_timeout = comp_settings.timeout_secs;
         let turn_stall = comp_settings.stall_secs;
@@ -4286,6 +4356,7 @@ impl ComputerTeamManager {
             let harness_id_stream = harness_c.id().to_string();
             let (mgr_ends, sid_ends) = (Arc::clone(self), session_id.to_string());
             let host_overlay_ctx = allow_host_overlay.then(|| (Arc::clone(self), session_id.to_string()));
+            let timing_c = Arc::clone(&turn_timing);
             async move {
                 let mut worker_task = WorkerTask {
                     brief: brief_c,
@@ -4348,6 +4419,7 @@ impl ComputerTeamManager {
                     Arc::clone(&tracker_stream),
                     Some((live_stream, harness_id_stream)),
                     host_overlay_ctx,
+                    Some(Arc::clone(&timing_c)),
                     rx,
                 );
 
@@ -4355,6 +4427,7 @@ impl ComputerTeamManager {
                 let (res, kept) = match (agent, resume) {
                     (Some(mut agent), _) => {
                         agent.rebind_gate(gate);
+                        timing_c.note_spawned();
                         let res = agent.follow_up(worker_task.brief, tx, worker_task.timeout).await;
                         let kept = res.as_ref().is_ok_and(|summary| summary.ok).then_some(agent);
                         (res, kept)
@@ -4864,6 +4937,25 @@ impl ComputerTeamManager {
             ev.text = Some(snap.final_reply.clone());
             self.emit_stream(ev);
         }
+        // Emit structured per-turn latency log line (O(1), local-only, no content/names/paths).
+        turn_timing.note_done();
+        let final_status = self
+            .get(session_id)
+            .map(|s| s.status)
+            .unwrap_or_else(|| "unknown".into());
+        let timing_line = format_turn_timing_log(
+            harness.id(),
+            timing_resumed,
+            timing_warm,
+            false,
+            timing_prompt_bytes,
+            tool_count,
+            tool_bytes,
+            turn_timing.snapshot(),
+            &final_status,
+        );
+        *self.last_timing_log.lock().unwrap() = Some(timing_line.clone());
+        crate::log::note(&timing_line);
         // Emit structured session log summary to the Computer Use logs collector.
         if let Some(snap) = self.get(session_id) {
             let tr = log_tracker.lock().unwrap();
@@ -5125,6 +5217,7 @@ impl TeamTools {
             agent_id.clone(),
             Arc::clone(&self.log_tracker),
             Some((Arc::clone(&self.live), harness.id().to_string())),
+            None,
             None,
             rx,
         );
@@ -7905,6 +7998,41 @@ impl SessionLogTracker {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn format_turn_timing_log(
+    harness: &str,
+    resumed: bool,
+    warm: bool,
+    local: bool,
+    prompt_bytes: usize,
+    tool_count: usize,
+    tool_bytes: usize,
+    snap: tm_harness::TurnTimingSnapshot,
+    status: &str,
+) -> String {
+    let fmt_opt = |v: Option<u64>| v.map_or_else(|| "none".to_string(), |n| n.to_string());
+    let prompt_est_tokens = prompt_bytes.div_ceil(4);
+    let tool_est_tokens = tool_bytes.div_ceil(4);
+    format!(
+        "bot_turn_timing harness={} resumed={} warm={} local={} prompt_bytes={} prompt_est_tokens={} tool_count={} tool_bytes={} tool_est_tokens={} received_ms=0 prompt_built_ms={} spawned_ms={} first_byte_ms={} first_word_ms={} done_ms={} status={}",
+        tm_harness::canonical_name(harness),
+        resumed,
+        warm,
+        local,
+        prompt_bytes,
+        prompt_est_tokens,
+        tool_count,
+        tool_bytes,
+        tool_est_tokens,
+        fmt_opt(snap.prompt_built_ms),
+        fmt_opt(snap.spawned_ms),
+        fmt_opt(snap.first_byte_ms),
+        fmt_opt(snap.first_word_ms),
+        fmt_opt(snap.done_ms),
+        status,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_agent_event_collector(
     mgr_stream: Arc<ComputerTeamManager>,
     sid_stream: String,
@@ -7913,6 +8041,7 @@ fn spawn_agent_event_collector(
     tracker_stream: Arc<std::sync::Mutex<SessionLogTracker>>,
     usage_ctx: Option<(Arc<Live>, String)>,
     host_overlay_ctx: Option<(Arc<ComputerTeamManager>, String)>,
+    turn_timing: Option<Arc<tm_harness::TurnTiming>>,
     mut rx: mpsc::Receiver<HarnessEvent>,
 ) -> tokio::task::JoinHandle<(String, Vec<String>)> {
     tokio::spawn(async move {
@@ -7923,6 +8052,11 @@ fn spawn_agent_event_collector(
         while let Some(ev) = rx.recv().await {
             match ev {
                 HarnessEvent::Text { text: chunk } => {
+                    if let Some(ref t) = turn_timing
+                        && chunk.chars().any(|c| !c.is_whitespace())
+                    {
+                        t.note_first_word();
+                    }
                     if saw_tool_since_text {
                         // Drop pre-tool internal monologue / scratchpad chatter once post-tool reply starts.
                         text.clear();
@@ -9851,6 +9985,184 @@ for line in sys.stdin:
         assert!(!mgr.recovery.has_restored_handoff("parked"));
         assert!(!mgr.resume_handoff("parked", None), "a stopped job does not come back");
         asking.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_timing_log_has_all_checkpoints_and_no_private_content() {
+        let timing = tm_harness::TurnTiming::new();
+        timing.note_prompt_built();
+        timing.note_spawned();
+        timing.note_first_byte();
+        timing.note_first_word();
+        timing.note_done();
+        let line = format_turn_timing_log(
+            "claude-code",
+            false,
+            false,
+            false,
+            12_000,
+            42,
+            24_000,
+            timing.snapshot(),
+            "done",
+        );
+        for key in [
+            "bot_turn_timing",
+            "harness=claude",
+            "resumed=false",
+            "warm=false",
+            "local=false",
+            "prompt_bytes=12000",
+            "prompt_est_tokens=3000",
+            "tool_count=42",
+            "tool_bytes=24000",
+            "tool_est_tokens=6000",
+            "received_ms=0",
+            "prompt_built_ms=",
+            "spawned_ms=",
+            "first_byte_ms=",
+            "first_word_ms=",
+            "done_ms=",
+            "status=done",
+        ] {
+            assert!(line.contains(key), "missing `{key}` in `{line}`");
+        }
+        assert!(!line.contains("none"), "all recorded checkpoints should be numbers: {line}");
+        assert!(!line.contains('/'), "timing log must not contain paths: {line}");
+    }
+
+    #[tokio::test]
+    #[ignore = "live local Ollama benchmark — run with throwaway HOME"]
+    async fn bench_bot_first_word_ollama() {
+        let dir = std::env::temp_dir().join(format!("tm-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("store")));
+        let live = Arc::new(Live::new(Arc::clone(&store)));
+        let records = Records::new(store);
+
+        // Measure full bot tool schema tokens (all capabilities enabled, default PA bot).
+        let cdp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdp_port = cdp_listener.local_addr().unwrap().port();
+        let cdp = BrowserCdpTools::with_port(cdp_port);
+        let mgr_tools = Arc::new(ComputerTeamManager::new_ephemeral());
+        let team_tools: Arc<dyn Extension> = Arc::new(test_team(&dir, Arc::clone(&mgr_tools), Arc::clone(&live)));
+        let bot_exts: Vec<Arc<dyn Extension>> = vec![
+            WebTools::new(dir.clone(), Default::default(), "", Arc::clone(&live), records.clone()),
+            ComputerTools::new(true, Arc::clone(&live)),
+            crate::computer_access::ComputerAccessTools::new(true, Arc::clone(&cdp)),
+            Arc::clone(&cdp) as Arc<dyn Extension>,
+            crate::meet::MeetTools::new(Arc::clone(&cdp), Arc::clone(&live), dir.clone()),
+            crate::user_memory::UserMemoryTools::global(),
+            DocTools::new(None),
+            crate::scheduler::ScheduleTools::for_computer(
+                Arc::clone(&mgr_tools),
+                dir.clone(),
+                Arc::clone(&live),
+                records.clone(),
+                "ollama".into(),
+                Some("qwen3.5:4b".into()),
+                "comp-bench".into(),
+                0,
+            ),
+            team_tools,
+            crate::awareness::AwarenessTools::new(
+                Arc::clone(&mgr_tools),
+                records.clone(),
+                crate::awareness::TurnIdentity {
+                    bot_id: "taskmaster-pa".into(),
+                    bot_name: "Taskmaster".into(),
+                    session_id: "comp-bench".into(),
+                    harness_id: "ollama".into(),
+                    model: Some("qwen3.5:4b".into()),
+                },
+            ),
+            Arc::new(crate::t3_code::T3CodeTools::new(dir.clone())),
+        ];
+        let main_grant = Grant { run: "comp-bench".into(), page: "main".into(), unit: String::new() };
+        let steer = SteerAware {
+            inner: Arc::new(crate::code::Extensions(bot_exts)),
+            manager: Arc::clone(&mgr_tools),
+            session_id: "comp-bench".into(),
+            guard: None,
+        };
+        let all_bot_tools = steer.tools(&main_grant);
+        let bot_tool_bytes: usize = all_bot_tools
+            .iter()
+            .map(|t| serde_json::to_string(t).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        println!(
+            "TOOL_SCHEMA_BOT count={} bytes={} est_tok_4={} est_tok_3={}",
+            all_bot_tools.len(),
+            bot_tool_bytes,
+            bot_tool_bytes.div_ceil(4),
+            bot_tool_bytes.div_ceil(3),
+        );
+
+        let agent_tools = crate::agent_tools::AgentTools::new(
+            dir.clone(),
+            Arc::clone(&live),
+            tm_harness::harness("claude").unwrap(),
+            None,
+        );
+        let planner_grant = Grant { run: "comp-bench".into(), page: "master".into(), unit: String::new() };
+        let at_list = agent_tools.tools(&planner_grant);
+        let at_bytes: usize = at_list
+            .iter()
+            .map(|t| serde_json::to_string(t).map(|s| s.len()).unwrap_or(0))
+            .sum();
+        println!(
+            "TOOL_SCHEMA_AGENT count={} bytes={} est_tok_4={} est_tok_3={}",
+            at_list.len(),
+            at_bytes,
+            at_bytes.div_ceil(4),
+            at_bytes.div_ceil(3),
+        );
+
+        // Disable fast_chat so we measure the real bot turn path on Ollama qwen3.5:4b.
+        let mut cfg = ComputerSettings::default();
+        cfg.fast_chat_enabled = false;
+        cfg.default_mode = "virtual".into();
+        let _ = save_computer_settings(cfg);
+
+        for run_idx in 1..=5 {
+            let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+            let mut rx = mgr.subscribe_stream();
+            let sess = mgr
+                .start_for_bot_from(
+                    Origin::user(),
+                    "what is 2+2".into(),
+                    "ollama".into(),
+                    Some("qwen3.5:4b".into()),
+                    None,
+                    Vec::new(),
+                    dir.clone(),
+                    Arc::clone(&live),
+                    records.clone(),
+                    0,
+                    None,
+                )
+                .expect("start turn");
+            let sid = sess.id.clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Ok((id, ev))) if id == sid && ev.kind == "done" => break,
+                    Ok(Ok(_)) => {}
+                    _ => panic!("run {run_idx} timed out or closed"),
+                }
+            }
+            let done = mgr.get(&sid).unwrap();
+            let tlog = mgr.last_timing_log.lock().unwrap().clone().unwrap_or_default();
+            println!(
+                "RUN {run_idx}: status={} in_tok={} out_tok={} reply={:?}\n  {tlog}",
+                done.status,
+                done.input_tokens,
+                done.output_tokens,
+                done.final_reply.chars().take(60).collect::<String>(),
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -29,7 +29,9 @@ export const Stage = memo(function Stage({ bots, botId, latest, dark, pick, open
     if (!runs || !el) return;
     let live = true;
     let mine: World | null = null;
-    void import("../src/next/world/engine")
+    // The names are drawn first. Building an island takes a phone's processor for a moment.
+    void new Promise<void>((go) => requestAnimationFrame(() => setTimeout(go, 0)))
+      .then(() => import("../src/next/world/engine"))
       .then(({ theWorld }) => {
         if (!live) return;
         mine = theWorld();

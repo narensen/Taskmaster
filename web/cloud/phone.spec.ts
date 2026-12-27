@@ -10,12 +10,12 @@ const bots = [
 ];
 
 /** The page as the Android app holds it. `answer` stands in for the computer and `calls` keeps what it was asked. */
-async function phone(page: Page, sessions: Row[], answer: Record<string, (...args: never[]) => unknown> = {}) {
+async function phone(page: Page, sessions: Row[], answer: Record<string, (...args: never[]) => unknown> = {}, reducedMotion: "reduce" | "no-preference" = "reduce") {
   const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
   const calls: { action: string; args: unknown[] }[] = [];
   const state: { sessions: Row[]; online: boolean; down: boolean } = { sessions, online: true, down: false };
   await page.setViewportSize({ width: 390, height: 800 });
-  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.emulateMedia({ reducedMotion });
   await page.exposeFunction("fromPhone", async (raw: string) => {
     const { id, action, args } = JSON.parse(raw);
     calls.push({ action, args });
@@ -260,5 +260,30 @@ test("a notification opens the bot's latest chat, and running words come from th
   await say("");
   await expect(page.locator(".cloud-reply")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Check progress" })).toBeVisible();
+  expect(p.errors).toEqual([]);
+});
+
+test("the islands stop drawing while the app is in the background", async ({ page }) => {
+  test.setTimeout(45000);
+  await page.addInitScript(() => {
+    localStorage.setItem("taskmaster.next.world", "on");
+    const real = WebGL2RenderingContext.prototype.drawElements;
+    const count = window as unknown as { drawn: number };
+    count.drawn = 0;
+    WebGL2RenderingContext.prototype.drawElements = function (...a) { count.drawn++; return real.apply(this, a); };
+  });
+  const p = await phone(page, [], {}, "no-preference");
+  const drawn = () => page.evaluate(() => (window as unknown as { drawn: number }).drawn);
+  const drawsMore = async () => { const was = await drawn(); await expect.poll(drawn, { timeout: 12000 }).toBeGreaterThan(was); };
+  await expect(page.locator(".ph-stage canvas.is-warm")).toBeVisible({ timeout: 12000 });
+  await drawsMore();
+  // The stills for the list are taken once, on their own.
+  await page.waitForFunction(() => localStorage.getItem("taskmaster.stills.1"), null, { timeout: 15000 });
+  await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+  const was = await drawn();
+  await page.waitForTimeout(700);
+  expect(await drawn()).toBe(was);
+  await p.again();
+  await drawsMore();
   expect(p.errors).toEqual([]);
 });

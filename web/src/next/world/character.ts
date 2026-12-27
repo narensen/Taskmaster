@@ -7,6 +7,7 @@ import { CHARACTERS } from "../ui/characters";
 import { inflate, type Surface } from "./inflate";
 import { Spring } from "./motion";
 import { SOLIDS, type Part, type Tone } from "./parts";
+import { LIGHT } from "./quality";
 
 /** 48 drawing units stand two metres tall in the world. */
 const SCALE = 2 / 48;
@@ -127,7 +128,9 @@ export class Character {
       if (t === "smile") c.set(dim ? "#fff6e8" : "#17130f");
       const shiny = t === "screen";
       // A little of its own colour from within keeps the shaded side clean, never grey.
-      const m = new MeshPhysicalMaterial({ emissive: c, emissiveIntensity: shiny || t === "smile" ? 0 : 0.14, color: c, roughness: shiny ? 0.16 : t === "blush" ? 0.7 : 0.46, clearcoat: shiny ? 1 : 0.4, clearcoatRoughness: shiny ? 0.08 : 0.36 });
+      const look = { emissive: c, emissiveIntensity: shiny || t === "smile" ? 0 : 0.14, color: c, roughness: shiny ? 0.16 : t === "blush" ? 0.7 : 0.46 };
+      // The coat of lacquer is worked out per pixel, and the body covers most of a phone's picture.
+      const m = LIGHT && !shiny ? new MeshStandardMaterial({ ...look, roughness: look.roughness - 0.04 }) : new MeshPhysicalMaterial({ ...look, clearcoat: shiny ? 1 : 0.4, clearcoatRoughness: shiny ? 0.08 : 0.36 });
       this.materials.push(m);
       return m;
     };

@@ -5,6 +5,7 @@ import {
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import type { BotShape } from "../store/types";
+import { LIGHT } from "./quality";
 
 export const ISLAND_R = 2.5;
 
@@ -69,7 +70,7 @@ function paint(geo: BufferGeometry, color: Paint, sway: number | ((y: number) =>
   return g;
 }
 
-const AROUND = 120;
+const AROUND = LIGHT ? 72 : 120;
 
 /** The coast: how far the edge lies from a true circle at one angle. */
 const coast = (a: number, phase: number, wob: number) =>

@@ -253,7 +253,10 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
           const now = workspace.value;
           if (!was) return now;
           const same = <T,>(a: T, b: T) => (JSON.stringify(a) === JSON.stringify(b) ? a : b);
-          return { ...now, bots: same(was.bots, now.bots), sessions: same(was.sessions, now.sessions) };
+          const next = { ...now };
+          const keys = Object.keys(now) as (keyof typeof now)[];
+          for (const k of keys) Object.assign(next, { [k]: same(was[k], now[k]) });
+          return keys.length === Object.keys(was).length && keys.every((k) => next[k] === was[k]) ? was : next;
         });
         if (list.status === "rejected") throw list.reason;
         if (list.status === "fulfilled" && list.value) {

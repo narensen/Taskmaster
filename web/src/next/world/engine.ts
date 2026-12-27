@@ -10,6 +10,7 @@ import { Confetti, Lamp, breeze, clock, contact, motes, screenPattern, stars } f
 import { Character, prepare } from "./character";
 import { DESK, ISLAND_R, buildIsland, type Built } from "./island";
 import { skyFor } from "./sky";
+import { LIGHT } from "./quality";
 
 export type WorldMode = "room" | "overview" | "talk";
 export interface WorldBot { id: string; shape: BotShape; body: string; accent: string }
@@ -58,7 +59,7 @@ const line = (points: [number, number][], round: number) => new LatheGeometry(po
 const postGeo = mergeGeometries([line([[0, 0], [0.062, 0], [0.062, 0.014], [0.03, 0.03], [0.017, 0.05], [0.017, 0.2], [0.05, 0.222], [0.05, 0.236], [0, 0.238]], 16), line([[0.066, 0.374], [0.07, 0.382], [0.045, 0.41], [0.014, 0.424], [0.016, 0.442], [0, 0.45]], 16)])!;
 const lampGeo = line([[0, 0.232], [0.042, 0.236], [0.064, 0.27], [0.068, 0.31], [0.06, 0.35], [0.044, 0.378], [0, 0.382]], 18);
 const screenGeo = new PlaneGeometry(0.66, 0.42);
-const puffGeo = new SphereGeometry(1, 32, 22);
+const puffGeo = LIGHT ? new SphereGeometry(1, 20, 14) : new SphereGeometry(1, 32, 22);
 
 /** Where the neighbours of the bot in front float: behind it and to the sides, so none hides it and one is always in sight. */
 const SEATS = [new Vector3(-3.5, 0.6, -13), new Vector3(3.9, 1.1, -16.5), new Vector3(-6.6, 2.4, -31)];
@@ -153,6 +154,7 @@ class World {
   private mood: BotMoodState | null = null;
 
   private still = false;
+  private away = false;
   private time = 0;
   private last = 0;
   private raf = 0;
@@ -197,8 +199,9 @@ class World {
     this.scene.fog = this.air;
 
     this.key.castShadow = true;
-    this.key.shadow.mapSize.set(2048, 2048);
-    this.key.shadow.radius = 7;
+    const shadow = LIGHT ? 1024 : 2048;
+    this.key.shadow.mapSize.set(shadow, shadow);
+    this.key.shadow.radius = LIGHT ? 3.5 : 7;
     this.key.shadow.bias = -0.0004;
     this.key.shadow.normalBias = 0.03;
     const cam = this.key.shadow.camera;
@@ -235,6 +238,9 @@ class World {
     window.addEventListener("scroll", this.scrolling, { passive: true, capture: true });
     window.addEventListener("focus", this.wakeNow);
     document.addEventListener("visibilitychange", this.wakeNow);
+    // The phone app says so itself when it goes to the background: its page is never "hidden".
+    window.addEventListener("pagehide", () => { this.away = true; this.rest(); });
+    window.addEventListener("pageshow", () => { this.away = false; this.wakeNow(); });
   }
 
   // What the page tells the world.
@@ -835,7 +841,7 @@ class World {
 
   private wake() {
     if (!this.warm) return this.warmUp();
-    if (this.raf || !this.host || document.hidden) return;
+    if (this.raf || !this.host || this.away || document.hidden) return;
     window.clearTimeout(this.timer);
     this.timer = 0;
     this.raf = requestAnimationFrame(this.frame);
@@ -843,7 +849,7 @@ class World {
 
   private readonly frame = (at: number) => {
     this.raf = 0;
-    if (!this.host || document.hidden) return this.rest();
+    if (!this.host || this.away || document.hidden) return this.rest();
     const gap = this.last ? at - this.last : 16;
     this.last = at;
     const dt = Math.min(0.05, gap / 1000);

@@ -56,6 +56,7 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
   const [error, setError] = useState("");
   const frameRef = useRef("");
   const frameRaf = useRef(0);
+  const latest = useRef<Shot | null>(null);
   const made = useRef(new Set<string>());
   /** Lets go of every picture but the ones named. */
   const release = useCallback((...keep: string[]) => {
@@ -67,13 +68,19 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
   }, []);
   useEffect(() => () => release(), [release]);
   const showFrame = useCallback((shot: Shot) => {
-    const uri = pictureUrl(shot);
-    made.current.add(uri);
-    frameRef.current = uri;
+    // Of several that arrive between two frames only the last is unpacked.
+    latest.current = shot;
+    // The picture on screen is no longer the newest, so a click on it does not count.
+    frameRef.current = "";
     if (frameRaf.current) return;
     frameRaf.current = requestAnimationFrame(() => {
       frameRaf.current = 0;
-      setFrame(frameRef.current);
+      if (!latest.current) return;
+      const uri = pictureUrl(latest.current);
+      latest.current = null;
+      made.current.add(uri);
+      frameRef.current = uri;
+      setFrame(uri);
     });
   }, []);
   useEffect(() => {
@@ -131,6 +138,7 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
           screenHash = undefined;
           setArmed(false);
           setFrame("");
+          latest.current = null;
           frameRef.current = "";
           received.current = 0;
           frameScope.current = "";

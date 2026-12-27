@@ -798,13 +798,18 @@ fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
             use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
             let inner = wv.inner();
             inner.set_zoom_level(1.0);
-            follow_screen_rate(&inner);
+            follow_screen_rate(&inner, is_main);
             inner.connect_zoom_level_notify(|view| {
                 if (view.zoom_level() - 1.0).abs() > 0.001 {
                     view.set_zoom_level(1.0);
                 }
             });
             if let Some(settings) = inner.settings() {
+                settings.set_hardware_acceleration_policy(
+                    webkit2gtk::HardwareAccelerationPolicy::Always,
+                );
+                settings.set_enable_webgl(true);
+                settings.set_enable_smooth_scrolling(true);
                 settings.set_enable_media_stream(true);
                 settings.set_enable_webaudio(true);
             }
@@ -876,7 +881,7 @@ fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
 
 /// Paces the pages at the rate of the screen the window is on, also after it moves to another one.
 #[cfg(target_os = "linux")]
-fn follow_screen_rate(view: &webkit2gtk::WebView) {
+fn follow_screen_rate(view: &webkit2gtk::WebView, is_main: bool) {
     use gtk::prelude::*;
     use webkit2gtk::glib::object::ObjectExt;
 
@@ -897,8 +902,14 @@ fn follow_screen_rate(view: &webkit2gtk::WebView) {
             read(w);
             false
         });
-        top.connect_window_state_event(move |w, _| {
+        top.connect_window_state_event(move |w, ev| {
             read(w);
+            if is_main {
+                let state = ev.new_window_state();
+                let hidden = state.contains(gtk::gdk::WindowState::ICONIFIED)
+                    || state.contains(gtk::gdk::WindowState::WITHDRAWN);
+                vblank::set_hidden(hidden);
+            }
             webkit2gtk::glib::Propagation::Proceed
         });
         top.connect_focus_in_event(move |w, _| {

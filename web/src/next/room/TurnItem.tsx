@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronRight, Copy, Download, ExternalLink, FileText, Play, RotateCcw } from "lucide-react";
-import { api, type Bot, type ComputerSession, type SessionNotice } from "../../api";
+import { api, type Bot, type BotAside, type ComputerSession, type SessionNotice } from "../../api";
 import { store, useStore } from "../store/clientStore";
 import {
   catchUpText,
@@ -29,6 +29,7 @@ import { sameTurnSlice, selectTurnSlice, useRoomStore } from "./roomSelectors";
 
 const EMPTY_CHECKS: { text: string; state: CheckState }[] = [];
 const EMPTY_NOTICES: SessionNotice[] = [];
+const EMPTY_ASIDES: BotAside[] = [];
 const EMPTY_STEERS: NonNullable<NonNullable<ComputerSession["job"]>["steers"]> = [];
 
 function formatBytes(bytes: number): string {
@@ -88,6 +89,7 @@ export const TurnItem = memo(function TurnItem({
   const botFirst = isBotFirst(turn ?? summary);
   const notices = turn?.notices ?? summary.notices ?? EMPTY_NOTICES;
   const steers = turn?.job?.steers ?? EMPTY_STEERS;
+  const asides = turn?.job?.asides ?? EMPTY_ASIDES;
   const unconfirmed = status === "done" ? unconfirmedNote(verification) : null;
   const finalReply = turn?.final_reply ?? "";
   const handoff = turn?.handoff ?? summary.handoff ?? null;
@@ -191,13 +193,24 @@ export const TurnItem = memo(function TurnItem({
 
         {turn && <LiveWork turn={turn} />}
 
-        {steers.length > 0 && (
+        {(steers.length > 0 || asides.length > 0) && (
           <div className="tm-steers">
             {steers.map((st, idx) => (
               <div key={`${st.ts}-${idx}`} className="tm-steer-line">
-                <span className="tm-steer-text">You added: {st.text}</span>
+                <span className="tm-steer-text">{st.state === "later" ? "Up next" : st.state === "next" ? "Asked for after this" : "You added"}: {st.text}</span>
               </div>
             ))}
+            {asides.length > 0 && (
+              <details className="tm-asides" data-testid="asides">
+                <summary>You talked meanwhile</summary>
+                {asides.map((a, idx) => (
+                  <div key={`${a.ts}-${idx}`} className="tm-aside">
+                    <p className="tm-aside-you">{a.question}</p>
+                    <p>{a.answer}</p>
+                  </div>
+                ))}
+              </details>
+            )}
           </div>
         )}
 

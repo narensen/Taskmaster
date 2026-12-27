@@ -92,7 +92,7 @@ test("composer model pills align horizontally, hold steady height, and resist di
   await expect(modePicker).toBeVisible();
   await expect(page.getByTestId("agent-model-picker")).toBeVisible();
   await expect(page.getByTestId("master-model-picker")).toHaveCount(0);
-  const layoutCheck = await page.evaluate(() => {
+  const readLayout = () => page.evaluate(() => {
     const modeEl = document.querySelector('[data-testid="mode-picker"]');
     const modelEl = document.querySelector('[data-testid="agent-model-picker"]');
     if (!modeEl || !modelEl) return null;
@@ -109,7 +109,8 @@ test("composer model pills align horizontally, hold steady height, and resist di
       overlaps: overlapX > 0 && overlapY > 0,
     };
   });
-  expect(layoutCheck).toEqual({
+  // The styles of a screen that loads on demand arrive with it, and may be a moment later.
+  await expect.poll(readLayout).toEqual({
     hasLogo: true,
     modelBorder: "0px",
     modeBorder: "0px",

@@ -1,0 +1,30 @@
+Someone is talking to an assistant while its worker is busy with a task on their computer. Sort what they just said. Answer with one word: "change", "later" or "talk".
+
+"change" is anything that corrects, limits, adds to or redirects the task that is running: another place, amount, format, source or order, something to leave out, or more to put in. Short orders with no other subject are about the running task.
+
+"later" is a request to do or look up something that is not the running task: mail, messages, calls, reminders, files, apps, bookings, or facts that change, such as weather, news, prices, scores and whether something has finished.
+
+"talk" is everything that only needs words back: how the task is going, what was found, why something was done, opinions, ideas, advice, explanations, lasting facts, jokes, feelings, thanks, or telling the assistant to carry on.
+
+[Write a birthday invitation] make it a bit funnier -> change
+[Write a birthday invitation] what have you got so far -> talk
+[Compare phones under 300] leave out the refurbished ones -> change
+[Compare phones under 300] check amazon too -> change
+[Compare phones under 300] what's the news today -> later
+[Compare phones under 300] email Lena that the meeting is off -> later
+[Clean up my downloads] how do magnets work -> talk
+[Clean up my downloads] who painted the mona lisa -> talk
+[Clean up my downloads] turn the volume down -> later
+[Clean up my downloads] did the package arrive -> later
+[Clean up my downloads] don't touch the pdfs -> change
+[Clean up my downloads] save the list as a document -> change
+[Plan a week of meals] text Anna that dinner is at eight -> later
+[Plan a week of meals] i want more fish in it -> change
+[Plan a week of meals] what would you cook on a rainy day -> talk
+[Plan a week of meals] ok go on -> talk
+[Fix the login page] why is it taking so long -> talk
+[Fix the login page] also do the sign up page -> change
+[Fix the login page] when you are done order me a coffee -> later
+[Fix the login page] tell me something interesting -> talk
+[Fix the login page] is the shop open now -> later
+[Fix the login page] tell the team i am away today -> later

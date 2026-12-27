@@ -115,6 +115,18 @@ export class NextStore extends StoreCore {
     return false;
   }
 
+  /** Says something to a bot that is busy. Null when it isn't any more, so it is a new message. */
+  async talkTo(sessionId: string, text: string): Promise<string | null> {
+    try {
+      const { say } = await api.talkComputerSession(sessionId, text);
+      void this.fetchSessionDetail(sessionId);
+      return say;
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 409 || err.status === 404)) return null;
+      throw err;
+    }
+  }
+
   resendQueued(id: string) {
     this.markQueuedMessage(id, undefined);
     void this.flushQueuedMessages();

@@ -2937,6 +2937,9 @@ export const api = {
       `/api/computer/sessions/${enc(id)}/ask`,
       { question, allow_model: allowModel },
     ),
+  /** Talk to a bot while it works. It answers at once, passes a change to its work, or keeps something for after. */
+  talkComputerSession: (id: string, text: string) =>
+    call<{ kind: "talk" | "change" | "later"; say: string }>("POST", `/api/computer/sessions/${enc(id)}/talk`, { text }),
   /** Steer a running job; the instruction reaches the worker with its next step. */
   steerComputerSession: (id: string, text: string, clientId?: string) =>
     call<{ outcome: "queued" | "resumed" }>("POST", `/api/computer/sessions/${enc(id)}/steer`, { text, client_id: clientId }),

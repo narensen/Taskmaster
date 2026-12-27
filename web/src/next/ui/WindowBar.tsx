@@ -5,21 +5,38 @@ import { ownTitleBar, windowControls } from "../../desktop";
 const HEADS = ".tm-room-head, .tm-page-head, .tm-settings-nav-head, .tm-settings-detail-head, .tm-window-head, .tm-rail-head, .tm-signin-wrap, .tm-crash, .tm-talk-heard";
 const BUSY = "button, a, input, textarea, select, label, summary, form, [role=button]";
 
-/** The desktop window has no frame of its own: every header moves it, and a double click fills the screen. */
+/** The top of the window, whatever is drawn there: under the 3D view there is no header to take hold of. */
+const TOP = 52;
+
+function movesWindow(e: MouseEvent): boolean {
+  const at = e.target;
+  if (e.button !== 0 || !(at instanceof Element) || at.closest(BUSY)) return false;
+  if (at.closest(HEADS)) return true;
+  // A window that floats over the page, such as a menu, keeps its own clicks.
+  return e.clientY < TOP && !at.closest("[popover], [role=menu], [role=dialog], dialog:not(.tm-talk)");
+}
+
+/** The desktop window has no frame of its own: its top edge and every header move it, and a double click fills the screen. */
 export function useWindowDrag() {
   useEffect(() => {
     if (!ownTitleBar()) return;
     document.documentElement.dataset.ownWindow = "";
     const onDown = (e: MouseEvent) => {
-      const at = e.target;
-      if (e.button !== 0 || !(at instanceof Element) || at.closest(BUSY) || !at.closest(HEADS)) return;
+      if (!movesWindow(e)) return;
       e.preventDefault();
+      e.stopPropagation();
       if (e.detail === 2) windowControls.toggleMaximize();
-      else if (e.detail === 1) windowControls.drag();
+      else windowControls.drag();
     };
-    document.addEventListener("mousedown", onDown);
+    // The 3D view would turn while the window moves.
+    const onPress = (e: PointerEvent) => {
+      if (movesWindow(e)) e.stopPropagation();
+    };
+    document.addEventListener("pointerdown", onPress, true);
+    document.addEventListener("mousedown", onDown, true);
     return () => {
-      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("pointerdown", onPress, true);
+      document.removeEventListener("mousedown", onDown, true);
       delete document.documentElement.dataset.ownWindow;
     };
   }, []);

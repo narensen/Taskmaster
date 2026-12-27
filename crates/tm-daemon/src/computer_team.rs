@@ -424,24 +424,65 @@ fn answered_locally(s: &ComputerSession) -> bool {
 /// Ask the local model whether the words alone are enough to answer. Anything unclear, slow or
 /// missing is work.
 fn local_says_talk_blocking(task: &str, preferred: &str) -> bool {
-    let Some(model) = resolve_fast_ollama_model_blocking(preferred).filter(|m| trusted_local(m)) else { return false };
+    local_label_blocking(triage_messages(include_str!("local_triage.txt"), task), preferred).is_some_and(|said| said == "talk")
+}
+
+/// One word from the local model for messages that end with something to sort. None when it is slow or missing.
+fn local_label_blocking(messages: Vec<Value>, preferred: &str) -> Option<String> {
+    let model = resolve_fast_ollama_model_blocking(preferred).filter(|m| trusted_local(m))?;
     let _gpu = reserve_chat_gpu(&LOCAL_GPU, &CHAT_REQUESTED);
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(4)).build();
     let payload = json!({
         "model": model, "stream": false, "think": false, "keep_alive": "10m",
         // Qwen ships with a penalty on repeated words, which here punishes the right answer.
         "options": { "temperature": 0, "presence_penalty": 0, "num_predict": 4, "num_ctx": 4096 },
-        "messages": triage_messages(task)
+        "messages": messages
     });
-    agent.post(&format!("{}/api/chat", ollama_base_url())).send_json(payload).ok()
-        .and_then(|r| r.into_json::<Value>().ok())
-        .is_some_and(|v| v["message"]["content"].as_str().is_some_and(|said| said.trim().eq_ignore_ascii_case("talk")))
+    let reply = agent.post(&format!("{}/api/chat", ollama_base_url())).send_json(payload).ok()?.into_json::<Value>().ok()?;
+    Some(reply["message"]["content"].as_str()?.trim().to_ascii_lowercase())
+}
+
+/// What a person said to a bot that is busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaidMidRun {
+    /// Only needs words back.
+    Talk,
+    /// About the work that is running.
+    Change,
+    /// Something else to do, which waits until this work has ended.
+    Later,
+}
+
+fn is_question(said: &str) -> bool {
+    let first = said.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    matches!(first.as_str(), "what" | "how" | "why" | "who" | "where" | "when" | "which")
+}
+
+/// Without a model nothing said may be lost, so all but a plain question goes to the worker.
+fn sort_said_blocking(task: &str, said: &str, cfg: &ComputerSettings) -> SaidMidRun {
+    let low = said.to_lowercase().replace('’', "'");
+    const AFTER: [&str; 9] = ["after that", "after this", "when you finish", "when you're done", "when you are done", "once you finish", "once you're done", "once you are done", "when that's done"];
+    if AFTER.iter().any(|a| low.starts_with(a) || low.starts_with(&format!("and {a}"))) && !low.ends_with('?') {
+        return SaidMidRun::Later;
+    }
+    let about: String = task.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+    let label = cfg
+        .fast_chat_enabled
+        .then(|| local_label_blocking(triage_messages(include_str!("talk_triage.txt"), &format!("[{about}] {said}")), &cfg.fast_chat_model))
+        .flatten();
+    match label.as_deref() {
+        Some("talk") => SaidMidRun::Talk,
+        Some("later") => SaidMidRun::Later,
+        Some("change") => SaidMidRun::Change,
+        _ if said.trim_end().ends_with('?') || is_question(said) || crate::bot_jobs::is_progress_question(said) => SaidMidRun::Talk,
+        _ => SaidMidRun::Change,
+    }
 }
 
 /// The instruction, then each "message -> label" line of the file as a turn already answered.
 /// Examples given as turns sort far better than the same examples written in the instruction.
-fn triage_messages(task: &str) -> Vec<Value> {
-    let file = include_str!("local_triage.txt");
+fn triage_messages(file: &str, task: &str) -> Vec<Value> {
     let system: Vec<&str> = file.lines().filter(|l| !l.contains(" -> ")).collect();
     let mut messages = vec![json!({ "role": "system", "content": system.join("\n").trim() })];
     for (said, kind) in file.lines().filter_map(|l| l.split_once(" -> ")) {
@@ -2819,6 +2860,91 @@ impl ComputerTeamManager {
         }
     }
 
+    /// Talk to a bot that is busy. The worker is only touched when the words are about its work;
+    /// anything else that needs doing waits for its turn. None when nothing runs under this id.
+    pub async fn talk(self: &Arc<Self>, id: &str, said: &str) -> Option<(SaidMidRun, String)> {
+        let said = said.trim();
+        let (task, facts, bot) = {
+            let sessions = self.sessions.lock().unwrap();
+            let s = sessions.get(id).filter(|s| s.status == "running")?;
+            let screen = crate::computer_use::last_capture().map(|(_, info)| info);
+            let recent: Vec<String> = s.steps.iter().rev().take(10).rev().map(|st| st.summary.clone()).collect();
+            let before = s.parent_session_id.as_deref().and_then(|p| sessions.get(p)).map(|p| (p.task.as_str(), p.final_reply.as_str()));
+            (s.task.clone(), crate::bot_jobs::talk_facts(&s.task, &job_view(s, unix_now(), screen.as_deref()), &s.job, &recent, before), s.bot_name.clone())
+        };
+        let cfg = load_computer_settings();
+        let (about, words, sort_cfg) = (task, said.to_string(), cfg.clone());
+        let kind = tokio::task::spawn_blocking(move || sort_said_blocking(&about, &words, &sort_cfg)).await.unwrap_or(SaidMidRun::Change);
+        match kind {
+            SaidMidRun::Change => match self.steer(id, said.to_string()) {
+                // It ended while this was being sorted: the caller sends it as a new message.
+                SteerOutcome::Rejected => None,
+                _ => Some((kind, "Okay, I’ll change that.".into())),
+            },
+            SaidMidRun::Later => {
+                if !self.keep_for_later(id, said) {
+                    return None;
+                }
+                Some((kind, "I’ll do that next, right after this.".into()))
+            }
+            SaidMidRun::Talk => {
+                let answer = if cfg.fast_chat_enabled {
+                    let system = crate::bot_jobs::talk_system(&bot);
+                    fast_local_ollama_chat(&system, &format!("{facts}\nThe user now says: {said}"), &cfg.fast_chat_model, |_, _| {})
+                        .await
+                        .map(|(reply, _)| crate::bot_jobs::without_promises(&sanitize_final_reply(reply.trim())))
+                        .filter(|reply| !reply.is_empty())
+                } else {
+                    None
+                };
+                let aside = match answer {
+                    Some(text) => self.record_aside(id, said, text.chars().take(800).collect(), "local-fast"),
+                    None => self.ask(id, said, true).await?,
+                };
+                Some((kind, aside.answer))
+            }
+        }
+    }
+
+    /// Something to do once this job has ended. False when it has ended already.
+    fn keep_for_later(&self, id: &str, said: &str) -> bool {
+        let mut kept = false;
+        self.update_session(id, |s| {
+            if s.status == "running" {
+                kept = true;
+                s.job.steers.push(crate::bot_jobs::SteerNote { ts: unix_now(), text: said.into(), state: "later".into() });
+            }
+        });
+        if kept {
+            self.persist_history();
+        }
+        kept
+    }
+
+    /// A job has ended: what was kept for later, and notes the worker never got to read, become the next turn.
+    fn start_kept(self: &Arc<Self>, id: &str, ctx: SteerLaunchCtx) {
+        let mut kept: Vec<String> = Vec::new();
+        self.update_session(id, |s| {
+            if s.status == "done" || s.status == "failed" {
+                for note in s.job.steers.iter_mut().filter(|n| n.state == "later" || n.state == "queued") {
+                    note.state = "next".into();
+                    kept.push(note.text.clone());
+                }
+            }
+        });
+        let Some(done) = self.get(id).filter(|_| !kept.is_empty()) else { return };
+        let mode = self.target_of(id).unwrap_or_default().mode_str();
+        let prompt = kept.join("\n");
+        let origin = if crate::virtual_desktop::person_asks_for_host_screen(&prompt) { Origin::user() } else { Origin::user().on_desktop(mode) };
+        let _guard = ctx.rt.enter();
+        if let Err(err) = self.start_for_bot_from(
+            origin, prompt, crate::usage::canonical_provider(&done.harness), done.model, Some(id.to_string()), Vec::new(),
+            ctx.project, ctx.live, ctx.records, done.chain_depth.saturating_add(1), Some(done.bot_id),
+        ) {
+            crate::log::note(&format!("computer {id}: what was kept for later did not start: {err:#}"));
+        }
+    }
+
     fn record_aside(&self, id: &str, question: &str, answer: String, source: &str) -> crate::bot_jobs::Aside {
         let aside = crate::bot_jobs::Aside {
             ts: unix_now(),
@@ -3237,6 +3363,10 @@ impl ComputerTeamManager {
                     ));
                 }
             }
+            for a in prev.job.asides.iter().rev().take(6).rev() {
+                let clip = |text: &str| text.chars().take(240).collect::<String>();
+                lines.push(format!("  Said meanwhile. User: {} / You: {}", clip(&a.question), clip(&a.answer)));
+            }
             if !prev.final_reply.is_empty() {
                 let clip: String = prev.final_reply.chars().take(reply_room(idx)).collect();
                 lines.push(format!("  Assistant: {clip}"));
@@ -3558,10 +3688,13 @@ impl ComputerTeamManager {
             mgr.turn_ends.lock().unwrap().remove(&run_id);
             mgr.handles.lock().unwrap().remove(&run_id);
             let paused_retry_at = mgr.settle_paused(&run_id);
-            if let Some(ctx) = mgr.steer_ctx.lock().unwrap().remove(&run_id)
-                && mgr.sessions.lock().unwrap().get(&run_id).is_some_and(|s| s.status == "paused")
-            {
-                mgr.paused_ctx.lock().unwrap().insert(run_id.clone(), ctx);
+            let ctx = mgr.steer_ctx.lock().unwrap().remove(&run_id);
+            if let Some(ctx) = ctx {
+                if mgr.sessions.lock().unwrap().get(&run_id).is_some_and(|s| s.status == "paused") {
+                    mgr.paused_ctx.lock().unwrap().insert(run_id.clone(), ctx);
+                } else {
+                    mgr.start_kept(&run_id, ctx);
+                }
             }
             if let Some(retry_at) = paused_retry_at {
                 mgr.schedule_paused_retry(&run_id, retry_at);
@@ -9490,6 +9623,59 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn talking_to_a_busy_bot_loses_nothing_and_leaves_its_worker_alone() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "s-talk");
+        assert!(mgr.keep_for_later("s-talk", "email Sam"));
+        assert!(mgr.steer_inbox.lock().unwrap().is_empty(), "what waits for later never reaches the running worker");
+        mgr.record_aside("s-talk", "do you like jazz", "I do.".into(), "local-fast");
+        let snap = mgr.get("s-talk").unwrap();
+        assert_eq!((snap.status.as_str(), snap.job.steers[0].state.as_str()), ("running", "later"));
+        assert!(!worker.is_finished());
+        // The next turn knows what was said while this one ran.
+        let ctx = mgr.build_history_context("taskmaster-pa", Some("s-talk"), "next");
+        assert!(ctx.contains("do you like jazz") && ctx.contains("I do."), "{ctx}");
+        mgr.update_session("s-talk", |s| s.status = "done".into());
+        assert!(!mgr.keep_for_later("s-talk", "too late"));
+        assert!(mgr.talk("s-talk", "hello").await.is_none(), "an ended job takes a new message instead");
+        worker.abort();
+
+        // With no model, a question is answered and everything else reaches the worker.
+        let off = ComputerSettings { fast_chat_enabled: false, ..Default::default() };
+        assert_eq!(sort_said_blocking("Book a hotel", "what have you found", &off), SaidMidRun::Talk);
+        assert_eq!(sort_said_blocking("Book a hotel", "with breakfast please", &off), SaidMidRun::Change);
+        assert_eq!(sort_said_blocking("Book a hotel", "When you’re done, email Sam", &off), SaidMidRun::Later);
+        let sorted = triage_messages(include_str!("talk_triage.txt"), "x");
+        assert!(sorted.len() > 30 && !sorted[0]["content"].as_str().unwrap().contains(" -> "));
+    }
+
+    /// Run with `--ignored --nocapture` where Ollama has a small model.
+    #[tokio::test]
+    #[ignore = "needs a local chat model"]
+    async fn a_busy_bot_talks_with_the_local_model() {
+        save_computer_settings(ComputerSettings { fast_chat_enabled: true, ..Default::default() }).unwrap();
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "s-live");
+        mgr.update_session("s-live", |s| s.task = "Find three quiet hotels in Lisbon under 150 euros and compare them".into());
+        mgr.add_milestone("s-live", "Opened booking.com", "progress");
+        mgr.add_milestone("s-live", "Shortlisted Casa Azul at 120 euros", "progress");
+        let mut wrong = Vec::new();
+        for (want, said) in [
+            (SaidMidRun::Talk, "hey how is it going"), (SaidMidRun::Talk, "what have you found so far"), (SaidMidRun::Change, "only ones with breakfast please"),
+            (SaidMidRun::Talk, "by the way, should I learn the guitar at thirty"), (SaidMidRun::Talk, "which instrument did I just ask about"),
+            (SaidMidRun::Later, "email Sam that I'll be late"), (SaidMidRun::Talk, "tell me a joke"), (SaidMidRun::Talk, "what did I ask you to do after this"),
+        ] {
+            let began = Instant::now();
+            let (kind, say) = mgr.talk("s-live", said).await.unwrap();
+            println!("{:>5} ms {kind:?} | {said} | {say}", began.elapsed().as_millis());
+            if kind != want { wrong.push(said); }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert!(!worker.is_finished());
+        worker.abort();
+    }
+
+    #[tokio::test]
     async fn steering_queues_for_the_next_tool_result_instead_of_restarting() {
         let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
         let worker = running_job(&mgr, "s-steer");
@@ -9815,7 +10001,7 @@ for line in sys.stdin:
         assert!(!maybe_talk("ok cool", "Shall I book the table for two?", false, &bot, &cfg), "an answer to the bot's question is not small talk");
         assert!(!maybe_talk("nothing happened", "Sent the file.", true, &bot, &cfg), "a few words after work are about the work");
         assert!(maybe_talk("nothing happened", "Good morning.", false, &bot, &cfg));
-        let sorted = triage_messages("hi there");
+        let sorted = triage_messages(include_str!("local_triage.txt"), "hi there");
         assert!(sorted.len() > 10 && sorted[1]["role"] == "user" && sorted[2]["role"] == "assistant");
         assert!(!sorted[0]["content"].as_str().unwrap().contains(" -> "));
         assert_eq!(sorted.last().unwrap()["content"], "hi there");

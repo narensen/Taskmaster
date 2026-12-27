@@ -82,6 +82,17 @@
   overflow-y: auto;
 }
 .tm-talk-state { margin: 0; font-size: var(--text-sm); color: var(--ink-secondary); }
+/* The work goes on while you talk. */
+.tm-talk-work {
+  display: inline-flex; align-items: center; gap: 8px; margin: 10px 0 0; padding: 5px 13px 5px 11px;
+  max-width: min(44ch, 86vw); border-radius: 999px; font-size: var(--text-sm); color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+.tm-talk-work + * { margin-top: 12px; }
+.tm-talk-pulse { flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: tm-talk-pulse 1.6s ease-in-out infinite; }
+@keyframes tm-talk-pulse { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) { .tm-talk-pulse { animation: none; } }
+:root[data-motion="reduced"] .tm-talk-pulse { animation: none; }
 .tm-talk-saying {
   margin: 12px auto 0;
   max-width: 32ch;

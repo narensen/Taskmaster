@@ -11,12 +11,14 @@ let files;
 let gate;
 let voice;
 let routing;
+let words;
 before(async () => {
   server = await createServer({ root: WEB_ROOT, server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "error" });
   follow = await server.ssrLoadModule("/src/next/room/follow.ts");
   files = await server.ssrLoadModule("/src/next/ui/files.ts");
   gate = await server.ssrLoadModule("/src/voiceGate.ts");
   voice = await server.ssrLoadModule("/src/voice.ts");
+  words = await server.ssrLoadModule("/src/voiceWords.ts");
   routing = await server.ssrLoadModule("/src/voiceRouting.ts");
 });
 after(() => server?.close());
@@ -97,6 +99,23 @@ describe("telling a voice from the room", () => {
     assert.ok(voice.isOwnEcho("all", "Oh, that is all I have."));
     assert.ok(!voice.isOwnEcho("stop", "Oh, that is all I have."));
     assert.ok(!voice.isOwnEcho("", "Oh, that is all I have."));
+  });
+});
+
+describe("someone talking over the bot", () => {
+  const said = "I compared the three hotels you liked, and the one near the river is the best value. It has breakfast, a quiet courtyard, and it is a ten minute walk from the old town.";
+  it("is told from the bot by the words", () => {
+    // What the microphone really caught, as read by the engine on this computer.
+    for (const own of ["", "One near the river is the best value. It has breakfast.", "is the best value. It has breakfast quite", "is the best value. It has breakfast, quiet cordial", "Best value. It has breakfast, a quiet courtyard."])
+      assert.equal(words.personIn(own, said), 0, own);
+    for (const person of ["Stop.", "Wait, what?", "The river is the best value. It has breakfast. Stop.", "is the best value. It has breakfast. Wait, what about parking?", "Which one is closest to the beach?"])
+      assert.equal(words.personIn(person, said), 2, person);
+    assert.ok(words.personIn("no the other", "It is a no from me") > 0);
+  });
+  it("is quoted without the bot's own words", () => {
+    assert.equal(words.withoutOwnWords("is the best value. It has breakfast. No, I meant the other one.", said), "No, I meant the other one.");
+    assert.equal(words.withoutOwnWords("What about the old one?", said), "What about the old one?");
+    assert.equal(words.withoutOwnWords("Stop.", said), "Stop.");
   });
 });
 

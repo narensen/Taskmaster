@@ -168,6 +168,12 @@ export class InterruptGate {
     return this.fired;
   }
 
+  /** Ready to fire again, with what it learned. */
+  rearm() {
+    this.fired = false;
+    this.hits.length = 0;
+  }
+
   private read(f: GateFrame) {
     this.frames++;
     const out = this.playing();
@@ -175,7 +181,11 @@ export class InterruptGate {
     // The first half second of the first reply only listens to the room.
     const learning = this.fresh && this.frames <= 25;
     const over = !learning && f.voiced && f.rms > Math.max(0.016, this.echo.ratio * out * 2);
-    if (!over && ratio > 0) this.echo.ratio = Math.max(this.echo.ratio * 0.998, Math.min(ratio, 2));
+    // Learned fast at first and slowly later, or a person trying to cut in would be taken for echo.
+    if (!over && ratio > 0) {
+      const known = this.echo.ratio;
+      this.echo.ratio = learning || ratio < known ? Math.max(known * 0.998, Math.min(ratio, 2)) : known + (Math.min(ratio, 2) - known) * 0.03;
+    }
     this.hits.push(over);
     if (this.hits.length > 10) this.hits.shift();
     if (this.hits.filter(Boolean).length >= 6) this.fired = true;

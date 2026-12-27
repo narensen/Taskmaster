@@ -1746,7 +1746,7 @@ async fn collect_snapshot(
 
     // Runs (active + top 12 most recent)
     let listed = body_of(
-        crate::api::list_runs(State(app.clone()), Query(crate::api::RunsQuery::default())).await,
+        crate::api::list_runs(State(app.clone()), Query(crate::api::RunsQuery::default()), axum::http::HeaderMap::new()).await,
     )
     .await
     .unwrap_or_else(|_| json!({ "runs": [] }));
@@ -1796,7 +1796,7 @@ async fn collect_snapshot(
     }
 
     // Computer capabilities, sessions & conditional screen preview upload
-    let comp_caps = body_of(crate::api::ops::computer_status(State(app.clone())).await)
+    let comp_caps = body_of(crate::api::ops::computer_status(State(app.clone()), axum::http::HeaderMap::new()).await)
         .await
         .unwrap_or_else(|_| json!({}));
     let comp_enabled = comp_caps["enabled"].as_bool().unwrap_or(false);
@@ -2617,7 +2617,7 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
         }
         "computer.status" => {
             let capabilities = body_of(
-                crate::api::ops::computer_status(State(app.clone())).await,
+                crate::api::ops::computer_status(State(app.clone()), axum::http::HeaderMap::new()).await,
             )
             .await?;
             let chrome_extension = crate::chrome_extension::ChromeExtensionHub::global().status();

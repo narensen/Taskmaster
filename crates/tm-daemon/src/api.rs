@@ -2393,7 +2393,11 @@ pub(crate) struct RunsQuery {
     since: Option<u64>,
 }
 
-pub(crate) async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<RunsQuery>) -> Reply {
+pub(crate) async fn list_runs(
+    State(app): State<Arc<App>>,
+    Query(query): Query<RunsQuery>,
+    headers: HeaderMap,
+) -> Reply {
     let project = app.project();
     let records = app.records();
     let run_ids = records.run_ids()?;
@@ -2471,8 +2475,20 @@ pub(crate) async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<R
             .collect();
         ok(json!({ "runs": delta_runs, "seq": seq, "all_ids": all_ids, "delta": true }))
     } else {
+        let etag = format!("W/\"runs-{seq}\"");
+        if etag_matches(&headers, &etag) {
+            return Ok((
+                StatusCode::NOT_MODIFIED,
+                [(header::ETAG, etag.as_str()), (header::CACHE_CONTROL, "no-cache")],
+            )
+                .into_response());
+        }
         let runs: Vec<Value> = pairs.into_iter().map(|(_, _, v)| v).collect();
-        ok(json!({ "runs": runs, "seq": seq }))
+        let bytes = axum::body::Bytes::from(
+            serde_json::to_vec(&json!({ "runs": runs, "seq": seq }))
+                .unwrap_or_else(|_| b"{\"runs\":[],\"seq\":0}".to_vec()),
+        );
+        json_bytes_reply(&headers, Some(&etag), bytes)
     }
 }
 

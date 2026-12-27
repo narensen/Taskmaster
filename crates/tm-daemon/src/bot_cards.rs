@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -122,6 +123,7 @@ struct CardsDisk {
 pub struct BotCardsStore {
     path: Option<PathBuf>,
     cards: Mutex<Vec<Card>>,
+    rev: AtomicU64,
 }
 
 static GLOBAL_CARDS: OnceLock<Arc<BotCardsStore>> = OnceLock::new();
@@ -143,7 +145,12 @@ impl BotCardsStore {
         Self {
             path,
             cards: Mutex::new(cards),
+            rev: AtomicU64::new(1),
         }
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev.load(Ordering::Acquire)
     }
 
     pub fn for_test(path: PathBuf) -> Self {
@@ -151,6 +158,7 @@ impl BotCardsStore {
     }
 
     fn persist_locked(&self, list: &[Card]) {
+        self.rev.fetch_add(1, Ordering::Release);
         if let Some(ref path) = self.path {
             write_json_atomic(path, &CardsDisk { cards: list.to_vec() });
         }
@@ -574,6 +582,7 @@ struct PagesDisk {
 pub struct BotPagesStore {
     path: Option<PathBuf>,
     pages: Mutex<Vec<BotPage>>,
+    rev: AtomicU64,
 }
 
 static GLOBAL_PAGES: OnceLock<Arc<BotPagesStore>> = OnceLock::new();
@@ -595,7 +604,12 @@ impl BotPagesStore {
         Self {
             path,
             pages: Mutex::new(pages),
+            rev: AtomicU64::new(1),
         }
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev.load(Ordering::Acquire)
     }
 
     pub fn for_test(path: PathBuf) -> Self {
@@ -603,6 +617,7 @@ impl BotPagesStore {
     }
 
     fn persist_locked(&self, list: &[BotPage]) {
+        self.rev.fetch_add(1, Ordering::Release);
         if let Some(ref path) = self.path {
             write_json_atomic(path, &PagesDisk { pages: list.to_vec() });
         }
@@ -1578,5 +1593,20 @@ mod tests {
         let tasks = BotTasksStore::open(None);
         let t = tasks.create_for_session("bot-alive", "s-1", "", "Queued task: Summarize quarterly report");
         assert_eq!(t.title, "Summarize quarterly report");
+    }
+
+    #[test]
+    fn cards_and_pages_revisions_advance_on_mutation() {
+        let cards = BotCardsStore::open(None);
+        let r0 = cards.rev();
+        cards.create(serde_json::from_value(json!({
+            "id": "rev-1", "bot_id": "bot-a", "kind": "question", "prompt": "Go?", "created_at": 1, "status": "open"
+        })).unwrap());
+        assert!(cards.rev() > r0);
+
+        let pages = BotPagesStore::open(None);
+        let p0 = pages.rev();
+        pages.publish("bot-a".into(), None, "Title".into(), "Body".into(), "Sum".into(), Vec::new());
+        assert!(pages.rev() > p0);
     }
 }

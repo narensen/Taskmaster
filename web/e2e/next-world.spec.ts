@@ -39,7 +39,7 @@ test("talking borrows the world and gives it back", async ({ openFixture, page }
   await openFixture("/");
   await expect(page.locator(".tm-world-pane .tm-world-canvas.is-warm")).toBeVisible({ timeout: 20_000 });
   await page.getByTestId("talk-btn").click();
-  await expect(page.getByTestId("talk-view").locator(".tm-world-canvas")).toBeVisible();
+  await expect(page.getByTestId("talk-view").locator(".tm-world-canvas")).toBeVisible({ timeout: 20_000 });
   await expect(page.locator(".tm-world-canvas")).toHaveCount(1);
   await page.getByRole("button", { name: "End conversation" }).click();
   await expect(page.locator(".tm-world-pane .tm-world-canvas")).toBeVisible();

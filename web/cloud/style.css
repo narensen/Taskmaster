@@ -855,6 +855,8 @@ body {
 .task-voice { display:flex; flex-direction:column; gap:12px; }
 .task-log { overflow:auto; max-height:38dvh; min-height:20dvh; overflow-wrap:anywhere; line-height:1.5; }
 .task-voice .phone-actions { padding:0; }
+.task-hearing { position:relative; overflow:hidden; isolation:isolate; }
+.task-level { position:absolute; inset:0; z-index:-1; background:currentColor; opacity:.14; transform:scaleX(0); transform-origin:left; }
 .cloud-app:has(.task-voice) .cloud-nav { visibility:hidden; }
 
 /* ==========================================================================

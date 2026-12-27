@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { AudioLines } from "lucide-react";
 import { VoiceTasks, taskReport } from "../../mobile/src/voice/tasks";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
+import { base64Of, openEars, type Ears } from "./listen";
 import { useSheetDismiss } from "./sheet";
+import { speakable, speechPieces } from "../src/voiceRouting";
 
 type Recognition = {
   start(): void;
@@ -15,6 +17,9 @@ type SpeechWindow = Window & {
   SpeechRecognition?: new () => Recognition;
   webkitSpeechRecognition?: new () => Recognition;
 };
+
+/** A computer that has not sent its voice by now is not going to: the phone speaks instead. */
+const VOICE_WAIT_MS = 7000;
 
 export function TaskVoice({
   client,
@@ -31,6 +36,12 @@ export function TaskVoice({
   const mic = useRef<Recognition | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const version = useRef(0);
+  const ears = useRef<Ears | null>(null);
+  const sound = useRef<AudioContext | null>(null);
+  const playing = useRef<(() => void) | null>(null);
+  const meter = useRef<HTMLSpanElement>(null);
+  /** The computer could not listen, or not speak, so the browser does it from here on. */
+  const browser = useRef({ ears: false, voice: false });
   const sheetRef = useRef<HTMLElement>(null);
   const veilRef = useRef<HTMLDivElement>(null);
   useSheetDismiss(sheetRef, veilRef, close);
@@ -45,14 +56,73 @@ export function TaskVoice({
     const capture = mic.current;
     mic.current = null;
     capture?.abort();
+    ears.current?.cancel();
+    ears.current = null;
+    playing.current?.();
     window.speechSynthesis?.cancel();
     setPhase("Ready");
   }
-  function reply(text: string, speak: boolean) {
+  /** The bot's own voice from the computer, one piece ahead of the one that plays. */
+  async function sayFromComputer(text: string, id: number) {
+    const ctx = sound.current;
+    if (!ctx || browser.current.voice) return false;
+    const pieces = speechPieces(speakable(text));
+    const fetch = async (piece: string) => {
+      const { wavBase64 } = await client.synthesizeSpeech(piece);
+      return ctx.decodeAudioData(Uint8Array.from(atob(wavBase64), (c) => c.charCodeAt(0)).buffer);
+    };
+    let next = pieces.length ? fetch(pieces[0]!) : null;
+    next?.catch(() => {});
+    for (let i = 0; next; i++) {
+      let buffer: AudioBuffer;
+      try {
+        let late = 0;
+        buffer = await Promise.race([
+          next,
+          new Promise<never>((_, no) => (late = window.setTimeout(() => no(new Error("The voice took too long.")), VOICE_WAIT_MS))),
+        ]).finally(() => clearTimeout(late));
+      } catch {
+        browser.current.voice = i === 0;
+        return i > 0;
+      }
+      if (version.current !== id) return true;
+      next = i + 1 < pieces.length ? fetch(pieces[i + 1]!) : null;
+      next?.catch(() => {});
+      setPhase("Speaking");
+      await new Promise<void>((resolve) => {
+        const node = ctx.createBufferSource();
+        node.buffer = buffer;
+        node.connect(ctx.destination);
+        node.onended = () => resolve();
+        playing.current = () => {
+          node.onended = null;
+          node.stop();
+          resolve();
+        };
+        node.start();
+      });
+      playing.current = null;
+      if (version.current !== id) return true;
+    }
+    return true;
+  }
+  async function reply(text: string, speak: boolean) {
     append(text);
     setPhase("Ready");
-    if (!speak || !window.speechSynthesis) return;
+    if (!speak) return;
     const id = version.current;
+    if (sound.current && !browser.current.voice) setPhase("Preparing the reply");
+    if (await sayFromComputer(text, id)) {
+      // A conversation goes on by itself. It waits for a tap only when the microphone is not ours to open.
+      if (version.current === id) {
+        setPhase("Ready");
+        if (!browser.current.ears) void listen();
+      }
+      return;
+    }
+    if (version.current !== id) return;
+    setPhase("Ready");
+    if (!window.speechSynthesis) return;
     const utterance = new SpeechSynthesisUtterance(text.slice(0, 1800));
     utterance.onend = utterance.onerror = () => {
       if (version.current === id) setPhase("Ready");
@@ -84,17 +154,58 @@ export function TaskVoice({
               .slice(0, 3000),
           )
         ).answer;
-      if (version.current === id) reply(answer, speak);
+      if (version.current === id) void reply(answer, speak);
     } catch {
       if (version.current === id)
-        reply(
+        void reply(
           "I couldn't reach your computer. Check History before retrying.",
           speak,
         );
     }
   }
-  function listen() {
-    if (!Recognizer) return;
+  async function listen() {
+    interrupt();
+    setAudio(true);
+    if (browser.current.ears) return listenInBrowser();
+    const id = version.current;
+    setPhase("Opening the microphone");
+    try {
+      // Made inside the tap, or a phone keeps it silent.
+      const ctx = (sound.current ??= new AudioContext());
+      void ctx.resume();
+      const open = await openEars(ctx, (level) => {
+        if (meter.current) meter.current.style.transform = `scaleX(${Math.min(1, level).toFixed(3)})`;
+      });
+      if (version.current !== id) return open.cancel();
+      ears.current = open;
+    } catch {
+      if (version.current !== id) return;
+      browser.current.ears = true;
+      return listenInBrowser();
+    }
+    setPhase("Listening");
+    const said = await ears.current.done;
+    if (version.current !== id) return;
+    ears.current = null;
+    if (!said) return setPhase("Ready");
+    setPhase("Understanding");
+    try {
+      const text = await client.transcribeAudio(await base64Of(said), "audio/wav", "voice.wav");
+      if (version.current !== id) return;
+      if (text) void submit(text, true);
+      else void listen();
+    } catch {
+      if (version.current !== id) return;
+      setPhase("Ready");
+      append("Your computer couldn’t be reached to understand that. Try again, or type below.");
+    }
+  }
+  function listenInBrowser() {
+    if (!Recognizer) {
+      setPhase("Ready");
+      append("Speech unavailable. Check microphone access or type below.");
+      return;
+    }
     interrupt();
     const rec = new Recognizer();
     mic.current = rec;
@@ -135,8 +246,11 @@ export function TaskVoice({
       if (document.hidden || !work.session) return;
       const result = await work.poll(client);
       if (alive && result) {
-        if (!document.hidden && state.current.phase === "Ready")
-          reply(result, state.current.audio);
+        const free = state.current.phase === "Ready" || (state.current.phase === "Listening" && ears.current?.heard() === false);
+        if (!document.hidden && free) {
+          interrupt();
+          void reply(result, state.current.audio);
+        }
         else append(result);
       }
     }, 2000);
@@ -146,6 +260,8 @@ export function TaskVoice({
       document.removeEventListener("visibilitychange", hide);
       work.discard();
       interrupt();
+      void sound.current?.close();
+      sound.current = null;
     };
   }, [client, work]);
   useEffect(() => {
@@ -202,20 +318,24 @@ export function TaskVoice({
           <button disabled={!draft.trim()}>Send</button>
         </form>
         <small>
-          {Recognizer
+          {browser.current.ears && Recognizer
             ? "Your browser may send speech to its recognition provider."
-            : "Speech recognition is unavailable in this browser. You can type tasks."}
+            : "Your computer turns your speech into text."}
         </small>
         <div className="phone-actions">
-          {phase !== "Ready" ? (
+          {phase === "Listening" && ears.current ? (
+            <button className="task-hearing" onClick={() => ears.current?.finish()}>
+              <span className="task-level" ref={meter} aria-hidden="true" />
+              <AudioLines size={19} />
+              Listening · Tap when done
+            </button>
+          ) : phase !== "Ready" ? (
             <button onClick={interrupt}>{phase} · Interrupt</button>
           ) : (
-            Recognizer && (
-              <button onClick={listen}>
-                <AudioLines size={19} />
-                Tap to speak
-              </button>
-            )
+            <button onClick={() => void listen()}>
+              <AudioLines size={19} />
+              Tap to speak
+            </button>
           )}
           {work.session && (
             <button onClick={() => void submit("task status")}>

@@ -617,6 +617,8 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             );
         }
     }
+    // Displays and browsers an earlier daemon left behind when it was killed.
+    tokio::task::spawn_blocking(tm_daemon::virtual_desktop::cleanup_stale_virtual_processes);
     let server = start_server(&args, bind).await?;
     if wait_for_shutdown().await? == Shutdown::HandOff {
         let kept = server.hand_off().await;
@@ -624,6 +626,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         HANDED_OFF.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     drop(server);
+    let _ = tokio::task::spawn_blocking(tm_daemon::virtual_desktop::stop_all).await;
     Ok(())
 }
 

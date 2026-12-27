@@ -1879,13 +1879,19 @@ async fn collect_snapshot(
     // In Virtual Computer mode, live frames come from the isolated Xvfb display.
     // In Host mode, NEVER poll the user's real screen every 2s in the background —
     // only relay frames already captured by an active agent/user action.
-    let in_virtual = crate::virtual_desktop::active_virtual_display().is_some();
+    // The computer of the bot working now, else the main bot's if that is on.
+    let screen_of = match app.computer_team.working_target() {
+        Some(target) => target,
+        None => crate::virtual_desktop::legacy_default_target(),
+    };
+    let in_virtual = screen_of.active_display().is_some();
     let mut screen_upload: Option<(String, String, Vec<u8>)> = None;
     let mut next_hash = prev_screen_hash.map(str::to_string);
     if in_virtual {
         let prev = prev_screen_hash.map(str::to_string);
         if let Ok(Ok(preview)) = tokio::task::spawn_blocking(move || {
-            crate::computer_use::capture_screen_preview(prev.as_deref())
+            // Only looking: the bot's own idea of its screen stays as it was.
+            crate::virtual_desktop::with_target_sync(screen_of, || crate::computer_use::watch_frame(prev.as_deref()))
         })
         .await
         {
@@ -1900,7 +1906,7 @@ async fn collect_snapshot(
     } else if comp_working {
         let prev = prev_screen_hash.map(str::to_string);
         if let Ok(Some(preview)) = tokio::task::spawn_blocking(move || {
-            crate::computer_use::cached_screen_preview(prev.as_deref())
+            crate::virtual_desktop::with_target_sync(screen_of, || crate::computer_use::cached_screen_preview(prev.as_deref()))
         })
         .await
         {

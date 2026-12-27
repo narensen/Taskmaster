@@ -54,21 +54,61 @@ impl Default for ScreenCoordSpace {
     }
 }
 
-static LAST_CAPTURE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
-static LAST_CAPTURE_RAW: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
-/// One recently encoded preview shared by viewers polling in the same frame window.
-static LAST_PREVIEW: OnceLock<Mutex<Option<(std::time::Instant, ScreenPreview)>>> = OnceLock::new();
-static LAST_CAPTURE_OCR: OnceLock<Mutex<Option<Vec<CachedOcrWord>>>> = OnceLock::new();
-static LAST_CAPTURE_SPACE: OnceLock<Mutex<Option<ScreenCoordSpace>>> = OnceLock::new();
-static LAST_AGENT_FRAME_HASH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static SESSION_SCALE_CACHE: OnceLock<Mutex<Option<(bool, f64)>>> = OnceLock::new();
-static LAST_CAPTURE_STALE: AtomicBool = AtomicBool::new(true);
-static LAST_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
+/// What was last seen on one computer. Each bot's computer and the person's screen has its own, so
+/// one bot never clicks by the coordinates or the text of another's screen.
+struct CaptureState {
+    shot: Mutex<Option<(String, String)>>,
+    raw: Mutex<Option<Vec<u8>>>,
+    /// One recently encoded preview shared by viewers polling in the same frame window.
+    preview: Mutex<Option<(std::time::Instant, ScreenPreview)>>,
+    watched: Mutex<Option<(std::time::Instant, ScreenPreview)>>,
+    ocr: Mutex<Option<Vec<CachedOcrWord>>>,
+    space: Mutex<Option<ScreenCoordSpace>>,
+    agent_frame_hash: Mutex<Option<String>>,
+    scale: Mutex<Option<(bool, f64)>>,
+    dims: Mutex<Option<(u32, u32)>>,
+    stale: AtomicBool,
+    at_ms: AtomicU64,
+}
+
+/// The state of the computer the current work targets. One small record per computer ever used,
+/// kept for the life of the daemon; the frames inside are dropped when that computer stops.
+fn seen() -> &'static CaptureState {
+    seen_on(&crate::virtual_desktop::current_target())
+}
+
+fn seen_on(target: &crate::virtual_desktop::ComputerTarget) -> &'static CaptureState {
+    static ALL: OnceLock<Mutex<std::collections::HashMap<crate::virtual_desktop::ComputerTarget, &'static CaptureState>>> = OnceLock::new();
+    let mut all = ALL.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(state) = all.get(target) {
+        return state;
+    }
+    let state: &'static CaptureState = Box::leak(Box::new(CaptureState {
+        shot: Mutex::default(),
+        raw: Mutex::default(),
+        preview: Mutex::default(),
+        watched: Mutex::default(),
+        ocr: Mutex::default(),
+        space: Mutex::default(),
+        agent_frame_hash: Mutex::default(),
+        scale: Mutex::default(),
+        dims: Mutex::default(),
+        stale: AtomicBool::new(true),
+        at_ms: AtomicU64::new(0),
+    }));
+    all.insert(target.clone(), state);
+    state
+}
+
+/// The size of the screen last seen on the current computer.
+pub(crate) fn screen_dims() -> &'static Mutex<Option<(u32, u32)>> {
+    &seen().dims
+}
+
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn last_coord_space() -> ScreenCoordSpace {
-    LAST_CAPTURE_SPACE
-        .get_or_init(|| Mutex::new(None))
+    seen().space
         .lock()
         .unwrap()
         .unwrap_or_else(|| {
@@ -94,17 +134,29 @@ fn record_capture_coord_space(screen_w: u32, screen_h: u32, image_w: u32, image_
         screen_h: screen_h.max(1),
         scale: detect_session_scale(in_virt),
     };
-    *LAST_CAPTURE_SPACE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(space);
+    *seen().space.lock().unwrap() = Some(space);
 }
 
 pub fn reset_capture_session() {
-    mark_capture_stale();
-    crate::wayland_input::clear_screen_dims();
-    *LAST_CAPTURE_SPACE.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
-    *LAST_AGENT_FRAME_HASH.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
-    *SESSION_SCALE_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
-    clear_cached_ocr();
+    reset_capture_session_for(&crate::virtual_desktop::current_target());
 }
+
+/// Forget everything seen on `target`: it started, stopped or was swapped for another.
+pub fn reset_capture_session_for(target: &crate::virtual_desktop::ComputerTarget) {
+    let s = seen_on(target);
+    s.stale.store(true, Ordering::Relaxed);
+    *s.shot.lock().unwrap() = None;
+    *s.raw.lock().unwrap() = None;
+    *s.preview.lock().unwrap() = None;
+    *s.watched.lock().unwrap() = None;
+    *s.ocr.lock().unwrap() = None;
+    *s.space.lock().unwrap() = None;
+    *s.agent_frame_hash.lock().unwrap() = None;
+    *s.scale.lock().unwrap() = None;
+    *s.dims.lock().unwrap() = None;
+}
+
+const NOTHING_CHANGED: &str = "\n[You have now done this twice and the screen did not change. Do not do it a third time. Try another way: on a web page use `browser_dom` and then `browser_click` or `browser_fill`; in an app use `click_text`, `ui_tree` or a keyboard shortcut; check with `computer_screen` that the right window is in front or that nothing covers it; or ask the person.]";
 
 fn epoch_millis() -> u64 {
     std::time::SystemTime::now()
@@ -114,11 +166,11 @@ fn epoch_millis() -> u64 {
 }
 
 fn record_capture_time() {
-    LAST_CAPTURE_MS.store(epoch_millis(), Ordering::Relaxed);
+    seen().at_ms.store(epoch_millis(), Ordering::Relaxed);
 }
 
 fn last_capture_age_ms() -> u64 {
-    let ts = LAST_CAPTURE_MS.load(Ordering::Relaxed);
+    let ts = seen().at_ms.load(Ordering::Relaxed);
     if ts == 0 {
         return u64::MAX;
     }
@@ -126,36 +178,33 @@ fn last_capture_age_ms() -> u64 {
 }
 
 pub fn mark_capture_stale() {
-    LAST_CAPTURE_STALE.store(true, Ordering::Relaxed);
+    seen().stale.store(true, Ordering::Relaxed);
 }
 
 fn clear_cached_ocr() {
-    *LAST_CAPTURE_OCR.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+    *seen().ocr.lock().unwrap() = None;
 }
 
 fn set_cached_ocr(words: Vec<CachedOcrWord>) {
-    *LAST_CAPTURE_OCR.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(words);
+    *seen().ocr.lock().unwrap() = Some(words);
 }
 
 fn get_cached_ocr() -> Option<Vec<CachedOcrWord>> {
-    LAST_CAPTURE_OCR
-        .get_or_init(|| Mutex::new(None))
+    seen().ocr
         .lock()
         .unwrap()
         .clone()
 }
 
 pub fn last_capture() -> Option<(String, String)> {
-    LAST_CAPTURE
-        .get_or_init(|| Mutex::new(None))
+    seen().shot
         .lock()
         .unwrap()
         .clone()
 }
 
 fn last_capture_raw() -> Option<Vec<u8>> {
-    LAST_CAPTURE_RAW
-        .get_or_init(|| Mutex::new(None))
+    seen().raw
         .lock()
         .unwrap()
         .clone()
@@ -223,7 +272,7 @@ pub fn detect_session_scale(in_virtual: bool) -> f64 {
     if in_virtual {
         return 1.0;
     }
-    let cache = SESSION_SCALE_CACHE.get_or_init(|| Mutex::new(None));
+    let cache = &seen().scale;
     if let Some((cached_virt, val)) = *cache.lock().unwrap()
         && cached_virt == in_virtual
     {
@@ -602,7 +651,7 @@ impl ComputerTools {
             if region.is_none()
                 && !force_full
                 && g.consecutive_screens >= 1
-                && !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
+                && !seen().stale.load(Ordering::Relaxed)
                 && last_capture_age_ms() < 2_000
             {
                 return mcp_err(
@@ -628,7 +677,7 @@ impl ComputerTools {
             return mcp_err(&format!("No screenshot tool installed. Install with: {hint}"));
         };
         self.audit(grant, "screenshot", json!({ "backend": backend, "region": region, "full": force_full }));
-        let res = tokio::task::spawn_blocking(move || {
+        let res = crate::virtual_desktop::spawn_blocking(move || {
             capture_screen_for_agent_opts(&backend, region, force_full, None)
         })
         .await;
@@ -657,6 +706,8 @@ impl ComputerTools {
             .and_then(Value::as_f64)
             .map(|s| s.clamp(0.0, 8.0))
             .unwrap_or(0.0);
+        // The same action straight after itself. Only then are two extra screenshots worth it.
+        let again;
         {
             let mut g = self.guard.lock().unwrap();
             if capture_after {
@@ -701,6 +752,7 @@ impl ComputerTools {
             } else {
                 false
             };
+            again = repeated;
             if repeated {
                 g.repeat_count += 1;
                 if g.repeat_count >= 3 {
@@ -748,8 +800,8 @@ impl ComputerTools {
         // Only pay for before/after screenshot luma diffing when explicitly requested (`verify: true`)
         // or on `click_text`, avoiding two extra screenshot captures + 120ms sleep per keypress/scroll/click.
         let verify_change = args_owned.get("verify").and_then(Value::as_bool).unwrap_or(false);
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Option<AgentShot>)> {
-            let caps_before = if verify_change || capture_after {
+        let res = crate::virtual_desktop::spawn_blocking(move || -> anyhow::Result<(String, Option<AgentShot>, Option<bool>)> {
+            let caps_before = if verify_change || capture_after || again {
                 Some(detect_capabilities(enabled))
             } else {
                 None
@@ -762,6 +814,8 @@ impl ComputerTools {
             } else {
                 None
             };
+            let backend_now = || caps_before.as_ref().and_then(|c| c.screenshot_backend.as_deref());
+            let before = if again { backend_now().and_then(|b| capture_screen_bytes_fast(b).ok()) } else { None };
             let mut msg = run_computer_action(&action_owned, &args_owned)?;
             if wait_after > 0.05 {
                 if settle_after {
@@ -796,6 +850,11 @@ impl ComputerTools {
                     ));
                 }
             }
+            // Pixel for pixel. A blinking caret counts as a change, which only means no advice.
+            let moved = before.and_then(|before| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Some(backend_now().and_then(|b| capture_screen_bytes_fast(b).ok())? != before)
+            });
             let shot = if capture_after {
                 let backend = caps_before
                     .and_then(|c| c.screenshot_backend)
@@ -808,9 +867,20 @@ impl ComputerTools {
             } else {
                 None
             };
-            Ok((msg, shot))
+            Ok((msg, shot, moved))
         })
         .await;
+        let res = res.map(|r| {
+            r.map(|(mut msg, shot, moved)| {
+                match moved {
+                    // It does something each time, like Tab or Page Down: not a loop.
+                    Some(true) => self.guard.lock().unwrap().repeat_count = 0,
+                    Some(false) => msg.push_str(NOTHING_CHANGED),
+                    None => {}
+                }
+                (msg, shot)
+            })
+        });
         match res {
             Ok(Ok((msg, Some(shot)))) => {
                 let mut content: Vec<Value> = shot
@@ -964,8 +1034,8 @@ fn process_captured_preview_bytes(
         .unwrap_or_default();
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
     let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
-    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(bytes.to_vec());
-    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+    *seen().raw.lock().unwrap() = Some(bytes.to_vec());
+    seen().stale.store(false, Ordering::Relaxed);
     record_capture_time();
 
     let (preview, preview_dims) = encode_preview_from_bytes_with(bytes, info, since_hash, use_vision_worker);
@@ -973,7 +1043,7 @@ fn process_captured_preview_bytes(
         let (iw, ih) = preview_dims.unwrap_or((sw, sh));
         record_capture_coord_space(sw, sh, iw, ih);
     }
-    *LAST_PREVIEW.get_or_init(|| Mutex::new(None)).lock().unwrap() =
+    *seen().preview.lock().unwrap() =
         Some((std::time::Instant::now(), preview.clone()));
     preview
 }
@@ -983,7 +1053,7 @@ fn process_captured_preview_bytes(
 /// never poll or snapshot the user's screen between AI tool calls.
 pub fn cached_screen_preview(since_hash: Option<&str>) -> Option<ScreenPreview> {
     if let Some(prev) = since_hash
-        && let Some((_, cached)) = LAST_PREVIEW.get_or_init(|| Mutex::new(None)).lock().unwrap().as_ref()
+        && let Some((_, cached)) = seen().preview.lock().unwrap().as_ref()
         && cached.hash == prev
     {
         return Some(ScreenPreview {
@@ -997,7 +1067,7 @@ pub fn cached_screen_preview(since_hash: Option<&str>) -> Option<ScreenPreview> 
         .map(|(_, info)| info)
         .unwrap_or_else(|| format!("Cached screen ({} bytes).", bytes.len()));
     let preview = encode_preview_from_bytes(&bytes, info, since_hash);
-    *LAST_PREVIEW.get_or_init(|| Mutex::new(None)).lock().unwrap() =
+    *seen().preview.lock().unwrap() =
         Some((std::time::Instant::now(), preview.clone()));
     Some(preview)
 }
@@ -1006,7 +1076,7 @@ pub fn cached_screen_preview(since_hash: Option<&str>) -> Option<ScreenPreview> 
 /// When `since_hash` matches the live frame, returns `unchanged: true` with `data: None` (0 bytes).
 /// Concurrent viewers within one 200 ms frame window share the encoded preview and screenshot.
 pub fn capture_screen_preview(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
-    if let Some((at, cached)) = LAST_PREVIEW.get_or_init(|| Mutex::new(None)).lock().unwrap().as_ref()
+    if let Some((at, cached)) = seen().preview.lock().unwrap().as_ref()
         && at.elapsed() < std::time::Duration::from_millis(180)
     {
         let unchanged = since_hash == Some(cached.hash.as_str());
@@ -1024,11 +1094,10 @@ pub fn capture_screen_preview(since_hash: Option<&str>) -> anyhow::Result<Screen
 /// click coordinates, its cached text and whether it has a current screenshot), and it only ever
 /// shows the bot's own display, never the person's desktop.
 pub fn watch_frame(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
-    if crate::virtual_desktop::active_virtual_display().is_none() {
+    if crate::virtual_desktop::current_target().active_display().is_none() {
         bail!("The bot has no screen of its own right now.");
     }
-    static LAST: Mutex<Option<(std::time::Instant, ScreenPreview)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap();
+    let mut last = seen().watched.lock().unwrap();
     // Viewers × about one frame a second. Those who ask within the same moment share one capture.
     if let Some((at, cached)) = last.as_ref()
         && at.elapsed() < std::time::Duration::from_millis(400)
@@ -1045,7 +1114,7 @@ pub fn watch_frame(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
 
 /// When the bot last looked at the screen, in seconds since 1970.
 pub fn last_capture_at() -> u64 {
-    LAST_CAPTURE_MS.load(Ordering::Relaxed) / 1000
+    seen().at_ms.load(Ordering::Relaxed) / 1000
 }
 
 pub fn capture_screen_now() -> anyhow::Result<(String, String)> {
@@ -1982,10 +2051,10 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
         .unwrap_or_default();
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
     let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
-    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(bytes);
-    *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((b64.clone(), info.clone()));
+    *seen().raw.lock().unwrap() = Some(bytes);
+    *seen().shot.lock().unwrap() = Some((b64.clone(), info.clone()));
     clear_cached_ocr();
-    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+    seen().stale.store(false, Ordering::Relaxed);
     record_capture_time();
     Ok((b64, info))
 }
@@ -2017,8 +2086,7 @@ fn capture_screen_for_agent_opts(
         && let Some(ref res) = res_opt
         && !res.frame_hash.is_empty()
     {
-        let prev_hash = LAST_AGENT_FRAME_HASH
-            .get_or_init(|| Mutex::new(None))
+        let prev_hash = seen().agent_frame_hash
             .lock()
             .unwrap()
             .clone();
@@ -2038,7 +2106,7 @@ fn capture_screen_for_agent_opts(
                 res_opt = Some(retry_res);
                 if still_same {
                     let space = last_coord_space();
-                    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+                    seen().stale.store(false, Ordering::Relaxed);
                     record_capture_time();
                     return Ok(AgentShot {
                         images: Vec::new(),
@@ -2058,17 +2126,17 @@ fn capture_screen_for_agent_opts(
     let dims = format!("screen: {sw}x{sh} ");
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
     let clean_info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", raw_bytes.len());
-    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw_bytes.clone());
-    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+    *seen().raw.lock().unwrap() = Some(raw_bytes.clone());
+    seen().stale.store(false, Ordering::Relaxed);
     record_capture_time();
 
     if let Some(clean_j) = res_opt.as_ref().and_then(|r| r.clean_b64.clone()) {
-        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_j, clean_info.clone()));
+        *seen().shot.lock().unwrap() = Some((clean_j, clean_info.clone()));
     } else if let Some(prev) = preview_via_vision_worker(&raw_bytes, None).and_then(|p| p.data) {
-        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((prev, clean_info.clone()));
+        *seen().shot.lock().unwrap() = Some((prev, clean_info.clone()));
     } else if is_png {
         let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
-        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
+        *seen().shot.lock().unwrap() = Some((clean_b64, clean_info.clone()));
     }
 
     let (images, encoded_len, elements_text, out_w, out_h, used_region) = match res_opt {
@@ -2079,7 +2147,7 @@ fn capture_screen_for_agent_opts(
                 clear_cached_ocr();
             }
             if !res.frame_hash.is_empty() {
-                *LAST_AGENT_FRAME_HASH.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(res.frame_hash);
+                *seen().agent_frame_hash.lock().unwrap() = Some(res.frame_hash);
             }
             let space = ScreenCoordSpace {
                 image_w: res.out_w,
@@ -2088,7 +2156,7 @@ fn capture_screen_for_agent_opts(
                 screen_h: sh,
                 scale,
             };
-            *LAST_CAPTURE_SPACE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(space);
+            *seen().space.lock().unwrap() = Some(space);
             let mut imgs = vec![(res.jpeg_b64, "image/jpeg")];
             if let Some(thumb) = res.thumb_b64 {
                 imgs.push((thumb, "image/jpeg"));
@@ -2104,7 +2172,7 @@ fn capture_screen_for_agent_opts(
                 screen_h: sh,
                 scale,
             };
-            *LAST_CAPTURE_SPACE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(space);
+            *seen().space.lock().unwrap() = Some(space);
             if is_png {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
                 (vec![(b64, "image/png")], raw_bytes.len(), String::new(), sw, sh, region)
@@ -2516,22 +2584,22 @@ fn capture_fresh_raw_screenshot(settle_ms: u64) -> anyhow::Result<Vec<u8>> {
         })
         .unwrap_or_default();
     let info = format!("Captured fresh OCR frame via {backend} ({dims}{} bytes).", raw.len());
-    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw.clone());
+    *seen().raw.lock().unwrap() = Some(raw.clone());
     if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
-        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, info));
+        *seen().shot.lock().unwrap() = Some((clean_b64, info));
     } else if let Some(prev) = preview_via_vision_worker(&raw, None).and_then(|p| p.data) {
-        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((prev, info));
+        *seen().shot.lock().unwrap() = Some((prev, info));
     }
     clear_cached_ocr();
-    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+    seen().stale.store(false, Ordering::Relaxed);
     record_capture_time();
     Ok(raw)
 }
 
 /// Returns `(png_bytes, was_cached)`.
 fn ensure_raw_screenshot() -> anyhow::Result<(Vec<u8>, bool)> {
-    if !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
+    if !seen().stale.load(Ordering::Relaxed)
         && let Some(raw) = last_capture_raw()
     {
         return Ok((raw, true));
@@ -2545,7 +2613,7 @@ fn ensure_raw_screenshot() -> anyhow::Result<(Vec<u8>, bool)> {
 /// then falls back to multi-pass Python OCR, and auto-refreshes once if a cached frame
 /// returned zero matches and is older than 1.5s.
 fn ocr_find_non_overlay_with_retry(query: &str) -> anyhow::Result<Vec<OcrMatch>> {
-    if !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
+    if !seen().stale.load(Ordering::Relaxed)
         && let Some(cached_words) = get_cached_ocr()
     {
         let fast_hits = filter_non_overlay_matches(match_cached_ocr_words(&cached_words, query));
@@ -4625,8 +4693,8 @@ mod tests {
         let tools = ComputerTools::new(true, live);
         let grant = Grant { run: "r-dup".into(), page: "main".into(), unit: String::new() };
 
-        *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(vec![0u8; 8]);
-        LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+        *seen().raw.lock().unwrap() = Some(vec![0u8; 8]);
+        seen().stale.store(false, Ordering::Relaxed);
         record_capture_time();
         {
             let mut g = tools.guard.lock().unwrap();

@@ -1369,18 +1369,17 @@ struct HelperProcess {
 }
 
 static HELPER: OnceLock<Mutex<Option<HelperProcess>>> = OnceLock::new();
-static LAST_SCREEN_DIMS: OnceLock<Mutex<Option<(u32, u32)>>> = OnceLock::new();
 
 pub fn record_screen_dims(w: u32, h: u32) {
-    *LAST_SCREEN_DIMS.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((w, h));
+    *crate::computer_use::screen_dims().lock().unwrap() = Some((w, h));
 }
 
 pub fn last_screen_dims() -> Option<(u32, u32)> {
-    *LAST_SCREEN_DIMS.get_or_init(|| Mutex::new(None)).lock().unwrap()
+    *crate::computer_use::screen_dims().lock().unwrap()
 }
 
 pub fn clear_screen_dims() {
-    *LAST_SCREEN_DIMS.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+    *crate::computer_use::screen_dims().lock().unwrap() = None;
 }
 
 /// Query GNOME Mutter's logical output scale factor when a Wayland helper is active or reachable.

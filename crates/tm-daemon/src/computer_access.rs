@@ -12,7 +12,7 @@
 //!   between Host and Virtual Xvfb displays.
 //! - [`computer_system`]: system telemetry (`status`), safe audio mute (`mute`), and desktop alerts (`notify`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -103,7 +103,9 @@ pub enum TerminalRisk {
     Standard,
 }
 
-static CLIP_HISTORY: OnceLock<Mutex<VecDeque<ClipboardEntry>>> = OnceLock::new();
+/// What was copied, per computer: a bot must not read what another bot or the person copied.
+static CLIP_HISTORY: OnceLock<Mutex<HashMap<crate::virtual_desktop::ComputerTarget, &'static ClipHistory>>> = OnceLock::new();
+type ClipHistory = Mutex<VecDeque<ClipboardEntry>>;
 static MACRO_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,8 +264,13 @@ fn macros_path() -> Result<PathBuf> {
     Ok(base.join("taskmaster").join("computer-macros.json"))
 }
 
-fn clip_history_slot() -> &'static Mutex<VecDeque<ClipboardEntry>> {
-    CLIP_HISTORY.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CLIPBOARD_HISTORY)))
+fn clip_history_slot() -> &'static ClipHistory {
+    CLIP_HISTORY
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .entry(crate::virtual_desktop::current_target())
+        .or_insert_with(|| Box::leak(Box::default()))
 }
 
 fn record_clipboard_value(text: &str) {
@@ -975,22 +982,22 @@ impl Extension for ComputerAccessTools {
         match tool {
             "computer_files" => {
                 let a = args.clone();
-                let res = tokio::task::spawn_blocking(move || handle_files_sync(&a)).await;
+                let res = crate::virtual_desktop::spawn_blocking(move || handle_files_sync(&a)).await;
                 Some(to_mcp_json(res))
             }
             "computer_clipboard_history" => {
                 let a = args.clone();
-                let res = tokio::task::spawn_blocking(move || handle_clipboard_sync(&a)).await;
+                let res = crate::virtual_desktop::spawn_blocking(move || handle_clipboard_sync(&a)).await;
                 Some(to_mcp_json(res))
             }
             "computer_system" => {
                 let a = args.clone();
-                let res = tokio::task::spawn_blocking(move || handle_system_sync(&a)).await;
+                let res = crate::virtual_desktop::spawn_blocking(move || handle_system_sync(&a)).await;
                 Some(to_mcp_json(res))
             }
             "computer_inspect_point" => {
                 let a = args.clone();
-                let res = tokio::task::spawn_blocking(move || -> Result<(String, &'static str, String)> {
+                let res = crate::virtual_desktop::spawn_blocking(move || -> Result<(String, &'static str, String)> {
                     let nx = a.get("x").and_then(Value::as_f64).context("`x` is required")?;
                     let ny = a.get("y").and_then(Value::as_f64).context("`y` is required")?;
                     let cw = a.get("width").and_then(Value::as_u64).unwrap_or(280).clamp(120, 900) as u32;
@@ -1296,7 +1303,7 @@ pub(crate) async fn run_saved_macro(
         Ok(json!({ "ok": true, "macro": mac.name, "kind": "browser_batch", "result": val }))
     } else {
         let press = cdp.guard_desktop("macro", &json!({ "steps": resolved })).await?;
-        let msg = tokio::task::spawn_blocking(move || {
+        let msg = crate::virtual_desktop::spawn_blocking(move || {
             crate::computer_use::execute_action("batch", &json!({ "steps": resolved, "coord_space": "normalized" }))
         })
         .await

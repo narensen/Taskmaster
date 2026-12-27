@@ -67,6 +67,10 @@ pub struct JobRecoveryMeta {
     pub tried_engines: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub quota_attempt: u32,
+    /// Which computer this turn was given: `virtual` for the bot's own, `host` for the person's.
+    /// Decided once, so a turn continued after a restart does not change screens.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub desktop: String,
 }
 
 impl JobRecoveryMeta {
@@ -76,6 +80,7 @@ impl JobRecoveryMeta {
             && self.project_path.is_none()
             && self.tried_engines.is_empty()
             && self.quota_attempt == 0
+            && self.desktop.is_empty()
     }
 }
 

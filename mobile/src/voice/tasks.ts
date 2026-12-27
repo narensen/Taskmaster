@@ -10,6 +10,7 @@ type Client = Pick<
   | "getComputerSession"
   | "cancelComputerSession"
   | "steerComputerSession"
+  | "talkComputerSession"
 >;
 type Proposal = {
   kind: "start" | "cancel" | "steer";
@@ -59,6 +60,13 @@ export class VoiceTasks {
   private polling = false;
   private failures = 0;
   private next = 0;
+  private who?: { id: string; name: string };
+
+  /** With a bot, requests go to it. With its running work, talk is about that from the start. */
+  constructor(who?: { id: string; name: string }, working?: Session) {
+    this.who = who;
+    if (working) this.session = { ...working, bot_id: working.bot_id || who?.id, bot_name: working.bot_name || who?.name };
+  }
 
   discard() {
     this.version++;
@@ -213,11 +221,28 @@ export class VoiceTasks {
       /^(?:audit|plan|design|update|create|open|translate|explain the code|check|review|research|summarize|investigate|fix|draft|build|implement|write|find|run|test|analyze|analyse|compare|prepare|debug|organize|search)\s+.+/i.test(
         text,
       );
-    if (!cancel && !follow && !named && !start && !actionable) return undefined;
+    const working = current?.status === "running" && !current.handoff;
+    const loose = !cancel && !follow && !named && !start;
+    if (loose && !actionable && !working) return undefined;
     if (
       /\b(password|passcode|otp|api key|access token|secret key)\b/i.test(text)
     )
       return "Keep credentials out of voice requests.";
+    // The computer tells talk, a change and something for later apart, and answers at once.
+    if (loose && working && text.length <= 2000) {
+      this.busy = true;
+      try {
+        const { say } = await client.talkComputerSession(current.id, text);
+        return version === this.version ? say : "";
+      } catch (e) {
+        const why = e instanceof Error ? e.message : "";
+        if (/unknown remote command|\(404\)/i.test(why)) return actionable ? "A task is active. Say follow up, task status, or cancel the task." : undefined;
+        if (/isn.t running/i.test(why)) return "That has just finished. Ask me for the task status.";
+        return "I couldn't check that with your computer. Try again in a moment.";
+      } finally {
+        this.busy = false;
+      }
+    }
     if ((cancel || follow) && !current)
       return "There isn't a task in this conversation yet.";
     if (cancel && current && terminal(current)) return taskReport(current);
@@ -228,14 +253,14 @@ export class VoiceTasks {
     ).trim();
     if (task.length > 500)
       return "Please shorten the request to under 500 characters for review.";
-    let bot = current?.bot_id || main;
-    let name = current?.bot_name || "Taskmaster";
+    let bot = current?.bot_id || this.who?.id || main;
+    let name = current?.bot_name || this.who?.name || "Taskmaster";
     if (!cancel && !follow) {
       const bots = await client.listBots();
       if (version !== this.version) return "";
       const target = named?.[1]?.toLowerCase();
       const matches = bots.filter((b) =>
-        target ? b.name.toLowerCase() === target : b.id === main,
+        target ? b.name.toLowerCase() === target : b.id === (this.who?.id ?? main),
       );
       if (matches.length !== 1)
         return "I couldn't identify one bot. Say ask, the exact bot name, then what to do.";

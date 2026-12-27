@@ -9,9 +9,12 @@ export interface Host {
 }
 export interface OpenSessionRequest {
   bot: string;
-  session: string;
+  /** Left out for the bot's latest conversation. */
+  session?: string;
   nonce?: number;
 }
+/** Words and files on their way to a bot. The files are on the computer already. */
+export interface Gift { text: string; files: { id: string; name: string }[]; problem?: string }
 declare global {
   interface Window {
     ReactNativeWebView?: { postMessage(message: string): void };
@@ -22,6 +25,10 @@ declare global {
       /** Optional conversation to open at boot, exact session id preserved. */
       open?: OpenSessionRequest;
     };
+    /** Closes what is open on top. Called for Android's back button. */
+    tmBack?: () => void;
+    /** Something another app on the phone shared. */
+    tmShare?: (gift: Gift) => void;
     tmOpenSession?: (request: OpenSessionRequest) => void;
     tmReceive?: (message: {
       id: number;
@@ -31,6 +38,17 @@ declare global {
   }
 }
 export const host = window.tmHost;
+// The page may not leave its own address, so the phone's browser opens what a reply links to.
+// A link to a file on the computer has nothing to open here.
+addEventListener("click", (e) => {
+  const link = (e.target as Element | null)?.closest?.("a[href]");
+  if (!link) return;
+  const web = /^https?:\/\//i.test(link.getAttribute("href") ?? "");
+  if (web && !host) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (web) native("link", link.getAttribute("href"));
+}, true);
 let serial = 0;
 const pending = new Map<number, (value: unknown, error?: string) => void>();
 window.tmReceive = ({ id, value, error }) => pending.get(id)?.(value, error);
@@ -76,12 +94,13 @@ export function embeddedClient() {
         return (
           bot: string,
           handlers: { onMessage(row: BotMessageRow): void },
+          working?: string,
         ) => {
           const id = ++serial;
           pending.set(id, (value) =>
             handlers.onMessage(value as BotMessageRow),
           );
-          native("subscribe", bot, id);
+          native("subscribe", bot, id, working);
           return {
             close() {
               pending.delete(id);

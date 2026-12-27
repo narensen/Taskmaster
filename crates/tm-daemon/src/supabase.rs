@@ -2173,7 +2173,7 @@ fn is_speech(kind: &str) -> bool {
 
 /// Commands whose request must not stay in the relay table once it is answered.
 fn clears_payload(kind: &str) -> bool {
-    is_speech(kind) || matches!(kind, "t3_code.auth.finish" | "push.phone" | "voice.conversation")
+    is_speech(kind) || matches!(kind, "t3_code.auth.finish" | "push.phone" | "voice.conversation" | "computer.search")
 }
 
 fn redact_json_value(val: Value) -> Value {
@@ -2510,6 +2510,21 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
             body_of(crate::api::ops::steer_computer_session(State(app.clone()), UrlPath(id), Json(body)).await)
                 .await
         }
+        "computer.talk" => {
+            let id = payload["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("session_id is required")?
+                .to_string();
+            let body: crate::api::ops::TalkComputerSessionBody =
+                serde_json::from_value(json!({ "text": payload["text"] })).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::talk_computer_session(State(app.clone()), UrlPath(id), Json(body)).await).await
+        }
+        "computer.search" => {
+            let words: String = payload["q"].as_str().unwrap_or("").chars().take(200).collect();
+            Ok(redact_json_value(json!({ "hits": app.computer_team.search_said(&words, 30) })))
+        }
         "bot.converse" => {
             let body: crate::api::ops::ConverseBotBody =
                 serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
@@ -2735,6 +2750,9 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 .filter(|s| !s.is_empty())
                 .ok_or("memory_id is required")?;
             let removed = crate::user_memory::UserMemoryStore::global().delete(id);
+            if removed {
+                app.computer_team.forget_learned(id);
+            }
             Ok(json!({ "ok": true, "removed": removed, "id": id }))
         }
         "note.promote" => {

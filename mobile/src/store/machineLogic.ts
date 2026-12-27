@@ -406,7 +406,7 @@ export interface ProbeResult {
   online: boolean;
 }
 
-async function probeDirectEndpoint(
+export async function probeDirectEndpoint(
   baseUrl: string,
   timeoutMs = 1800,
   fetchImpl: typeof fetch = fetch
@@ -452,7 +452,16 @@ export async function probeMachineTier(
   machine: MachineProfile,
   fetchImpl: typeof fetch = fetch
 ): Promise<ProbeResult> {
-  // Supabase Cloud Relay is the default standard transport whenever configured.
+  const candidates = [machine.directUrl, machine.tailscaleUrl]
+    .filter((u): u is string => Boolean(u && u.trim()))
+    .map(normalizeBaseUrl);
+  // The straight road is the faster one and carries more, so it wins when both are open. Both are tried at once.
+  const direct = Promise.all(candidates.map((url) => probeDirectEndpoint(url, 1800, fetchImpl)))
+    .then((found) => found.filter((r): r is { endpoint: string; latencyMs: number } => r !== null).sort((a, b) => a.latencyMs - b.latencyMs)[0]);
+  if (machine.token && candidates.length) {
+    const near = await direct;
+    if (near) return { tier: "direct", activeEndpoint: near.endpoint, latencyMs: near.latencyMs, online: true };
+  }
   if (machine.supabaseUrl && machine.supabaseAnonKey && machine.supabaseMachineId) {
     try {
       const controller = new AbortController();
@@ -486,26 +495,9 @@ export async function probeMachineTier(
     }
   }
 
-  const candidates = [machine.directUrl, machine.tailscaleUrl]
-    .filter((u): u is string => Boolean(u && u.trim()))
-    .map(normalizeBaseUrl);
-
-  if (candidates.length > 0) {
-    const results = await Promise.all(
-      candidates.map((url) => probeDirectEndpoint(url, 1800, fetchImpl))
-    );
-    const reachable = results
-      .filter((r): r is { endpoint: string; latencyMs: number } => r !== null)
-      .sort((a, b) => a.latencyMs - b.latencyMs);
-    const fastest = reachable[0];
-    if (fastest) {
-      return {
-        tier: "direct",
-        activeEndpoint: fastest.endpoint,
-        latencyMs: fastest.latencyMs,
-        online: true,
-      };
-    }
+  const fastest = await direct;
+  if (fastest) {
+    return { tier: "direct", activeEndpoint: fastest.endpoint, latencyMs: fastest.latencyMs, online: true };
   }
 
   if (machine.supabaseUrl && machine.supabaseAnonKey && machine.supabaseMachineId) {
@@ -517,6 +509,16 @@ export async function probeMachineTier(
   }
 
   return { tier: "offline", online: false };
+}
+
+/** One computer is one entry with both of its roads. Older versions kept the direct road as a second computer. */
+export function joinRoutes(machines: MachineProfile[]): MachineProfile[] {
+  const byId = new Map(machines.map((m) => [m.id, m]));
+  return machines.flatMap((m) => {
+    if (m.id.endsWith("-direct") && byId.get(m.id.slice(0, -7))?.supabaseMachineId) return [];
+    const near = m.supabaseMachineId && !m.token ? byId.get(m.id + "-direct") : undefined;
+    return [near?.token ? { ...m, token: near.token, directUrl: near.directUrl, tailscaleUrl: near.tailscaleUrl ?? m.tailscaleUrl, activeProject: m.activeProject ?? near.activeProject } : m];
+  });
 }
 
 export interface LidCloseFailover {

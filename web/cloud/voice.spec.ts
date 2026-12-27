@@ -87,7 +87,7 @@ test("voice mode is heard and answered by the computer, and then listens again",
   const pair = Buffer.from(JSON.stringify({ url: "https://fixture.supabase.co", anonKey: "sb_publishable_test", machineId: "tm-fixture", machineName: "Laptop", email: "phone@example.invalid", password: "private-pass", code: "one-time" })).toString("base64url");
   await page.goto(`${origin}/#pair=${pair}`);
   await page.getByText("Connect this phone").click();
-  await page.getByRole("button", { name: "Voice mode" }).click();
+  await page.getByRole("button", { name: "Talk", exact: true }).click();
   const voice = page.getByRole("dialog", { name: "Voice mode" });
   await expect(voice.getByText("Your computer turns your speech into text.")).toBeVisible();
   await voice.getByText("Tap to speak").click();

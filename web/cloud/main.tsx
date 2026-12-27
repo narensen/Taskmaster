@@ -1,30 +1,39 @@
-import { useT3 } from "./useT3";
-import { host, native, embeddedClient } from "./embedded";
-import { Connections } from "./Connections";
-import { Voice } from "./Voice";
-import { togglePush } from "./push";
-import { readLogin, startLogin } from "./t3";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Bell, ChevronRight, Clock3, History as HistoryIcon, Inbox, LogOut, RefreshCw, Search } from "lucide-react";
+import { Bot, ChevronRight, Clock3, History as HistoryIcon, Inbox as InboxIcon } from "lucide-react";
 import type { ApprovalItem, ComputerSessionSummary, MachineProfile, MobileRoutineSummary, RunSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
-import { TaskmasterMark } from "../src/components/BotAvatar";
-import { clientFor, forget, parseLink, restore } from "./session";
-import { Avatar, Directory, type Portrait } from "./Directory";
+import { BotMark } from "../src/next/ui/BotMark";
+import { shortName } from "../src/next/room/again";
+import { skyFor } from "../src/next/world/sky";
 import { Chat } from "./Chat";
-import { MAIN_BOT, ago, botOf, sessionLabel, statusWord, threadOf, waiting } from "./model";
-import "@fontsource-variable/geist";
+import { Connections } from "./Connections";
+import { embeddedClient, host, native, type Gift } from "./embedded";
+import { Face, lookOf, type Portrait } from "./Face";
+import { morph, touch } from "./feel";
+import { Home, NewBot, latestOf } from "./Home";
+import { useBack } from "./layers";
+import { History, Inbox, Routines } from "./Lists";
+import { keep, keepChats, lastChats, recall, useEnded, useQueue, useUnread } from "./kept";
+import { LATEST, MAIN_BOT, ago, botOf, isChat, latestId, threadOf, waiting } from "./model";
+import { PersonaCall } from "./Persona";
+import { togglePush } from "./push";
+import { clientFor, forget, parseLink, restore } from "./session";
+import { readLogin, startLogin } from "./t3";
+import { Sheet } from "./Sheet";
+import { TaskVoice } from "./TaskVoice";
+import { useT3 } from "./useT3";
+import "../src/next/styles/tokens.css";
+import "../src/next/ui/ui.css";
 import "./style.css";
 
-const tabs = { Bots: TaskmasterMark, Inbox, History: HistoryIcon, Routines: Clock3 };
+const tabs = { Bots: Bot, Inbox: InboxIcon, History: HistoryIcon, Routines: Clock3 };
 type Tab = keyof typeof tabs;
-type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>>;
+type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route?: "direct" | "cloud"; /** From the last visit. The computer has not answered yet. */ old?: boolean };
 const message = (e: unknown) => (e instanceof Error ? e.message : "Connection failed.");
-const Mark = ({ size = 28 }: { size?: number }) => <TaskmasterMark size={size} />;
 
-/** Follow the phone's light or dark setting, like the main app's two themes. */
-function useScheme() {
+/** Follow the phone's light or dark setting. */
+function useDark() {
   const query = "(prefers-color-scheme: dark)";
   const [dark, setDark] = useState(() => matchMedia(query).matches);
   useEffect(() => {
@@ -33,14 +42,30 @@ function useScheme() {
     m.addEventListener("change", on);
     return () => m.removeEventListener("change", on);
   }, []);
-  useEffect(() => {
-    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#121212" : "#ffffff");
-  }, [dark]);
-  return dark ? "theme-dark" : "theme-light";
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  return dark;
 }
 
-function Shell({ children }: { children: ReactNode }) {
-  return <div className={"shell cloud " + useScheme()}>{children}</div>;
+/** The air of the bot in front: its sky, its paper and its key, on everything below. */
+function Air({ bot, dark, children }: { bot: Portrait | null; dark: boolean; children: ReactNode }) {
+  const look = lookOf(bot);
+  const sky = skyFor(look.accent, dark ? "dark" : "light");
+  useEffect(() => {
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", sky.top);
+    native("tint", sky.top, sky.paper);
+  }, [sky]);
+  return (
+    <div
+      className="cloud"
+      style={{
+        "--sky-top": sky.top, "--sky-low": sky.low, "--paper": sky.paper,
+        "--bot-accent": look.accent, "--bot-btn-bg": look.buttonBg, "--bot-btn-ink": look.onButton,
+        "--bot-accent-ink": dark ? look.accentDark : look.accentLight,
+      } as CSSProperties}
+    >
+      {children}
+    </div>
+  );
 }
 
 function Pair({ initial }: { initial: string }) {
@@ -62,7 +87,7 @@ function Pair({ initial }: { initial: string }) {
   return (
     <main className="cloud-pair">
       <div className="cloud-brand">
-        <Mark size={32} />
+        <BotMark size={44} />
         Taskmaster
       </div>
       <section>
@@ -116,102 +141,16 @@ function Pair({ initial }: { initial: string }) {
   );
 }
 
-function SessionRow({ s, bot, open }: { s: ComputerSessionSummary; bot: Portrait; open: () => void }) {
-  return (
-    <li>
-      <button className="cloud-row" onClick={open}>
-        <Avatar bot={bot} size={36} flat />
-        <span className="cloud-row-copy">
-          <strong>{s.task}</strong>
-          <small>
-            {bot.name} · <span data-status={waiting(s) ? "waiting" : s.status}>{sessionLabel(s)}</span>
-          </small>
-        </span>
-        <ChevronRight size={17} aria-hidden />
-      </button>
-    </li>
-  );
+/** Names and looks of the bots from last time, so the first screen is there before the computer answers. No words are kept. */
+const KNOWN = "tm.phone.bots.";
+function knownBots(id: string): Portrait[] {
+  const list = recall<Portrait[]>(KNOWN + id);
+  return Array.isArray(list) ? list : [];
 }
 
-const filters = ["All", "Working", "Waiting", "Done", "Failed"] as const;
-function History({
-  sessions,
-  runs,
-  portrait,
-  open,
-  cancel,
-  disabled,
-}: {
-  sessions: ComputerSessionSummary[];
-  runs: RunSummary[];
-  portrait: (id: string) => Portrait;
-  open: (s: ComputerSessionSummary) => void;
-  cancel: (r: RunSummary) => void;
-  disabled: boolean;
-}) {
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<(typeof filters)[number]>("All");
-  const needle = query.trim().toLowerCase();
-  const shown = sessions.filter((s) => {
-    const word = statusWord(s);
-    if (filter === "Working" && word !== "Working") return false;
-    if (filter === "Waiting" && !waiting(s)) return false;
-    if (filter === "Done" && s.status !== "done") return false;
-    if (filter === "Failed" && s.status !== "failed") return false;
-    if (!needle) return true;
-    return [s.task, s.bot_name, portrait(botOf(s)).name, s.final_reply, s.error]
-      .some((t) => t?.toLowerCase().includes(needle));
-  });
-  return (
-    <>
-      <label className="cloud-search">
-        <Search size={16} aria-hidden />
-        <input type="search" aria-label="Search history" placeholder="Search tasks and replies" value={query} onChange={(e) => setQuery(e.target.value)} />
-      </label>
-      <div className="cloud-filters" role="group" aria-label="Filter history">
-        {filters.map((f) => (
-          <button key={f} className="cloud-chip" aria-pressed={f === filter} onClick={() => setFilter(f)}>
-            {f}
-          </button>
-        ))}
-      </div>
-      {shown.length ? (
-        <ul className="cloud-list">
-          {shown.map((s) => (
-            <SessionRow key={s.id} s={s} bot={portrait(botOf(s))} open={() => open(s)} />
-          ))}
-        </ul>
-      ) : (
-        <p className="cloud-empty">{sessions.length ? "No tasks match." : "No bot tasks yet."}</p>
-      )}
-      {runs.length > 0 && (
-        <>
-          <h2 className="cloud-section">Project runs</h2>
-          <ul className="cloud-list">
-            {runs.map((r) => (
-              <li key={r.id} className="cloud-card">
-                <small>
-                  {r.phase} · {r.state}
-                </small>
-                <strong>{r.prompt_head || r.id}</strong>
-                {r.state_reason && <p>{r.state_reason}</p>}
-                {r.active && (
-                  <button className="cloud-ghost" disabled={disabled} onClick={() => cancel(r)}>
-                    Cancel run
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </>
-  );
-}
-
-function Workspace({ profile }: { profile: MachineProfile }) {
+function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }) {
   const [client] = useState(() => host ? embeddedClient() : clientFor(profile));
-  const bootOpen = host?.open && typeof host.open.bot === "string" && host.open.bot ? host.open : undefined;
+  const bootOpen = host?.open && typeof host.open.bot === "string" && host.open.bot ? host.open : fromNotice;
   const [tab, setTab] = useState<Tab>(() => bootOpen ? "Bots" : callback ? "Inbox" : "Bots");
 
   const [loginMessage, setLoginMessage] = useState(callback?.error || "");
@@ -238,24 +177,33 @@ function Workspace({ profile }: { profile: MachineProfile }) {
       setSigningIn(false);
     }
   }
-  const [snap, setSnap] = useState<Snapshot>();
+  const [known] = useState(() => knownBots(profile.id));
+  const [snap, setSnap] = useState<Snapshot | undefined>(() => {
+    const last = lastChats(profile.id);
+    return last && known.length ? { name: last.name, project: "", online: false, current: false, seen: last.seen, synced: last.seen, bots: known as Snapshot["bots"], sessions: last.sessions, old: true } : undefined;
+  });
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
-  const [routines, setRoutines] = useState<MobileRoutineSummary[]>([]);
-  // Chat: the open bot and which conversation. null = its latest, "" = a new one.
+  const [routines, setRoutines] = useState<MobileRoutineSummary[]>();
+  // Chat: the open bot and which conversation. "" = a new one.
   const [chat, setChat] = useState<{ bot: string; focus: string } | undefined>(() =>
-    bootOpen ? { bot: bootOpen.bot, focus: typeof bootOpen.session === "string" ? bootOpen.session : "" } : undefined
+    bootOpen ? { bot: bootOpen.bot, focus: bootOpen.session || LATEST } : undefined
   );
   const [started, setStarted] = useState<ComputerSessionSummary[]>([]);
   const [error, setError] = useState("");
+  /** One answer that did not come. The next try mends most of them, so nothing is said yet. */
+  const [shaky, setShaky] = useState(false);
   const [revoked, setRevoked] = useState(false);
   const [notice, setNotice] = useState("");
   const [noticeError, setNoticeError] = useState(false);
+  /** Where a tap on the notice goes. */
+  const [noticeLink, setNoticeLink] = useState<{ text: string; bot: string; session: string }>();
+  const noticeOpens = notice && noticeLink?.text === notice ? noticeLink : undefined;
   useEffect(() => {
-    if (!notice || noticeError) return;
-    const timer = window.setTimeout(() => setNotice(""), 3000);
+    if (!notice || (noticeError && !noticeOpens)) return;
+    const timer = window.setTimeout(() => setNotice(""), noticeOpens ? 6000 : 3000);
     return () => window.clearTimeout(timer);
-  }, [notice, noticeError]);
+  }, [notice, noticeError, noticeOpens]);
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const [, tick] = useState(0);
@@ -275,7 +223,7 @@ function Workspace({ profile }: { profile: MachineProfile }) {
       // One visible page × at most two requests per poll: 5 s while a bot is
       // working or waiting, 12 s idle, backing off to 30 s on failures.
       const base = fastPoll.current ? 5000 : 12000;
-      const delay = failures ? Math.min(30000, base * 2 ** Math.min(failures, 2)) : base;
+      const delay = failures === 1 ? 2000 : failures ? Math.min(30000, base * 2 ** Math.min(failures, 2)) : base;
       timer = setTimeout(() => void load(), delay);
     }
 
@@ -300,7 +248,16 @@ function Workspace({ profile }: { profile: MachineProfile }) {
         const [workspace, list] = await Promise.allSettled([client.cloudWorkspace(), extra]);
         if (!live) return;
         if (workspace.status === "rejected") throw workspace.reason;
-        setSnap(workspace.value);
+        // What has not changed keeps its identity, so a quiet poll draws nothing.
+        setSnap((was) => {
+          const now = workspace.value;
+          if (!was) return now;
+          const same = <T,>(a: T, b: T) => (JSON.stringify(a) === JSON.stringify(b) ? a : b);
+          const next = { ...now };
+          const keys = Object.keys(now) as (keyof typeof now)[];
+          for (const k of keys) Object.assign(next, { [k]: same(was[k], now[k]) });
+          return keys.length === Object.keys(was).length && keys.every((k) => next[k] === was[k]) ? was : next;
+        });
         if (list.status === "rejected") throw list.reason;
         if (list.status === "fulfilled" && list.value) {
           if (tab === "History") setRuns(list.value as RunSummary[]);
@@ -308,19 +265,22 @@ function Workspace({ profile }: { profile: MachineProfile }) {
           else if (tab === "Routines") setRoutines(list.value as MobileRoutineSummary[]);
         }
         setError("");
+        setShaky(false);
         setRevoked(false);
         failures = 0;
       } catch (e) {
         failures = Math.min(failures + 1, 4);
         if (!live) return;
         const text = message(e);
-        setError(text);
+        setShaky(true);
+        // Once is a hiccup, as when a phone changes from Wi-Fi to mobile. It asks again in two seconds.
+        if (failures > 1 || /revoked|pair/i.test(text)) setError(text);
         if (/revoked/i.test(text)) {
           setRevoked(true);
           setSnap(undefined);
           setRuns([]);
           setApprovals([]);
-          setRoutines([]);
+          setRoutines(undefined);
           setChat(undefined);
         }
       } finally {
@@ -378,11 +338,15 @@ function Workspace({ profile }: { profile: MachineProfile }) {
       try {
         await fn();
         setNoticeError(false);
-        setNotice(success);
+        if (success) {
+          setNotice(success);
+          touch("good");
+        }
         refresh((n) => n + 1);
         return true;
       } catch (e) {
         setNoticeError(true);
+        touch("bad");
         setNotice(message(e) + " Check the task before retrying.");
         return false;
       } finally {
@@ -393,12 +357,12 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     [online],
   );
 
-  // Locally started tasks show at once and give way to the synced copy.
+  // Locally started tasks show at once and give way to the synced copy. Newest first.
   const sessions = useMemo(() => {
-    const synced = snap?.sessions ?? [];
+    const synced = (snap?.sessions ?? []).filter(isChat);
     const ids = new Set(synced.map((s) => s.id));
-    return [...started.filter((s) => !ids.has(s.id)), ...synced];
-  }, [snap, started]);
+    return [...started.filter((s) => !ids.has(s.id)), ...synced].sort((a, b) => b.created_at - a.created_at);
+  }, [snap?.sessions, started]);
   // A working or waiting bot deserves quicker updates than an idle roster.
   fastPoll.current =
     sessions.some((s) => s.status === "running" || waiting(s)) ||
@@ -412,27 +376,72 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     });
   }, [snap]);
 
-  // History owns retired bots. Never repopulate the directory from old sessions.
-  const bots = (snap?.bots ?? []) as Portrait[];
+  // History owns retired bots. Never repopulate the list from old sessions.
+  const bots = useMemo(() => (revoked ? [] : ((snap?.bots as Portrait[] | undefined) ?? known)), [snap?.bots, known, revoked]);
+  useEffect(() => {
+    if (revoked) keep(KNOWN + profile.id, undefined);
+    else if (snap?.bots) keep(KNOWN + profile.id, snap.bots.map(({ id, name, tagline, avatar, model_3d, colors }) => ({ id, name, tagline, avatar, model_3d, colors })));
+  }, [snap?.bots, profile.id, revoked]);
+  // The last chats, to read while the computer is away. Written when they change, at most every 5 s.
+  const latestSnap = useRef(snap);
+  latestSnap.current = snap;
+  useEffect(() => {
+    if (revoked) { keepChats(profile.id, undefined); return; }
+    if (!host || !snap || snap.old) return;
+    const write = () => {
+      const now = latestSnap.current;
+      if (now && !now.old) keepChats(profile.id, { name: now.name, seen: now.seen ?? Date.now(), sessions: now.sessions.filter(isChat) });
+    };
+    const timer = setTimeout(write, 5000);
+    window.addEventListener("pagehide", write);
+    return () => { clearTimeout(timer); window.removeEventListener("pagehide", write); };
+  }, [snap?.sessions, snap?.old, profile.id, revoked]);
   const portrait = useCallback(
     (id: string): Portrait =>
-      bots.find((b) => b.id === id) ?? {
-        id,
-        name: sessions.find((s) => botOf(s) === id)?.bot_name || (id === MAIN_BOT ? "Taskmaster" : "Bot"),
-      },
+      bots.find((b) => b.id === id) ?? { id, name: sessions.find((s) => botOf(s) === id)?.bot_name || (id === MAIN_BOT ? "Taskmaster" : "Bot") },
     [bots, sessions],
   );
   const needsYou = sessions.filter(waiting);
   const inboxCount = needsYou.length + approvals.length;
 
-  const openBot = (bot: string, focus: string | null = null) => {
-    setTab("Bots");
-    // Pin the chosen thread so finishing a run doesn't clear the open chat.
-    const current = focus ?? sessions.find(s => botOf(s) === bot && (waiting(s) || s.status === "running"))?.id ?? "";
-    setChat({ bot, focus: current });
-    setNotice("");
-    window.scrollTo(0, 0);
-  };
+  // The bot whose island is in front, kept for the next visit.
+  const [picked, setPicked] = useState(() => {
+    try { return localStorage.getItem("tm.phone.front") ?? ""; } catch { return ""; }
+  });
+  const front = chat && tab === "Bots" ? chat.bot : (bots.find((b) => b.id === picked) ?? bots[0])?.id ?? MAIN_BOT;
+  const pick = useCallback((id: string) => {
+    setPicked(id);
+    try { localStorage.setItem("tm.phone.front", id); } catch { /* this visit only */ }
+  }, []);
+
+  const list = useRef(sessions);
+  list.current = sessions;
+  /** With no session given: what needs the person or runs now, else what was last talked about. */
+  const openBot = useCallback((bot: string, session?: string) => {
+    const focus = session ?? latestId(list.current, bot);
+    touch("tick");
+    morph(bot, () => {
+      setTab("Bots");
+      setChat({ bot, focus });
+      setNotice("");
+      pick(bot);
+    });
+  }, [pick]);
+  const closeChat = () => { if (chat) morph(chat.bot, () => setChat(undefined)); };
+  useBack(Boolean(chat) && tab === "Bots", closeChat);
+  useBack(tab !== "Bots", () => setTab("Bots"));
+
+  const [voice, setVoice] = useState(false);
+  const [calling, setCalling] = useState(false);
+  const [creating, setCreating] = useState(false);
+  /** Shared from another app: first a bot is chosen, then it is in that bot's composer. */
+  const [gift, setGift] = useState<Gift & { bot?: string }>();
+  const took = useCallback(() => setGift(undefined), []);
+  const talk = useCallback(() => {
+    touch("tick");
+    if (host) native("voice", front);
+    else setVoice(true);
+  }, [front]);
 
   // Native screens (Computer, notifications) can open the owning bot at an
   // exact session without falling back to whichever task is newest.
@@ -440,89 +449,93 @@ function Workspace({ profile }: { profile: MachineProfile }) {
     const open = (request: { bot?: unknown; session?: unknown } | null | undefined) => {
       if (!request || typeof request.bot !== "string" || !request.bot.trim()) return;
       setTab("Bots");
-      setChat({
-        bot: request.bot,
-        focus: typeof request.session === "string" ? request.session : "",
-      });
+      setChat({ bot: request.bot, focus: (typeof request.session === "string" && request.session) || LATEST });
       setNotice("");
-      window.scrollTo(0, 0);
     };
     window.tmOpenSession = open;
+    window.tmShare = (next) => setGift(next);
     return () => {
+      delete window.tmShare;
       if (window.tmOpenSession === open) delete window.tmOpenSession;
     };
   }, []);
 
-  const thread = chat?.focus ? threadOf(sessions, chat.focus) : [];
-  const opening = Boolean(chat?.focus && !thread.length);
+  const focus = chat?.focus === LATEST ? latestId(sessions, chat.bot) : chat?.focus;
+  const thread = useMemo(() => (focus ? threadOf(sessions, focus) : []), [sessions, focus]);
+  const opening = Boolean(focus && !thread.length) || (chat?.focus === LATEST && !snap);
+
+  const looking = chat && tab === "Bots" ? chat.bot : undefined;
+  const latest = useMemo(() => latestOf(sessions), [sessions]);
+  const unread = useUnread(profile.id, latest, looking, Boolean(snap && !snap.old));
+  useEnded(sessions, looking, (s) => {
+    setNoticeError(s.status === "failed");
+    const text = portrait(botOf(s)).name + (s.status === "done" ? " is done: " : " couldn’t finish: ") + shortName(s.title || s.task);
+    setNotice(text);
+    setNoticeLink({ text, bot: botOf(s), session: s.id });
+    touch(s.status === "done" ? "good" : "bad");
+  });
+  const waitingWords = useQueue(profile.id, online, async (q) => {
+    const id = latestId(list.current, q.bot);
+    const last = list.current.find((s) => s.id === id);
+    if (last?.status === "running") { await client.talkComputerSession(last.id, q.text); return; }
+    const s = await client.startComputerSession({ task: q.text, bot_id: q.bot, parent_session_id: last && !q.fresh && !waiting(last) ? last.id : undefined }, { singleAttempt: true });
+    if (s?.id) setStarted((l) => [{ ...s, task: s.task || q.text, bot_id: q.bot, status: s.status || "running", created_at: s.created_at || Date.now() / 1000 }, ...l]);
+    // The chat that is open goes along to where its words went.
+    if (s?.id) setChat((now) => (now?.bot === q.bot ? { bot: q.bot, focus: s.id } : now));
+    refresh((n) => n + 1);
+  });
+  const queuedBots = useMemo(() => new Set(waitingWords.list.map((q) => q.bot)), [waitingWords.list]);
 
   const name = snap?.name || profile.name;
   let status = "Connecting…";
   if (revoked) status = "Access revoked";
   else if (error) status = "Disconnected";
+  else if (shaky) status = "Reconnecting…";
+  else if (snap?.old) status = "Connecting…";
   else if (snap && !snap.online) status = "Offline";
   else if (snap && !snap.current) status = "Synced " + ago(snap.synced);
   else if (snap) status = "Live";
 
   let banner = "";
-  if (snap && !error) {
+  if (snap && !snap.old && !error) {
     if (!snap.online)
-      banner = name + " is offline. Showing what it last sent " + ago(snap.seen) + ". Wake it to send tasks.";
+      banner = name + " is offline. Showing what it last sent " + ago(snap.seen) + ". What you write now goes out when it is back.";
     else if (!snap.current)
       banner =
         name + " is online, but its bots haven’t synced since " + ago(snap.synced) +
         ". On the computer, open Devices → Cloud relay and choose Sync now.";
   }
 
+  const inChat = Boolean(chat) && tab === "Bots";
+  const state = revoked || error ? "error" : shaky ? "stale" : snap?.online ? (snap.current ? "live" : "stale") : "off";
+  const signIn = signingIn ? "Verifying access on your computer…"
+    : verified ? "T3 Code connected and tools verified."
+    : (loginMessage && !loginMessage.includes("tools verified") ? loginMessage : "") || (!online ? "Bring your computer online to connect." : t3Label);
   return (
-    <main className={"cloud-app" + (chat && tab === "Bots" ? " is-chat" : "")}>
-      <header className="cloud-top">
-        <div className="cloud-brand">
-          <Mark />
-          <h1>{tab}</h1>
-        </div>
-        <Connections client={client} profile={profile} name={name} project={snap?.project}/>
-        <span className="cloud-status" data-state={revoked || error ? "error" : snap?.online ? (snap.current ? "live" : "stale") : "off"}>
-          <i aria-hidden />
-          {status}
-        </span>
-        <button className="cloud-icon" aria-label="Bot notifications" disabled={!online}
-          onClick={() => host ? native("alerts") : void togglePush(client).then(setNotice, (error) => setNotice(message(error)))}>
-          <Bell size={17} />
-        </button>
-        <button className="cloud-icon" aria-label="Refresh" onClick={() => refresh((n) => n + 1)}>
-          <RefreshCw size={17} />
-        </button>
-        {!host && <button
-          className="cloud-icon"
-          aria-label="Forget computer"
-          onClick={() => {
-            if (confirm("Remove " + name + " from this browser? To revoke access, use Devices on the computer.")) forget();
-          }}
-        >
-          <LogOut size={17} />
-        </button>}
-      </header>
+    <Air bot={portrait(front)} dark={dark}>
+      <main className="cloud-app" data-screen={inChat ? "chat" : tab}>
+        {!inChat && (
+          <header className="cloud-top">
+            <Connections
+              client={client} profile={profile} name={name} project={snap?.project} state={state} status={status} online={online} route={snap?.route}
+              alerts={() => (host ? native("alerts") : void togglePush(client).then(setNotice, (e) => setNotice(message(e))))}
+              persona={() => (host?.nativeVoice || host?.hosts.find((h) => h.id === host?.active)?.direct ? native("persona") : setCalling(true))}
+              leave={host ? undefined : () => {
+                if (confirm("Remove " + name + " from this browser? To revoke access, use Devices on the computer.")) forget();
+              }}
+            />
+          </header>
+        )}
+        {error && (
+          <div className="cloud-banner cloud-banner-row" role="alert" data-tone="error">
+            <span>{error}</span>
+            <button type="button" className="ph-quiet" onClick={() => refresh((n) => n + 1)}>Try again</button>
+          </div>
+        )}
+        {banner && !inChat && <p className="cloud-banner">{banner}</p>}
+        {notice && <button type="button" className="cloud-toast" role="status" data-tone={noticeError ? "error" : undefined} onClick={() => { setNotice(""); if (noticeOpens) openBot(noticeOpens.bot, noticeOpens.session); }}>{notice}</button>}
 
-      {error && (
-        <div className="cloud-banner cloud-banner-row" role="alert" data-tone="error">
-          <span>{error}</span>
-          <button type="button" className="cloud-chip" onClick={() => refresh((n) => n + 1)}>
-            Try again
-          </button>
-        </div>
-      )}
-      {banner && <p className="cloud-banner">{banner}</p>}
-      {notice && (
-        <button className="cloud-toast" role="status" onClick={() => setNotice("")}>
-          {notice}
-        </button>
-      )}
-
-      {!snap && !error && <p className="cloud-empty">Connecting to {name}…</p>}
-
-      {snap && tab === "Bots" &&
-        (chat ? (
+        {tab === "Bots" && (chat ? (
           <Chat
             key={chat.bot}
             bot={portrait(chat.bot)}
@@ -531,148 +544,108 @@ function Workspace({ profile }: { profile: MachineProfile }) {
             act={act}
             online={online}
             busy={busy}
-            back={() => setChat(undefined)}
+            direct={snap?.route === "direct"}
+            queued={waitingWords.list.filter((q) => q.bot === chat.bot)}
+            queue={(text) => waitingWords.add(chat.bot, text, !focus)}
+            unqueue={waitingWords.drop}
+            resend={waitingWords.again}
+            gift={gift?.bot === chat.bot ? gift : undefined}
+            took={took}
+            back={closeChat}
             fresh={() => setChat({ bot: chat.bot, focus: "" })}
             opening={opening}
+            talk={talk}
+            say={(words) => { setNoticeError(false); setNotice(words); }}
             started={(s) => {
-              setStarted((list) => [s, ...list]);
+              setStarted((l) => [s, ...l]);
               setChat({ bot: chat.bot, focus: s.id });
             }}
           />
-        ) : (
-          <>
-            <Voice client={client} online={online} created={id => { refresh(n => n+1); openBot(id, ""); }} />
-            {!bots.length && <p className="cloud-empty">No bots synced yet. Earlier tasks are in History.</p>}
-            <button className="phone-t3" onClick={() => setTab("Inbox")}>
-              <span>T3 Code</span><span role="status" data-connected={verified}>{t3Label}</span><ChevronRight size={15}/>
-            </button>
-            <Directory bots={bots} sessions={sessions} open={(id) => openBot(id)} />
-          </>
+        ) : !revoked && (
+          <Home bots={bots} latest={latest} unread={unread} queued={queuedBots} front={front} dark={dark} loading={!snap} pick={pick} open={openBot} talk={talk} create={() => setCreating(true)} />
         ))}
 
-      {snap && tab === "History" && (
-        <History
-          sessions={sessions}
-          runs={runs}
-          portrait={portrait}
-          open={(s) => openBot(botOf(s), s.id)}
-          disabled={!online || busy}
-          cancel={(r) => {
-            if (confirm("Cancel this run?")) void act(() => client.cancelRun(r.id), "Cancellation requested");
-          }}
-        />
-      )}
-
-      {snap && tab === "Inbox" && (
-        <>
-          <section className="cloud-card cloud-t3">
-            <strong><span aria-hidden>T3</span> T3 Code MCP</strong>
-            <p role="status">{signingIn ? "Verifying access on your computer…" :
-              verified ? "T3 Code connected and tools verified." :
-              (loginMessage && !loginMessage.includes("tools verified") ? loginMessage : "") ||
-              (t3 === "checking" ? "Checking T3 Code…" : t3 === "unknown" ? "Status unavailable. Refresh to check again." : "") ||
-              (online ? "Approve access in T3 Connect to work with coding threads from your phone." : "Bring your computer online to connect.")}</p>
-            {verified ? <button className="cloud-primary" onClick={() => setTab("Bots")}>Open Bots <ChevronRight size={16} /></button>
-              : t3 === "checking" || t3 === "unknown" ? null : <button className="cloud-primary" disabled={!online || signingIn || busy} onClick={() => void connectT3()}>
-                  Connect T3 Code <ChevronRight size={16} />
-                </button>}
+        {tab !== "Bots" && (
+          <section className="ph-paper ph-page" key={tab}>
+            <h1>{tab}</h1>
+            {!snap && !error && <p className="cloud-empty">Connecting to {name}…</p>}
+            {snap && tab === "Inbox" && <Inbox needs={needsYou} approvals={approvals} face={portrait} open={openBot} act={act} client={client} online={online} busy={busy} t3={{ verified, words: signIn, connect: verified || t3 === "checking" || t3 === "unknown" || signingIn ? undefined : () => void connectT3() }} />}
+            {snap && tab === "History" && (
+              <History
+                client={client} online={online} sessions={sessions} runs={runs} face={portrait} open={openBot} disabled={!online || busy}
+                cancel={(r) => { if (confirm("Cancel this run?")) void act(() => client.cancelRun(r.id), "Cancellation requested"); }}
+              />
+            )}
+            {snap && tab === "Routines" && <Routines routines={routines ?? []} loaded={Boolean(routines)} face={portrait} act={act} client={client} off={!online || busy} />}
           </section>
-          {!needsYou.length && !approvals.length && <p className="cloud-empty">Nothing needs you right now.</p>}
-          {needsYou.length > 0 && (
-            <ul className="cloud-list">
-              {needsYou.map((s) => (
-                <li key={s.id} className="cloud-card">
-                  <small>
-                    {portrait(botOf(s)).name} · {ago(s.created_at * 1000)}
-                  </small>
-                  <strong>{s.handoff?.reason}</strong>
-                  <p>{s.task}</p>
-                  <button className="cloud-primary" onClick={() => openBot(botOf(s), s.id)}>
-                    Open conversation <ChevronRight size={16} />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {approvals.length > 0 && (
-            <>
-              <h2 className="cloud-section">Approvals</h2>
-              <ul className="cloud-list">
-                {approvals.map((a) => (
-                  <li key={a.id} className="cloud-card">
-                    <small>Tool · {a.tool}</small>
-                    <strong>{a.reason}</strong>
-                    {(a.command || a.paths?.length) && <pre>{a.command || a.paths?.join("\n")}</pre>}
-                    <div className="cloud-actions">
-                      <button className="cloud-primary" disabled={!online || busy} onClick={() => void act(() => client.decideApproval(a.id, "allow"), "Allowed")}>
-                        Allow
-                      </button>
-                      <button className="cloud-ghost" disabled={!online || busy} onClick={() => void act(() => client.decideApproval(a.id, "deny"), "Denied")}>
-                        Deny
-                      </button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-        </>
-      )}
+        )}
 
-      {snap && tab === "Routines" && (
-        <>
-          {!routines.length && <p className="cloud-empty">No routines yet. Create them in Taskmaster on your computer.</p>}
-          <ul className="cloud-list">
-            {routines.map((r) => (
-              <li key={r.id} className="cloud-card cloud-routine">
-                <span>
-                  <strong>{r.name}</strong>
-                  <small>
-                    {r.enabled ? r.schedule || r.kind : "Paused"} · {r.run_count} {r.run_count === 1 ? "run" : "runs"}
-                  </small>
-                </span>
-                <button className="cloud-ghost" disabled={!online || busy} onClick={() => void act(() => client.runRoutine(r.id), "Routine started")}>
-                  Run now
+        {!inChat && (
+          <nav className="cloud-nav" aria-label="Screens">
+            {(Object.keys(tabs) as Tab[]).map((t) => {
+              const Icon = tabs[t];
+              return (
+                <button
+                  type="button"
+                  key={t}
+                  aria-current={t === tab ? "page" : undefined}
+                  onClick={() => {
+                    if (t !== tab) touch("tick");
+                    setTab(t);
+                    setChat(undefined);
+                    setNotice("");
+                  }}
+                >
+                  <span className="cloud-nav-icon">
+                    <Icon size={21} strokeWidth={t === tab ? 2.2 : 1.8} aria-hidden />
+                    {t === "Inbox" && inboxCount > 0 && <b aria-label={inboxCount + " waiting"}>{inboxCount}</b>}
+                  </span>
+                  {t}
                 </button>
-              </li>
+              );
+            })}
+          </nav>
+        )}
+        {voice && <TaskVoice client={client} bot={portrait(front)} busyWith={sessions.find((s) => botOf(s) === front && s.status === "running")} close={() => setVoice(false)} />}
+        {calling && <PersonaCall client={client} end={(reason) => { setCalling(false); if (reason) { setNoticeError(true); setNotice(reason); } }} />}
+        {gift && !gift.bot && (
+          <Sheet title="Send to" close={took}>
+            {(gift.text || gift.files.length > 0) && <p className="ph-gift">{[...gift.files.map((f) => f.name), gift.text].filter(Boolean).join("\n")}</p>}
+            {gift.problem && <p className="cloud-banner" role="alert">{gift.problem}</p>}
+            {bots.map((b) => (
+              <button type="button" key={b.id} className="ph-item" onClick={() => { setGift({ ...gift, bot: b.id }); openBot(b.id); }}>
+                <Face bot={b} size={40} /><span>{b.name}<small>{b.tagline || b.description}</small></span>
+              </button>
             ))}
-          </ul>
-        </>
-      )}
-
-      <nav className="cloud-nav">
-        {(Object.keys(tabs) as Tab[]).map((t) => {
-          const Icon = tabs[t];
-          return (
-            <button
-              key={t}
-              aria-current={t === tab ? "page" : undefined}
-              onClick={() => {
-                setTab(t);
-                setChat(undefined);
-                setNotice("");
-                window.scrollTo(0, 0);
-              }}
-            >
-              <span className="cloud-nav-icon">
-                <Icon size={20} />
-                {t === "Inbox" && inboxCount > 0 && <b aria-label={inboxCount + " waiting"}>{inboxCount}</b>}
-              </span>
-              {t}
-            </button>
-          );
-        })}
-      </nav>
-    </main>
+          </Sheet>
+        )}
+        {creating && <NewBot client={client} online={online} close={() => setCreating(false)} created={(id) => { setCreating(false); refresh((n) => n + 1); openBot(id, ""); }} />}
+      </main>
+    </Air>
   );
 }
 
+function App({ start }: { start: string }) {
+  const dark = useDark();
+  if (saved && !start && !location.search.includes("pair=1")) return <Workspace profile={saved} dark={dark} />;
+  return <Air bot={null} dark={dark}><Pair initial={start} /></Air>;
+}
+
+/** The chat a notification was about, when a tap on it opened this page. */
+function linked(): { bot: string; session?: string } | undefined {
+  try {
+    const open = JSON.parse(decodeURIComponent(location.hash.replace(/^#open=/, "")));
+    return typeof open?.bot === "string" ? open : undefined;
+  } catch {
+    return undefined;
+  }
+}
+const fromNotice = location.hash.startsWith("#open=") ? linked() : undefined;
+navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data?.open) window.tmOpenSession?.(e.data.open); });
 let initial = location.hash.startsWith("#pair=") ? location.href : "";
 if (location.hash) history.replaceState(null, "", location.pathname);
 const active = host?.hosts.find(h => h.id === host?.active);
 const saved: MachineProfile | null = active ? { id: active.id, name: active.name, role: "laptop", tier: active.cloud ? "relay" : "direct", online: true } : restore();
 let callback = readLogin(saved?.supabaseMachineId);
-createRoot(document.getElementById("root")!).render(
-  <Shell>{saved && !initial && !location.search.includes("pair=1") ? <Workspace profile={saved} /> : <Pair initial={initial} />}</Shell>,
-);
+createRoot(document.getElementById("root")!).render(<App start={initial} />);
 initial = "";

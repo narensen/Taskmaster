@@ -626,5 +626,15 @@ export function humanizeSchedule(r: ComputerRoutine): string {
   if (s === "every_15m" || s === "*/15 * * * *") return `${prefix}Every 15 minutes`;
   if (s === "nightly" || s === "0 2 * * *") return `${prefix}Every night at 02:00`;
   if (s === "weekly" || s === "0 3 * * 1") return `${prefix}Every Monday`;
-  return `${prefix}${s || "Scheduled"}`;
+  return `${prefix}${cronWords(s) ?? (s || "Scheduled")}`;
+}
+
+/** "30 18 * * 1-5" as "Weekdays at 18:30". Null for a line that is not one time on some days. */
+function cronWords(cron: string): string | null {
+  const m = /^(\d{1,2}) (\d{1,2}) \* \* (\*|[\d,-]+)$/.exec(cron);
+  if (!m) return null;
+  const at = `${m[2]!.padStart(2, "0")}:${m[1]!.padStart(2, "0")}`;
+  const day = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][Number(m[3])];
+  const days = m[3] === "*" ? "Every day" : m[3] === "1-5" ? "Weekdays" : /^(0,6|6,0|6,7)$/.test(m[3]!) ? "Weekends" : day ? `Every ${day}` : null;
+  return days && `${days} at ${at}`;
 }

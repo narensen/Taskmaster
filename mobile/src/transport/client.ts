@@ -15,6 +15,7 @@ import type {
   ConnectorStatus,
   DexterStatusSummary,
   BotTask,
+  ChatHit,
   IssueSummary,
   MachineProfile,
   MobileRoutineSummary,
@@ -34,12 +35,17 @@ import {
   claimPhonePairing,
   ensureSupabaseSession,
   normalizeBaseUrl,
+  probeDirectEndpoint,
   probeMachineTier,
   signInSupabasePhone,
   supabaseAuthHeaders,
 } from "../store/machineLogic";
 
-class DaemonError extends Error {}
+class DaemonError extends Error {
+  status?: number;
+}
+/** How long after a failed or lost direct road it is tried again. */
+const RETRY_DIRECT_MS = 20_000;
 
 export interface StreamHandlers {
   onEvent?: (event: unknown, id?: string) => void;
@@ -316,7 +322,7 @@ export class TaskmasterClient {
       parsed = { error: text };
     }
     if (!res.ok) {
-      throw new DaemonError(String(parsed.error || `Request failed (${res.status})`));
+      throw Object.assign(new DaemonError(String(parsed.error || `Request failed (${res.status})`)), { status: res.status });
     }
     return parsed as T;
   }
@@ -404,6 +410,42 @@ export class TaskmasterClient {
     throw new Error(`Command ${kind} queued — machine did not acknowledge within ${Math.round(timeoutMs / 1000)}s`);
   }
 
+  private nextProbe = 0;
+
+  /** The direct road has gone, as when the phone leaves the Wi-Fi. The cloud takes over until it is back. */
+  private leaveDirect() {
+    this.machine = { ...this.machine, tier: "relay" };
+    this.nextProbe = Date.now() + RETRY_DIRECT_MS;
+  }
+
+  /** Looks whether the direct road is open again. Only when something is asked, and at most once in 20 s. */
+  private findDirect() {
+    const urls = [this.machine.directUrl, this.machine.tailscaleUrl].filter((u): u is string => Boolean(u?.trim()));
+    if (!this.machine.token || !urls.length || Date.now() < this.nextProbe) return;
+    this.nextProbe = Date.now() + RETRY_DIRECT_MS;
+    for (const url of urls) {
+      void probeDirectEndpoint(url, 1800, this.fetchImpl).then((found) => {
+        if (found && this.machine.tier !== "direct") {
+          this.machine = { ...this.machine, tier: "direct", activeEndpoint: found.endpoint, latencyMs: found.latencyMs, online: true };
+        }
+      });
+    }
+  }
+
+  /** The bots and their work, over the best road there is. `route` says which one that was. */
+  async workspace(): Promise<Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route: "direct" | "cloud" }> {
+    return this.withAutoFallback<Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route: "direct" | "cloud" }>(
+      async () => {
+        const [bots, sessions] = await Promise.all([this.listBots(), this.listComputerSessions()]);
+        // One of them went over the cloud, so the cloud must say how fresh all of it is.
+        if (!this.canDirect()) throw new Error("The direct connection was lost.");
+        const now = Date.now();
+        return { name: this.machine.name, project: "", online: true, current: true, sessions, bots, seen: now, synced: now, route: "direct" };
+      },
+      async () => ({ ...(await this.cloudWorkspace()), route: "cloud" })
+    );
+  }
+
   private async withAutoFallback<T>(
     directFn: () => Promise<T>,
     relayFn: () => Promise<T>,
@@ -413,12 +455,16 @@ export class TaskmasterClient {
       try {
         return await directFn();
       } catch (err) {
-        if (singleAttempt || err instanceof DaemonError || !this.canSupabase()) throw err;
-        // Demote to cloud relay seamlessly if direct link dropped (e.g., stepped off Wi-Fi).
-        this.machine = { ...this.machine, tier: "relay" };
+        if (!this.canSupabase()) throw err;
+        // A refused token never ran anything, so the cloud can take over even for what is sent once.
+        const refused = err instanceof DaemonError && err.status === 401;
+        if (err instanceof DaemonError && !refused) throw err;
+        this.leaveDirect();
+        if (singleAttempt && !refused) throw err;
         return relayFn();
       }
     }
+    this.findDirect();
     if (!this.canSupabase()) {
       throw new Error("No connection. Check the host in Devices or pair it again.");
     }
@@ -1089,6 +1135,18 @@ export class TaskmasterClient {
     );
   }
 
+  /** Work a bot does by itself from now on. `schedule` is a cron line in the computer's time. */
+  async createRoutine(body: { bot_id: string; name: string; schedule: string; prompt: string }): Promise<{ next_run_at?: string | null }> {
+    const payload = { ...body, kind: "cron" };
+    type Made = { routine?: { next_run_at?: string | null } };
+    const made = await this.withAutoFallback(
+      () => this.directJson<Made>("/api/computer/routines", { method: "POST", body: payload }),
+      () => this.sendRelayCommand<Made>("routine.upsert", payload),
+      true
+    );
+    return { next_run_at: made.routine?.next_run_at ?? null };
+  }
+
   async createFeedWatch(body: {
     bot_id: string;
     name: string;
@@ -1392,6 +1450,8 @@ export class TaskmasterClient {
     task: string;
     bot_id?: string;
     parent_session_id?: string;
+    /** Ids from `sendFile`. */
+    attachments?: string[];
   }, options?: {singleAttempt?: boolean}): Promise<ComputerSessionSummary> {
     // Do not replay a confirmed action if the first transport loses its response.
     return this.withAutoFallback(
@@ -1442,6 +1502,40 @@ export class TaskmasterClient {
         }),
       options?.singleAttempt
     );
+  }
+
+  /** Talk to a bot while it works: answered at once, passed on to its work, or kept for after. */
+  async talkComputerSession(sessionId: string, text: string): Promise<{ kind: "talk" | "change" | "later"; say: string }> {
+    type Said = { kind: "talk" | "change" | "later"; say: string };
+    // Sent once. A second copy could change the work twice.
+    return this.withAutoFallback(
+      () => this.directJson<Said>(`/api/computer/sessions/${encodeURIComponent(sessionId)}/talk`, { method: "POST", body: { text } }),
+      () => this.sendRelayCommand<Said>("computer.talk", { session_id: sessionId, text }, 45000),
+      true
+    );
+  }
+
+  /** Where words were said in any bot's chat, newest first. */
+  async searchChats(query: string): Promise<ChatHit[]> {
+    const { hits } = await this.withAutoFallback(
+      () => this.directJson<{ hits?: ChatHit[] }>(`/api/computer/search?q=${encodeURIComponent(query)}`),
+      () => this.sendRelayCommand<{ hits?: ChatHit[] }>("computer.search", { q: query })
+    );
+    return hits ?? [];
+  }
+
+  /** Takes back something a bot kept from a correction. */
+  async forgetLesson(memoryId: string): Promise<void> {
+    await this.withAutoFallback(
+      () => this.directJson(`/api/memories/${encodeURIComponent(memoryId)}/delete`, { method: "POST", body: {} }),
+      () => this.sendRelayCommand("memory.delete", { id: memoryId })
+    );
+  }
+
+  /** Puts a file from the phone on the computer. Direct connections only: it would not fit the relay. */
+  async sendFile(name: string, dataBase64: string): Promise<{ id: string; title: string }> {
+    if (!this.canDirect()) throw new Error("Sending files needs a direct connection to your computer.");
+    return this.directJson("/api/computer/files", { method: "POST", body: { name, data_base64: dataBase64 } });
   }
 
   async cancelComputerSession(sessionId: string, options?: {singleAttempt?: boolean}): Promise<{ ok: boolean }> {
@@ -1495,7 +1589,7 @@ export class TaskmasterClient {
         const buf = await res.arrayBuffer();
         const bytes = new Uint8Array(buf);
         let binary = "";
-        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+        for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
         const wavBase64 = btoa(binary);
         return { wavBase64, engine, cloudFallback };
       } catch (err) {
@@ -1522,8 +1616,11 @@ export class TaskmasterClient {
       onMessage?: (row: BotMessageRow) => void;
       onComputerState?: (sessions: ComputerSessionSummary[]) => void;
       onError?: (err: Error) => void;
-    }
+    },
+    /** The turn that runs now. On the direct road its words come from the computer itself. */
+    working?: string
   ): StreamSubscription {
+    if (working && this.canDirect()) return this.followTurn(botId, working, handlers);
     if (!this.canSupabase()) {
       return { close: () => undefined };
     }
@@ -1854,6 +1951,70 @@ export class TaskmasterClient {
       () => this.directJson("/api/extension/config", { method: "POST", body: { paused } }),
       () => this.sendRelayCommand("extension.pause", { paused })
     );
+  }
+
+  /** The words of one running turn as they are written: one stream × at most ten rows a second. */
+  private followTurn(botId: string, id: string, handlers: { onMessage?: (row: BotMessageRow) => void }): StreamSubscription {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let text = "";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tell = (via: "local-stream" | "typed") => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (!signal.aborted) handlers.onMessage?.({ bot_id: botId, session_id: id, role: "assistant", message_key: id + ":reply", text, via } as BotMessageRow);
+    };
+    const take = (event: string, data: string) => {
+      const row = JSON.parse(data) as { text?: string; status?: string; final_reply?: string; stream_text?: string };
+      if (event === "snapshot") {
+        const over = row.status !== "running";
+        text = (over && row.final_reply) || row.stream_text || "";
+        if (over ? row.final_reply : text) tell(over ? "typed" : "local-stream");
+        return over;
+      }
+      if (event === "text_reset") text = "";
+      else if (event === "text_delta" && row.text) text += row.text;
+      else return false;
+      timer ??= setTimeout(() => tell("local-stream"), 100);
+      return false;
+    };
+    const run = async () => {
+      let wait = 1000;
+      while (!signal.aborted) {
+        try {
+          if (this.canDirect()) {
+            const res = await this.fetchStream(`${this.directBase()}/api/computer/sessions/${encodeURIComponent(id)}/stream`, {
+              headers: this.directHeaders({ Accept: "text/event-stream" }), signal,
+            });
+            if (res.status === 404 || res.status === 401 || !res.body) return;
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            while (!signal.aborted) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              wait = 1000;
+              buffer += decoder.decode(value, { stream: true });
+              const blocks = buffer.split(/\r?\n\r?\n/);
+              buffer = blocks.pop() ?? "";
+              for (const block of blocks) {
+                const lines = block.split(/\r?\n/);
+                const event = lines.find((l) => l.startsWith("event:"))?.slice(6).trim() ?? "";
+                const data = lines.filter((l) => l.startsWith("data:")).map((l) => l.slice(5)).join("\n");
+                if (data && take(event, data)) return;
+              }
+            }
+          }
+        } catch {
+          // The road may be back in a moment. The poll keeps the chat right until then.
+        }
+        if (signal.aborted) return;
+        await new Promise((r) => setTimeout(r, wait));
+        wait = Math.min(15_000, wait * 2);
+      }
+    };
+    void run();
+    return { close: () => { clearTimeout(timer); controller.abort(); } };
   }
 
   subscribeDesktop(onFrame: (frame: ComputerScreenSnapshot) => void, onStop: () => void): StreamSubscription {

@@ -256,6 +256,9 @@ export interface BotSummary {
   voice?: string;
   auto_speak?: boolean;
   pinned?: boolean;
+  model_3d?: string;
+  colors?: { primary?: string; secondary?: string };
+  description?: string;
 }
 
 export interface BotMilestone {
@@ -283,6 +286,17 @@ export interface BotJobState {
   asides: BotAside[];
   steers: BotSteerNote[];
   status_line?: string;
+  /** What the bot kept from being put right in this turn. */
+  learned?: { id: string; text: string }[];
+}
+
+/** Where words were said in a bot's chat. */
+export interface ChatHit {
+  session_id: string;
+  bot_id: string;
+  at: number;
+  by: "you" | "bot";
+  snippet: string;
 }
 
 export interface ComputerSessionSummary {
@@ -297,6 +311,11 @@ export interface ComputerSessionSummary {
   status: "running" | "needs_human" | "paused" | "done" | "failed" | "cancelled" | string;
   created_at: number;
   parent_session_id?: string | null;
+  /** "user", or what started the work instead. */
+  origin?: string;
+  step_count?: number;
+  title?: string | null;
+  finished_at?: number | null;
   final_reply?: string;
   error?: string | null;
   handoff?: {

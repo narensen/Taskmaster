@@ -36,6 +36,7 @@ import {
   signInSupabasePhone,
   claimPhonePairing,
   ensureSupabaseSession,
+  joinRoutes,
 } from "../src/store/machineLogic.ts";
 import { buildRepoSymbolIndex, groundVoiceTranscript } from "../src/voice/symbolGrounding.ts";
 import { classifySpokenTurn, formatVoiceStateLine, speakable, speechPieces, splitSpeechSentences as mobileSplitSpeechSentences } from "../src/voice/voiceRouting.ts";
@@ -940,7 +941,7 @@ test("relay lists and approvals scope to activeProject, archived/snoozed runs st
   );
   const runs = await relay.listRuns();
   assert.equal(runs.length, 1);
-  assert.match(seenUrls[0], /project=eq\.AppTwo/);
+  assert.match(seenUrls.find((u) => !u.endsWith("/api/health")), /project=eq\.AppTwo/);
   const approvals = await relay.listApprovals();
   assert.deepEqual(approvals.map((a) => a.id), ["ap-two"]);
   const settings = await relay.getComputerSettings();
@@ -1460,6 +1461,8 @@ test("overlapping T3 checks share tool discovery and later checks see disconnect
   assert.equal(probes,2);
 });
 
+import { LISTED, phoneSessions } from "../src/phoneSessions.ts";
+import { chatOf } from "../src/handoff.ts";
 import { VoiceTasks, taskReport } from "../src/voice/tasks.ts";
 
 test("spoken requests need a fresh confirmation and dispatch exactly once", async () => {
@@ -1509,6 +1512,40 @@ test("voice tracks actual results, handoffs, failures and contextual follow-ups"
   await work.turn(client,"confirm");
   assert.deepEqual(sent,{task:"run tests",bot_id:"dev",parent_session_id:"a"});
   assert.match(taskReport({...session,status:"failed",error:"No network"}),/Task failed. No network/);
+});
+
+test("loose talk while a bot works goes to its work, and never starts another", async () => {
+  const said = [];
+  const client = {
+    talkComputerSession: async (id, text) => { said.push([id, text]); return { kind: "talk", say: "Halfway there." }; },
+    listBots: async () => [{ id: "scout", name: "Scout" }],
+    startComputerSession: async () => { throw Error("must not start"); },
+  };
+  const work = new VoiceTasks({ id: "scout", name: "Scout" }, { id: "s1", status: "running", task: "Read" });
+  assert.equal(await work.turn(client, "Which page are you on?"), "Halfway there.");
+  assert.deepEqual(said, [["s1", "Which page are you on"]]);
+  assert.match(await work.turn(client, "my password is hunter2"), /credentials/);
+  assert.equal(said.length, 1);
+  assert.match(await work.turn(client, "cancel the task"), /Cancel Read/);
+  assert.equal(said.length, 1);
+  // An older computer cannot do this. Plain talk is then left to the conversation.
+  client.talkComputerSession = async () => { throw Error("unknown remote command: computer.talk"); };
+  assert.equal(await work.turn(client, "Nice weather"), undefined);
+  // With nothing running, a request goes to the bot Talk was opened for, after a confirmation.
+  const idle = new VoiceTasks({ id: "scout", name: "Scout" });
+  assert.match(await idle.turn(client, "Find a hotel"), /^Send to Scout\. Find a hotel\?/);
+});
+
+test("the page gets the newest turns, all that still run, and none of the heavy parts", () => {
+  const all = Array.from({ length: LISTED + 50 }, (_, i) => ({ id: "s" + i, status: "done", task: "t", created_at: i, steps: ["heavy"] }));
+  all[0].status = "running";
+  all[1].status = "needs_human";
+  all.push({ id: "tick", status: "done", origin: "checkin", created_at: 1e9 });
+  const got = phoneSessions(all);
+  assert.equal(got.length, LISTED + 2);
+  assert.equal(got[0].id, "s" + (LISTED + 49));
+  assert.deepEqual(got.slice(-2).map((s) => s.id), ["s1", "s0"]);
+  assert.ok(got.every((s) => !("steps" in s)));
 });
 
 test("an ambiguous direct voice start never replays via the cloud", async () => {
@@ -1741,4 +1778,102 @@ test("the phone reads aloud exactly as the computer does", () => {
     assert.equal(speakable(text), webSpeakable(text));
     assert.deepEqual(speechPieces(speakable(text)), webSpeechPieces(webSpeakable(text)));
   }
+});
+
+const both = { id: "m1", name: "Laptop", role: "laptop", token: "device", directUrl: "https://near.example", supabaseUrl: "https://x.supabase.co",
+  supabaseAnonKey: "anon", supabaseMachineId: "desk", supabasePhoneToken: "phone", tier: "direct", activeEndpoint: "https://near.example", online: true };
+
+test("a computer kept as two becomes one with both roads", () => {
+  const { token, directUrl, activeEndpoint, ...cloud } = both;
+  const near = { id: "m1-direct", name: "Laptop", role: "laptop", token, directUrl, tier: "direct", online: true };
+  const other = { id: "m2", name: "VM", role: "oracle-vm", token: "t2", directUrl: "https://vm.example", tier: "direct", online: true };
+  const joined = joinRoutes([cloud, near, other]);
+  assert.deepEqual(joined.map((m) => m.id), ["m1", "m2"]);
+  assert.equal(joined[0].token, "device");
+  assert.equal(joined[0].directUrl, "https://near.example");
+  assert.equal(joined[0].supabaseMachineId, "desk");
+  assert.deepEqual(joinRoutes(joined), joined);
+  assert.deepEqual(joinRoutes([near]), [near]);
+});
+
+test("the direct road wins when both answer, but not without a token for it", async () => {
+  const fetchImpl = async (url) => Response.json(String(url).includes("supabase") ? [{ id: "desk", online: true }] : { ok: true });
+  assert.equal((await probeMachineTier(both, fetchImpl)).tier, "direct");
+  assert.equal((await probeMachineTier({ ...both, token: undefined }, fetchImpl)).tier, "realtime");
+});
+
+test("a lost direct road hands over to the cloud and is taken again when it is back", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  let near = "lost";
+  const cloudRow = [{ name: "Laptop", project: "", online: true, last_seen_at: new Date().toISOString(), tm_computer_state: [], tm_cloud_state: [] }];
+  const seen = [];
+  const client = new TaskmasterClient(both, async (url) => {
+    seen.push(String(url));
+    if (String(url).includes("supabase")) return Response.json(cloudRow);
+    if (near === "lost") throw new TypeError("Network request failed");
+    if (near === "refused") return Response.json({ error: "a token is required" }, { status: 401 });
+    return Response.json(String(url).endsWith("/api/health") ? { ok: true } : { bots: [{ id: "a", name: "A" }], sessions: [] });
+  });
+  assert.equal((await client.workspace()).route, "cloud");
+  near = "open";
+  seen.length = 0;
+  assert.equal((await client.workspace()).route, "cloud");
+  assert.ok(!seen.some((u) => u.includes("near.example")), "it waits before it looks again");
+  t.mock.timers.setTime(1_000_000 + 21_000);
+  assert.equal((await client.workspace()).route, "cloud");
+  await new Promise((r) => setImmediate(r));
+  const back = await client.workspace();
+  assert.equal(back.route, "direct");
+  assert.equal(back.bots[0].id, "a");
+  // A token the computer no longer takes ran nothing, so the cloud does the work.
+  near = "refused";
+  assert.equal((await client.workspace()).route, "cloud");
+});
+
+test("a request sent once is never sent again on the other road, and the next one takes it", async () => {
+  const posts = [];
+  const client = new TaskmasterClient(both, async (url, init) => {
+    if (init?.method === "POST") posts.push(String(url));
+    if (!String(url).includes("supabase")) throw new TypeError("Network request failed");
+    return Response.json(init?.method === "POST" ? [{ id: "c1" }] : [{ status: "done", result_json: { id: "s1", status: "running" } }]);
+  });
+  await assert.rejects(client.startComputerSession({ task: "Pay" }, { singleAttempt: true }));
+  assert.equal(posts.length, 1);
+  assert.equal((await client.startComputerSession({ task: "Read" }, { singleAttempt: true })).id, "s1");
+  assert.match(posts[1], /supabase/);
+});
+
+test("a running turn's words arrive over the direct road, with resets, split frames and an end", async () => {
+  const encode = (s) => new TextEncoder().encode(s);
+  const wire = 'event: snapshot\ndata: {"id":"s1","status":"running","stream_text":"Hel"}\n\n: keep\n\nevent: text_delta\ndata: {"kind":"text_delta","text":"lo ☀"}\n\n';
+  const bytes = encode(wire);
+  const rows = [];
+  let send;
+  const body = new ReadableStream({ start(c) { send = c; } });
+  let asked;
+  const client = new TaskmasterClient(both, async () => Response.json({}), async (url, init) => { asked = [url, init.headers.Authorization]; return { ok: true, status: 200, body }; });
+  const sub = client.subscribeBotMessages("scout", { onMessage: (r) => rows.push(r) }, "s1");
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  await pause(5);
+  assert.deepEqual(asked, ["https://near.example/api/computer/sessions/s1/stream", "Bearer device"]);
+  send.enqueue(bytes.slice(0, bytes.length - 6));
+  send.enqueue(bytes.slice(bytes.length - 6));
+  await pause(140);
+  assert.deepEqual(rows.map((r) => r.text), ["Hel", "Hello ☀"]);
+  assert.equal(rows[0].message_key, "s1:reply");
+  send.enqueue(encode('event: text_reset\ndata: {"kind":"text_reset"}\n\n'));
+  await pause(140);
+  assert.equal(rows.at(-1).text, "");
+  send.enqueue(encode('event: snapshot\ndata: {"id":"s1","status":"done","final_reply":"Done."}\n\n'));
+  await pause(10);
+  assert.equal(rows.at(-1).text, "Done.");
+  assert.equal(rows.at(-1).via, "typed");
+  sub.close();
+});
+
+test("a notification's address names its chat", () => {
+  assert.deepEqual(chatOf("/?bot=scout&turn=comp-1"), { bot: "scout", session: "comp-1" });
+  assert.deepEqual(chatOf("/?bot=scout"), { bot: "scout", session: undefined });
+  assert.equal(chatOf("/runs/r1"), null);
+  assert.equal(chatOf(undefined), null);
 });

@@ -21,7 +21,7 @@ import { TaskmasterClient } from "../transport/client";
 interface PairScreenProps {
   theme: ThemePalette;
   initialLink?: string | null;
-  onPaired: (machine: MachineProfile, extra?: MachineProfile) => void;
+  onPaired: (machine: MachineProfile) => void;
   onCancel?: () => void;
 }
 
@@ -104,14 +104,15 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       const paired = await client.refreshTier();
       if (offer.alternate) {
         const { url, code } = offer.alternate;
-        const direct = new TaskmasterClient({ id: paired.id + "-direct", name: paired.name,
+        // Paired by itself, so the cloud account never reaches this address. Then both are roads to one computer.
+        const direct = new TaskmasterClient({ id: paired.id, name: paired.name,
           role: paired.role, directUrl: url, tier: "offline", online: false });
         try {
-          await direct.pairWithCode(code);
-          onPaired(paired, await direct.refreshTier());
+          const token = await direct.pairWithCode(code);
+          onPaired(await new TaskmasterClient({ ...paired, directUrl: url, token }).refreshTier());
           return;
         } catch {
-          Alert.alert("Cloud connected", "The HTTPS route was unavailable. You can still use PersonaPlex over Cloud relay.");
+          Alert.alert("Connected through the cloud", "The direct connection didn’t answer. Everything works through the cloud, a little slower.");
         }
       }
       onPaired(paired);
@@ -211,7 +212,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
     >
       {assistant && <Assistant autoListen theme={theme} context={() => ""} close={() => setAssistant(undefined)} />}
       {!scanning && <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 18 }}>
-        <Image source={require("../../assets/t-bot.png")} style={{ width: 46, height: 46, borderRadius: 14 }} />
+        <Image source={require("../../assets/icon.png")} style={{ width: 46, height: 46, borderRadius: 14 }} />
         <Text style={{ color: theme.ink, fontSize: 21, fontWeight: "600" }}>Taskmaster</Text>
       </View>}
       <View style={styles.headerRow}>

@@ -5,9 +5,11 @@ import {
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 
-/** The app icon: the first bot in front of an evening sun. Smoother than the one on the island, as it is seen from closer. Only `scripts/icon.mjs` loads this. */
-export function drawIcon(size = 1024): string {
+/** The app icon: the first bot in front of an evening sun. Smoother than the one on the island, as it is seen from closer. Only `scripts/icon.mjs` loads this.
+ *  `full` leaves out the tile and draws to every edge, smaller, for Android, which cuts its own shape. */
+export function drawIcon(size = 1024, full = false): string {
   const big = size * 2;
+  const k = full ? 0.72 : 1;
   const gl = new WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true });
   gl.setSize(big, big, false);
   gl.toneMapping = NeutralToneMapping;
@@ -36,8 +38,8 @@ export function drawIcon(size = 1024): string {
   head.rotation.set(-0.05, -0.42, 0.045);
   const neck = solid(new CapsuleGeometry(0.24, 0.5, 12, 48), skin);
   neck.position.y = 0.75;
-  const body = solid(new RoundedBoxGeometry(1.5, 1.5, 1, 24, 0.46), skin);
-  body.position.y = -0.03;
+  const body = solid(new RoundedBoxGeometry(1.5, full ? 4.5 : 1.5, 1, 24, 0.46), skin);
+  body.position.y = full ? -1.53 : -0.03;
   body.rotation.y = -0.3;
   scene.add(head, neck, body);
 
@@ -56,6 +58,8 @@ export function drawIcon(size = 1024): string {
   const camera = new PerspectiveCamera(20, 1, 0.1, 30);
   camera.position.set(0, 1.62, 7.9);
   camera.lookAt(-0.02, 1.4, 0);
+  camera.zoom = k;
+  camera.updateProjectionMatrix();
   gl.render(scene, camera);
 
   const c = document.createElement("canvas");
@@ -66,14 +70,14 @@ export function drawIcon(size = 1024): string {
   const tile = new Path2D();
   tile.roundRect(m, m, w, w, w * 0.235);
   x.save();
-  x.clip(tile);
+  if (!full) x.clip(tile);
   const fill = (g: CanvasGradient, stops: [number, string][]) => {
     for (const [at, color] of stops) g.addColorStop(at, color);
     x.fillStyle = g;
   };
   fill(x.createLinearGradient(0, m, 0, m + w), [[0, "#1f1040"], [0.5, "#5a1f5c"], [1, "#8c2456"]]);
   x.fillRect(0, 0, big, big);
-  const [sx, sy, sr] = [big * 0.5, big * 0.47, big * 0.385];
+  const [sx, sy, sr] = [big * 0.5, big * (0.5 - 0.03 * k), big * 0.385 * k];
   x.globalCompositeOperation = "screen";
   fill(x.createRadialGradient(sx, sy, sr * 0.95, sx, sy, sr * 1.75), [[0, "rgba(255,120,60,0.62)"], [0.45, "rgba(240,80,80,0.2)"], [1, "rgba(200,50,90,0)"]]);
   x.fillRect(0, 0, big, big);
@@ -89,7 +93,7 @@ export function drawIcon(size = 1024): string {
   edge.addColorStop(0, "rgba(255,225,240,0.42)");
   edge.addColorStop(1, "rgba(255,225,240,0)");
   x.strokeStyle = edge;
-  x.stroke(tile);
+  if (!full) x.stroke(tile);
   x.restore();
   const small = document.createElement("canvas");
   small.width = small.height = size;

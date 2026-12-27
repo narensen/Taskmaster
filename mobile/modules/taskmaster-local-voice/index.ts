@@ -9,7 +9,15 @@ export interface LocalVoiceNativeStatus {
   modelsDir: string;
 }
 
+/** Why the app was opened: something was shared to it, or a shortcut to a bot was pressed. */
+export type Launch =
+  | { kind: "share"; text: string; files: { name: string; data: string }[]; skipped: number }
+  | { kind: "open"; bot: string; talk: boolean };
+
 export interface TaskmasterLocalVoiceInterface {
+  takeLaunch?(): Promise<Launch | null>;
+  setShortcuts?(bots: { id: string; name: string }[]): Promise<void>;
+  addListener(event: "onLaunch", fn: () => void): { remove(): void };
   startLive(): Promise<void>;
   cloudOffer(): Promise<string>;
   startCloud(url: string, topic: string, peer: string): Promise<void>;

@@ -1,5 +1,6 @@
 import { BufferAttribute, BufferGeometry } from "three";
 import type { Part } from "./parts";
+import { LIGHT } from "./quality";
 
 /**
  * Blows a flat drawing up into a solid. The height over the outline solves Poisson's equation,
@@ -7,6 +8,9 @@ import type { Part } from "./parts";
  * Runs once per part when a character is first built, never per frame.
  */
 
+/** Cells along the longer side, and the rounds it takes for the height to settle on that many. */
+const GRID = LIGHT ? 60 : 108;
+const ROUNDS = LIGHT ? 110 : 190;
 const PAD = 4;
 const SPAN = 48 + PAD * 2;
 
@@ -55,7 +59,7 @@ function bounds(part: Part) {
 
 export function inflate(part: Part, ground: Surface | null): { geometry: BufferGeometry; surface: Surface } {
   const box = bounds(part);
-  const cell = Math.max(0.2, Math.max(box.w, box.h) / 108);
+  const cell = Math.max(0.2, Math.max(box.w, box.h) / GRID);
   const nx = Math.ceil(box.w / cell) + 5;
   const ny = Math.ceil(box.h / cell) + 5;
   const ox = box.x - cell * 2;
@@ -89,7 +93,7 @@ export function inflate(part: Part, ground: Surface | null): { geometry: BufferG
   const h = new Float32Array(n);
   const source = 2 * cell * cell;
   const omega = 2 / (1 + Math.sin(Math.PI / Math.max(12, Math.min(nx, ny))));
-  for (let round = 0; round < 190; round++) {
+  for (let round = 0; round < ROUNDS; round++) {
     for (const i of cells) {
       const next = (h[i + 1]! + h[i - 1]! + h[i + nx]! + h[i - nx]! + source) / pull[i]!;
       h[i]! += omega * (next - h[i]!);

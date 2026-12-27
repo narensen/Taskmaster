@@ -3715,12 +3715,13 @@ impl ComputerTeamManager {
         let probe_bot_skills = bot.skills.clone();
         let probe_fut = crate::virtual_desktop::spawn_blocking(move || {
             let clock = crate::scheduler::local_clock_now();
-            let mut parts = vec![
-                format!("Current local time: {}", crate::scheduler::format_local_clock(&clock)),
-                crate::computer_platform::laptop_reach_summary().to_string(),
-            ];
+            let mut parts = vec![format!(
+                "Current local time: {}",
+                crate::scheduler::format_local_clock(&clock)
+            )];
             let mut cdp_up = false;
             if check_cdp {
+                parts.push(crate::computer_platform::laptop_reach_summary().to_string());
                 if !has_virtual
                     && computer_desktop_enabled
                     && let Some(win_summary) = crate::wayland_input::active_window_summary()
@@ -3777,19 +3778,20 @@ impl ComputerTeamManager {
                 let skill_store = crate::skills::Store::new(crate::skills::default_root(), Arc::new(crate::skills::Web));
                 skill_store.deliver(&active_skill_names, &probe_scratch)
             };
-            let mut skills_catalog = crate::skills::prompt_catalog(&probe_project);
+            let skills_catalog = crate::skills::prompt_catalog(&probe_project);
+            let mut delivered_skills_block = String::new();
             if !delivered_skills.is_empty() {
-                skills_catalog.push_str("\n\nDELIVERED BOT SKILLS (copied into `.taskmaster/skills/` — read their `SKILL.md` cleanly if applicable):\n");
+                delivered_skills_block.push_str("\n\nDELIVERED BOT SKILLS (in `.taskmaster/skills/`):\n");
                 for (sname, sdesc) in &delivered_skills {
-                    skills_catalog.push_str(&format!("- `{sname}`: {sdesc} (`{}/.taskmaster/skills/{sname}/SKILL.md`)\n", probe_scratch.display()));
+                    delivered_skills_block.push_str(&format!("- `{sname}`: {sdesc} (`{}/.taskmaster/skills/{sname}/SKILL.md`)\n", probe_scratch.display()));
                 }
             }
-            (live_desktop_ctx, cdp_up, dexter_available, playbook_block, skills_catalog)
+            (live_desktop_ctx, cdp_up, dexter_available, playbook_block, skills_catalog, delivered_skills_block)
         });
         let (desk_res, probe_res) = tokio::join!(desk_fut, probe_fut);
         let (mut live_agent, desk) = desk_res?;
-        let (live_desktop_ctx, cdp_up, dexter_available, playbook_block, skills_catalog) =
-            probe_res.unwrap_or_else(|_| (String::new(), false, false, String::new(), String::new()));
+        let (mut live_desktop_ctx, cdp_up, dexter_available, playbook_block, skills_catalog, delivered_skills_block) =
+            probe_res.unwrap_or_else(|_| (String::new(), false, false, String::new(), String::new(), String::new()));
         let (mcp, mcp_url) = (&desk.mcp, desk.url.clone());
         let (main_token, worker_token) = (desk.main_token.clone(), desk.worker_token.clone());
         let main_grant = Grant {
@@ -4093,58 +4095,13 @@ impl ComputerTeamManager {
 
         let ext_status = crate::chrome_extension::ChromeExtensionHub::global().status();
         let ext_ready = ext_status.connected && ext_status.enabled && !ext_status.paused;
-        let has_browser_tools = (bot.has_capability("browser") || bot.has_capability("meet") || bot.has_capability("computer"))
-            && (has_virtual || cdp_up || ext_ready);
-        let cdp_tools_note = if has_browser_tools {
-            "\
-                 **LIVE CHROME BROWSER DOM TOOLS ENABLED (`browser_batch`, `browser_tabs`, `browser_dom`, `browser_click`, `browser_fill`, `browser_extract`, `browser_wait`, `browser_eval`, `browser_screenshot`)**: \
-                 For ANY website, research portal, SPA (React/Next/Angular), table/filter directory, LinkedIn, Gmail, YouTube, WhatsApp Web, or GitHub task, ALWAYS use these `browser_*` tools FIRST (~15ms per call, 100% DOM accuracy with zero OCR misses!). \
-                 Open URLs with `browser_tabs(action='open', url=...)`, wait for client-side content with `browser_wait`, read the page it returns, apply filters with `browser_click`/`browser_fill`, and extract full structured tables/pages with `browser_extract(mode='tables'|'markdown'|'links')`. \
-                 NEVER waste turns using `curl` or `python3` HTTP scripts to scrape interactive JS web apps when you have live Chrome DOM tools! \
-                 For multi-step research prompts (e.g. searching a portal for patents, sectors, TRL filters, then verifying founders on LinkedIn and counting PhDs): work step by step, call `report_milestone` after each stage, combine `browser_extract`/`browser_dom` on the portal with `search_web` + signed-in Chrome tabs for founder verification, and ask for human help if blocked."
-        } else {
-            ""
-        };
-        let mode_block = if computer_desktop_enabled {
-            if has_virtual {
-                format!(
-                    "\n\nENVIRONMENT: Your own Virtual Computer, an isolated 1920×1080 Linux X11 desktop separate from the user's real laptop screen and from other bots. It starts by itself when you first use it. It supports BOTH Virtual Chrome AND any installed Linux desktop GUI app (`code` / `VS Code`, `cursor`, `ai.opencode`, `terminal`, `files`, etc. — call `computer_act(action='list_apps')` to list all installed apps, and `open_app` / `switch_app` to launch and focus them there).\n{cdp_tools_note}"
-                )
-            } else if ext_ready {
-                format!(
-                    "\n\nENVIRONMENT: Host Desktop (My Screen) + Taskmaster Chrome Extension CONNECTED to the user's REAL signed-in Chrome ({} open tab(s)). Use `browser_*` tools directly on their real Chrome tabs for all web/portal/LinkedIn/Gmail/WhatsApp tasks, and `computer_screen`/`computer_act` only for native non-browser desktop apps. To attach or upload local files (e.g. `.docx`, `.pdf`, images on WhatsApp Web, Gmail, Slack, Drive), call `browser_upload(path=...)` directly on the page WITHOUT clicking buttons that open an OS file picker (if an OS file dialog opens, press `Esc` first).\n{cdp_tools_note}",
-                    ext_status.tab_count
-                )
-            } else if cdp_up {
-                format!(
-                    "\n\nENVIRONMENT: Host Desktop mode with live Chrome CDP on 127.0.0.1:{}.\n{cdp_tools_note}",
-                    crate::virtual_desktop::virtual_cdp_port()
-                )
-            } else {
-                "\n\nENVIRONMENT: Host Desktop (My Screen) mode (Taskmaster Chrome Extension is currently not connected) — use the user's ALREADY-SIGNED-IN desktop browser & apps directly via `open_url`, `switch_app`, `computer_screen`, and `computer_act` (`click_text`, `type`, `scroll`, `ui_tree`). If a target URL is an interactive JS/React portal where `web_fetch` returns an empty shell, DO NOT loop on `curl` or `python3` scrapers — open it in Chrome and read/interact with the rendered page via `computer_screen` + `click_text`/`scroll` (and mention that connecting the Taskmaster Chrome Extension in Devices makes web portal inspection instant).".to_string()
-            }
-        } else if bot.has_capability("browser") || bot.has_capability("meet") {
-            let _ = has_virtual;
-            if ext_ready {
-                format!(
-                    "\n\nENVIRONMENT: Browser mode via Taskmaster Chrome Extension ({} open tab(s) in user's real signed-in Chrome). Desktop OS screen/mouse control is disabled.\n{cdp_tools_note}",
-                    ext_status.tab_count
-                )
-            } else if cdp_up {
-                format!(
-                    "\n\nENVIRONMENT: MCP & Browser mode (Chrome CDP active on 127.0.0.1:{}). Desktop OS screen/mouse control is disabled.\n{cdp_tools_note}",
-                    crate::virtual_desktop::virtual_cdp_port()
-                )
-            } else {
-                "\n\nENVIRONMENT: MCP mode (Desktop OS screen/mouse control is disabled; neither Chrome Extension nor Virtual Chrome CDP is connected).".to_string()
-            }
-        } else {
-            String::new()
-        };
+        if ext_ready && ext_status.tab_count > 0 {
+            live_desktop_ctx.push_str(&format!("\nChrome Extension tabs: {}", ext_status.tab_count));
+        }
         let attachments_block = if attachments.is_empty() {
             String::new()
         } else {
-            let mut lines = vec!["\n\nUPLOADED FILES ATTACHED TO THIS REQUEST (inspect with `doc_inspect(doc_id=...)` before editing!):".to_string()];
+            let mut lines = vec!["\n\nATTACHED FILES (inspect with `doc_inspect(doc_id=...)` before editing):".to_string()];
             for att in &attachments {
                 lines.push(format!(
                     "- doc_id=`{}` | filename=`{}` | kind=`{}` | pages={} | path=`{}`",
@@ -4153,31 +4110,6 @@ impl ComputerTeamManager {
             }
             lines.join("\n")
         };
-        let pptx_theme_rule = if comp_settings.default_pptx_theme.is_empty() {
-            "When building a `.pptx` without an uploaded template, pick one clean, cohesive palette matching the topic automatically (e.g. Midnight, Editorial, or Minimal) without interrupting the user to ask for a theme unless they explicitly asked to choose.".to_string()
-        } else {
-            format!(
-                "Computer Settings configured default PPTX theme is `{}`. Unless the user explicitly requests a different theme, apply `{}` consistently across EVERY slide in the deck!",
-                comp_settings.default_pptx_theme, comp_settings.default_pptx_theme
-            )
-        };
-        let approval_policy_rule = match comp_settings.approval_mode.as_str() {
-            "confirm_all_external" => "\n             8. STRICT EXTERNAL CONFIRMATION POLICY: Computer Settings require `confirm_all_external`. ALWAYS call `request_human_intervention(category='confirmation', ...)` immediately before sending ANY message, email, post, form submission, file upload, or destructive file change.",
-            "autonomous" => "",
-            _ => "\n             8. SENSITIVE ACTION SAFETY: Always call `request_human_intervention(category='confirmation', ...)` before financial payments, account/security changes, bulk file moves/deletes, or irreversible public posts unless the user's request explicitly authorized sending that exact content.",
-        };
-        let sched_tool_doc = if comp_settings.allow_self_scheduling && bot.has_capability("routines") {
-            "               • `computer_schedule(action='schedule_once'|'create_routine'|'follow_up'|'list'|'toggle'|'delete'|'run_now', name?, prompt?, when?, delay_secs?, schedule?, who?, about?, where?, until?, mode?, macro_name?, notify?, new_thread?, id?, enabled?)`: **SELF-SCHEDULING, FOLLOW-UPS & RECURRING ROUTINES!** Schedule a one-shot task (`when='20m'`, `'tomorrow 09:00'`, ISO datetime), create a recurring routine, or watch for a reply (`action='follow_up'` with `who`, `about`, `where`, `until` — read-only checks at most every 30 minutes; only set one when the user asked or agreed).\n"
-        } else {
-            ""
-        };
-        let sched_rule = if comp_settings.allow_self_scheduling && bot.has_capability("routines") {
-            "\n             7. SELF-SCHEDULING, FOLLOW-UPS & RECURRING ROUTINES: Whenever the user asks to perform, check, remind, follow up, or send something later OR on a recurring schedule, use `computer_schedule` (defaulting `mode='virtual'` unless they ask for their real screen). When the user asks or agrees to watch for someone's reply, use `computer_schedule(action='follow_up', who=..., about=..., where=..., until=...)` — NEVER set a follow-up unless the user asked or agreed. If an external process takes >2 minutes, use `computer_schedule(action='schedule_once', ...)` instead of blocking."
-        } else {
-            ""
-        };
-        let max_specs = comp_settings.max_specialists;
-        let skills_catalog = skills_catalog;
         let user_memory_block = if bot.has_capability("memory") {
             crate::user_memory::UserMemoryStore::global().render_prompt_block(16)
         } else {
@@ -4185,14 +4117,14 @@ impl ComputerTeamManager {
         };
         let bot_persona_block = bot.prompt_persona_block();
         let workspace_rule = if t3_turn && t3_enabled {
-            "This is a T3 Code MCP turn. Use t3_code_* directly for T3 work. Do not access T3 through any other route. If a tool fails, give the specific connection or permissions error.".to_string()
+            "T3 Code MCP turn: use `t3_code_*` directly; do not access T3 via any other route; report exact connection/permission errors if a tool fails.".to_string()
         } else if bot.has_capability("code") {
             format!(
-                "Active project directory: `{}`. Repository/flow tools (`flow_*`) are enabled when asked about code. Never call built-in `read_file` on screenshots, binary images, or nonexistent `/home/workdir` paths.",
+                "Project dir: `{}`. Repository tools (`flow_*`) enabled for code tasks. Never call `read_file` on screenshots, binary images, or nonexistent `/home/workdir` paths.",
                 project.display()
             )
         } else {
-            "This is NOT a code repository task. Your current working directory is an empty temporary scratch folder — NEVER call built-in `list_dir`, `ls`, `glob`, `find_files`, or `read_file` on it, on screenshots, or on nonexistent `/home/workdir` paths. For casual greetings or Q&A, reply directly with ZERO tool calls.".to_string()
+            "Not a code repo task. Current cwd is an empty scratch dir — never call `list_dir`, `ls`, `glob`, `find_files`, or `read_file` on it, screenshots, or `/home/workdir`. For casual greetings or plain Q&A, reply directly with zero tool calls.".to_string()
         };
         let awareness_input = crate::awareness::collect_live_input(
             turn_identity,
@@ -4201,135 +4133,9 @@ impl ComputerTeamManager {
             unix_now(),
         );
         let awareness_block = format!("\n\n{}", crate::awareness::build_compact_snapshot(&awareness_input));
-        let awareness_tool_doc = "             - **Awareness & Alerts (`whats_going_on`, `notify_me`)**: call `whats_going_on` for a full live view of active jobs, coding runs, waiting cards, upcoming routines, recent results, and linked devices; call `notify_me(message, title?, user_requested?)` to ping the person's own desktop and linked phone (never anyone else).\n";
         let peer_bots_block = build_peer_bots_prompt_block(&bot.id, &crate::bots::BotStore::global().list());
-        let bot_header = format!(
-            "You are {} — a Taskmaster AI Bot operating via Taskmaster's execution backend.\n\
-             {workspace_rule}{bot_persona_block}{peer_bots_block}{awareness_block}{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{skills_catalog}{user_memory_block}\n\n",
-            bot.name
-        );
-        let docs_tool_doc = if bot.has_capability("docs") {
-            "             - **Document & Presentation Studio (`doc_*` / `computer_pdf` / `page_publish`):**\n\
-               • `page_publish(title, markdown, summary, citations?)`: Publish a private multi-section report, comparison, or structured table (>15 lines or any table) as a local Page and reply in chat with a <=3-line summary + Page link.\n\
-               • `doc_build_script(format='pptx'|'docx', filename, title, script, doc_id?)`: Custom Python generator (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`, `tm_theme`) writing to `os.environ['OUTPUT_PATH']` with ONE unified theme across EVERY slide + inline preview.\n\
-               • `doc_create_pptx` / `doc_create_docx` / `doc_create_xlsx` / `doc_inspect` / `doc_edit_pptx` / `doc_edit_docx` / `computer_pdf`: declarative decks/docs/sheets, template inspection & editing, PDF extraction/split/merge.\n"
-        } else {
-            "             - **Reports & Offerings (`page_publish` / `routine_offer`):**\n\
-               • `page_publish(title, markdown, summary, citations?)`: Publish any long deliverable (>15 lines or table) as a private Page instead of pasting into chat.\n\
-               • `routine_offer(name, schedule, what_it_does, prompt, kind?, sources?)`: Propose a recurring routine or watch for user approval.\n"
-        };
-        let use_terminal_tool = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "use_terminal");
-        let terminal_tool_doc = if terminal_enabled {
-            format!(
-                "             - **Direct Local Terminal (`{use_terminal_tool}` — ALWAYS USE THIS FIRST FOR CLI / INSTALL / SCRIPT TASKS!):**\n\
-               • `{use_terminal_tool}(command, cwd?, timeout_secs?, stdin?, env?)`: execute shell commands (`npx`, `npm`, `pip`, `cargo`, `git`, `python3`, `bash`, package/skill installs, process/port checks) directly and receive `stdout`, `stderr`, `exit_code`, and `cwd` (default `~`). NEVER open a GUI terminal/notepad, NEVER paste bash scripts via `clipboard_write`, and NEVER click inside terminal windows when `{use_terminal_tool}` can run the command directly. Pass `--yes`/`-y` for non-interactive installers. Sensitive commands (`sudo`, `rm -rf`, `git push`, `curl -X POST`, pipe-to-shell) automatically ask the user for confirmation.\n"
-            )
-        } else {
-            String::new()
-        };
-        let files_sys_doc = if computer_desktop_enabled {
-            "             - **Local Files, Point Inspection, Macros, Clipboard & System Tools:**\n\
-               • `computer_files(action='list'|'search'|'read'|'write'|'edit'|'move'|'copy'|'mkdir'|'zip'|'unzip'|'open', path?, dest?, query?, content?, old_text?, new_text?)`: instant sandboxed file access inside `~/Downloads`, `~/Documents`, `~/Desktop`, `~/Pictures`, `~/Music`, `~/Videos`, and `/tmp`.\n\
-               • `computer_inspect_point(x, y, width?, height?)`, `computer_macro`, `computer_clipboard_history`, `computer_system`.\n"
-        } else {
-            ""
-        };
-        let meet_tool_doc = if bot.has_capability("meet") {
-            "             - **Live Video/Audio Meetings (`meet_*` — use for Google Meet, Jitsi, or Zoom links):**\n\
-               • `meet_join(url, name?, camera?, mute_mic?, captions?, record_audio?)`: opens the meeting in isolated Virtual Chrome audio without leaking host sound, muted by default (`mute_mic=true`). **Always tell the user Jitsi (`https://meet.ffmuc.net/Taskmaster-...`) is most preferred because it is free and needs zero login.** If Google Meet blocks guests, offer (1) free Jitsi room or (2) **Virtual Chrome Sign-In**.\n\
-               • `meet_listen`, `meet_speak`, `meet_chat`, `meet_leave`.\n"
-        } else {
-            ""
-        };
-        let memory_tool_doc = if bot.has_capability("memory") {
-            "             - **Long-Term Memory (`user_memory_save`, `user_memory_recall`, `user_memory_forget`)**: remember user preferences, contacts, and facts cleanly.\n"
-        } else {
-            ""
-        };
-        let web_fetch_tool = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "web_fetch");
-        let web_search_tool = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "web_search");
-        let web_tool_doc = if bot.has_capability("web") {
-            format!(
-                "             - **Web Research (`{web_search_tool}`, `{web_fetch_tool}`)**: search public info and read pages (prefer Taskmaster's `{web_fetch_tool}` over built-in fetch tools).\n"
-            )
-        } else {
-            String::new()
-        };
-        let team_tool_doc = if bot.has_capability("team") {
-            format!("             - **Bot Connectivity, Crew & Comparison (`list_bots`, `handoff_to_bot`, `spawn_agent`, `spawn_agents`, `compare_models`)**: inspect peer bots, collaborate with any saved bot (or when the user `@mentions` one), delegate subtasks (up to {max_specs}), or compare models side-by-side.\n")
-        } else {
-            "             - **Bot Connectivity (`list_bots`, `handoff_to_bot`)**: inspect connected peer bots in the Bot Store and collaborate with another saved bot whenever the user `@mentions` one or asks to consult them.\n".to_string()
-        };
-        let canvas_secret_doc = "             - **Muse Canvas & Safe Secrets (`render_ui_preview`, `request_secret`, `request_human_intervention`)**: use `render_ui_preview(title, html, height?)` to render interactive HTML/SVG/chart/UI previews live in the side **Muse Canvas** drawer; use `request_secret(name, label, reason)` if an API key/credential is missing so it saves straight to OS Keychain.\n";
-        let custom_mcp_doc = if bot.custom_mcps.is_empty() {
-            ""
-        } else {
-            "Use connector_tools to discover granted services and their tools. Use connector_call to read or prepare an action. A draft requires the user's review in Inbox. Never claim it was sent.\n"
-        };
-        let t3_code_doc = if t3_enabled {
-            "             - **T3 Code Coding Workspace (`t3_code_threads`, `t3_code_read`, `t3_code_prompt`, `t3_code_status`, `t3_code_environments`):**\n\
-               • For T3 Code use only the built-in MCP tools, even when Computer is off. Call the requested tool directly. Use `t3_code_status` only for connection checks. Never use shell scripts, read credentials, or open a website to access T3. If authorization fails, direct the user to Devices → T3 Code MCP.\n\
-               • To launch a new thread or send to an existing one, call `t3_code_prompt` directly without asking preparatory questions first — the single approval card carries the project, title, and prompt and asks the person to approve once. Omit `project_path` to default to the most recently used T3 project. A confirmed launch or send automatically registers a background wait so Taskmaster reports back when it finishes.\n\
-               • For any \"tell me when X finishes\" request, call `computer_schedule(action='wait_for', kind='t3_thread', ...)` — never chain `schedule_once` checks. Format thread lists as markdown links `[title](link)` with a plain status word; never paste bare long URLs.\n"
-        } else {
-            ""
-        };
-        let desktop_gui_doc = if computer_desktop_enabled {
-            let cdp_act = if has_virtual || cdp_up { "`open_chrome_cdp`, " } else { "" };
-            let dexter_act = if dexter_available { "`dexter(instruction)`, " } else { "" };
-            let dexter_line = if dexter_available {
-                "               • **`dexter_act(instruction, app?)` (MAIN native desktop motor)**: For NATIVE desktop apps (NOT websites when Chrome Extension `browser_*` is connected — always use `browser_*` for LinkedIn, Gmail, WhatsApp Web, and all web tabs!), default to `dexter_act(app='<Target App>', instruction='Click ...')` FIRST. ALWAYS pass `app` (or call `switch_app` first) so Dexter focuses the target window and never clicks a background/wrong app like File Explorer. Only if Dexter gets stuck (`impossible`, misses, or you need to read dense text), take ONE `computer_screen` to unstick that single step, then resume back with `dexter_act`.\n"
-            } else {
-                ""
-            };
-            format!(
-                "{t3_code_doc}             - **Desktop GUI Automation (`dexter_act`, `computer_act`, `computer_screen` — ONLY use when desktop GUI interaction is actually needed, NEVER on pure chat/doc/web/MCP tasks):**\n\
-{dexter_line}\
-               • `computer_act(action, ...)`: {dexter_act}`list_apps`, `ui_tree`, `windows`, `focus_window`, {cdp_act}`switch_app`, `open_app`, `open_url`, `click_text`, `click(x, y | box)`, `type(text, press_enter?)`, `press(key)`, `scroll`, `drag`, `wait`, `batch(steps)` (up to 12).\n\
-               • `computer_screen(region?)`: fallback screenshot with `0–1000` grid + `Visible UI elements` (use only when Dexter is stuck or you need to read screen text).\n\
-               • `request_human_intervention(category, reason, instructions, options?)`: pause and ask the user for clarification/confirmation/login.\n"
-            )
-        } else if bot.has_capability("computer") {
-            format!(
-                "{t3_code_doc}             - **Desktop GUI Status**: Host Computer control is currently paused (`Computer: Off` in header). Do NOT try to call `computer_screen`/`computer_act`; answer using your enabled MCP tools, and only if the user explicitly asks you to click/capture their desktop screen, tell them to toggle **Computer On** in the top bar.\n"
-            )
-        } else {
-            t3_code_doc.to_string()
-        };
-        let docx_pptx_rule = if bot.has_capability("docs") {
-            format!(
-                "\n             6. THEME-COHERENT DOCS/DECKS: {pptx_theme_rule} Keep one palette/theme across every slide (`doc_build_script` / `doc_create_pptx`), inspect rendered output, and share the saved path (`~/Documents/Taskmaster/...`)."
-            )
-        } else {
-            String::new()
-        };
-        let browser_tools_live = cdp_up || has_virtual;
-        let named_tools = match (browser_tools_live, terminal_enabled) {
-            (true, true) => "`use_terminal`, `computer_act`, `doc_create_pptx`, `browser_batch`",
-            (true, false) => "`computer_act`, `doc_create_pptx`, `browser_batch`",
-            (false, true) => "`use_terminal`, `computer_act`, `doc_create_pptx`",
-            (false, false) => "`computer_act`, `doc_create_pptx`",
-        };
-        let computer_rules = if computer_desktop_enabled {
-            let chain = if browser_tools_live { "`batch` or `browser_batch`" } else { "`batch`" };
-            let own_chat = if has_virtual {
-                ""
-            } else {
-                " Keep waits tight (`1.5s–2.0s` instead of `4.0s`) when navigating pages. Never guess raw pixel coordinates in Gmail or dense web lists when `click_text` (exact visible sender/subject/button text) or direct URLs work — for Gmail, jump straight to `https://mail.google.com/mail/u/0/#search/<query>` (or `/u/1/` for a second Google account) and use `click_text` or Gmail keyboard shortcuts (`/` search, `j`/`k` move, `Enter` open) instead of blind coordinate clicks! Call `switch_app` only if the target app is not already active."
-            };
-            format!(
-                "\n             4. EXHAUST EVERY AVENUE & FINISH THE WHOLE TASK: Never lazily leave items marked 'unindexed' or stop halfway through a list (e.g. checking only 2 of 8 items). Use EVERY tool at your disposal in escalation order: (a) fast parallel web searches with alternate queries, (b) fetching official websites/about/team/press pages, and (c) for ANY remaining unindexed, gated, or logged-in items (LinkedIn, Gmail, portals, desktop apps), open Chrome/the app directly and look up EVERY remaining item until the full list is complete. A verified 'not found' IS a valid result — but ONLY after you genuinely tried every available avenue! Never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`; chain predictable steps into one {chain}; confirm final state via trailing `dom_after: true` or `capture_after: true`.{own_chat}\n\
-             5. ACT AUTONOMOUSLY — YES/NO ONLY FOR REAL GATES: Do NOT interrupt the user to ask trivial questions (themes, filenames, layout) or ask permission before normal research steps you already have tools to complete. Reserve crisp 1-sentence `request_human_intervention(category='confirmation', options=['Yes', 'No'])` ONLY for genuine forks, irreversible external actions (sending emails/messages, deleting files, payments), or login/2FA/CAPTCHA blockers."
-            )
-        } else {
-            "\n             4. EXHAUST EVERY AVAILABLE AVENUE & FINISH THE WHOLE TASK: Never lazily write 'unindexed' or stop partway through a list. Try every tool you have — multiple parallel web search query angles (person + company, company website/team/about pages, public registries, press, GitHub/X) and direct page fetches — for EVERY item in the request. A verified 'not found' IS a valid result once all avenues are exhausted. If specific items genuinely require a logged-in browser or desktop screen while Computer control is Off, finish everything possible first, report exact results, and ask ONE crisp `Yes` / `No` (`request_human_intervention(category='confirmation', options=['Yes', 'No'])`) on whether they want to use Computer/Chrome access for the remaining items.\n\
-             5. ACT AUTONOMOUSLY — YES/NO ONLY FOR REAL GATES: Pick smart defaults without asking trivial questions. Use crisp 1-sentence `['Yes', 'No']` confirmations only for genuine decisions or irreversible external actions."
-                .to_string()
-        };
-        let job_rules = "\n\nBACKGROUND JOB RULES:\n- CHECKPOINTS: In a job of many stages, call `report_milestone` with 2-6 words ('Logged in', 'Found 4 PDFs') when a stage ends, together with your next tool call and never on its own. Skip it for quick lookups.\n\
-             - HAND OFF, DON'T GUESS: At a sign-in page, an account chooser with more than one account, 2FA, a CAPTCHA or a payment step, call `request_human_intervention` once with category 'login' (or 'captcha'/'payment') and one clear ask, then wait. Never look through browser profile folders or cookies to work out which account to use.\n\
-             - STEERS: A tool result may end with `USER STEER`. Follow it from your next step without restarting the task.";
-        let calibration_block = crate::bot_cards::CALIBRATION_PROMPT_BLOCK;
+        let is_background_job = self.get(session_id).is_some_and(|s| !s.is_inline);
+
         // What the opening brief was built from. When none of it changed, a resumed session already
         // knows its tools and rules and only needs what is new.
         let setup = {
@@ -4358,53 +4164,55 @@ impl ComputerTeamManager {
             if ctx.trim().is_empty() { String::new() } else { format!("\n\n{ctx}") }
         };
         let missed = if lease.thread().is_some_and(|t| Some(&t.last_turn) == previous_turn.as_ref()) { "" } else { history_block.as_str() };
-        let brief = format!(
-            "{bot_header}\
-             Available tools:\n\
-             {awareness_tool_doc}{terminal_tool_doc}{docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{canvas_secret_doc}{custom_mcp_doc}{desktop_gui_doc}\n\
-             Cross-harness & response rules:\n\
-             1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
-             2. CLEAN REASONING TRAILS & ZERO TOOL LEAKS: Leave brief, plain-English hints in your reasoning about what you are checking or searching (e.g. 'Checking public web results for Campus Fund founders…', '2 profiles were not indexed — checking LinkedIn…'). NEVER expose internal tool names (`computer_act`, `search_web`, `browser_dom`, `doc_create_pptx`, `handoff_to_bot`, `read_file`) raw coordinates, or internal ids (`rt-…`, `comp-…`, `doc_id`) in your reply. Output ONLY a crisp, helpful final answer to the user.\n\
-             3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{calibration_block}{job_rules}{history_block}\n\n\
-             GOAL CHECK: Complete every part of the request. Before finishing an action, inspect the resulting state (screen, page, saved artifact, receipt or tool result). Compare it with the original goal. A click, draft, plan or screenshot alone is not proof. Finish missing work within the granted permissions. Never repeat an uncertain send, purchase, deletion or submission. If blocked or unable to verify, call `request_human_intervention` with the exact missing input or step. Stop as soon as the result in front of you answers the request: do not look again to confirm what you already read.\n\nUser request:\n{task}{handover}"
-        );
-        let next_message = format!(
-            "The rules and tools you were given at the start still apply.{awareness_block}{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{missed}{handover}\n\nUser request:\n{task}"
-        );
+        let prompt_parts = compose_bot_prompt(&BotPromptInput {
+            bot: &bot,
+            harness_id: harness.id(),
+            workspace_rule: &workspace_rule,
+            bot_persona_block: &bot_persona_block,
+            peer_bots_block: &peer_bots_block,
+            skills_catalog: &skills_catalog,
+            delivered_skills_block: &delivered_skills_block,
+            computer_desktop_enabled,
+            terminal_enabled,
+            has_virtual,
+            cdp_up,
+            cdp_port: crate::virtual_desktop::virtual_cdp_port(),
+            ext_ready,
+            dexter_available,
+            t3_enabled,
+            allow_self_scheduling: comp_settings.allow_self_scheduling,
+            max_specialists: comp_settings.max_specialists,
+            default_pptx_theme: &comp_settings.default_pptx_theme,
+            approval_mode: &comp_settings.approval_mode,
+            is_background_job,
+            awareness_block: &awareness_block,
+            live_desktop_ctx: &live_desktop_ctx,
+            playbook_block: &playbook_block,
+            attachments_block: &attachments_block,
+            user_memory_block: &user_memory_block,
+            history_block: &history_block,
+            missed_history: missed,
+            handover,
+            task: &task,
+        });
+        let brief = prompt_parts.full;
+        let next_message = prompt_parts.resumed_message;
         let timing_resumed = resume.is_some();
         let timing_warm = live_agent.is_some();
         let timing_prompt_bytes = if timing_resumed { next_message.len() } else { brief.len() };
         #[cfg(test)]
         if std::env::var_os("TM_PRINT_PROMPT_SECTIONS").is_some() {
-            let secs: [(&str, usize); 24] = [
-                ("workspace_rule", workspace_rule.len()),
-                ("bot_persona_block", bot_persona_block.len()),
-                ("peer_bots_block", peer_bots_block.len()),
-                ("awareness_block", awareness_block.len()),
-                ("mode_block", mode_block.len()),
-                ("live_desktop_ctx", live_desktop_ctx.len()),
-                ("playbook_block", playbook_block.len()),
-                ("attachments_block", attachments_block.len()),
-                ("skills_catalog", skills_catalog.len()),
-                ("user_memory_block", user_memory_block.len()),
-                ("awareness_tool_doc", awareness_tool_doc.len()),
-                ("terminal_tool_doc", terminal_tool_doc.len()),
-                ("docs_tool_doc", docs_tool_doc.len()),
-                ("files_sys_doc", files_sys_doc.len()),
-                ("meet_tool_doc", meet_tool_doc.len()),
-                ("sched_tool_doc", sched_tool_doc.len()),
-                ("memory_tool_doc", memory_tool_doc.len()),
-                ("web_tool_doc", web_tool_doc.len()),
-                ("team_tool_doc", team_tool_doc.len()),
-                ("canvas_secret_doc", canvas_secret_doc.len()),
-                ("desktop_gui_doc", desktop_gui_doc.len()),
-                ("computer_rules", computer_rules.len()),
-                ("calibration_block", calibration_block.len()),
-                ("job_rules", job_rules.len()),
-            ];
-            println!("PROMPT_TOTAL bytes={} est_tok_4={} est_tok_3={}", brief.len(), brief.len().div_ceil(4), brief.len().div_ceil(3));
-            for (name, len) in secs {
-                println!("  SECTION {name:<20} bytes={len:>6} est_tok_4={:>5}", len.div_ceil(4));
+            println!(
+                "PROMPT_TOTAL bytes={} est_tok_4={} est_tok_3={} stable_bytes={} dynamic_bytes={} resumed_bytes={}",
+                brief.len(),
+                brief.len().div_ceil(4),
+                brief.len().div_ceil(3),
+                prompt_parts.stable_prefix.len(),
+                prompt_parts.dynamic_suffix.len(),
+                next_message.len(),
+            );
+            for (name, len) in &prompt_parts.section_bytes {
+                println!("  SECTION {name:<22} bytes={len:>6} est_tok_4={:>5}", len.div_ceil(4));
             }
         }
         turn_timing.note_prompt_built();
@@ -6514,6 +6322,302 @@ impl Extension for TeamTools {
             }
             _ => None,
         }
+    }
+}
+
+struct BotPromptInput<'a> {
+    bot: &'a crate::bots::Bot,
+    harness_id: &'a str,
+    workspace_rule: &'a str,
+    bot_persona_block: &'a str,
+    peer_bots_block: &'a str,
+    skills_catalog: &'a str,
+    delivered_skills_block: &'a str,
+    computer_desktop_enabled: bool,
+    terminal_enabled: bool,
+    has_virtual: bool,
+    cdp_up: bool,
+    cdp_port: u16,
+    ext_ready: bool,
+    dexter_available: bool,
+    t3_enabled: bool,
+    allow_self_scheduling: bool,
+    max_specialists: usize,
+    default_pptx_theme: &'a str,
+    approval_mode: &'a str,
+    is_background_job: bool,
+    awareness_block: &'a str,
+    live_desktop_ctx: &'a str,
+    playbook_block: &'a str,
+    attachments_block: &'a str,
+    user_memory_block: &'a str,
+    history_block: &'a str,
+    missed_history: &'a str,
+    handover: &'a str,
+    task: &'a str,
+}
+
+struct BotPromptParts {
+    stable_prefix: String,
+    dynamic_suffix: String,
+    full: String,
+    resumed_message: String,
+    #[cfg(test)]
+    section_bytes: Vec<(&'static str, usize)>,
+}
+
+/// Build the opening and resumed bot prompts with a byte-stable cacheable prefix first
+/// (identity, static environment, capability-scoped tools, safety/evidence rules, static skills)
+/// and volatile per-turn facts last (job checkpoints, clock/tabs, awareness, memory, history, task).
+fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
+    let has_browser_tools = (p.bot.has_capability("browser")
+        || p.bot.has_capability("meet")
+        || p.bot.has_capability("computer"))
+        && (p.has_virtual || p.cdp_up || p.ext_ready);
+
+    // Static environment description (no volatile tab count so prefix stays byte-identical).
+    let mode_block = if p.computer_desktop_enabled {
+        if p.has_virtual {
+            "\n\nENVIRONMENT: Isolated 1920x1080 Virtual Computer (starts on first GUI/browser tool call; supports Virtual Chrome and Linux apps via `computer_act`).".to_string()
+        } else if p.ext_ready {
+            "\n\nENVIRONMENT: Host Desktop + Chrome Extension connected to user's signed-in Chrome. Use `browser_*` for web tabs (use `browser_upload(path=...)` for uploads instead of OS file pickers; press `Esc` if one opens), and `computer_*` only for native apps.".to_string()
+        } else if p.cdp_up {
+            format!("\n\nENVIRONMENT: Host Desktop + Chrome CDP on 127.0.0.1:{}.", p.cdp_port)
+        } else {
+            "\n\nENVIRONMENT: Host Desktop (Chrome Extension not connected). Use `open_url`/`switch_app`/`computer_screen`/`computer_act` for rendered web apps when `web_fetch` returns an empty shell; do not loop on curl/python scrapers.".to_string()
+        }
+    } else if p.bot.has_capability("browser") || p.bot.has_capability("meet") {
+        if p.ext_ready {
+            "\n\nENVIRONMENT: Browser mode via Chrome Extension (user's signed-in Chrome; desktop OS control disabled).".to_string()
+        } else if p.cdp_up {
+            format!("\n\nENVIRONMENT: Browser mode via Chrome CDP on 127.0.0.1:{} (desktop OS control disabled).", p.cdp_port)
+        } else {
+            "\n\nENVIRONMENT: MCP mode (desktop OS control disabled; no Chrome Extension or CDP connected).".to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    let use_terminal_tool = tm_harness::mcp_tool_name(p.harness_id, "taskmaster", "use_terminal");
+    let web_fetch_tool = tm_harness::mcp_tool_name(p.harness_id, "taskmaster", "web_fetch");
+    let web_search_tool = tm_harness::mcp_tool_name(p.harness_id, "taskmaster", "web_search");
+
+    let mut tools = String::from("\n\nTools (parameters are in each tool's schema):");
+    let awareness_tool_doc = "\n- Awareness: `whats_going_on` (live jobs/runs/cards/routines/devices), `notify_me` (user's own desktop/phone only).";
+    tools.push_str(awareness_tool_doc);
+
+    let terminal_tool_doc = if p.terminal_enabled {
+        format!(
+            "\n- Terminal: `{use_terminal_tool}` FIRST for CLI/install/script tasks (pass `--yes`/`-y`; never open GUI terminal). Sensitive commands auto-confirm."
+        )
+    } else {
+        String::new()
+    };
+    tools.push_str(&terminal_tool_doc);
+
+    let docs_tool_doc = if p.bot.has_capability("docs") {
+        let theme = if p.default_pptx_theme.is_empty() {
+            "pick one cohesive palette automatically (e.g. Midnight/Editorial/Minimal) across every slide".to_string()
+        } else {
+            format!("apply default theme `{}` across every slide unless asked otherwise", p.default_pptx_theme)
+        };
+        format!(
+            "\n- Docs/Pages: `page_publish` (write any report >15 lines or table as a private Page; reply in chat with <=3 lines + link), `doc_build_script` / `doc_create_*` / `doc_edit_*` / `doc_inspect` / `computer_pdf` ({theme}; inspect output and share saved path)."
+        )
+    } else {
+        "\n- Pages/Offers: `page_publish` (reports >15 lines or tables -> private Page + <=3-line summary), `routine_offer` (propose recurring routine/watch for approval).".to_string()
+    };
+    tools.push_str(&docs_tool_doc);
+
+    let files_sys_doc = if p.computer_desktop_enabled {
+        "\n- Local files/system: `computer_files` (sandboxed user folders + `/tmp`), `computer_inspect_point`, `computer_macro`, `computer_clipboard_history`, `computer_system`."
+    } else {
+        ""
+    };
+    tools.push_str(files_sys_doc);
+
+    let meet_tool_doc = if p.bot.has_capability("meet") {
+        "\n- Meetings: `meet_join` (isolated Virtual Chrome audio, muted by default; recommend free no-login Jitsi `https://meet.ffmuc.net/Taskmaster-...`; if Google Meet blocks guests offer Jitsi or Virtual Chrome Sign-In), `meet_listen`/`speak`/`chat`/`leave`."
+    } else {
+        ""
+    };
+    tools.push_str(meet_tool_doc);
+
+    let sched_tool_doc = if p.allow_self_scheduling && p.bot.has_capability("routines") {
+        "\n- Scheduling: `computer_schedule` (one-shot, recurring, or `follow_up` — ONLY when user asked/agreed; default `mode='virtual'`; don't block >2m)."
+    } else {
+        ""
+    };
+    tools.push_str(sched_tool_doc);
+
+    let memory_tool_doc = if p.bot.has_capability("memory") {
+        "\n- Memory: `user_memory_save`/`recall`/`forget`."
+    } else {
+        ""
+    };
+    tools.push_str(memory_tool_doc);
+
+    let web_tool_doc = if p.bot.has_capability("web") {
+        format!("\n- Web: `{web_search_tool}`, `{web_fetch_tool}` (prefer over built-in fetch).")
+    } else {
+        String::new()
+    };
+    tools.push_str(&web_tool_doc);
+
+    let team_tool_doc = if p.bot.has_capability("team") {
+        format!(
+            "\n- Bots/Crew: `list_bots`, `handoff_to_bot` (use on `@mention` or peer collaboration), `spawn_agent`/`spawn_agents` (up to {}), `compare_models`.",
+            p.max_specialists
+        )
+    } else {
+        "\n- Bots: `list_bots`, `handoff_to_bot` (collaborate with peer bots when `@mentioned` or asked).".to_string()
+    };
+    tools.push_str(&team_tool_doc);
+
+    let canvas_secret_doc = "\n- UI/Secrets/Handoff: `render_ui_preview` (live Muse Canvas HTML/SVG/chart), `request_secret` (OS Keychain), `request_human_intervention`.";
+    tools.push_str(canvas_secret_doc);
+
+    let custom_mcp_doc = if p.bot.custom_mcps.is_empty() {
+        ""
+    } else {
+        "\n- Connectors: `connector_tools` to discover, `connector_call` to read/prepare; drafts need Inbox review; never claim sent."
+    };
+    tools.push_str(custom_mcp_doc);
+
+    let t3_code_doc = if p.t3_enabled {
+        "\n- T3 Code: use only `t3_code_*` MCP tools (never shell/creds/web; `t3_code_status` only for connection checks; if unauthorized direct user to Devices -> T3 Code MCP). Call `t3_code_prompt` directly (single approval card + auto-wait; omit `project_path` for last project). For \"tell me when X finishes\", use `computer_schedule(action='wait_for', kind='t3_thread')`. Format threads as `[title](link)` with plain status."
+    } else {
+        ""
+    };
+    tools.push_str(t3_code_doc);
+
+    let browser_gui_doc = if has_browser_tools || p.computer_desktop_enabled {
+        let mut s = String::new();
+        if has_browser_tools {
+            s.push_str("\n- Browser DOM (`browser_*`): use FIRST for any website/SPA/table/LinkedIn/Gmail/WhatsApp/GitHub task (never curl/python scrape interactive JS apps); chain steps with `browser_batch` and verify via `dom_after: true`.");
+        }
+        if p.computer_desktop_enabled {
+            let dexter = if p.dexter_available {
+                " Prefer `dexter_act(app=..., instruction=...)` first for native desktop apps (always pass `app`)."
+            } else {
+                ""
+            };
+            let host_nav = if p.has_virtual {
+                ""
+            } else {
+                " Keep waits tight (1.5-2s); prefer `click_text`/direct URLs (e.g. Gmail `#search/<q>`) over blind coordinates."
+            };
+            s.push_str(&format!(
+                "\n- Desktop GUI (only when GUI needed, never on plain chat/web/doc tasks): `computer_act` (chain via `batch`), `computer_screen` (fallback only; no redundant shots before `open_url`/`switch_app`/`ui_tree`).{dexter}{host_nav}"
+            ));
+        }
+        s
+    } else if p.bot.has_capability("computer") {
+        "\n- Desktop GUI: paused (`Computer: Off`). Do not call `computer_screen`/`computer_act`; if user asks for desktop clicks/capture, tell them to toggle Computer On.".to_string()
+    } else {
+        String::new()
+    };
+    tools.push_str(&browser_gui_doc);
+
+    let browser_tools_live = p.cdp_up || p.has_virtual;
+    let named_tools = match (browser_tools_live, p.terminal_enabled) {
+        (true, true) => "`use_terminal`, `computer_act`, `doc_create_pptx`, `browser_batch`",
+        (true, false) => "`computer_act`, `doc_create_pptx`, `browser_batch`",
+        (false, true) => "`use_terminal`, `computer_act`, `doc_create_pptx`",
+        (false, false) => "`computer_act`, `doc_create_pptx`",
+    };
+
+    let approval_rule = match p.approval_mode {
+        "confirm_all_external" => "STRICT CONFIRMATION (`confirm_all_external`): ALWAYS call `request_human_intervention(category='confirmation', ...)` before sending ANY message, email, post, form submission, file upload, or destructive file change.",
+        "autonomous" => "Ask `request_human_intervention(category='confirmation', options=['Yes', 'No'])` before financial payments, account/security changes, or irreversible destructive actions unless explicitly authorized.",
+        _ => "Always call `request_human_intervention(category='confirmation', options=['Yes', 'No'])` before financial payments, account/security changes, bulk file moves/deletes, or irreversible external sends/public posts unless the user explicitly authorized that exact content.",
+    };
+
+    let rules_block = format!(
+        "\n\nRules:\n\
+         1. MCP discovery: tools appear directly ({named_tools}) or prefixed (`taskmaster__*`/`mcp__taskmaster__*`/`mcp_taskmaster_*`/`taskmaster_*`). If deferred, call `search_tool` once for `taskmaster`; do not re-search missing names.\n\
+         2. Clean replies: keep reasoning brief and plain-English; NEVER expose internal tool names, raw coordinates, or internal IDs (`rt-...`, `comp-...`, `doc_id`) in final replies.\n\
+         3. Truthful & calibrated: report only outputs, files, and results you actually observed; state caveats on uncertain or external outcomes, flag items to verify, and acknowledge corrections.\n\
+         4. Thorough & autonomous: exhaust every available avenue (web search angles, page fetches, and browser/apps when enabled) before reporting 'not found'; finish whole lists; pick smart defaults without asking trivial questions.\n\
+         5. Safety & handoffs: {approval_rule} At sign-in pages, multi-account choosers, 2FA, CAPTCHA, or payment steps, call `request_human_intervention` once (`login`/`captcha`/`payment`) and wait — never inspect browser profiles or cookies to guess accounts. Never create unprompted recurring routines (`routine_offer` first).\n\
+         6. Goal check & evidence: complete every part of the request; inspect the resulting state (screen, page, saved artifact, receipt, or tool result) before finishing — a click, draft, plan, or screenshot alone is not proof. Never repeat an uncertain send, purchase, deletion, or submission. If blocked or unable to verify, call `request_human_intervention`. Stop once the result answers the request."
+    );
+
+    let stable_prefix = format!(
+        "You are {} (Taskmaster AI Bot).\n{}{}{}{}{}{}{}",
+        p.bot.name,
+        p.workspace_rule,
+        p.bot_persona_block,
+        p.peer_bots_block,
+        mode_block,
+        tools,
+        rules_block,
+        p.skills_catalog,
+    );
+
+    let job_rules = if p.is_background_job {
+        "\n\nBACKGROUND JOB RULES:\n- Call `report_milestone` (2-6 words) when a major stage ends, alongside your next tool call (skip for quick lookups).\n- If a tool result ends with `USER STEER`, follow it from your next step without restarting."
+    } else {
+        ""
+    };
+
+    let dynamic_suffix = format!(
+        "{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}{}",
+        job_rules,
+        p.live_desktop_ctx,
+        p.awareness_block,
+        p.user_memory_block,
+        p.playbook_block,
+        p.attachments_block,
+        p.delivered_skills_block,
+        p.history_block,
+        "",
+        p.task,
+        p.handover,
+    );
+
+    let full = format!("{stable_prefix}{dynamic_suffix}");
+
+    // On resumed sessions, do not resend static rules, tools, persona, or static mode description.
+    let resumed_message = format!(
+        "Continue under the same rules and tools.{}{}{}{}{}{}{}{}\n\nUser request:\n{}",
+        job_rules,
+        p.live_desktop_ctx,
+        p.awareness_block,
+        p.playbook_block,
+        p.attachments_block,
+        p.delivered_skills_block,
+        p.missed_history,
+        p.handover,
+        p.task,
+    );
+
+    #[cfg(test)]
+    let section_bytes = vec![
+        ("workspace_rule", p.workspace_rule.len()),
+        ("bot_persona_block", p.bot_persona_block.len()),
+        ("peer_bots_block", p.peer_bots_block.len()),
+        ("mode_block", mode_block.len()),
+        ("tools_summary", tools.len()),
+        ("rules_block", rules_block.len()),
+        ("skills_catalog", p.skills_catalog.len()),
+        ("job_rules", job_rules.len()),
+        ("live_desktop_ctx", p.live_desktop_ctx.len()),
+        ("awareness_block", p.awareness_block.len()),
+        ("user_memory_block", p.user_memory_block.len()),
+        ("playbook_block", p.playbook_block.len()),
+        ("attachments_block", p.attachments_block.len()),
+        ("delivered_skills", p.delivered_skills_block.len()),
+        ("history_block", p.history_block.len()),
+    ];
+
+    BotPromptParts {
+        stable_prefix,
+        dynamic_suffix,
+        full,
+        resumed_message,
+        #[cfg(test)]
+        section_bytes,
     }
 }
 
@@ -10130,6 +10234,134 @@ for line in sys.stdin:
         save_computer_settings_at(&path, cfg).unwrap();
         assert_eq!(load_computer_settings_at(&path).timeout_secs, 510);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_stable_prefix_is_byte_identical_across_two_turns() {
+        let bot = crate::bots::builtin_bots().into_iter().next().unwrap();
+        let persona = bot.prompt_persona_block();
+        let make = |clock: &str, awareness: &str, mem: &str, hist: &str, task: &str| {
+            compose_bot_prompt(&BotPromptInput {
+                bot: &bot,
+                harness_id: "claude",
+                workspace_rule: "Not a code repo task.",
+                bot_persona_block: &persona,
+                peer_bots_block: "",
+                skills_catalog: "",
+                delivered_skills_block: "",
+                computer_desktop_enabled: true,
+                terminal_enabled: true,
+                has_virtual: true,
+                cdp_up: false,
+                cdp_port: 9222,
+                ext_ready: false,
+                dexter_available: false,
+                t3_enabled: true,
+                allow_self_scheduling: true,
+                max_specialists: 4,
+                default_pptx_theme: "",
+                approval_mode: "confirm_sensitive",
+                is_background_job: false,
+                awareness_block: awareness,
+                live_desktop_ctx: clock,
+                playbook_block: "",
+                attachments_block: "",
+                user_memory_block: mem,
+                history_block: hist,
+                missed_history: "",
+                handover: "",
+                task,
+            })
+        };
+        let t1 = make(
+            "\n\nRUNTIME CONTEXT:\nCurrent local time: 2026-12-27 10:00",
+            "\n\nAWARENESS: 0 active",
+            "\n\nMEMORY: likes tea",
+            "",
+            "what is 2+2",
+        );
+        let t2 = make(
+            "\n\nRUNTIME CONTEXT:\nCurrent local time: 2026-12-27 10:45",
+            "\n\nAWARENESS: 2 active jobs",
+            "\n\nMEMORY: likes tea, lives in Pune",
+            "\n\nCONVERSATION HISTORY:\nTurn 1: what is 2+2 -> 4",
+            "what is 3+3",
+        );
+        assert_eq!(
+            t1.stable_prefix, t2.stable_prefix,
+            "stable prefix must be byte-identical across turns so provider prompt caches hit"
+        );
+        assert!(t1.full.starts_with(&t1.stable_prefix));
+        assert!(t2.full.starts_with(&t2.stable_prefix));
+        assert_ne!(t1.dynamic_suffix, t2.dynamic_suffix);
+    }
+
+    #[test]
+    fn prompt_size_stays_within_budget_and_keeps_all_safety_rules() {
+        let bot = crate::bots::builtin_bots().into_iter().next().unwrap();
+        let persona = bot.prompt_persona_block();
+        let parts = compose_bot_prompt(&BotPromptInput {
+            bot: &bot,
+            harness_id: "ollama",
+            workspace_rule: "Not a code repo task.",
+            bot_persona_block: &persona,
+            peer_bots_block: "",
+            skills_catalog: "",
+            delivered_skills_block: "",
+            computer_desktop_enabled: true,
+            terminal_enabled: true,
+            has_virtual: true,
+            cdp_up: false,
+            cdp_port: 9222,
+            ext_ready: false,
+            dexter_available: false,
+            t3_enabled: true,
+            allow_self_scheduling: true,
+            max_specialists: 4,
+            default_pptx_theme: "",
+            approval_mode: "confirm_sensitive",
+            is_background_job: false,
+            awareness_block: "\n\nAWARENESS: idle",
+            live_desktop_ctx: "\n\nRUNTIME CONTEXT:\nCurrent local time: 2026-12-27 10:00",
+            playbook_block: "",
+            attachments_block: "",
+            user_memory_block: "",
+            history_block: "",
+            missed_history: "",
+            handover: "",
+            task: "what is 2+2",
+        });
+        // Baseline full opening prompt was 13,199 bytes (~3,300 est tokens). Pin budget <= 6,000 bytes (~1,500 est tokens).
+        assert!(
+            parts.full.len() <= 6_000,
+            "opening bot prompt exceeded 6,000-byte budget: {} bytes",
+            parts.full.len()
+        );
+        // Every safety, truthfulness, and evidence rule must remain intact.
+        for required in [
+            "request_human_intervention",
+            "financial payments",
+            "deletes",
+            "Truthful",
+            "actually observed",
+            "sign-in",
+            "CAPTCHA",
+            "Goal check & evidence",
+            "not proof",
+            "Never repeat an uncertain send, purchase, deletion, or submission",
+            "NEVER expose internal tool names",
+        ] {
+            assert!(
+                parts.stable_prefix.contains(required),
+                "missing safety/evidence rule `{required}` in stable prefix"
+            );
+        }
+        // Inline turn should not include background job rules.
+        assert!(!parts.full.contains("BACKGROUND JOB RULES"));
+        // Resumed message must not resend static tools/rules/persona/environment.
+        assert!(parts.resumed_message.len() < 400, "resumed message too large: {}", parts.resumed_message.len());
+        assert!(!parts.resumed_message.contains("ENVIRONMENT:"));
+        assert!(!parts.resumed_message.contains("Goal check & evidence"));
     }
 
     #[tokio::test]

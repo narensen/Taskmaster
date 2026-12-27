@@ -473,7 +473,7 @@ test("interrupted turns offer Carry on, paused turns note auto-retry, and peer t
   // Paused turn: reset time, Switch, Retry, and auto-retry sentence.
   const paused = page.getByTestId("limit-ask-sess-paused");
   await expect(paused).toContainText("Resets 14:30. The bot will retry by itself.");
-  await expect(paused.getByRole("link", { name: "Switch" })).toBeVisible();
+  await expect(paused.getByRole("button", { name: "Switch" })).toBeVisible();
   await expect(paused.getByRole("button", { name: "Retry" })).toBeVisible();
 
   // Peer turn: names Scout without showing task, and tapping Scout opens Scout's room.

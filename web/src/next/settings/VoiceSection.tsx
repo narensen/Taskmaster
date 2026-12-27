@@ -149,7 +149,7 @@ export function VoiceSection() {
     ? "Ready on this computer"
     : voiceStatus?.install?.state === "installing"
       ? "Installing on this computer…"
-      : "Not installed yet — browser dictation is used instead";
+      : "Not installed yet, so browser dictation is used instead";
   const spokenEngineLabel =
     voiceStatus?.tts_engine || voiceStatus?.tts ? "On-device voice ready" : "Browser voice";
   const noLocalVoice = Boolean(

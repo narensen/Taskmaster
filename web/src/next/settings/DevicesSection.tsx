@@ -18,6 +18,7 @@ import {
   SectionError,
   SectionLoading,
   SettingSubsection,
+  listOf,
 } from "./sectionShared";
 
 const ROUTE_LABEL: Record<ConnectRoute["kind"], string> = {
@@ -219,7 +220,7 @@ export function DevicesSection() {
       return;
     }
     if (viewRes.status === "fulfilled") setConnectView(viewRes.value);
-    if (devRes.status === "fulfilled") setDevices(devRes.value);
+    if (devRes.status === "fulfilled") setDevices(listOf(devRes.value));
     if (devRes.status === "rejected") {
       setError("Couldn’t load the list of paired devices.");
     }

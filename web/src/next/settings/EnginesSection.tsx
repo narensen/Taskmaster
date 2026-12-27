@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ExternalLink, RefreshCw, Square } from "lucide-react";
+import { ChevronDown, ExternalLink, RefreshCw, Square } from "lucide-react";
 import {
   api,
   followJob,
@@ -12,6 +12,7 @@ import {
 } from "../../api";
 import { ProviderLogo, providerName } from "../../providers/logos";
 import { store, useStore } from "../store/clientStore";
+import { BotMark } from "../ui/BotMark";
 import { QuickReplies } from "./QuickReplies";
 import {
   isChatOnlyModel,
@@ -25,6 +26,7 @@ import {
   SectionError,
   SectionLoading,
   SettingSubsection,
+  listOf,
 } from "./sectionShared";
 
 function formatResetPhrase(raw?: string): string | null {
@@ -339,7 +341,8 @@ function InstalledEngineRow({
     setRowError(null);
     try {
       const saved = await api.updateComputerSettings({
-        ...computerSettings,
+        // Quick replies saves the same settings, so start from what is stored now.
+        ...(await api.computerSettings()),
         default_harness: entry.id,
         default_model: selectedModel,
       });
@@ -375,7 +378,7 @@ function InstalledEngineRow({
             <span className={`tm-setting-status ${signedIn === true ? "is-ok" : signedIn === false ? "is-warn" : ""}`}>
               {signInText}
             </span>
-            {isBotDefault && " · Active for bots"}
+            {isBotDefault && " · Default for bots"}
             {defaultModelLabel ? ` · Default model: ${defaultModelLabel}` : ""}
           </p>
           {limitSentence && (
@@ -528,23 +531,25 @@ function BotEngineRow({
   installed,
   catalogById,
   defaultHarness,
-  highlighted,
+  open,
+  onToggle,
 }: {
   bot: Bot;
   installed: EngineEntry[];
   catalogById: Map<string, Provider>;
   defaultHarness: string;
-  highlighted: boolean;
+  open: boolean;
+  onToggle: (botId: string) => void;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
   const [saving, setSaving] = useState(false);
   const [rowError, setRowError] = useState<string | null>(null);
 
+  // Opened from a bot's own menu, the page starts at that bot.
+  const cameOpen = useRef(open);
   useEffect(() => {
-    if (highlighted && rowRef.current) {
-      rowRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, [highlighted]);
+    if (cameOpen.current) rowRef.current?.scrollIntoView({ block: "center" });
+  }, []);
 
   const botHarness = bot.harness || "";
   const effectiveEngine = botHarness || defaultHarness;
@@ -558,8 +563,15 @@ function BotEngineRow({
   const showChatOnly = isChatOnlyModel(selectedModelObj);
 
   const defaultLabel = defaultHarness
-    ? `Same as default (${providerName(defaultHarness)})`
-    : "Same as default";
+    ? `Default (${providerName(defaultHarness)})`
+    : "Default";
+
+  const engineLabel = effectiveEngine ? providerName(effectiveEngine) : "Default engine";
+  const summary = [
+    botHarness ? engineLabel : effectiveEngine ? `${engineLabel}, the default` : engineLabel,
+    botModel ? models.find((m) => m.id === botModel)?.name || botModel : null,
+    botBackup ? `${providerName(botBackup)} as backup` : null,
+  ].filter(Boolean).join(" · ");
 
   const savePatch = async (patch: { harness?: string; model?: string; backup_harness?: string }) => {
     setSaving(true);
@@ -584,14 +596,27 @@ function BotEngineRow({
   return (
     <div
       ref={rowRef}
-      className={`tm-setting-row-block tm-bot-engine-row ${highlighted ? "is-highlighted" : ""}`}
+      className={`tm-bot-engine-row ${open ? "is-open" : ""}`}
       data-testid={`bot-engine-row-${bot.id}`}
     >
-      <div className="tm-setting-label">
-        <span>{bot.name}</span>
-      </div>
+      <button
+        type="button"
+        className="tm-bot-engine-head"
+        aria-expanded={open}
+        aria-controls={open ? `bot-engine-panel-${bot.id}` : undefined}
+        onClick={() => onToggle(bot.id)}
+        data-testid={`bot-engine-toggle-${bot.id}`}
+      >
+        <BotMark bot={bot} size={30} />
+        <span className="tm-bot-engine-copy">
+          <span className="tm-bot-engine-name">{bot.name}</span>
+          <span className="tm-bot-engine-now">{summary}</span>
+        </span>
+        <ChevronDown size={16} strokeWidth={1.8} className="tm-bot-engine-chevron" aria-hidden />
+      </button>
 
-      <div className="tm-bot-engine-grid">
+      {open && (
+      <div className="tm-bot-engine-grid" id={`bot-engine-panel-${bot.id}`}>
         <label className="tm-settings-field" htmlFor={`bot-engine-${bot.id}`}>
           <span>Engine</span>
           <select
@@ -626,7 +651,7 @@ function BotEngineRow({
           >
             <option value="">
               {catalogDefault
-                ? `Engine default (${catalogDefault.name || catalogDefault.id})`
+                ? `Default (${catalogDefault.name || catalogDefault.id})`
                 : "Engine default"}
             </option>
             {botModel && !models.some((m) => m.id === botModel) && (
@@ -665,6 +690,7 @@ function BotEngineRow({
           </select>
         </label>
       </div>
+      )}
 
       {showChatOnly && (
         <p className="tm-bot-engine-note" data-testid={`bot-model-chat-only-${bot.id}`}>
@@ -693,6 +719,8 @@ export function EnginesSection() {
     if (typeof window === "undefined") return null;
     return new URLSearchParams(window.location.search).get("bot");
   }, []);
+  const [openBotId, setOpenBotId] = useState<string | null>(highlightedBotId);
+  const toggleBot = useCallback((id: string) => setOpenBotId((cur) => (cur === id ? null : id)), []);
 
   const load = useCallback((fresh = false) => {
     const gen = ++loadGenRef.current;
@@ -725,8 +753,8 @@ export function EnginesSection() {
       .then((res) => {
         if (loadGenRef.current !== gen) return;
         setupState = "ok";
-        setStatuses(res.providers);
-        setJobs(res.jobs);
+        setStatuses(listOf(res?.providers));
+        setJobs(listOf(res?.jobs));
         onOneDone();
       })
       .catch(() => {
@@ -743,7 +771,7 @@ export function EnginesSection() {
       .then((list) => {
         if (loadGenRef.current !== gen) return;
         catalogState = "ok";
-        setCatalog(list);
+        setCatalog(listOf(list));
         if (setupState === "err") {
           setPartialError("Couldn’t check sign-in status for every engine.");
         }
@@ -762,7 +790,7 @@ export function EnginesSection() {
       .providerUsage()
       .then((res) => {
         if (loadGenRef.current !== gen) return;
-        setUsageList(res.usage ?? []);
+        setUsageList(listOf(res?.usage));
         onOneDone();
       })
       .catch(() => {
@@ -854,10 +882,10 @@ export function EnginesSection() {
       {bots.length > 0 && (
         <SettingSubsection
           title="Bots"
-          description="Pick an engine, model, and backup for each bot."
+          description="Each bot can have its own engine, model and backup."
           testId="engines-bots"
         >
-          <div className="tm-setting-group">
+          <div className="tm-bot-engine-list">
             {/* Frequency x cardinality: rendered once for B bots (typically <= 10). */}
             {bots.map((bot) => (
               <BotEngineRow
@@ -866,7 +894,8 @@ export function EnginesSection() {
                 installed={installed}
                 catalogById={catalogById}
                 defaultHarness={computerSettings?.default_harness ?? ""}
-                highlighted={highlightedBotId === bot.id}
+                open={openBotId === bot.id}
+                onToggle={toggleBot}
               />
             ))}
           </div>

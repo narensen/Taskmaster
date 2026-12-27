@@ -37,6 +37,7 @@
 
 .tm-settings-nav-head h1 {
   margin: 0;
+  font-family: var(--font-display);
   font-size: var(--text-page);
   font-weight: 600;
   letter-spacing: -0.025em;
@@ -150,6 +151,7 @@
 .tm-settings-detail-titles h1,
 .tm-settings-detail-titles h2 {
   margin: 0;
+  font-family: var(--font-display);
   font-size: var(--text-title);
   font-weight: 600;
   letter-spacing: -0.02em;
@@ -205,6 +207,7 @@
 
 .tm-settings-sub-title {
   margin: 0;
+  font-family: var(--font-display);
   font-size: var(--text-base);
   font-weight: 600;
   letter-spacing: -0.015em;
@@ -884,22 +887,39 @@
 }
 
 /* Per-bot engine, model, and backup picker grid (solid paper, single border, no shadow+border). */
+.tm-bot-engine-list { display: flex; flex-direction: column; gap: 2px; margin-inline: -10px; }
+
+.tm-bot-engine-row {
+  border-radius: var(--radius-md);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.tm-bot-engine-row.is-open { background: var(--surface-subtle); margin-block: 4px; }
+
+.tm-bot-engine-head {
+  width: 100%; min-height: 52px; padding: 8px 10px;
+  display: flex; align-items: center; gap: 12px;
+  border: 0; border-radius: var(--radius-md); background: transparent;
+  text-align: left; cursor: pointer;
+}
+.tm-bot-engine-row:not(.is-open) > .tm-bot-engine-head:hover { background: var(--surface-hover); }
+.tm-bot-engine-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tm-bot-engine-name { font-family: var(--font-display); font-size: 15px; font-weight: 600; line-height: 1.3; color: var(--ink); }
+.tm-bot-engine-now { font-size: var(--text-sm); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tm-bot-engine-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tm-bot-engine-chevron { flex-shrink: 0; color: var(--muted); transition: transform var(--dur-fast) var(--ease-out); }
+.tm-bot-engine-row.is-open .tm-bot-engine-chevron { transform: rotate(180deg); }
+
 .tm-bot-engine-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px 12px;
   align-items: end;
+  padding: 4px 12px 14px;
 }
-
-.tm-bot-engine-grid .tm-settings-field {
-  min-width: 0;
-}
-
-.tm-bot-engine-row.is-highlighted {
-  background: var(--surface-subtle);
-  border-radius: var(--radius-md, 14px);
-  padding-inline: 12px;
-}
+.tm-bot-engine-grid .tm-settings-field { min-width: 0; }
+.tm-bot-engine-row > .tm-bot-engine-note { margin: -4px 0 0; padding: 0 12px 12px 52px; }
+.tm-bot-engine-row.is-open > .tm-bot-engine-note { padding-left: 12px; }
+.tm-bot-engine-row > .tm-settings-error { margin: 0 12px 12px; }
 
 .tm-bot-engine-note {
   margin: 2px 0 0;

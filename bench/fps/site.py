@@ -23,6 +23,19 @@ def bot(i, name, builtin=False):
 BOTS = [bot("taskmaster-pa", "Taskmaster", True), bot("scout-bot", "Scout"), bot("coder-bot", "Coder"), bot("ops-bot", "Ops")] + [bot(f"b{i}", f"Helper {i}") for i in range(8)]
 
 
+def engine(i, name, installed, models, signed=True, install=""):
+    CATALOG.append(dict(id=i, name=name, installed=installed, install=install, login="", error=None, models=[dict(id=m.lower().replace(" ", "-"), name=m, default=k == 0) for k, m in enumerate(models)]))
+    ENGINES.append(dict(id=i, name=name, installed=installed, path=None, version="1.0", signed_in=signed if installed else None, account=None, latest=None, update_available=None, missing_runtimes=[], notes=[]))
+
+
+CATALOG, ENGINES = [], []
+engine("claude", "Claude", True, ["Claude Opus", "Claude Sonnet"])
+engine("agy", "Antigravity", True, ["Gemini Neon"])
+engine("codex", "Codex", True, ["GPT"], signed=False)
+engine("ollama", "Ollama (Local)", True, ["qwen3.5:4b"])
+engine("grok", "Grok Build", False, [], install="npm install -g grok")
+
+
 def session(n, bot_id="taskmaster-pa", status="done"):
     running = status == "running"
     return dict(id=f"{'live' if running else 's'}-{n}", bot_id=bot_id, bot_name="x", task=f"Please do job number {n} and tell me", origin="user", harness="claude", model="m", status=status,
@@ -73,6 +86,11 @@ def serve(dist):
             if p.endswith("/pages"): return dict(pages=[])
             if p == "/api/computer/routines": return dict(routines=[])
             if p == "/api/computer/status": return dict(enabled=True, mode="virtual")
+            if p == "/api/setup": return dict(providers=ENGINES, runtimes=[], jobs=[])
+            if p == "/api/providers": return dict(providers=CATALOG)
+            if p == "/api/providers/usage": return dict(usage=[dict(provider="claude", window_5h=dict(pct=68, remaining_pct=32), source="oauth", updated_at="2026-01-01T00:00:00Z", warning=False)], providers=[])
+            if p == "/api/native-providers": return dict(providers=[dict(id="ollama", local_models=["qwen3.5:4b"])])
+            if p == "/api/computer/settings": return dict(settings=dict(default_harness="claude", default_model="", default_mode="virtual", fast_chat_enabled=False))
             return {}
         def stream(self, p):
             sid = p.split("/")[-2]

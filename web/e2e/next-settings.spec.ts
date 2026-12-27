@@ -1389,6 +1389,8 @@ test("Engines: renders progressively while /api/setup is slow, and supports loca
 
   // Bots group: pick Ollama, select chat-only model, verify note, and pick a backup engine.
   await expect(page.getByTestId("engines-bots")).toBeVisible();
+  await expect(page.getByTestId("bot-engine-select-scout-bot")).toHaveCount(0);
+  await page.getByTestId("bot-engine-toggle-scout-bot").click();
   await page.getByTestId("bot-engine-select-scout-bot").selectOption("ollama");
   await expect.poll(() => botPatches.some((p) => p.harness === "ollama" && p.model === "")).toBe(true);
 
@@ -1408,6 +1410,56 @@ test("Bot menu reaches Settings -> Engines for that bot", async ({ openFixture, 
   await page.getByTestId("bot-menu-engine").click();
   await expect(page.getByTestId("settings-engines")).toBeVisible();
   await expect(page.getByTestId("bot-engine-row-taskmaster-pa")).toBeVisible();
+  await expect(page.getByTestId("bot-engine-select-taskmaster-pa")).toBeVisible();
+});
+
+test("Engines opens when the service leaves lists out of its replies", async ({ openFixture, page }) => {
+  await mockSettingsApi(page);
+  await page.route("**/api/setup*", (route) => route.fulfill({ json: {} }));
+  await page.route("**/api/providers/usage*", (route) => route.fulfill({ json: {} }));
+  await openFixture("/settings/engines");
+  await expect(page.getByTestId("engine-row-claude")).toBeVisible();
+});
+
+test("A settings page that breaks leaves the rest of Settings usable", async ({ openFixture, page }) => {
+  await mockSettingsApi(page);
+  await page.route("**/api/memories*", (route) => route.fulfill({ json: { memories: [{ id: 1, content: null }, null] } }));
+  await openFixture("/settings/memory");
+  await expect(page.getByTestId("section-error")).toContainText("Memory");
+  await page.getByTestId("settings-nav-engines").click();
+  await expect(page.getByTestId("settings-engines")).toBeVisible();
+});
+
+test("Changing quick replies keeps an engine picked on the same page", async ({ openFixture, page }) => {
+  await mockSettingsApi(page);
+  let stored: Record<string, unknown> = { default_harness: "claude", default_model: "", fast_chat_enabled: false };
+  await page.route("**/api/computer/settings", (route) => {
+    if (route.request().method() !== "GET") stored = route.request().postDataJSON() as Record<string, unknown>;
+    return route.fulfill({ json: { settings: stored } });
+  });
+  // No sign-in status, so Codex offers its models.
+  await page.route("**/api/setup*", (route) => route.fulfill({ json: {} }));
+  await openFixture("/settings/engines");
+  await page.getByTestId("engine-action-codex").click();
+  await page.getByTestId("engine-model-form-codex").getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => stored.default_harness).toBe("codex");
+  await page.getByRole("switch").first().click();
+  await expect.poll(() => stored.fast_chat_enabled).toBe(true);
+  expect(stored.default_harness).toBe("codex");
+});
+
+test("A bot's menu opens that bot's own browser for signing in", async ({ openFixture, page }) => {
+  await mockSettingsApi(page);
+  let body: unknown = null;
+  await page.route("**/api/computer/virtual/login", (route) => {
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: { ok: true, message: "" } });
+  });
+  await openFixture("/bot/scout-bot");
+  await page.getByTestId("room-menu-btn").click();
+  await page.getByTestId("bot-menu-signin").click();
+  await page.getByTestId("bot-signin-open").click();
+  await expect.poll(() => body).toEqual({ bot_id: "scout-bot" });
 });
 
 if (process.env.CHECK_SHOTS) {

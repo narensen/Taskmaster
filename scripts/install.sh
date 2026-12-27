@@ -27,6 +27,10 @@ if command -v npm >/dev/null; then
   rm -rf "$web"
   mv "$web.new" "$web"
   echo "installed the app in $web"
+  # The screens of the phone app, for whoever builds their own: scripts/android.sh makes the key.
+  if [ -f "${TASKMASTER_PHONE_KEYS:-${XDG_CONFIG_HOME:-$HOME/.config}/taskmaster-phone-key}/release.p12" ]; then
+    sh scripts/phone-page.sh || echo "warning: the phone app keeps its present screens" >&2
+  fi
 else
   echo "npm is not installed, so the app was not built; serve shows its small built-in page" >&2
 fi

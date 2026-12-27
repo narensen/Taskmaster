@@ -135,6 +135,7 @@
 //! GET  /api/runs/{id}/tour        graph-backed Change-Stack Tour, blast-radius graph, taint & supply-chain badges
 //! POST /api/runs/{id}/hunk        accept or revert a single diff hunk in ReviewLens 2.0
 //! POST /api/runs/{id}/pr/stack    push multi-phase/layer run as chained stacked PRs
+//! GET  /api/phone/app             updates for the paired phone app (page, apk)
 //! POST /api/file                  safe inline file edit inside the project root
 //! GET  /api/file/raw              serve raw bytes + MIME for images, PDFs, Office docs, audio/video, fonts
 //! GET  /api/git/status            detailed working-tree status (staged/unstaged/untracked/conflicted)
@@ -222,6 +223,7 @@ mod extension;
 mod hosts;
 pub(crate) mod ops;
 mod workspace;
+mod phone_app;
 mod race;
 mod settle;
 mod setup;
@@ -1090,6 +1092,9 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/push/test", post(alerts::test))
         .route("/api/pairing", post(connect::create_pairing))
         .route("/api/devices", get(connect::devices))
+        .route("/api/phone/app", get(phone_app::overview))
+        .route("/api/phone/app/page", get(phone_app::page))
+        .route("/api/phone/app/apk", get(phone_app::apk))
         .route("/api/devices/agent", post(connect::mint_agent))
         .route("/api/devices/{id}/rename", post(connect::rename_device))
         .route("/api/devices/{id}/scopes", post(connect::set_device_scopes).patch(connect::set_device_scopes))

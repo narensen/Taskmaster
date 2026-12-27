@@ -19,9 +19,23 @@ export interface TaskmasterLocalVoiceInterface {
   openRoad?(id: string, relay: string | null, near: string[]): Promise<number>;
   /** How that computer is reached now: straight, or through a relay. Nothing while it is not connected. */
   roadState?(id: string): Promise<{ straight: boolean; ms: number } | null>;
+  /** This app: its build number, and whether Android lets it put a new version in place without asking. */
+  appBuild?(): Promise<{ code: number; version: string; quiet: boolean; metered: boolean }>;
+  /** The page last fetched, if there is one. */
+  readPage?(): Promise<string | null>;
+  dropPage?(): Promise<void>;
+  /** Fetches a page and keeps it only if this app's own key signed it. */
+  fetchPage?(base: string, token: string, sign: string): Promise<string>;
+  /** Fetches a newer app and keeps it only if it is this app, newer, and signed with the same key. Gives its version. */
+  fetchApp?(base: string, token: string, size: number): Promise<string>;
+  /** The version that waits to be installed. */
+  waitingApp?(): Promise<string | null>;
+  /** Puts it in place. Quietly means only if Android need not ask. False when it did not start. */
+  installApp?(quietly: boolean): Promise<boolean>;
   takeLaunch?(): Promise<Launch | null>;
   setShortcuts?(bots: { id: string; name: string }[]): Promise<void>;
   addListener(event: "onLaunch", fn: () => void): { remove(): void };
+  addListener(event: "onInstall", fn: (event: { problem: string }) => void): { remove(): void };
   startLive(): Promise<void>;
   cloudOffer(): Promise<string>;
   startCloud(url: string, topic: string, peer: string): Promise<void>;

@@ -33,6 +33,7 @@ import { ComputerScreen } from "./src/screens/ComputerScreen";
 import { sessionOpenRequest, type SessionOpenRequest } from "./src/handoff";
 import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
+import { openPage, useUpdates } from "./src/updates";
 import { getLocalVoiceNative } from "./modules/taskmaster-local-voice";
 
 const localVoice = getLocalVoiceNative();
@@ -106,7 +107,7 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
 
   useBack(pairingOpen && !!active, closePairing);
   useEffect(() => {
-    void loadMachines().then((saved) => {
+    void Promise.all([loadMachines(), openPage()]).then(([saved]) => {
       setMachines(saved.machines);
       setActiveId(saved.activeId);
       setLoaded(true);
@@ -222,6 +223,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const [menu, setMenu] = useState(false);
   const [prompt, setPrompt] = useState("");
   const client = useMemo(() => new TaskmasterClient(active, fetch, streamFetch, onSession), [active, onSession]);
+  const update = useUpdates(client, !!assistant);
   async function setBotAlerts(enabled: boolean) {
     try {
       if (enabled && !(await registerActionableNotifications())) {
@@ -433,6 +435,14 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
         {decisions.length > 0 && screen !== "Inbox" &&
           <Action theme={theme} label="Inbox" onPress={() => navigate("Inbox")} />}
       </View>}
+      {update.version && pageShown && <View style={[styles.update, { backgroundColor: theme.bg, borderColor: theme.line }]} accessibilityLiveRegion="polite">
+        <View style={ui.flex}>
+          <Text style={{ color: theme.ink, fontSize: 15, fontWeight: "600" }}>Taskmaster {update.version} is ready</Text>
+          <Text style={[ui.meta, { color: theme.muted }]}>{update.working ? "Installing. The app closes when it’s done." : "The app closes, then you open it again."}</Text>
+        </View>
+        <Action theme={theme} label="Install" primary disabled={update.working} onPress={update.install} />
+        <Action theme={theme} label="Not now" glyph="×" onPress={update.later} />
+      </View>}
       {/* Kept while another screen is in front, so coming back shows the same chat at once and loads nothing. */}
       <View style={pageShown ? ui.flex : styles.away} pointerEvents={pageShown ? "auto" : "none"}>
         <PhoneShell client={client} theme={theme} machines={machines} action={phoneAction} shown={pageShown}
@@ -504,5 +514,6 @@ const styles = StyleSheet.create({
   away: { display: "none" },
   frame: { flex: 1, width: "100%", maxWidth: 820, alignSelf: "center" },
   bar: { ...ui.row, paddingLeft: 4, paddingRight: 16, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth },
+  update: { ...ui.row, paddingLeft: 16, paddingRight: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth },
   destination: { ...ui.row, minHeight: 58, justifyContent: "space-between", borderTopWidth: StyleSheet.hairlineWidth },
 });

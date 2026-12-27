@@ -1,4 +1,3 @@
-import { toByteArray } from "base64-js";
 import { openRoad, readRoad, roadBase, roadEndpoint } from "../transport/road";
 import type { MachineProfile, MachineRole, PhoneRoad, TransportTier } from "../types";
 
@@ -111,7 +110,7 @@ export function decodePairPayload(encoded: string): ParsedPairingPayload | null 
   try {
     const b64 = trimmed.replace(/-/g, "+").replace(/_/g, "/");
     const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-    const bytes = toByteArray(padded);
+    const bytes = Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
     const json = new TextDecoder().decode(bytes);
     const obj = JSON.parse(json) as unknown;
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;

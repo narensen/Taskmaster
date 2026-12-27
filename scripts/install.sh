@@ -56,6 +56,8 @@ if [ "$(uname -s)" = Linux ] && [ -f "$web/index.html" ] && command -v npx >/dev
     host="$(rustc -vV | sed -n 's/^host: //p')"
     cp target/release/tm-daemon "desktop/src-tauri/binaries/tm-daemon-$host"
     npx --yes @tauri-apps/cli@2 icon assets/icon.png -o desktop/src-tauri/icons >/dev/null
+    # The window and the tray carry the picture inside the program, which is not rebuilt for a new picture alone.
+    touch desktop/src-tauri/src/main.rs
     (cd desktop/src-tauri && CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --features tauri/custom-protocol)
     install -m 755 desktop/src-tauri/target/release/taskmaster-desktop "$dir/"
     full="$(cd "$dir" && pwd)"
@@ -63,8 +65,23 @@ if [ "$(uname -s)" = Linux ] && [ -f "$web/index.html" ] && command -v npx >/dev
     mkdir -p "$lib"
     ln -sfn "$web" "$lib/web"
     data="${XDG_DATA_HOME:-$HOME/.local/share}"
-    mkdir -p "$data/applications" "$data/icons/hicolor/128x128/apps"
-    install -m 644 desktop/src-tauri/icons/128x128.png "$data/icons/hicolor/128x128/apps/taskmaster-desktop.png"
+    # Every size, or the desktop takes the ones left out from an older package and shows its logo.
+    put_icon() {
+      mkdir -p "$data/icons/hicolor/$2/apps"
+      install -m 644 "$1" "$data/icons/hicolor/$2/apps/taskmaster-desktop.png"
+    }
+    put_icon desktop/src-tauri/icons/32x32.png 32x32
+    put_icon desktop/src-tauri/icons/64x64.png 64x64
+    put_icon desktop/src-tauri/icons/128x128.png 128x128
+    put_icon desktop/src-tauri/icons/128x128@2x.png 256x256
+    put_icon desktop/src-tauri/icons/128x128@2x.png 128x128@2
+    put_icon desktop/src-tauri/icons/icon.png 512x512
+    put_icon desktop/src-tauri/icons/icon.png 256x256@2
+    # The launcher names the picture by its contents: a desktop keeps pictures it has seen, and a new name is never one of them.
+    mkdir -p "$data/taskmaster" "$data/applications"
+    icon="$data/taskmaster/logo-$(cksum < desktop/src-tauri/icons/icon.png | cut -d' ' -f1).png"
+    rm -f "$data"/taskmaster/logo-*.png
+    install -m 644 desktop/src-tauri/icons/icon.png "$icon"
     # The same file name as the package's entry, so this one is used in its place.
     cat > "$data/applications/Taskmaster.desktop" <<EOF
 [Desktop Entry]
@@ -72,7 +89,7 @@ Type=Application
 Name=Taskmaster
 Comment=One master plans, cheap workers build in parallel, every page is checked before it is done.
 Exec="$full/taskmaster-desktop"
-Icon=taskmaster-desktop
+Icon=$icon
 StartupWMClass=taskmaster-desktop
 Categories=Development;
 Terminal=false

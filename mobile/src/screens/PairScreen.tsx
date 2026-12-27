@@ -84,7 +84,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
     const base = offer.directUrl || offer.tailscaleUrl;
     if (Platform.OS === "android" && base?.startsWith("http://") &&
         !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(base)) {
-      setError("Android blocks this HTTP link. In Connect, use Pair a cloud phone or a secure HTTPS link.");
+      setError("Android blocks this kind of link. On your computer, open Settings → Devices, turn on Reach this computer from anywhere, then scan a new link.");
       return;
     }
     setBusy(true);

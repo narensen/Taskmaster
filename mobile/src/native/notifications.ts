@@ -1,6 +1,7 @@
 import { runAction, runStatus } from "../runState";
 import * as Notifications from "expo-notifications";
 import { Platform } from "react-native";
+import { chatOf } from "../handoff";
 import type { ApprovalItem, RunSummary } from "../types";
 
 export const CATEGORY_APPROVAL = "TM_APPROVAL";
@@ -18,6 +19,7 @@ export interface LockScreenActionHandlers {
   onResumeRun: (runId: string) => Promise<void>;
   onCancelRun: (runId: string) => Promise<void>;
   onOpenRun?: (runId: string) => void;
+  onOpenChat?: (chat: { bot: string; session?: string }) => void;
 }
 
 /**
@@ -78,7 +80,7 @@ export async function registerActionableNotifications(requestPermission = true):
 export function attachNotificationActionListener(
   handlers: LockScreenActionHandlers
 ): () => void {
-  const sub = Notifications.addNotificationResponseReceivedListener((response) => {
+  const handled = (response: Notifications.NotificationResponse) => {
     const data = response.notification.request.content.data ?? {};
     const approvalId = typeof data.approvalId === "string" ? data.approvalId : "";
     const runId = typeof data.runId === "string" ? data.runId : "";
@@ -92,10 +94,19 @@ export function attachNotificationActionListener(
       void handlers.onResumeRun(runId);
     } else if (action === ACTION_CANCEL && runId) {
       void handlers.onCancelRun(runId);
-    } else if (action === Notifications.DEFAULT_ACTION_IDENTIFIER && runId) {
-      handlers.onOpenRun?.(runId);
+    } else if (action === Notifications.DEFAULT_ACTION_IDENTIFIER) {
+      const chat = chatOf(data.path);
+      if (runId) handlers.onOpenRun?.(runId);
+      else if (chat) handlers.onOpenChat?.(chat);
     }
-  });
+  };
+  const sub = Notifications.addNotificationResponseReceivedListener(handled);
+  // The tap that started the app came before anyone listened.
+  void Notifications.getLastNotificationResponseAsync().then((last) => {
+    if (!last || last.actionIdentifier !== Notifications.DEFAULT_ACTION_IDENTIFIER) return;
+    void Notifications.clearLastNotificationResponseAsync().catch(() => {});
+    handled(last);
+  }).catch(() => {});
   return () => sub.remove();
 }
 

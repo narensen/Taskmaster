@@ -244,8 +244,22 @@ export function sessionConversation(
   };
 }
 
-export interface SessionOpenRequest extends SessionConversation {
+export interface SessionOpenRequest {
+  bot: string;
+  /** Left out for the bot's latest conversation. */
+  session?: string;
   nonce: number;
+}
+
+/** The chat a notification is about, from the address it carries: `/?bot=scout&turn=comp-1`. */
+export function chatOf(path: unknown): { bot: string; session?: string } | null {
+  if (typeof path !== "string" || !path.startsWith("/?")) return null;
+  const query = new Map(path.slice(2).split("&").map((part) => {
+    const [key = "", value = ""] = part.split("=");
+    try { return [key, decodeURIComponent(value)] as const; } catch { return [key, ""] as const; }
+  }));
+  const bot = query.get("bot");
+  return bot ? { bot, session: query.get("turn") || undefined } : null;
 }
 
 /** Native-to-phone-shell request to open the owning bot at this exact session. */

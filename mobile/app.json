@@ -30,6 +30,18 @@
         "foregroundImage": "./assets/icon-android.png",
         "backgroundColor": "#4a1a50"
       },
+      "intentFilters": [
+        {
+          "action": "SEND",
+          "category": ["DEFAULT"],
+          "data": [{ "mimeType": "text/*" }, { "mimeType": "image/*" }, { "mimeType": "application/pdf" }]
+        },
+        {
+          "action": "SEND_MULTIPLE",
+          "category": ["DEFAULT"],
+          "data": [{ "mimeType": "image/*" }]
+        }
+      ],
       "permissions": [
         "android.permission.RECORD_AUDIO",
         "android.permission.CAMERA",

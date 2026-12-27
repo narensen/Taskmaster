@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { MachineProfile } from "../types";
+import { joinRoutes } from "./machineLogic";
 
 export {
   claimPhonePairing,
@@ -59,7 +60,9 @@ export async function loadMachines(): Promise<{
       machines = [];
     }
   }
-  return { machines, activeId };
+  const joined = joinRoutes(machines);
+  const known = joined.some((m) => m.id === activeId);
+  return { machines: joined, activeId: known ? activeId : activeId?.replace(/-direct$/, "") ?? null };
 }
 
 export async function saveMachines(

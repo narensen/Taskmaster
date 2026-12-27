@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AppState, BackHandler, Linking } from "react-native";
 import * as Haptics from "expo-haptics";
 import { WebView } from "react-native-webview";
-import type { ComputerScreenSnapshot, ComputerSessionSummary, MachineProfile } from "../types";
+import type { BotSummary, ComputerScreenSnapshot, ComputerSessionSummary, MachineProfile } from "../types";
 import { phoneSession, phoneSessions } from "../phoneSessions";
 import type { TaskmasterClient, StreamSubscription } from "../transport/client";
 import type { SessionOpenRequest } from "../handoff";
@@ -57,6 +57,9 @@ export function PhoneShell({
   open,
   onOpenConsumed,
   onTint,
+  onBots,
+  share,
+  onShareConsumed,
   shown = true,
 }: {
   client: TaskmasterClient;
@@ -66,6 +69,11 @@ export function PhoneShell({
   /** Native Computer screen request to open a bot at an exact session. */
   open?: SessionOpenRequest | null;
   onOpenConsumed?: () => void;
+  /** Every fresh list of bots and their turns, newest first. */
+  onBots?: (bots: BotSummary[], sessions: ComputerSessionSummary[]) => void;
+  /** Shared from another app, for the page to ask which bot it is for. */
+  share?: { text: string; files: { id: string; name: string }[]; problem?: string } | null;
+  onShareConsumed?: () => void;
   /** The page's colours at the top and at the bottom, for the bars around it. */
   onTint?: (top: string, bottom: string) => void;
   /** False while another screen is in front. The page then asks the computer for nothing. */
@@ -73,7 +81,7 @@ export function PhoneShell({
 }) {
   const ref = useRef<WebView>(null);
   /** The chat the page follows. Its stream is closed while nobody can see the page. */
-  const sub = useRef<{ id: number; bot: string; stream?: StreamSubscription } | null>(null);
+  const sub = useRef<{ id: number; bot: string; working?: string; stream?: StreamSubscription } | null>(null);
   const desktop = useRef<{ id: number; stream: StreamSubscription } | null>(null);
   const pendingFrame = useRef<{ id: number; frame: ComputerScreenSnapshot } | null>(null);
   const frameTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -90,7 +98,7 @@ export function PhoneShell({
     const chat = sub.current;
     if (!chat || on === !!chat.stream) return;
     chat.stream?.close();
-    chat.stream = on ? current.current.subscribeBotMessages(chat.bot, { onMessage: (row) => reply(chat.id, row) }) : undefined;
+    chat.stream = on ? current.current.subscribeBotMessages(chat.bot, { onMessage: (row) => reply(chat.id, row) }, chat.working) : undefined;
   }).current;
   useEffect(() => {
     follow(shown && AppState.currentState === "active");
@@ -129,6 +137,12 @@ export function PhoneShell({
       pendingOpen.current = open;
     }
   }, [open, bootOpen, onOpenConsumed]);
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    if (!share || !ready) return;
+    ref.current?.injectJavaScript("window.tmShare?.(" + JSON.stringify(share).replaceAll("<", "\\u003c") + ");true;");
+    onShareConsumed?.();
+  }, [share, ready, onShareConsumed]);
   function clearPendingFrame() {
     pendingFrame.current = null;
     if (frameTimer.current) {
@@ -228,7 +242,7 @@ export function PhoneShell({
       }
     } else if (name === "subscribe") {
       sub.current?.stream?.close();
-      sub.current = { id: args[1], bot: args[0] };
+      sub.current = { id: args[1], bot: args[0], working: typeof args[2] === "string" ? args[2] : undefined };
       follow(visible.current && AppState.currentState === "active");
     } else if (name === "unsubscribe") {
       const current = sub.current;
@@ -238,20 +252,11 @@ export function PhoneShell({
       }
     } else if (methods.has(name) && Number.isSafeInteger(id)) {
       try {
-        if (name === "cloudWorkspace" && !api.profile.supabaseMachineId) {
-          const [bots, sessions] = await Promise.all([
-            api.listBots(),
-            api.listComputerSessions(),
-          ]);
-          reply(id, {
-            name: api.profile.name,
-            online: true,
-            current: true,
-            sessions: phoneSessions(sessions),
-            bots,
-            seen: Date.now(),
-            synced: Date.now(),
-          });
+        if (name === "cloudWorkspace") {
+          const now = await api.workspace();
+          onBots?.(now.bots, now.sessions);
+          if (now.route === "cloud") reply(id, now);
+          else reply(id, { ...now, sessions: phoneSessions(now.sessions) });
         } else {
           const fn = api[name as keyof TaskmasterClient];
           if (typeof fn !== "function") throw Error("Unsupported action");
@@ -299,9 +304,10 @@ export function PhoneShell({
       overScrollMode="never"
       textZoom={100}
       onRenderProcessGone={() => ref.current?.reload()}
-      onLoadStart={() => { depth.current = 0; pageReady.current = false; }}
+      onLoadStart={() => { depth.current = 0; pageReady.current = false; setReady(false); }}
       onLoadEnd={() => {
         pageReady.current = true;
+        setReady(true);
         const pending = pendingOpen.current;
         if (!pending) return;
         pendingOpen.current = null;

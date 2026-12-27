@@ -102,7 +102,7 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
     const ticket = ++generation.current;
     try {
       if (!native?.startLive) throw new Error("Install the updated Android app to use Live.");
-      const cloud = fullDuplex && !!client?.profile.supabaseMachineId && !client.profile.token;
+      const cloud = fullDuplex && !!client?.profile.supabaseMachineId && client.transportMeta.tier !== "direct";
       const peer = fullDuplex && !cloud ? client?.duplexEndpoint() : undefined;
       if (fullDuplex && !client) throw new Error("Pair your computer first.");
       const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);

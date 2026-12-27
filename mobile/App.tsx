@@ -32,7 +32,9 @@ import { ComputerScreen } from "./src/screens/ComputerScreen";
 import { sessionOpenRequest, type SessionOpenRequest } from "./src/handoff";
 import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
+import { getLocalVoiceNative } from "./modules/taskmaster-local-voice";
 
+const localVoice = getLocalVoiceNative();
 const primaryDestinations = ["Bots", "Computer", "Inbox", "Devices"] as const;
 const codingDestinations = ["Home", "Runs", "Issues", "Files"] as const;
 type Destination = (typeof primaryDestinations)[number] | (typeof codingDestinations)[number];
@@ -152,11 +154,19 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
   if (!loaded) return <View style={ui.list}><Notice theme={theme} title="Opening Taskmaster…" loading /></View>;
   if (!active || pairingOpen) {
     return <PairScreen theme={theme} initialLink={incomingLink} onCancel={active ? closePairing : undefined}
-      onPaired={(machine, extra) => {
-        const added = extra ? [machine, extra] : [machine];
-        select([...machines.filter(m => !added.some(p => p.id === m.id ||
-          (p.supabaseMachineId && p.supabaseMachineId === m.supabaseMachineId && p.supabaseUrl === m.supabaseUrl) ||
-          (p.directUrl && p.directUrl === m.directUrl) || (p.tailscaleUrl && p.tailscaleUrl === m.tailscaleUrl))), ...added], machine.id);
+      onPaired={(p) => {
+        const same = (m: MachineProfile) => p.id === m.id ||
+          (!!p.supabaseMachineId && p.supabaseMachineId === m.supabaseMachineId && p.supabaseUrl === m.supabaseUrl) ||
+          (!!p.directUrl && p.directUrl === m.directUrl) || (!!p.tailscaleUrl && p.tailscaleUrl === m.tailscaleUrl);
+        // Pairing one road again keeps the other one.
+        const had = machines.find(same);
+        const machine = { ...p,
+          ...(!p.token && had?.token && { token: had.token, directUrl: had.directUrl, tailscaleUrl: had.tailscaleUrl }),
+          ...(!p.supabaseMachineId && had?.supabaseMachineId && {
+            supabaseUrl: had.supabaseUrl, supabaseAnonKey: had.supabaseAnonKey, supabaseMachineId: had.supabaseMachineId,
+            supabasePhoneToken: had.supabasePhoneToken, supabaseRefreshToken: had.supabaseRefreshToken, supabaseTokenExpiresAt: had.supabaseTokenExpiresAt,
+          }) };
+        select([...machines.filter(m => !same(m)), machine], machine.id);
         closePairing();
       }} />;
   }
@@ -192,6 +202,8 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   /** The bot Talk was pressed on, with the work it is doing. */
   const [talkTo, setTalkTo] = useState<{ bot: BotSummary; working?: ComputerSessionSummary }>();
   const [advanced, setAdvanced] = useState<BotSummary>();
+  const [share, setShare] = useState<{ text: string; files: { id: string; name: string }[]; problem?: string } | null>(null);
+  const clearShare = useCallback(() => setShare(null), []);
   const [pendingOpen, setPendingOpen] = useState<SessionOpenRequest | null>(null);
   const [showCoding, setShowCoding] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
@@ -293,6 +305,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
       }),
       onCancelRun: (id) => act(() => client.cancelRun(id, "graceful")),
       onOpenRun: (id) => { setMenu(false); setRunId(id); },
+      onOpenChat: openChat,
     });
   }, [client, refresh]);
 
@@ -311,14 +324,56 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   useEffect(() => onTint(pageShown ? pageTint.current : null), [pageShown, onTint]);
   useEffect(() => () => onTint(null), [onTint]);
   const clearPendingOpen = useCallback(() => setPendingOpen(null), []);
-  function openComputerSession(session: ComputerSessionSummary) {
-    if (!session?.id) return;
+  function openChat(chat: { bot: string; session?: string }) {
     setMenu(false);
     setRunId(null);
     setAdvanced(undefined);
-    setPendingOpen(sessionOpenRequest(session));
+    setPendingOpen({ ...chat, nonce: Date.now() });
     setScreen("Bots");
   }
+  function openComputerSession(session: ComputerSessionSummary) {
+    if (session?.id) openChat(sessionOpenRequest(session));
+  }
+  // Shared from another app, or a shortcut under the icon.
+  async function arrived() {
+    const launch = await localVoice?.takeLaunch?.().catch(() => null);
+    if (!launch) return;
+    if (launch.kind === "open") {
+      if (!launch.bot) return;
+      if (launch.talk) phoneAction("voice", launch.bot);
+      else openChat({ bot: launch.bot });
+      return;
+    }
+    navigate("Bots");
+    const files: { id: string; name: string }[] = [];
+    let problem = launch.skipped ? "Some files were left out. A file can be up to 8 MB, and four go at once." : undefined;
+    for (const file of launch.files) {
+      try {
+        files.push({ id: (await client.sendFile(file.name, file.data)).id, name: file.name });
+      } catch (err) {
+        problem = messageOf(err);
+      }
+    }
+    if (launch.text || files.length || problem) setShare({ text: launch.text, files, problem });
+  }
+  const onArrived = useRef(arrived);
+  onArrived.current = arrived;
+  useEffect(() => {
+    void onArrived.current();
+    const sub = localVoice?.takeLaunch ? localVoice.addListener("onLaunch", () => void onArrived.current()) : undefined;
+    return () => sub?.remove();
+  }, []);
+  const shortcuts = useRef("");
+  const keepShortcuts = useCallback((bots: BotSummary[], sessions: ComputerSessionSummary[]) => {
+    // The bots last talked to, then the rest in their own order. Set only when that changes.
+    const recent = [...sessions].sort((a, b) => b.created_at - a.created_at).map((s) => s.bot_id || "taskmaster-pa");
+    const place = (id: string) => { const at = recent.indexOf(id); return at < 0 ? recent.length : at; };
+    const top = [...bots].sort((a, b) => place(a.id) - place(b.id)).slice(0, 3).map(({ id, name }) => ({ id, name }));
+    const key = JSON.stringify(top);
+    if (key === shortcuts.current) return;
+    shortcuts.current = key;
+    void localVoice?.setShortcuts?.(top).catch(() => {});
+  }, []);
   useBack(!!runId || !!advanced || screen !== "Bots", () => runId ? setRunId(null) : navigate("Bots"));
 
   const project = projects.data.find((p) => active.activeProject ? p.path === active.activeProject : p.current);
@@ -369,7 +424,8 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
       {/* Kept while another screen is in front, so coming back shows the same chat at once and loads nothing. */}
       <View style={pageShown ? ui.flex : styles.away} pointerEvents={pageShown ? "auto" : "none"}>
         <PhoneShell client={client} theme={theme} machines={machines} action={phoneAction} shown={pageShown}
-          open={pendingOpen} onOpenConsumed={clearPendingOpen} onTint={tintPage} />
+          open={pendingOpen} onOpenConsumed={clearPendingOpen} onTint={tintPage}
+          onBots={keepShortcuts} share={share} onShareConsumed={clearShare} />
       </View>
       {runId ? <RunDetailScreen key={runId} theme={theme} client={client} runId={runId}
         repoFiles={files.data} approvals={approvals.data} approvalError={approvals.error} onBack={() => setRunId(null)} onRefreshParent={refresh} />

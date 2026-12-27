@@ -30,6 +30,7 @@ class TaskmasterLocalVoiceModule : Module() {
   private var offer: CloudVoice? = null
   private var duplex: DuplexCall? = null
   private var live: LiveVoice? = null
+  @Volatile private var launch: Intent? = null
   private val listening = AtomicBoolean(false)
   private val speaking = AtomicBoolean(false)
   @Volatile private var audioTrack: AudioTrack? = null
@@ -51,7 +52,28 @@ class TaskmasterLocalVoiceModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("TaskmasterLocalVoice")
 
-    Events("onVoiceLevel", "onInterimText", "onBargeIn", "onLiveVoice")
+    Events("onVoiceLevel", "onInterimText", "onBargeIn", "onLiveVoice", "onLaunch")
+
+    OnNewIntent {
+      if (Launches.ours(it)) {
+        launch = it
+        sendEvent("onLaunch", emptyMap<String, Any>())
+      }
+    }
+
+    AsyncFunction("takeLaunch") {
+      val activity = appContext.currentActivity
+      val intent = launch ?: activity?.intent
+      launch = null
+      if (intent == null || !Launches.ours(intent)) return@AsyncFunction null
+      // Taken once. Opening the app again from the recent ones must not share the same thing twice.
+      activity?.intent = Intent(Intent.ACTION_MAIN)
+      Launches.read(requireNotNull(appContext.reactContext), intent)
+    }
+
+    AsyncFunction("setShortcuts") { bots: List<Map<String, String>> ->
+      Launches.shortcuts(requireNotNull(appContext.reactContext), bots)
+    }
 
     AsyncFunction("cloudOffer") {
       val cloud = CloudVoice()

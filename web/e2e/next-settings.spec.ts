@@ -1263,6 +1263,158 @@ test("Check-ins: a daemon without them says so, and a failed load can be retried
   await expect(page.getByTestId("checkins-switch")).toBeVisible();
 });
 
+test("Engines: renders progressively while /api/setup is slow, and supports local models + bot picker", async ({
+  openFixture,
+  page,
+}) => {
+  const botPatches: Record<string, unknown>[] = [];
+  await mockSettingsApi(page, {
+    providers: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        installed: true,
+        install: "curl -fsSL https://claude.ai/install.sh | bash",
+        login: "claude auth login",
+        models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", default: true }],
+        error: null,
+      },
+      {
+        id: "ollama",
+        name: "Ollama (Local)",
+        installed: true,
+        install: "ollama serve",
+        login: "",
+        models: [
+          {
+            id: "qwen3.5:4b",
+            name: "qwen3.5:4b",
+            default: true,
+            capabilities: ["completion", "vision", "tools"],
+          },
+          {
+            id: "deepseek-coder:6.7b",
+            name: "deepseek-coder:6.7b",
+            default: false,
+            capabilities: ["completion"],
+          },
+        ],
+        error: null,
+      },
+      {
+        id: "vllm",
+        name: "vLLM (Local)",
+        installed: false,
+        install: "vllm serve <model> --port 8000",
+        login: "",
+        models: [],
+        error: null,
+      },
+    ],
+  });
+
+  // Delay /api/setup by 1.5s to prove EnginesSection renders immediately from /api/providers.
+  let releaseSetup!: () => void;
+  const setupGate = new Promise<void>((resolve) => {
+    releaseSetup = resolve;
+  });
+  await page.route("**/api/setup", async (route) => {
+    await setupGate;
+    await route.fulfill({
+      json: {
+        providers: [
+          {
+            id: "claude",
+            name: "Claude Code",
+            installed: true,
+            path: "/usr/local/bin/claude",
+            version: "2.0.0",
+            signed_in: true,
+            account: "alex@example.com",
+            latest: "2.0.0",
+            update_available: false,
+            missing_runtimes: [],
+            notes: [],
+          },
+          {
+            id: "ollama",
+            name: "Ollama (Local)",
+            installed: true,
+            path: null,
+            version: "0.40.26",
+            signed_in: true,
+            account: "Local (http://127.0.0.1:11434)",
+            latest: null,
+            update_available: null,
+            missing_runtimes: [],
+            notes: [],
+          },
+          {
+            id: "vllm",
+            name: "vLLM (Local)",
+            installed: false,
+            path: null,
+            version: null,
+            signed_in: null,
+            account: null,
+            latest: null,
+            update_available: null,
+            missing_runtimes: [],
+            notes: [],
+          },
+        ],
+        runtimes: [],
+        jobs: [],
+      },
+    });
+  });
+
+  await page.route("**/api/bots/*", async (route) => {
+    if (route.request().method() === "PATCH" || route.request().method() === "PUT") {
+      const body = route.request().postDataJSON() as Record<string, unknown>;
+      botPatches.push(body);
+      const id = route.request().url().split("/api/bots/")[1]?.split("?")[0] ?? "scout-bot";
+      const base = defaultBots().find((b) => b.id === id) ?? defaultBots()[0]!;
+      await route.fulfill({ json: { bot: { ...base, ...body } } });
+      return;
+    }
+    await route.fallback();
+  });
+
+  await openFixture("/settings/engines");
+
+  // Page renders immediately while /api/setup is still pending!
+  await expect(page.getByTestId("settings-engines")).toBeVisible();
+  await expect(page.getByTestId("engine-row-ollama")).toBeVisible();
+  await expect(page.getByTestId("engine-missing-vllm")).toContainText("vllm serve");
+
+  // Release /api/setup and verify status fills in cleanly.
+  releaseSetup();
+  await expect(page.getByTestId("engine-row-ollama")).toContainText("Local (http://127.0.0.1:11434)");
+
+  // Bots group: pick Ollama, select chat-only model, verify note, and pick a backup engine.
+  await expect(page.getByTestId("engines-bots")).toBeVisible();
+  await page.getByTestId("bot-engine-select-scout-bot").selectOption("ollama");
+  await expect.poll(() => botPatches.some((p) => p.harness === "ollama" && p.model === "")).toBe(true);
+
+  await page.getByTestId("bot-model-select-scout-bot").selectOption("deepseek-coder:6.7b");
+  await expect(page.getByTestId("bot-model-chat-only-scout-bot")).toContainText(
+    "Chat only, cannot use the computer",
+  );
+
+  await page.getByTestId("bot-backup-select-scout-bot").selectOption("claude");
+  await expect.poll(() => botPatches.some((p) => p.backup_harness === "claude")).toBe(true);
+});
+
+test("Bot menu reaches Settings -> Engines for that bot", async ({ openFixture, page }) => {
+  await mockSettingsApi(page);
+  await openFixture("/");
+  await page.getByTestId("room-menu-btn").click();
+  await page.getByTestId("bot-menu-engine").click();
+  await expect(page.getByTestId("settings-engines")).toBeVisible();
+  await expect(page.getByTestId("bot-engine-row-taskmaster-pa")).toBeVisible();
+});
+
 if (process.env.CHECK_SHOTS) {
   test("pictures of Check-ins", async ({ openFixture, page }) => {
     await mockSettingsApi(page, { computerSettings: { checkins_enabled: true } });

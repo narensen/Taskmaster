@@ -438,6 +438,10 @@ export interface ModelChoice {
   id: string;
   name: string;
   default: boolean;
+  /** Real capabilities reported by the server (e.g. "tools", "vision", "completion"). Undefined when unknown. */
+  capabilities?: string[];
+  /** Context window length in tokens when reported by the server. */
+  context_length?: number;
 }
 
 export interface Provider {
@@ -2609,7 +2613,20 @@ export const api = {
     call<ProviderUsageSnapshot>("GET", "/api/providers/usage"),
   refreshProviderUsage: () =>
     call<ProviderUsageSnapshot>("POST", "/api/providers/usage/refresh", {}),
-  setup: () => call<{ providers: ProviderStatus[]; runtimes: RuntimeStatus[]; jobs: SetupJob[] }>("GET", "/api/setup", undefined, 30_000),
+  setup: () =>
+    call<{ providers: ProviderStatus[]; runtimes: RuntimeStatus[]; jobs: SetupJob[] }>(
+      "GET",
+      "/api/setup",
+      undefined,
+      30_000,
+    ),
+  setupFresh: () =>
+    call<{ providers: ProviderStatus[]; runtimes: RuntimeStatus[]; jobs: SetupJob[] }>(
+      "GET",
+      "/api/setup?fresh=1",
+      undefined,
+      30_000,
+    ),
   localLlms: () =>
     call<{ active_base_url: string; endpoints: { id: string; name: string; base_url: string }[] }>(
       "GET",
@@ -4341,6 +4358,7 @@ export interface Bot {
   pinned: boolean;
   harness: string;
   model: string;
+  backup_harness?: string;
   desktop_mode: "" | "virtual" | "host" | string;
   greeting: string;
   instructions: string;
@@ -4477,6 +4495,7 @@ export interface BotUpsertPayload {
   pinned?: boolean;
   harness?: string;
   model?: string;
+  backup_harness?: string;
   desktop_mode?: string;
   greeting?: string;
   instructions?: string;

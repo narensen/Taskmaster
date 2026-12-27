@@ -8,6 +8,7 @@ import { go } from "../store/router";
 import { CardAsk } from "../ui/AskView";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { LiveWindow } from "../window/LiveWindow";
+import { LiveScreenClient } from "../window/screenStream";
 import { BotMenu } from "./BotMenu";
 import { Composer } from "./Composer";
 import { DayLine } from "./DayLine";
@@ -188,12 +189,26 @@ export function RoomView({
   const { activeSessionId, session: activeWindowSession, frame: windowFrame, hasWindowFrame, windowOpen, watchId } =
     windowInfo;
 
-  // Look over the bot's shoulder only while it uses a browser or its screen, and only if the view is wanted.
+  // When a bot starts using a browser or screen before `latest_screen` arrives, open the stream
+  // just long enough to seed the first frame; once `LiveWindow` mounts, it owns the stream directly.
   useEffect(() => {
-    if (!watchId) return;
-    store.startScreenPolling(watchId);
-    return () => store.stopScreenPolling();
-  }, [watchId]);
+    if (!watchId || windowOpen) return;
+    const client = new LiveScreenClient({
+      sessionId: watchId,
+      onFrame: (next) => {
+        client.stop();
+        store.seedLiveScreen(watchId, {
+          mime: next.mime,
+          data: next.data,
+          info: next.info ?? "",
+          hash: next.hash,
+          sessionId: watchId,
+        });
+      },
+    });
+    client.start();
+    return () => client.stop();
+  }, [watchId, windowOpen]);
 
   useEffect(() => {
     if (windowOpen && activeSessionId) {

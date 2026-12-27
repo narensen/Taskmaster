@@ -279,14 +279,11 @@ export class StoreCore {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelayMs = RECONNECT_FIRST_MS;
   private probingHealth = false;
-  private screenTimer: number | null = null;
   private onVisible: (() => void) | null = null;
   private onConnectionChange: ((ev: Event) => void) | null = null;
   private onOnline: (() => void) | null = null;
   private onOffline: (() => void) | null = null;
   private activeRoomBotId: string | null = null;
-  screenHash: string | undefined;
-  private watched: string | null = null;
   private started = false;
   /** Runs that looked and found nothing. Only the full session says so, and the list keeps sending them. */
   private silent = new Set<string>();
@@ -715,7 +712,6 @@ export class StoreCore {
     this.cancelStreamFlush();
     this.pendingStreamText.clear();
     this.pendingStreamEvents.clear();
-    this.stopScreenPolling();
     for (const close of this.activeStreams.values()) close();
     this.activeStreams.clear();
   }
@@ -1214,36 +1210,15 @@ export class StoreCore {
     this.upsertSessionDetails([], { pages: [page] });
   }
 
-  /** One open room × one small frame every 1.4 s, and nothing when the picture has not changed. */
-  startScreenPolling(sessionId: string) {
-    if (this.screenTimer !== null && this.watched === sessionId) return;
-    this.stopScreenPolling();
-    this.watched = sessionId;
-    this.screenHash = undefined;
-    const tick = () => {
-      if (document.hidden) return;
-      void api
-        .computerScreen({ compact: true, since_hash: this.screenHash, watch: !this.state.takingOver })
-        .then((res) => {
-          if (this.watched !== sessionId) return;
-          if (res.hash) this.screenHash = res.hash;
-          if (!res.unchanged && res.data) {
-            const frame: ScreenFrame = { mime: res.mime, data: res.data, info: res.info, hash: res.hash, sessionId };
-            this.setState({ liveScreen: frame });
-          }
-        })
-        .catch(() => {});
-    };
-    tick();
-    this.screenTimer = window.setInterval(tick, 1400);
-  }
-
-  stopScreenPolling() {
-    this.watched = null;
-    if (this.screenTimer !== null) {
-      window.clearInterval(this.screenTimer);
-      this.screenTimer = null;
-    }
+  /**
+   * Seed the initial screen frame for a session at most once so `LiveWindow` can open.
+   * Subsequent live frames flow directly through `LiveScreenClient` without touching store state.
+   */
+  seedLiveScreen(sessionId: string, frame: ScreenFrame) {
+    this.setState((prev) => {
+      if (prev.liveScreen?.sessionId === sessionId) return prev;
+      return { ...prev, liveScreen: { ...frame, sessionId } };
+    });
   }
 
   private syncLiveSubscriptions(sessions: ComputerSessionSummary[]) {

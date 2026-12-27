@@ -60,6 +60,31 @@ test("the window buttons work, and the header moves the window", async ({ openFi
   expect((await calls(page)).filter((c) => c === "drag")).toHaveLength(1);
 });
 
+test("the top edge moves the window at any width, also over the 3D view, and nothing below it does", async ({ openFixture, page }) => {
+  await desktop(page);
+  for (const width of [900, 1360]) {
+    await page.setViewportSize({ width, height: 800 });
+    await openFixture("/");
+    await expect(page.getByTestId("window-buttons")).toBeVisible();
+    // Everywhere along the top that is not a control.
+    const free = await page.evaluate(() => {
+      const xs: number[] = [];
+      for (let x = 12; x < innerWidth - 4; x += 24) if (!document.elementFromPoint(x, 14)?.closest("button, a, input")) xs.push(x);
+      return xs;
+    });
+    expect(free.length).toBeGreaterThan(20);
+    for (const x of free.filter((_, i) => i % 5 === 0)) {
+      const before = (await calls(page)).length;
+      await page.mouse.click(x, 14);
+      expect((await calls(page)).slice(before), `${x} of ${width}`).toEqual(["drag"]);
+      await page.waitForTimeout(20);
+    }
+    const before = (await calls(page)).length;
+    await page.mouse.click(width - 60, 300);
+    expect(await calls(page)).toHaveLength(before);
+  }
+});
+
 test("a browser tab has no window buttons", async ({ openFixture, page }) => {
   await openFixture("/");
   await expect(page.getByTestId("next-shell")).toBeVisible();

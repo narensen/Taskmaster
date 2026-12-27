@@ -211,7 +211,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
     >
       {assistant && <Assistant autoListen theme={theme} context={() => ""} close={() => setAssistant(undefined)} />}
       {!scanning && <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 18 }}>
-        <Image source={require("../../assets/t-bot.png")} style={{ width: 46, height: 46, borderRadius: 14 }} />
+        <Image source={require("../../assets/icon.png")} style={{ width: 46, height: 46, borderRadius: 14 }} />
         <Text style={{ color: theme.ink, fontSize: 21, fontWeight: "600" }}>Taskmaster</Text>
       </View>}
       <View style={styles.headerRow}>

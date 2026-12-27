@@ -210,3 +210,72 @@ test("words appear while they are still being said, and quiet is never sent", as
   expect(pieces[0]!).toBeLessThan(2);
   expect(Math.max(...pieces)).toBeGreaterThan(pieces[0]!);
 });
+
+test("talking over the bot stops it, and only the person's words are kept", async ({ openFixture, page }) => {
+  await page.route("**/api/voice/status", (r) => r.fulfill({ json: { voice: { ready: true, stt_engine: "cohere-transcribe", engine: "cohere-transcribe", models: [], models_dir: "", ffmpeg: true, install: { state: "ready" } } } }));
+  await page.route("**/api/voice/warm", (r) => r.fulfill({ json: { model: null } }));
+  const work = { id: "busy", task: "Compare hotels", bot_id: "taskmaster-pa", origin: "user", status: "running", created_at: Math.floor(Date.now() / 1000) - 30, steps: [], agents: [], artifacts: [], attachments: [], final_reply: "", harness: "claude-code", job: { milestones: [], asides: [], steers: [] } };
+  await page.route("**/api/computer/sessions", (r) => r.fulfill({ json: { sessions: [work] } }));
+  await page.route("**/api/computer/sessions/busy", (r) => r.fulfill({ json: work }));
+  const told: string[] = [];
+  await page.route("**/api/computer/sessions/busy/talk", (r) => {
+    told.push(r.request().postDataJSON().text);
+    return r.fulfill({ json: { kind: "talk", say: "The one near the river is the best value. It has breakfast and a quiet courtyard." } });
+  });
+  // Eight seconds of the bot's voice.
+  await page.route("**/api/computer/voice/speak", (r) => {
+    const n = 16_000 * 8;
+    const wav = Buffer.alloc(44 + n * 2);
+    wav.write("RIFF", 0); wav.writeUInt32LE(36 + n * 2, 4); wav.write("WAVEfmt ", 8);
+    wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(16_000, 24); wav.writeUInt32LE(32_000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+    wav.write("data", 36); wav.writeUInt32LE(n * 2, 40);
+    for (let i = 0; i < n; i++) wav.writeInt16LE(Math.round(Math.sin(i / 12) * 3000), 44 + i * 2);
+    return r.fulfill({ contentType: "audio/wav", headers: { "x-voice-engine": "kokoro-onnx" }, body: wav });
+  });
+  let caught = "What did you find?";
+  await page.route("**/api/computer/voice/transcribe", (r) => r.fulfill({ json: { ok: true, text: caught, engine: "cohere-transcribe", cloud_fallback: false, stt_ms: 30, fallback: null } }));
+  let opened = 0;
+  await page.exposeFunction("__opened", () => { opened++; });
+  await page.addInitScript(() => {
+    const w = window as unknown as { __say: (s: number) => void; __opened: () => void };
+    const ctx = new AudioContext();
+    const out = ctx.createMediaStreamDestination();
+    navigator.mediaDevices.getUserMedia = async () => { w.__opened(); await ctx.resume(); return out.stream; };
+    w.__say = (seconds) => {
+      const buf = ctx.createBuffer(1, ctx.sampleRate * seconds, ctx.sampleRate);
+      const wave = buf.getChannelData(0);
+      let phase = 0;
+      for (let i = 0; i < wave.length; i++) {
+        const t = i / ctx.sampleRate;
+        phase += (2 * Math.PI * (135 + 35 * Math.sin(t * 7))) / ctx.sampleRate;
+        for (let h = 1; h < 14; h++) wave[i]! += (Math.sin(phase * h) * 0.22 * (0.35 + 0.65 * Math.abs(Math.sin(t * 13)))) / h;
+      }
+      const node = ctx.createBufferSource();
+      node.buffer = buf;
+      node.connect(out);
+      node.start();
+    };
+  });
+  const say = (s: number) => page.evaluate((n) => (window as unknown as { __say: (s: number) => void }).__say(n), s);
+  await openFixture("/");
+  await page.getByTestId("talk-btn").click();
+  const talk = page.getByTestId("talk-view");
+  const mood = (m: string) => expect(talk).toHaveAttribute("data-mood", m, { timeout: 8000 });
+  await expect(talk.locator(".tm-talk-state")).toHaveText("Listening");
+  await say(1.2);
+  await mood("speaking");
+  expect(told).toEqual(["What did you find?"]);
+
+  // Its own voice in the microphone does not stop it.
+  caught = "One near the river is the best value.";
+  await say(1.2);
+  await page.waitForTimeout(1500);
+  await mood("speaking");
+
+  caught = "is the best value. It has breakfast. No, I meant the other one.";
+  await say(1.6);
+  await expect(talk.locator(".tm-talk-state")).toHaveText("Listening", { timeout: 2500 });
+  await expect.poll(() => told.at(-1), { timeout: 6000 }).toBe("No, I meant the other one.");
+  // One microphone for the whole conversation.
+  expect(opened).toBe(1);
+});

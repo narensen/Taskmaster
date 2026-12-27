@@ -2,6 +2,7 @@ import { api } from "./api";
 import { toast } from "./overlay";
 import { InterruptGate, SpeechGate, cutTo16k, wav16k } from "./voiceGate";
 import { speakable, speechPieces } from "./voiceRouting";
+import { personIn, withoutOwnWords } from "./voiceWords";
 
 /** Which engine listens on this computer, asked once. */
 let engineHere: Promise<string | null> | null = null;
@@ -142,6 +143,12 @@ const LIVE_EVERY_MS = 450;
 const LIVE_LONGEST_S = 28;
 /** Sound kept while nobody has spoken yet. */
 const QUIET_KEEP_S = 8;
+/** While the bot talks, the last seconds of the microphone are read this often for words that are not its own. */
+const CUT_IN_EVERY_MS = 300;
+const CUT_IN_KEEP_S = 2.6;
+/** The bot speaks softly for this long when someone may be cutting in. */
+const DUCK_MS = 900;
+const DUCK_TO = 0.22;
 const LONGEST_S = 90;
 
 const TRAILING_CONTINUATION_RE =
@@ -225,6 +232,13 @@ export class VoiceController {
   private readonly echo = { ratio: 0 };
   private playing: { loud: Float32Array; from: number } | null = null;
   private lastSaid = "";
+  /** The piece being spoken and the one before it: all that can still ring in the room. */
+  private sayingNow = "";
+  private volume: GainNode | null = null;
+  private duckedUntil = 0;
+  /** A conversation keeps one microphone open, so nothing is missed between two turns. */
+  private conversation = false;
+  private heldMic: MediaStream | null = null;
   private saidUntil = 0;
   private bargeInWorkletNode: AudioWorkletNode | null = null;
   private bargeInWorkletSource: MediaStreamAudioSourceNode | null = null;
@@ -280,6 +294,38 @@ export class VoiceController {
     return this.phase;
   }
 
+  /** From the first word to the end of its reading. A bot with something to say waits for it. */
+  get hearing(): boolean {
+    return this.phase === "processing" || (this.phase === "listening" && (this.gate ? this.gate.heard : this.seeded));
+  }
+
+  /** From here to `dispose` this is a conversation: the microphone stays open, also while the bot talks. */
+  converse() {
+    this.conversation = true;
+  }
+
+  private async takeMic(): Promise<MediaStream> {
+    const held = this.heldMic;
+    this.heldMic = null;
+    if (held?.getAudioTracks().some((t) => t.readyState === "live")) return held;
+    return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  }
+
+  private letGo(stream: MediaStream | null) {
+    if (!stream) return;
+    if (this.conversation && !this.heldMic) this.heldMic = stream;
+    else if (stream !== this.heldMic) stream.getTracks().forEach((t) => t.stop());
+  }
+
+  private duck() {
+    this.duckedUntil = performance.now() + DUCK_MS;
+    const { volume, audioCtx } = this;
+    if (!volume || !audioCtx) return;
+    volume.gain.cancelScheduledValues(audioCtx.currentTime);
+    volume.gain.setTargetAtTime(DUCK_TO, audioCtx.currentTime, 0.02);
+    volume.gain.setTargetAtTime(1, audioCtx.currentTime + DUCK_MS / 1000, 0.08);
+  }
+
   private setCloudFallback(next: boolean) {
     if (this.cloudFallback !== next) {
       this.cloudFallback = next;
@@ -328,7 +374,7 @@ export class VoiceController {
     const at = Math.floor((audioCtx.currentTime - playing.from) * 50);
     let most = 0;
     for (let i = Math.max(0, at - 20); i <= Math.min(at + 1, playing.loud.length - 1); i++) most = Math.max(most, playing.loud[i]!);
-    return most;
+    return performance.now() < this.duckedUntil ? most * 0.6 : most;
   };
 
   private stopMeter() {
@@ -396,33 +442,19 @@ export class VoiceController {
     this.teardownBargeInNodes();
     this.bargeInHotFrames = 0;
     this.bargeInPreRoll = [];
-    if (this.bargeInStream) {
-      this.bargeInStream.getTracks().forEach((t) => t.stop());
-      this.bargeInStream = null;
-    }
+    this.letGo(this.bargeInStream);
+    this.bargeInStream = null;
   }
 
   /** Monitor mic during playback so speaking stops TTS within ~300ms and hands off the live mic stream cleanly. */
   private async startBargeInMonitor(seq: number) {
     this.stopBargeInMonitor();
-    if (!this.continuousVad || !navigator.mediaDevices?.getUserMedia) return;
+    if (!(this.continuousVad || this.conversation) || !navigator.mediaDevices?.getUserMedia) return;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      if (seq !== this.playbackSeq || this.phase !== "speaking") {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
+      const stream = await this.takeMic();
+      if (seq !== this.playbackSeq || this.phase !== "speaking") return this.letGo(stream);
       const ctx = this.ensureAudioContext("mic");
-      if (!ctx) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
+      if (!ctx) return this.letGo(stream);
       this.bargeInStream = stream;
 
       const triggerBargeIn = () => {
@@ -446,13 +478,47 @@ export class VoiceController {
         const node = new AudioWorkletNode(ctx, "tm-pcm16-capture");
         const mute = ctx.createGain();
         mute.gain.value = 0;
+        const speech = new SpeechGate(ctx.sampleRate);
+        let reading = false;
+        let readAt = 0;
+        let readTo = 0;
+        let doubt = 0;
+        const readWords = () => {
+          reading = true;
+          readAt = performance.now();
+          readTo = speech.end;
+          const kept = this.bargeInPreRoll;
+          const total = kept.reduce((n, c) => n + c.length, 0);
+          void this.transcribe(wav16k(cutTo16k(kept, 0, 0, total, ctx.sampleRate)), false).then((h) => {
+            reading = false;
+            if (seq !== this.playbackSeq || this.phase !== "speaking") return;
+            const who = personIn(h?.text ?? "", this.sayingNow);
+            doubt = who ? doubt + who : Math.max(0, doubt - 1);
+            if (doubt >= 2) triggerBargeIn();
+            else if (who) this.duck();
+          });
+        };
+        // 47 pieces of sound a second. The words are read about three times a second, and only while somebody is heard.
         node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
           if (seq !== this.playbackSeq || this.phase !== "speaking") return;
           const samples = ev.data;
           if (!samples || samples.length === 0) return;
+          const byWords = this.localEars && this.earsMs < FAST_EARS_MS;
           this.bargeInPreRoll.push(samples);
-          if (this.bargeInPreRoll.length * samples.length > ctx.sampleRate * 0.7) this.bargeInPreRoll.shift();
-          if (interrupt.push(samples)) triggerBargeIn();
+          if (this.bargeInPreRoll.length * samples.length > ctx.sampleRate * (byWords ? CUT_IN_KEEP_S : 0.7)) this.bargeInPreRoll.shift();
+          speech.push(samples);
+          const loud = interrupt.push(samples);
+          if (!byWords) {
+            if (loud) triggerBargeIn();
+            return;
+          }
+          if (loud) {
+            // Clearly louder than the bot. It makes room at once, and the words decide.
+            interrupt.rearm();
+            this.duck();
+            readAt = 0;
+          }
+          if (!reading && speech.heard && speech.end > readTo && performance.now() - readAt > CUT_IN_EVERY_MS) readWords();
         };
         src.connect(node);
         node.connect(mute);
@@ -608,8 +674,10 @@ export class VoiceController {
     if (!clean) return;
 
     this.stopSpeaking();
+    if (this.phase === "listening") void this.abortListening();
     const seq = this.playbackSeq;
     this.lastSaid = clean;
+    this.sayingNow = clean;
     this.setPhase("speaking");
     if (opts?.bargeInMonitor ?? this.continuousVad) {
       void this.startBargeInMonitor(seq);
@@ -665,9 +733,13 @@ export class VoiceController {
               src.buffer = buf;
               const analyser = ctx.createAnalyser();
               analyser.fftSize = 256;
+              const volume = ctx.createGain();
               src.connect(analyser);
-              analyser.connect(ctx.destination);
+              analyser.connect(volume);
+              volume.connect(ctx.destination);
+              this.volume = volume;
               this.activeSource = src;
+              this.sayingNow = sentences.slice(Math.max(0, i - 1), i + 1).join(" ");
               const wave = buf.getChannelData(0);
               const step = Math.round(buf.sampleRate / 50);
               const loud = new Float32Array(Math.ceil(wave.length / step));
@@ -818,14 +890,8 @@ export class VoiceController {
 
     let stream: MediaStream | null = opts?.reuseStream ?? null;
     try {
-      if (!stream && navigator.mediaDevices?.getUserMedia) {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
+      if (!stream && navigator.mediaDevices) {
+        stream = await this.takeMic();
       }
     } catch (err) {
       if (seq !== this.listenSeq) return;
@@ -844,10 +910,7 @@ export class VoiceController {
       }
     }
 
-    if (seq !== this.listenSeq) {
-      stream?.getTracks().forEach((t) => t.stop());
-      return;
-    }
+    if (seq !== this.listenSeq) return this.letGo(stream);
 
     this.micStream = stream;
     this.setPhase("listening");
@@ -1000,7 +1063,7 @@ export class VoiceController {
       this.ahead = ahead;
       void ahead.words.then((h) => {
         ahead.text = h?.text ?? "";
-        if (ahead.text && this.ahead === ahead) this.callbacks.onInterim?.(ahead.text);
+        if (ahead.text && this.ahead === ahead) this.showWords(ahead.text);
       });
     } else if (fast && quiet < READ_AHEAD_FAST_MS) this.readLive(gate);
     const read = this.ahead?.end === gate.end ? this.ahead.text : null;
@@ -1020,8 +1083,13 @@ export class VoiceController {
     live.at = now;
     void this.transcribe(this.cut(gate), false).then((h) => {
       live.busy = false;
-      if (h?.text && this.gate === gate && this.phase === "listening" && this.ahead?.end !== gate.end) this.callbacks.onInterim?.(h.text);
+      if (h?.text && this.gate === gate && this.phase === "listening" && this.ahead?.end !== gate.end) this.showWords(h.text);
     });
+  }
+
+  private showWords(text: string) {
+    const words = this.seeded ? withoutOwnWords(text, this.lastSaid) : text;
+    if (words) this.callbacks.onInterim?.(words);
   }
 
   private cut(gate: SpeechGate): Blob {
@@ -1149,10 +1217,8 @@ export class VoiceController {
     }
     this.chunks = [];
 
-    if (this.micStream) {
-      this.micStream.getTracks().forEach((t) => t.stop());
-      this.micStream = null;
-    }
+    this.letGo(this.micStream);
+    this.micStream = null;
 
     const browserFallback = [this.browserFinalText, this.browserInterimText]
       .filter(Boolean)
@@ -1201,7 +1267,7 @@ export class VoiceController {
     }
     // The bot answers people, not itself.
     const justSpoke = this.seeded || startedAt - this.saidUntil < 1500;
-    if (text && gate && this.continuousVad && justSpoke && isOwnEcho(text, this.lastSaid)) text = "";
+    if (text && gate && this.continuousVad && justSpoke) text = isOwnEcho(text, this.lastSaid) ? "" : this.seeded ? withoutOwnWords(text, this.lastSaid) : text;
 
     if (!text && browserFallback) {
       text = browserFallback;
@@ -1266,18 +1332,19 @@ export class VoiceController {
     }
     this.recorder = null;
     this.chunks = [];
-    if (this.micStream) {
-      this.micStream.getTracks().forEach((t) => t.stop());
-      this.micStream = null;
-    }
+    this.letGo(this.micStream);
+    this.micStream = null;
     if (this.phase === "listening" || this.phase === "processing") {
       this.setPhase("idle");
     }
   }
 
   dispose() {
+    this.conversation = false;
     this.stopSpeaking();
     void this.abortListening();
+    this.heldMic?.getTracks().forEach((t) => t.stop());
+    this.heldMic = null;
     if (this.audioCtx && this.audioCtx.state !== "closed") {
       void this.audioCtx.close().catch(() => {});
       this.audioCtx = null;

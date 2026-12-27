@@ -196,6 +196,13 @@
 .tm-steers { display: flex; flex-direction: column; gap: 4px; }
 .tm-steer-line { font-size: var(--text-sm); color: var(--muted); }
 
+.tm-asides { font-size: var(--text-sm); color: var(--muted); }
+.tm-asides > summary { width: fit-content; cursor: pointer; border-radius: 6px; }
+.tm-asides > summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.tm-aside { margin: 10px 0 0; max-width: 60ch; line-height: 1.45; }
+.tm-aside p { margin: 0; color: var(--ink-secondary); }
+.tm-aside .tm-aside-you { font-weight: 550; color: var(--ink); }
+
 .tm-unconfirmed { margin: 10px 0 0; font-size: var(--text-sm); font-weight: 500; color: var(--danger); }
 .tm-reply-foot { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
 .tm-reply-copy { padding-left: 0; font-size: var(--text-xs); opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }

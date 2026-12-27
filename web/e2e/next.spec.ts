@@ -633,7 +633,7 @@ async function mockVoice(page: Page) {
   return {
     voice,
     async sayAloud(text: string) {
-      await expect(page.getByTestId("talk-view")).toHaveAttribute("data-mood", "listening");
+      await expect(page.locator(".tm-talk-state")).toHaveText("Listening");
       await page.evaluate((t) => { (window as unknown as { __voice: { heard: string } }).__voice.heard = t; }, text);
       await page.locator(".tm-talk-bot").click();
     },
@@ -658,6 +658,37 @@ test("talking to a bot: it listens, answers aloud, and listens again until close
   expect((await voice()).open).toBe(0);
   await expect(page.getByTestId("talk-btn")).toBeFocused();
   await expect(page.locator(".tm-user-text")).toHaveText("What is on my calendar");
+});
+
+test("a bot that works can be talked to about anything, and its work goes on", async ({ openFixture, page }) => {
+  const { voice, sayAloud: tell } = await mockVoice(page);
+  const work = makeSession({ id: "sess-work", task: "Compare three hotels", status: "running", final_reply: "", created_at: Math.floor(Date.now() / 1000) - 60 });
+  const api = await mockBotApi(page, { sessions: [work] });
+  const said: string[] = [];
+  await page.route("**/api/computer/sessions/sess-work/talk", (route) => {
+    const { text } = route.request().postDataJSON() as { text: string };
+    said.push(text);
+    return route.fulfill({ json: text.includes("jazz") ? { kind: "talk", say: "I do, mostly the slow ones." } : { kind: "later", say: "I’ll do that next, right after this." } });
+  });
+  await page.route("**/api/computer/sessions/sess-work/stream*", (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: `retry: 300\nevent: snapshot\ndata: ${JSON.stringify(api.sessions.find((s) => s.id === "sess-work"))}\n\n` }),
+  );
+  await openFixture("/");
+  await page.getByTestId("talk-btn").click();
+  const talk = page.getByTestId("talk-view");
+  await expect(talk.getByTestId("talk-work")).toBeVisible();
+  await tell("Do you like jazz");
+  await expect.poll(async () => (await voice()).spoken.at(-1)).toBe("I do, mostly the slow ones.");
+  await tell("And then email Sam");
+  await expect.poll(async () => (await voice()).spoken.at(-1)).toBe("I’ll do that next, right after this.");
+  await expect(talk.getByTestId("talk-work")).toBeVisible();
+  if (process.env.TALK_SHOTS) await page.screenshot({ path: `${process.env.TALK_SHOTS}/talk-busy.png` });
+  expect(said).toEqual(["Do you like jazz", "And then email Sam"]);
+  const done = api.sessions.find((s) => s.id === "sess-work")!;
+  done.status = "done";
+  done.final_reply = "The one by the river is best.";
+  await expect.poll(async () => (await voice()).spoken.at(-1), { timeout: 15_000 }).toBe("The one by the river is best.");
+  await expect(talk.locator(".tm-talk-state")).toHaveText("Listening");
 });
 
 test("talking never approves anything: a question is read aloud and needs a tap", async ({ openFixture, page }) => {

@@ -77,17 +77,23 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   const wave = useRef<SVGPathElement>(null);
   const level = useRef(0);
   const wakeAnim = useRef<(() => void) | null>(null);
-  const awaiting = useRef<{ before: string | null } | null>(null);
+  /** What the person waits for: a turn that has just been asked for, or one that runs. */
+  const awaiting = useRef<{ before?: string | null; id?: string } | null>(null);
   const alive = useRef(true);
+  /** What the bot still has to say. It never talks over the person. */
+  const toSay = useRef<string[]>([]);
+  const talking = useRef(false);
+  const cutInAt = useRef(-Infinity);
+  const stopped = useRef<string | null>(null);
 
-  /** The running job a spoken note was added to. Its end is the answer. */
-  const [steered, setSteered] = useState<string | null>(null);
   const list = useMemo(() => indexSessionsByBot(sessions).get(botId) ?? [], [sessions, botId]);
   const running = list.findLast((s) => (details[s.id]?.status ?? s.status) === "running");
   const lastAsked = list.findLast((s) => !isNonUserSession(s));
   // What the bot starts by itself while someone waits is never taken for their answer.
-  const latest = steered
-    ? list.find((s) => s.id === steered)
+  const own = running && !isBotFirst(running) ? running : undefined;
+  if (own && own.id !== stopped.current && !awaiting.current) awaiting.current = { id: own.id };
+  const latest = awaiting.current?.id
+    ? list.find((s) => s.id === awaiting.current!.id)
     : asked
       ? lastAsked
       : running ?? list.findLast((s) => !isBotFirst(s));
@@ -99,6 +105,9 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   lastAskedId.current = lastAsked?.id ?? null;
   const last = list[list.length - 1];
   const news = last && isBotFirst(last) ? details[last.id] : undefined;
+  const needs = session?.status === "needs_human" && session.handoff ? session.handoff : null;
+  const needsRef = useRef(false);
+  needsRef.current = !!needs;
 
   const listen = useCallback(async () => {
     if (!alive.current || !voice.current) return;
@@ -106,38 +115,58 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     await voice.current.startListening({ autoVad: true, vadEndpointMs: pause.current });
   }, []);
 
-  const say = useCallback(async (text: string, then: "listen" | "wait") => {
-    if (!alive.current || !voice.current) return;
-    setSaying(text);
-    await voice.current.speak(text, { botId, bargeInMonitor: then === "listen" });
-    // Talking over the bot starts the microphone by itself. Only an undisturbed ending needs it.
-    if (alive.current && then === "listen" && voice.current.getPhase() === "idle") await listen();
+  /** Says what is waiting, one after the other, each once the person has finished. Then it listens. */
+  const say = useCallback(async (text: string) => {
+    toSay.current.push(text);
+    if (talking.current) return;
+    talking.current = true;
+    while (alive.current && voice.current && toSay.current.length) {
+      if (voice.current.hearing) {
+        await new Promise((r) => window.setTimeout(r, 120));
+        continue;
+      }
+      const next = toSay.current.shift()!;
+      setSaying(next);
+      await voice.current.speak(next, { botId, bargeInMonitor: !needsRef.current });
+      // Whoever cuts in has the microphone already.
+      if (voice.current && voice.current.getPhase() !== "idle") cutInAt.current = performance.now();
+    }
+    talking.current = false;
+    if (alive.current && !needsRef.current && voice.current?.getPhase() === "idle") await listen();
   }, [botId, listen]);
 
   const onHeard = useCallback(async (raw: string) => {
     if (!alive.current) return;
     const text = raw.trim();
     setInterim("");
-    if (!text) return void listen();
+    // The microphone opens again at once. The bot answers when it can, and the person may go on.
+    void listen();
+    if (!text) return;
     setProblem("");
     setHeard(text);
     setSaying("");
-    if (/^(stop|cancel)( it| that)?[.!]?$/i.test(text) && runningId.current) {
+    const busy = runningId.current;
+    // Said over the bot's voice, "stop" is for the voice. The work goes on.
+    if (/^(okay |ok )?(stop|wait|quiet|be quiet|hold on|shush)[.!]?$/i.test(text) && performance.now() - cutInAt.current < 6000) return;
+    if (/^(stop|cancel)( it| that| working| the work| everything)?[.!]?$/i.test(text) && busy) {
+      stopped.current = busy;
       awaiting.current = null;
       setAsked(false);
-      setSteered(null);
-      await store.stopSession(runningId.current);
-      return void say("Stopped.", "listen");
+      await store.stopSession(busy);
+      return void say("Stopped.");
     }
-    awaiting.current = { before: runningId.current ? null : lastAskedId.current };
-    setSteered(runningId.current);
-    setAsked(true);
-    if (!(await store.sendMessage(botId, text))) {
-      awaiting.current = null;
-      setAsked(false);
-      setSteered(null);
-      setProblem("That didn’t reach your computer. Tap to try again.");
+    try {
+      const answer = busy ? await store.talkTo(busy, text) : null;
+      if (answer !== null) return void say(answer);
+      awaiting.current = { before: lastAskedId.current };
+      setAsked(true);
+      if (await store.sendMessage(botId, text)) return;
+    } catch {
+      // Told below.
     }
+    if (!busy) awaiting.current = null;
+    setAsked(false);
+    setProblem("That didn’t reach your computer. Say it again.");
   }, [botId, listen, say]);
 
   const heardRef = useRef(onHeard);
@@ -157,6 +186,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       onTranscript: (text) => void heardRef.current(text),
       onError: (message) => setProblem(message),
     });
+    vc.converse();
     voice.current = vc;
     const opener = document.activeElement as HTMLElement | null;
     const el = dialog.current;
@@ -182,25 +212,40 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   // The turn that was asked for has ended, or needs the person.
   useEffect(() => {
     const waiting = awaiting.current;
-    if (!waiting || !session || session.id === waiting.before) return;
-    if (session.status === "running") return;
+    if (!waiting || !session || (!waiting.id && session.id === waiting.before)) return;
+    if (session.status === "running") {
+      waiting.id = session.id;
+      return;
+    }
     if (session.status === "needs_human") {
+      waiting.id = session.id;
       setAsked(false);
-      if (session.handoff && saying !== session.handoff.reason) void say(session.handoff.reason, "wait");
+      if (session.handoff && saying !== session.handoff.reason) {
+        void voice.current?.abortListening();
+        void say(session.handoff.reason);
+      }
       return;
     }
     awaiting.current = null;
     setAsked(false);
-    setSteered(null);
     const reply = session.final_reply?.trim();
-    void say(reply ? spokenPart(reply) : humanizeFailure(session), "listen");
+    // A note can turn the work into a new turn. That one has the answer.
+    if (reply?.startsWith("Redirected: ")) return;
+    void say(reply ? spokenPart(reply) : humanizeFailure(session));
   }, [session, saying, say]);
+
+  // Answered with a tap: the conversation goes on.
+  const hadNeeds = useRef(false);
+  useEffect(() => {
+    if (hadNeeds.current && !needs && voice.current?.getPhase() === "idle") void listen();
+    hadNeeds.current = !!needs;
+  }, [needs, listen]);
 
   // One short word while the work goes on, so silence never feels like a dropped call.
   useEffect(() => {
     if (!asked) return;
     const t = window.setTimeout(() => {
-      if (awaiting.current && voice.current?.getPhase() === "idle") void say("On it.", "wait");
+      if (awaiting.current && !voice.current?.hearing && voice.current?.getPhase() !== "speaking") void say("On it.");
     }, ACK_AFTER_MS);
     return () => window.clearTimeout(t);
   }, [asked, say]);
@@ -213,10 +258,9 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     return () => window.clearTimeout(t);
   }, [phase]);
 
-  const working = asked && status === "running";
-  const needs = session?.status === "needs_human" && session.handoff ? session.handoff : null;
+  const working = status === "running" || asked;
   const mood: BotMoodState =
-    phase === "speaking" ? "speaking" : phase === "listening" ? "listening" : needs ? "waiting" : working || phase === "processing" ? "working" : "rest";
+    phase === "speaking" ? "speaking" : phase === "listening" && (interim || !working) ? "listening" : needs ? "waiting" : working || phase === "processing" ? "working" : "rest";
   const moodRef = useRef<BotMoodState>(mood);
   moodRef.current = mood;
 
@@ -299,17 +343,18 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       stop();
     };
   }, []);
-  const step = working ? session?.steps[session.steps.length - 1] : undefined;
+  const step = status === "running" ? session?.steps[session.steps.length - 1] : undefined;
+  const doing = step ? humanizeStep(step.tool, step.summary) : "Thinking";
   const line = needs
     ? "Needs your answer"
     : phase === "listening"
       ? "Listening"
       : phase === "speaking"
-        ? "Tap to interrupt"
+        ? "Just talk to cut in"
         : phase === "processing"
           ? slowEars ? "Loading speech. The first time can take a minute" : "Got it"
           : working
-            ? step ? humanizeStep(step.tool, step.summary) : "Thinking"
+            ? doing
             : problem ? "Tap to try again" : "Tap to talk";
 
   const tap = () => {
@@ -317,7 +362,10 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     if (needs) return;
     setProblem("");
     if (phase === "listening") void voice.current?.stopListening();
-    else void listen();
+    else {
+      cutInAt.current = performance.now();
+      void listen();
+    }
   };
 
   return (
@@ -351,9 +399,12 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
 
       <div className="tm-talk-foot">
         <p className="tm-talk-state" role="status">{line}</p>
+        {working && !needs && line !== doing && (
+          <p className="tm-talk-work" data-testid="talk-work"><span className="tm-talk-pulse" aria-hidden />{doing}</p>
+        )}
         {needs ? (
           <div className="tm-talk-ask">
-            <HandoffAsk sessionId={session!.id} handoff={needs} onResolved={() => setAsked(true)} />
+            <HandoffAsk sessionId={session!.id} handoff={needs} onResolved={() => undefined} />
           </div>
         ) : (
           <>

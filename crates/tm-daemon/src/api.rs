@@ -208,7 +208,7 @@ use serde_json::{Value, json};
 use futures_util::stream::{self, Stream};
 use tm_core::{DictTier, DictionaryEntry, EntryStats, Event, Plan, Run, RunPhase, totals, valid_key};
 use tm_dictionary::{Catalog, CommonsRemote, LocalStore};
-use tm_harness::{HARNESSES, Harness};
+use tm_harness::Harness;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 

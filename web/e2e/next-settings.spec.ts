@@ -1370,13 +1370,8 @@ test("Engines: renders progressively while /api/setup is slow, and supports loca
   });
 
   await page.route("**/api/bots/*", async (route) => {
-    if (route.request().method() === "PATCH" || route.request().method() === "PUT") {
-      const body = route.request().postDataJSON() as Record<string, unknown>;
-      botPatches.push(body);
-      const id = route.request().url().split("/api/bots/")[1]?.split("?")[0] ?? "scout-bot";
-      const base = defaultBots().find((b) => b.id === id) ?? defaultBots()[0]!;
-      await route.fulfill({ json: { bot: { ...base, ...body } } });
-      return;
+    if (route.request().method() === "POST") {
+      botPatches.push(route.request().postDataJSON() as Record<string, unknown>);
     }
     await route.fallback();
   });

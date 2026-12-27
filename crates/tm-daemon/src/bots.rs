@@ -1879,7 +1879,7 @@ mod tests {
             ]
         }"#;
         std::fs::write(&path, legacy).unwrap();
-        let store = BotStore::open_at(path.clone());
+        let store = BotStore::open(Some(path.clone()));
         let bot = store.get("legacy-bot").expect("legacy bot must load");
         assert_eq!(bot.harness, "ollama");
         assert_eq!(bot.model, "qwen3.5:4b");
@@ -1894,7 +1894,7 @@ mod tests {
             .unwrap();
         assert_eq!(updated.backup_harness, "claude");
 
-        let reloaded = BotStore::open_at(path);
+        let reloaded = BotStore::open(Some(path));
         assert_eq!(reloaded.get("legacy-bot").unwrap().backup_harness, "claude");
         let _ = std::fs::remove_dir_all(&dir);
     }

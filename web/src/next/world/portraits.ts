@@ -13,7 +13,7 @@ export type ReelKind = "hello" | "glance" | "work" | "wait" | "done";
 export const REEL_FRAMES = 32;
 
 /** Cached stills so repeat visits skip creating a second WebGL context. Raise the number when a character changes its looks. */
-const SHELF = "taskmaster.stills.1";
+const SHELF = "taskmaster.stills.2";
 const STUDIO_IDLE_CLOSE_MS = 4000;
 const ready = new Map<string, string>(shelf());
 const wanted = new Map<string, [BotShape, string, PortraitPose]>();

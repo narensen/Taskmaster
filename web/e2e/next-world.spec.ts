@@ -69,3 +69,29 @@ test("a bot in the list greets the pointer, and keeps still for someone who aske
   await page.waitForTimeout(300);
   await expect(mark).not.toHaveAttribute("data-move", /.+/);
 });
+
+test("each bot in the list has its own face in its own colour", async ({ openFixture, page }) => {
+  test.setTimeout(60_000);
+  await ask(page);
+  await page.route("**/api/bots", async (route) => {
+    const res = await route.fetch();
+    const body = await res.json();
+    body.bots.push({ ...body.bots[0], id: "t3-bot", name: "T3", model_3d: "lumi", colors: { ...body.bots[0].colors, primary: "#1A84FF" }, builtin: false, pinned: false });
+    await route.fulfill({ response: res, json: body });
+  });
+  await openFixture("/");
+  await expect(page.locator(".tm-world-canvas.is-warm")).toBeVisible({ timeout: 20_000 });
+  /** The middle colour of the solid, coloured pixels: red minus blue. A picture that was brightened twice is close to white. */
+  const warmth = (id: string) => page.getByTestId(`rail-bot-${id}`).locator(".tm-bot-portrait").evaluate((img: HTMLImageElement) => {
+    const g = Object.assign(document.createElement("canvas"), { width: 112, height: 112 }).getContext("2d")!;
+    g.drawImage(img, 0, 0);
+    const px = g.getImageData(0, 0, 112, 112).data;
+    const all: number[] = [];
+    for (let i = 0; i < px.length; i += 4) if (px[i + 3]! > 200 && Math.abs(px[i]! - px[i + 2]!) > 40) all.push(px[i]! - px[i + 2]!);
+    return all.sort((a, b) => a - b)[all.length >> 1] ?? 0;
+  });
+  for (const id of ["taskmaster-pa", "t3-bot"]) await expect(page.getByTestId(`rail-bot-${id}`).locator(".tm-bot-portrait")).toBeVisible({ timeout: 30_000 });
+  const seen = [await warmth("taskmaster-pa"), await warmth("t3-bot")];
+  expect(seen[0]).toBeGreaterThan(115);
+  expect(seen[1]).toBeLessThan(-115);
+});

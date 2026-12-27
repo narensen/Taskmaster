@@ -37,10 +37,36 @@ function makeTarget(w: number, h: number): WebGLRenderTarget {
     depthBuffer: true,
     stencilBuffer: false,
     colorSpace: SRGBColorSpace,
+    // Named, or three.js pairs an RGBA8 drawing with an SRGB8 copy. The copy then brightens every colour a second time,
+    // and a copy between two formats may fail and leave the last bot's picture in place.
+    internalFormat: "RGBA8",
   });
   // Opt into Three.js tone mapping + sRGB shader output directly into RGBA8 (matches default framebuffer pixels).
   (rt as unknown as { isXRRenderTarget: boolean }).isXRRenderTarget = true;
   return rt;
+}
+
+/** Which look each picture was taken for, by a sum over its pixels. */
+const takenFor = new Map<number, string>();
+
+/**
+ * Reads the target into `buf`. False when the graphics card gave nothing back, or gave back the picture of another bot:
+ * then the list keeps what it shows. Once per picture, over a seventh of its pixels.
+ */
+function readBack(gl: WebGLRenderer, rt: WebGLRenderTarget, w: number, h: number, buf: Uint8Array, look: string): boolean {
+  buf.fill(0);
+  gl.readRenderTargetPixels(rt, 0, 0, w, h, buf);
+  let solid = false;
+  let sum = 0x811c9dc5;
+  for (let i = 3; i < buf.length; i += 28) {
+    if (buf[i]! <= 128) continue;
+    solid = true;
+    sum = Math.imul(sum ^ (i + (buf[i - 3]! << 16) + (buf[i - 2]! << 8) + buf[i - 1]!), 0x01000193);
+  }
+  if (!solid) return false;
+  const first = takenFor.get(sum);
+  if (first === undefined) takenFor.set(sum, look);
+  return first === undefined || first === look;
 }
 
 /** Copy bottom-up WebGL RGBA pixels into a top-down 2D canvas. */
@@ -160,11 +186,12 @@ export class Studio {
           await this.gl.compileAsync(this.scene, this.camera);
           this.compiled = true;
         }
-        this.withSharedTarget(rt, () => {
+        const taken = this.withSharedTarget(rt, () => {
           this.gl.clear();
           this.gl.render(this.scene, this.camera);
-          this.gl.readRenderTargetPixels(rt, 0, 0, PX, PX, buf);
+          return readBack(this.gl, rt, PX, PX, buf, `${shape}|${color}`);
         });
+        if (!taken) return null;
         blitFlipped(buf, PX, PX, ctx);
         still = canvas.toDataURL("image/png");
       } else {
@@ -221,9 +248,10 @@ export class Studio {
         if (singlePass) {
           const rt = makeTarget(stripW, CELL);
           const buf = new Uint8Array(stripW * CELL * 4);
+          let taken = false;
           try {
             // Render all 32 frames into one off-screen GPU target and read back once.
-            this.withSharedTarget(rt, () => {
+            taken = this.withSharedTarget(rt, () => {
               this.gl.autoClear = false;
               this.gl.setScissorTest(true);
               this.gl.setViewport(0, 0, stripW, CELL);
@@ -238,11 +266,12 @@ export class Studio {
                 this.gl.render(this.scene, wide);
                 for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
               }
-              this.gl.readRenderTargetPixels(rt, 0, 0, stripW, CELL, buf);
+              return readBack(this.gl, rt, stripW, CELL, buf, `${shape}|${color}`);
             });
           } finally {
             rt.dispose();
           }
+          if (!taken) return null;
           blitFlipped(buf, stripW, CELL, pen);
         } else {
           const rt = (this.cellRT ??= makeTarget(CELL, CELL));
@@ -250,11 +279,12 @@ export class Studio {
           for (let i = 0; i < REEL_FRAMES; i++) {
             const at = i / REEL_FRAMES;
             const looks = (kind === "hello" && at > 0.02 && at < 0.66) || (kind === "glance" && at > 0.12 && at < 0.55);
-            this.withSharedTarget(rt, () => {
+            const taken = this.withSharedTarget(rt, () => {
               this.gl.clear();
               this.gl.render(this.scene, wide);
-              this.gl.readRenderTargetPixels(rt, 0, 0, CELL, CELL, buf);
+              return readBack(this.gl, rt, CELL, CELL, buf, `${shape}|${color}`);
             });
+            if (!taken) return null;
             blitFlipped(buf, CELL, CELL, pen, i * CELL);
             for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
             if (i % 8 === 7) await new Promise((r) => setTimeout(r, 8));

@@ -10,12 +10,14 @@ let follow;
 let files;
 let gate;
 let voice;
+let routing;
 before(async () => {
   server = await createServer({ root: WEB_ROOT, server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "error" });
   follow = await server.ssrLoadModule("/src/next/room/follow.ts");
   files = await server.ssrLoadModule("/src/next/ui/files.ts");
   gate = await server.ssrLoadModule("/src/voiceGate.ts");
   voice = await server.ssrLoadModule("/src/voice.ts");
+  routing = await server.ssrLoadModule("/src/voiceRouting.ts");
 });
 after(() => server?.close());
 
@@ -95,5 +97,22 @@ describe("telling a voice from the room", () => {
     assert.ok(voice.isOwnEcho("all", "Oh, that is all I have."));
     assert.ok(!voice.isOwnEcho("stop", "Oh, that is all I have."));
     assert.ok(!voice.isOwnEcho("", "Oh, that is all I have."));
+  });
+});
+
+describe("reading aloud", () => {
+  it("says what is written, without its marks", () => {
+    const text = "## Done ✅\n\n- **Fixed** the `login_page` bug\n- See [the docs](https://x.y/z)\n1. Run `src/app/main.ts`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```js\nfoo()\n```\nMore at https://www.example.com/a?x=1";
+    assert.equal(routing.speakable(text), "Done. Fixed the login page bug. See the docs. Run main.ts. More at example.com.");
+    assert.equal(routing.speakable("```js\nfoo()\n```"), "");
+    assert.ok(routing.speakable("One sentence here. ".repeat(200)).length <= 1800);
+  });
+  it("starts with a short piece and loses no word", () => {
+    const text = "I found three flights to Chennai for next Friday, and the cheapest one leaves at six in the morning. It costs 90 euros.";
+    const pieces = routing.speechPieces(text);
+    assert.equal(pieces[0], "I found three flights to Chennai for next Friday,");
+    assert.equal(pieces.join(" "), text);
+    assert.deepEqual(routing.speechPieces("Sure, I can do that."), ["Sure, I can do that."]);
+    assert.deepEqual(routing.speechPieces("x".repeat(200)), ["x".repeat(200)]);
   });
 });

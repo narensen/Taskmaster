@@ -1,8 +1,10 @@
 import { api } from "./api";
 import { toast } from "./overlay";
 import { InterruptGate, SpeechGate, cutTo16k, wav16k } from "./voiceGate";
-import { splitSpeechSentences } from "./voiceRouting";
+import { speakable, speechPieces } from "./voiceRouting";
 
+/** Which engine listens on this computer, asked once. */
+let engineHere: Promise<string | null> | null = null;
 let localVoicePrompted = false;
 let localVoiceInstalling = false;
 
@@ -13,16 +15,16 @@ async function runLocalVoiceInstall(): Promise<void> {
     const initial = await api.installLocalVoice();
     toast(
       "Installing local voice…",
-      initial.message || "Setting up faster-whisper and kokoro-onnx in ~/.taskmaster/voice-venv.",
+      initial.message || "Setting up speech recognition and a voice on this computer.",
       12_000,
     );
-    const deadline = Date.now() + 5 * 60_000;
+    const deadline = Date.now() + 20 * 60_000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 3000));
       const st = await api.voiceStatus().catch(() => null);
       const state = st?.install?.state;
-      if (state === "ready" || st?.ready) {
-        toast("Local voice installed", "Offline Whisper and Kokoro are ready to use.", 8000);
+      if (state === "ready") {
+        toast("Local voice installed", st?.install?.message || "Speech now works on this computer.", 8000);
         return;
       }
       if (state === "failed") {
@@ -41,14 +43,16 @@ async function runLocalVoiceInstall(): Promise<void> {
 async function maybePromptLocalVoiceInstall(): Promise<void> {
   if (localVoicePrompted || localVoiceInstalling) return;
   localVoicePrompted = true;
+  const asked = api.voiceStatus();
+  engineHere = asked.then((st) => (st.ready ? st.stt_engine ?? st.engine ?? null : null)).catch(() => null);
   try {
-    const st = await api.voiceStatus();
+    const st = await asked;
     if (st.ready || st.cloud_fallback_configured || st.install?.state === "installing" || st.install?.state === "ready") {
       return;
     }
     toast(
       "Install local voice?",
-      "Offline Whisper + Kokoro aren't installed yet. Install them locally into ~/.taskmaster/voice-venv?",
+      "Bots can listen and speak without the internet. It is about 1 GB to download.",
       15_000,
       {
         action: {
@@ -131,6 +135,11 @@ const BEFORE_MS = 320;
 const AFTER_MS = 380;
 /** A pause this long is read ahead: if nothing more is said, the words are already there. */
 const READ_AHEAD_MS = 420;
+const READ_AHEAD_FAST_MS = 260;
+/** Speech is also read while it goes on, when that takes the engine less than this. */
+const FAST_EARS_MS = 260;
+const LIVE_EVERY_MS = 450;
+const LIVE_LONGEST_S = 28;
 /** Sound kept while nobody has spoken yet. */
 const QUIET_KEEP_S = 8;
 const LONGEST_S = 90;
@@ -156,21 +165,6 @@ export function computeSmartEndpointMs(baseMs: number, interimText: string): num
     return Math.min(3000, Math.max(baseMs + 850, 2150));
   }
   return baseMs;
-}
-
-/** Strip markdown & URLs so spoken replies stay concise and natural aloud. */
-export function stripMarkdownForSpeech(raw: string): string {
-  return raw
-    .replace(/```[\s\S]*?```/g, " Code block omitted. ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/https?:\/\/\S+/g, "link")
-    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
-    .replace(/[*_~>]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 1800);
 }
 
 async function blobToBase64(blob: Blob): Promise<string> {
@@ -248,6 +242,9 @@ export class VoiceController {
   private pcmFirst = 0;
   private ahead: { end: number; words: Promise<Heard | null>; text: string | null } | null = null;
   private localEars = false;
+  /** How long the engine took for the last piece, there and back. */
+  private earsMs = Infinity;
+  private live: { busy: boolean; at: number } = { busy: false, at: 0 };
   private seeded = false;
   private serverTtsUnavailableUntil = 0;
   private serverSttUnavailableUntil = 0;
@@ -607,7 +604,7 @@ export class VoiceController {
 
   /** Stream speech sentence-by-sentence with parallel next-clause prefetch for fast TTFA. */
   async speak(text: string, opts?: { voice?: string; botId?: string; bargeInMonitor?: boolean }): Promise<void> {
-    const clean = stripMarkdownForSpeech(text);
+    const clean = speakable(text);
     if (!clean) return;
 
     this.stopSpeaking();
@@ -618,7 +615,7 @@ export class VoiceController {
       void this.startBargeInMonitor(seq);
     }
 
-    const sentences = splitSpeechSentences(clean);
+    const sentences = speechPieces(clean);
     const speakStarted = performance.now();
     let firstAudioMs = 0;
     let lastTtsEngine: string | null = null;
@@ -782,6 +779,12 @@ export class VoiceController {
     seedPcmChunks?: Float32Array[];
   }): Promise<void> {
     void maybePromptLocalVoiceInstall();
+    void engineHere?.then((engine) => {
+      if (!engine || this.localEars) return;
+      this.localEars = true;
+      // Known to be quick, so the very first sentence already shows its words.
+      if (engine === "cohere-transcribe") this.earsMs = Math.min(this.earsMs, 120);
+    });
     this.stopSpeaking();
     await this.abortListening();
     const seq = this.listenSeq;
@@ -805,6 +808,7 @@ export class VoiceController {
     this.pcmFirst = 0;
     this.gate = null;
     this.ahead = null;
+    this.live = { busy: false, at: 0 };
 
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
@@ -871,7 +875,7 @@ export class VoiceController {
             .trim();
           if (combined) {
             this.heardSpeechInUtterance = true;
-            this.callbacks.onInterim?.(combined);
+            if (!this.live.at) this.callbacks.onInterim?.(combined);
           }
         };
         rec.onerror = (ev) => {
@@ -989,18 +993,35 @@ export class VoiceController {
     if (!gate.heard) return;
     const quiet = gate.silenceMs;
     if (gate.samples - gate.start > LONGEST_S * gate.rate) return void this.stopListening();
+    const fast = this.localEars && this.earsMs < FAST_EARS_MS;
     // Reading ahead is for the speech engine on this computer. A paid one is asked once, at the end.
-    if (this.localEars && quiet >= READ_AHEAD_MS && this.ahead?.end !== gate.end) {
+    if (this.localEars && quiet >= (fast ? READ_AHEAD_FAST_MS : READ_AHEAD_MS) && this.ahead?.end !== gate.end) {
       const ahead: NonNullable<VoiceController["ahead"]> = { end: gate.end, words: this.transcribe(this.cut(gate)), text: null };
       this.ahead = ahead;
-      void ahead.words.then((h) => { ahead.text = h?.text ?? ""; });
-    }
+      void ahead.words.then((h) => {
+        ahead.text = h?.text ?? "";
+        if (ahead.text && this.ahead === ahead) this.callbacks.onInterim?.(ahead.text);
+      });
+    } else if (fast && quiet < READ_AHEAD_FAST_MS) this.readLive(gate);
     const read = this.ahead?.end === gate.end ? this.ahead.text : null;
     const said = read ?? [this.browserFinalText, this.browserInterimText].filter(Boolean).join(" ");
     let wait = computeSmartEndpointMs(this.vadEndpointMs, said);
     // A whole sentence needs no long silence after it.
-    if (read && wait === this.vadEndpointMs && /[.?!]$/.test(read) && read.split(" ").length >= 3) wait = Math.min(wait, 850);
+    if (read && wait === this.vadEndpointMs && /[.?!]$/.test(read) && read.split(" ").length >= 3) wait = Math.min(wait, fast ? 720 : 850);
     if (quiet >= wait) void this.stopListening();
+  }
+
+  /** The words so far, on screen while they are being said. About two a second, one at a time, each of at most 28 s. */
+  private readLive(gate: SpeechGate) {
+    const { live } = this;
+    const now = performance.now();
+    if (live.busy || gate.speechMs < 350 || gate.speechMs > LIVE_LONGEST_S * 1000 || now - live.at < Math.max(LIVE_EVERY_MS, this.earsMs * 4)) return;
+    live.busy = true;
+    live.at = now;
+    void this.transcribe(this.cut(gate), false).then((h) => {
+      live.busy = false;
+      if (h?.text && this.gate === gate && this.phase === "listening" && this.ahead?.end !== gate.end) this.callbacks.onInterim?.(h.text);
+    });
   }
 
   private cut(gate: SpeechGate): Blob {
@@ -1010,21 +1031,25 @@ export class VoiceController {
     return wav16k(cutTo16k(this.pcm, this.pcmFirst, Math.round(from), Math.round(to), gate.rate));
   }
 
-  private async transcribe(blob: Blob): Promise<Heard | null> {
+  private async transcribe(blob: Blob, final = true): Promise<Heard | null> {
+    const asked = performance.now();
     const mime = blob.type || "audio/wav";
     const ext = mime.includes("wav") ? "wav" : mime.includes("ogg") ? "ogg" : "webm";
     const res = await api.computerVoiceTranscribe({
       audio_base64: await blobToBase64(blob),
       mime,
       filename: `voice.${ext}`,
-      ground: true,
+      ground: final,
       pre_trimmed: false,
     }).catch((err: unknown) => {
       this.transcribeError = err instanceof Error ? err.message : String(err);
       return null;
     });
     if (!res) return null;
-    this.localEars = !res.cloud_fallback && res.fallback !== "browser";
+    if (res.text) {
+      this.localEars = !res.cloud_fallback;
+      this.earsMs = performance.now() - asked;
+    }
     return {
       text: res.text?.trim() ?? "",
       cloud: Boolean(res.cloud_fallback),
@@ -1202,14 +1227,14 @@ export class VoiceController {
         this.browserSrError === "not-allowed"
           ? "Microphone permission was denied in the browser."
           : this.browserSrError === "network"
-            ? "Browser speech recognition requires network access and local Whisper is not installed. Install local Whisper or configure an OpenAI/Groq key in Settings."
+            ? "Browser speech recognition requires network access and offline voice is not installed. Install it in Settings → Voice."
             : `Speech recognition error (${this.browserSrError}).`;
       this.callbacks.onError?.(reason);
     } else if (!this.heardSpeechInUtterance) {
       this.callbacks.onError?.("No speech detected — check your microphone input and try again.");
     } else {
       this.callbacks.onError?.(
-        "Could not transcribe audio. Check microphone volume or local Whisper status in Settings.",
+        "Could not transcribe audio. Check the microphone volume, or offline voice in Settings → Voice.",
       );
     }
     return text;

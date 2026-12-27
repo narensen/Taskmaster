@@ -74,5 +74,5 @@ on screen must be true.
 
 ## Navigation
 
-Rail: the bots, then Needs you, then Promises. At the foot: Studio (coding) and Settings. Connectors, models, devices, memory and
+Rail: the bots, then Needs you, then Promises. At the foot: Settings. Studio (coding) opens from Ctrl+K. Connectors, models, devices, memory and
 voice live inside Settings. Research, Knowledge, Swarm and Race stay reachable from Studio until they are folded in or removed.

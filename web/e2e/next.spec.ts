@@ -580,7 +580,10 @@ test("the old coding app (Studio) still opens on full page load", async ({ openF
   await mockBotApi(page, { sessions: [makeSession()] });
   await openFixture("/");
 
-  await page.getByTestId("rail-studio").click();
+  await expect(page.getByTestId("shell-rail")).not.toContainText("Studio");
+  await page.getByTestId("rail-palette-btn").click();
+  await page.keyboard.type("Studio");
+  await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/\/runs$/);
   await expect(page.locator(".shell")).toBeVisible();
 });
@@ -999,6 +1002,29 @@ test("the composer grows with wide letters and after the window gets narrow", as
   await page.setViewportSize({ width: 390, height: 844 });
   await box.pressSequentially(" and a few more words that wrap on a phone");
   expect(await hidden()).toBeLessThanOrEqual(0);
+});
+
+test("the cloud shows what the bot really thought, and claims nothing before that", async ({ openFixture, page }) => {
+  await mockBotApi(page, { sessions: [makeSession({ id: "live-1", status: "running", final_reply: "", stream_text: "", steps: [] })] });
+  await page.addInitScript(() => {
+    const w = window as unknown as { __think: (thought: string) => void; EventSource: unknown };
+    const all: ((e: { data: string }) => void)[] = [];
+    w.__think = (thought) => all.forEach((f) => f({ data: JSON.stringify({ kind: "thought_delta", thought }) }));
+    w.EventSource = class {
+      addEventListener(type: string, f: (e: { data: string }) => void) {
+        if (type === "thought_delta") all.push(f);
+      }
+      close() {}
+    };
+  });
+  await openFixture("/");
+  const line = page.getByTestId("thought-line");
+  await expect(line).toHaveText(/^[A-Z][a-z ]+…$/);
+  const think = (text: string) => page.evaluate((t) => (window as unknown as { __think: (thought: string) => void }).__think(t), text);
+  await think("**Comparing the two** invoices first. The second one is mi");
+  await expect(line).toHaveText("Comparing the two invoices first.");
+  await think("ssing a date.\n");
+  await expect(line).toHaveText("The second one is missing a date.");
 });
 
 test("a block that finishes while a reply streams stays the same element", async ({ openFixture, page }) => {

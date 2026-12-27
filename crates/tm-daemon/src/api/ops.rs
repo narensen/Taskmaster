@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tm_core::Event;
 
 use super::{App, Reply, fail, ok};
+use crate::virtual_desktop::{ComputerTarget, with_target_sync};
 use crate::secrets::SecretVault;
 
 /// `GET /metrics` — Prometheus text format observability endpoint (Item 3.8).
@@ -797,11 +798,29 @@ fn require_computer_use_enabled(app: &App) -> Result<(), super::ApiError> {
     }
 }
 
-fn require_computer_screen_allowed(app: &App) -> Result<(), super::ApiError> {
-    if crate::virtual_desktop::active_virtual_display().is_some() {
-        return Ok(());
+/// The computer a request is about: the one of the named session, else the older daemon-wide choice.
+fn requested_target(app: &App, session_id: Option<&str>) -> Result<ComputerTarget, super::ApiError> {
+    match session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => app
+            .computer_team
+            .target_of(id)
+            .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`"))),
+        None => Ok(crate::virtual_desktop::legacy_default_target()),
     }
-    require_computer_use_enabled(app)
+}
+
+/// Looking never starts a computer. The person's own screen needs computer control to be on.
+fn require_computer_screen_allowed(app: &App, target: &ComputerTarget) -> Result<(), super::ApiError> {
+    match target.bot_id() {
+        None => require_computer_use_enabled(app),
+        Some(_) if target.active_display().is_none() => {
+            Err(fail(StatusCode::CONFLICT, "This bot's computer is off. It starts when the bot needs it."))
+        }
+        Some(bot_id) => {
+            crate::virtual_desktop::touch_bot_computer(bot_id);
+            Ok(())
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -810,6 +829,8 @@ pub(crate) struct ScreenPreviewBody {
     compact: bool,
     full: bool,
     since_hash: Option<String>,
+    /// Which bot's screen. Without it, the main bot's or the person's, as the daemon is set.
+    session_id: Option<String>,
     /// Only looking: must not change what the working bot believes about the screen.
     watch: bool,
 }
@@ -824,10 +845,11 @@ pub(crate) async fn computer_screen(
     State(app): State<Arc<App>>,
     body: Option<Json<ScreenPreviewBody>>,
 ) -> Reply {
-    require_computer_screen_allowed(&app)?;
     let req = body.map(|b| b.0).unwrap_or_default();
+    let target = requested_target(&app, req.session_id.as_deref())?;
+    require_computer_screen_allowed(&app, &target)?;
     if req.wants_full() {
-        let (data, info) = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now)
+        let (data, info) = tokio::task::spawn_blocking(move || with_target_sync(target, crate::computer_use::capture_screen_now))
             .await
             .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
             .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
@@ -836,7 +858,9 @@ pub(crate) async fn computer_screen(
     let since = req.since_hash;
     let watch = req.watch;
     let preview = tokio::task::spawn_blocking(move || {
-        if watch { crate::computer_use::watch_frame(since.as_deref()) } else { crate::computer_use::capture_screen_preview(since.as_deref()) }
+        with_target_sync(target, || {
+            if watch { crate::computer_use::watch_frame(since.as_deref()) } else { crate::computer_use::capture_screen_preview(since.as_deref()) }
+        })
     })
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
@@ -844,15 +868,21 @@ pub(crate) async fn computer_screen(
     ok(json!(preview))
 }
 
+#[derive(Deserialize)]
+pub(super) struct StreamQuery {
+    session_id: Option<String>,
+}
+
 /// Direct viewers × at most five compact frames/sec. Pull on demand, no
 /// producer queue. Reconnect every five seconds to recheck the bearer token.
-pub(super) async fn desktop_stream(State(app): State<Arc<App>>) -> Reply {
+pub(super) async fn desktop_stream(State(app): State<Arc<App>>, Query(which): Query<StreamQuery>) -> Reply {
     use std::time::{Duration, Instant};
-    require_computer_screen_allowed(&app)?;
+    let target = requested_target(&app, which.session_id.as_deref())?;
+    require_computer_screen_allowed(&app, &target)?;
     let ctx = app.ctx();
     let deadline = Instant::now() + Duration::from_secs(5);
     let frames = futures_util::stream::unfold(None::<String>, move |since| {
-        let ctx = ctx.clone();
+        let (ctx, target) = (ctx.clone(), target.clone());
         async move {
             if Instant::now() >= deadline {
                 return None;
@@ -864,12 +894,12 @@ pub(super) async fn desktop_stream(State(app): State<Arc<App>>) -> Reply {
                 return None;
             }
             let (bytes, hash) = tokio::task::spawn_blocking(move || {
-                super::SCOPED_PROJECT.sync_scope(ctx, || {
+                super::SCOPED_PROJECT.sync_scope(ctx, || with_target_sync(target, || {
                     let frame = crate::computer_use::capture_screen_preview(since.as_deref()).ok()?;
                     let mut bytes = serde_json::to_vec(&frame).ok()?;
                     bytes.push(b'\n');
                     Some((bytes, frame.hash))
-                })
+                }))
             }).await.ok()??;
             if Instant::now() >= deadline {
                 return None;
@@ -1106,6 +1136,7 @@ pub(crate) async fn computer_act(
         }
         return ok(json!({"ok": true}));
     }
+    let target = requested_target(&app, body["session_id"].as_str())?;
     let (action, body) = if matches!(action.as_str(), "phone_click" | "phone_control") {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let click = parse_phone_click(&body, now).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
@@ -1151,7 +1182,11 @@ pub(crate) async fn computer_act(
         (action, body)
     };
     let (result, screen) =
-        tokio::task::spawn_blocking(move || crate::computer_use::execute_action_with_capture(&action, &body))
+        tokio::task::spawn_blocking(move || {
+            // The person acting on a bot's computer needs it on, as the bot would.
+            target.ensure()?;
+            with_target_sync(target, || crate::computer_use::execute_action_with_capture(&action, &body))
+        })
             .await
             .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
             .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
@@ -1363,13 +1398,14 @@ pub(super) async fn computer_virtual_stop(State(app): State<Arc<App>>) -> Reply 
 
 #[derive(Deserialize, Default)]
 pub(super) struct VirtualLoginBody {
+    /// Whose sign-ins these are. Each bot keeps its own; without it, the main bot's.
+    bot_id: Option<String>,
     url: Option<String>,
 }
 
 pub(super) async fn computer_virtual_login(Json(body): Json<VirtualLoginBody>) -> Reply {
-    let url = body.url;
     let message = tokio::task::spawn_blocking(move || {
-        crate::virtual_desktop::launch_virtual_chrome_login(url.as_deref())
+        crate::virtual_desktop::launch_virtual_chrome_login(body.bot_id.as_deref().unwrap_or_default(), body.url.as_deref())
     })
     .await
     .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?

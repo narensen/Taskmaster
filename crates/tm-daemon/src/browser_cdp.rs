@@ -1021,7 +1021,8 @@ fn render_extract_page_js(mode: &str, selector: Option<&str>, max_chars: u64) ->
 /// MCP Extension providing native Chrome DOM tools via the Taskmaster Chrome Extension
 /// (when connected to the user's real Chrome) or Chrome CDP (for Virtual Computer & coding runs).
 pub struct BrowserCdpTools {
-    port: u16,
+    /// A given port, in tests. Otherwise the port of the computer each call targets.
+    fixed_port: Option<u16>,
     active_tab_id: Mutex<Option<String>>,
     pool: tokio::sync::Mutex<Option<PooledCdp>>,
     recording: Mutex<Option<(PathBuf, tokio::task::AbortHandle)>>,
@@ -1036,8 +1037,36 @@ pub struct BrowserCdpTools {
     chrome_tab: Mutex<Option<i64>>,
     /// Where the last message was typed on the screen, for an app that only shows pixels.
     typed_at: Mutex<Option<(i64, i64)>>,
+    /// The page last worked on, to open again if the browser dies.
+    last_url: Mutex<Option<String>>,
 }
 
+
+/// Tools that can be done again without doing anything twice: they read, or they open a page.
+fn can_repeat(tool: &str, args: &Value) -> bool {
+    match tool {
+        "browser_dom" | "browser_extract" | "browser_screenshot" | "browser_wait" => true,
+        "browser_tabs" => matches!(args.get("action").and_then(Value::as_str), None | Some("list" | "open" | "navigate")),
+        _ => false,
+    }
+}
+
+/// The control at a point of the page in front. Never what a field holds: it may be a password.
+fn control_js(x: f64, y: f64, scale: bool) -> String {
+    let (sx, sy) = if scale { (format!("{x}/1000*screen.width"), format!("{y}/1000*screen.height")) } else { (x.to_string(), y.to_string()) };
+    format!(
+        "(function(){{ if(!document.hasFocus()) return null; \
+         let x={sx}-window.screenX-(window.outerWidth-window.innerWidth)/2, y={sy}-window.screenY-(window.outerHeight-window.innerHeight); \
+         let el=document.elementFromPoint(x,y); if(!el) return null; \
+         for(let i=0;i<8;i++){{const s=el.shadowRoot&&el.shadowRoot.elementFromPoint(x,y); if(!s||s===el)break; el=s;}} \
+         if(el.tagName==='IFRAME'||el.tagName==='CANVAS') return null; \
+         const c=el.closest('a,button,input,textarea,select,summary,label,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=row],[contenteditable=true],[onclick]'); \
+         if(!c) return getComputedStyle(el).cursor==='pointer' ? null : {{none:true}}; \
+         const press=c.tagName==='INPUT'&&['button','submit','reset'].includes(c.type); \
+         const label=(c.getAttribute('aria-label')||(press?c.value:'')||(c.tagName==='INPUT'||c.tagName==='TEXTAREA'||c.isContentEditable?'':c.innerText)||c.placeholder||c.title||'').trim().split('\\n')[0].slice(0,60); \
+         return {{label, kind: c.getAttribute('role')||({{A:'link',BUTTON:'button',INPUT:'field',TEXTAREA:'field',SELECT:'list'}})[c.tagName]||'control'}}; }})()"
+    )
+}
 
 fn commit_in(located: &Value) -> Option<Commit> {
     serde_json::from_value(located.get("commit")?.clone()).ok()
@@ -1057,7 +1086,7 @@ fn half_pressed() -> anyhow::Error {
 impl BrowserCdpTools {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            port: virtual_cdp_port(),
+            fixed_port: None,
             active_tab_id: Mutex::new(None),
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
@@ -1068,12 +1097,13 @@ impl BrowserCdpTools {
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
             typed_at: Mutex::default(),
+            last_url: Mutex::default(),
         })
     }
 
     pub fn for_bot(confirmer: BrowserActionConfirmer, gate: Arc<CommitGate>) -> Arc<Self> {
         Arc::new(Self {
-            port: virtual_cdp_port(),
+            fixed_port: None,
             active_tab_id: Mutex::new(None),
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
@@ -1084,12 +1114,13 @@ impl BrowserCdpTools {
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
             typed_at: Mutex::default(),
+            last_url: Mutex::default(),
         })
     }
 
     pub fn for_coding_run(enabled: bool) -> Arc<Self> {
         Arc::new(Self {
-            port: virtual_cdp_port(),
+            fixed_port: None,
             active_tab_id: Mutex::new(None),
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
@@ -1100,12 +1131,13 @@ impl BrowserCdpTools {
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
             typed_at: Mutex::default(),
+            last_url: Mutex::default(),
         })
     }
 
     pub fn with_port(port: u16) -> Arc<Self> {
         Arc::new(Self {
-            port,
+            fixed_port: Some(port),
             active_tab_id: Mutex::new(None),
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
@@ -1116,6 +1148,7 @@ impl BrowserCdpTools {
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
             typed_at: Mutex::default(),
+            last_url: Mutex::default(),
         })
     }
 
@@ -1125,7 +1158,7 @@ impl BrowserCdpTools {
         confirmer: Option<BrowserActionConfirmer>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            port,
+            fixed_port: Some(port),
             active_tab_id: Mutex::new(None),
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
@@ -1136,7 +1169,12 @@ impl BrowserCdpTools {
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
             typed_at: Mutex::default(),
+            last_url: Mutex::default(),
         })
+    }
+
+    fn port(&self) -> u16 {
+        self.fixed_port.unwrap_or_else(virtual_cdp_port)
     }
 
     /// Prefer the connected Chrome Extension for real-browser bot sessions whenever we are not
@@ -1148,7 +1186,11 @@ impl BrowserCdpTools {
         if !self.extension.is_ready() {
             return false;
         }
-        crate::virtual_desktop::active_virtual_display().is_none() || !is_cdp_reachable(self.port)
+        match crate::virtual_desktop::scoped_target() {
+            // A bot told to use its own computer never reaches into the person's Chrome.
+            Some(target) => !target.is_virtual(),
+            None => crate::virtual_desktop::active_virtual_display().is_none() || !is_cdp_reachable(self.port()),
+        }
     }
 
     /// One command to the person's Chrome, in the tab this run already works in. Without that, a
@@ -1417,7 +1459,7 @@ impl BrowserCdpTools {
         let one = [args.clone()];
         let steps = args.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&one);
         let mut typed: Option<String> = None;
-        let on_page = crate::virtual_desktop::active_virtual_display().is_some() && is_cdp_reachable(self.port);
+        let on_page = crate::virtual_desktop::active_virtual_display().is_some() && is_cdp_reachable(self.port());
         // On the person's own desktop the app in front is read, once for the whole call. The bot's
         // separate desktop has no such window to ask, and theirs is none of its business.
         let acts = steps.iter().any(|s| match s.get("action").and_then(Value::as_str).unwrap_or("") {
@@ -1427,7 +1469,7 @@ impl BrowserCdpTools {
             _ => false,
         });
         let front = if acts && crate::virtual_desktop::active_virtual_display().is_none() {
-            tokio::task::spawn_blocking(crate::desktop_look::window).await.ok().flatten()
+            crate::virtual_desktop::spawn_blocking(crate::desktop_look::window).await.ok().flatten()
         } else {
             None
         };
@@ -1496,16 +1538,84 @@ impl BrowserCdpTools {
         Ok(press)
     }
 
+    /// What a click by coordinates lands on in the bot's own Chrome, and the surer way to press it.
+    /// One page read per desktop click, about 15 ms. `None` for other apps.
+    pub(crate) async fn control_under(&self, args: &Value) -> Option<String> {
+        if args.get("action").and_then(Value::as_str) != Some("click")
+            || crate::virtual_desktop::current_target().active_display().is_none()
+            || !is_cdp_reachable(self.port())
+        {
+            return None;
+        }
+        let (x, y) = (args.get("x").and_then(Value::as_f64)?, args.get("y").and_then(Value::as_f64)?);
+        let pixels = args.get("coord_space").and_then(Value::as_str) == Some("pixels") || args.get("normalized").and_then(Value::as_bool) == Some(false);
+        let found = tokio::time::timeout(Duration::from_millis(800), self.handle_eval_raw(&control_js(x, y, !pixels))).await.ok()?.ok()?;
+        if found.get("none").is_some() {
+            return Some("[On this web page nothing clickable is at that point. `browser_dom` lists what is.]".into());
+        }
+        let label = found.get("label").and_then(Value::as_str)?.trim();
+        let kind = found.get("kind").and_then(Value::as_str).unwrap_or("control");
+        if label.is_empty() {
+            return None;
+        }
+        Some(format!("[That is the {kind} \"{label}\" on a web page. `browser_click(text={})` presses it without guessing coordinates.]", json!(label)))
+    }
+
+    /// Whether the bot's own Chrome stopped answering, or its tab crashed.
+    async fn browser_died(&self, err: &anyhow::Error) -> bool {
+        if crate::virtual_desktop::scoped_target().is_none_or(|t| !t.is_virtual()) {
+            return false;
+        }
+        let port = self.port();
+        format!("{err:#}").contains("crashed")
+            || crate::virtual_desktop::spawn_blocking(move || list_page_targets(port).map_or(true, |tabs| tabs.is_empty())).await.unwrap_or(false)
+    }
+
+    /// Chrome answers before it has opened the page it was started with. Read then, that page is
+    /// blank. At most 5 s: a slow site is the bot's to wait for.
+    async fn first_page_loaded(&self) {
+        let port = self.port();
+        let load = async {
+            loop {
+                let tabs = crate::virtual_desktop::spawn_blocking(move || list_page_targets(port)).await;
+                if let Ok(Ok(tabs)) = tabs
+                    && let Some(tab) = tabs.iter().find(|t| t.url.starts_with("http"))
+                    && let Ok(mut page) = CdpPage::connect(&tab.ws_url).await
+                    && page.eval_json("location.protocol.startsWith('http') && document.readyState === 'complete'").await.is_ok_and(|v| v == true)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), load).await;
+    }
+
+    /// Start the bot's Chrome again on the page it was on.
+    async fn revive(&self) -> anyhow::Result<()> {
+        let target = crate::virtual_desktop::current_target();
+        let url = self.last_url.lock().unwrap().clone().filter(|u| u.starts_with("http"));
+        self.invalidate_pool().await;
+        *self.active_tab_id.lock().unwrap() = None;
+        let bot_id = target.bot_id().context("this browser belongs to the person")?.to_string();
+        let expected = url.is_some();
+        crate::virtual_desktop::spawn_blocking(move || crate::virtual_desktop::restart_bot_virtual_chrome(&bot_id, url.as_deref())).await??;
+        if expected {
+            self.first_page_loaded().await;
+        }
+        Ok(())
+    }
+
     /// What the app in front shows about `text`: its own words, else what stands on the screen.
     async fn app_view(&self, text: &str, before: bool) -> Option<PageView> {
         if crate::virtual_desktop::active_virtual_display().is_none()
-            && let Some(front) = tokio::task::spawn_blocking(crate::desktop_look::window).await.ok().flatten()
+            && let Some(front) = crate::virtual_desktop::spawn_blocking(crate::desktop_look::window).await.ok().flatten()
             && front.speaks()
         {
             return Some(front.view(text));
         }
         let words = crate::desktop_look::opening(text)?;
-        let spots = tokio::task::spawn_blocking(move || crate::computer_use::find_on_screen(&words)).await.ok().flatten()?;
+        let spots = crate::virtual_desktop::spawn_blocking(move || crate::computer_use::find_on_screen(&words)).await.ok().flatten()?;
         let mut typed_at = self.typed_at.lock().unwrap();
         if before {
             // The lowest one is the box: chats put it under the messages.
@@ -1519,7 +1629,7 @@ impl BrowserCdpTools {
     /// What the page or the app shows after a desktop click or key that [`Self::guard_desktop`]
     /// let through.
     pub(crate) async fn desktop_receipt(&self, press: (usize, String)) -> Option<&'static str> {
-        if crate::virtual_desktop::active_virtual_display().is_some() && is_cdp_reachable(self.port) {
+        if crate::virtual_desktop::active_virtual_display().is_some() && is_cdp_reachable(self.port()) {
             let target = self.resolve_active_target_async().await.ok()?;
             let mut page = self.acquire_page(&target, false).await.ok()?;
             let hint = self.receipt(Some(&mut page), &Value::Null, Some(press)).await;
@@ -1579,17 +1689,18 @@ impl BrowserCdpTools {
     }
 
     async fn resolve_active_target_async(&self) -> anyhow::Result<CdpTarget> {
-        let port = self.port;
+        let port = self.port();
         if !is_cdp_reachable(port) && crate::virtual_desktop::active_virtual_display().is_some() {
             self.ensure_virtual_chrome(None).await?;
         }
         let preferred = self.active_tab_id.lock().unwrap().clone();
-        let chosen = tokio::task::spawn_blocking(move || -> anyhow::Result<CdpTarget> {
+        let chosen = crate::virtual_desktop::spawn_blocking(move || -> anyhow::Result<CdpTarget> {
             let targets = list_page_targets(port)?;
             pick_active_target(&targets, preferred.as_deref())
         })
         .await??;
         *self.active_tab_id.lock().unwrap() = Some(chosen.id.clone());
+        *self.last_url.lock().unwrap() = Some(chosen.url.clone());
         Ok(chosen)
     }
 
@@ -1609,9 +1720,9 @@ impl BrowserCdpTools {
             self.release_page(&t, page).await;
             t
         } else {
-            let port = self.port;
+            let port = self.port();
             let u = if init_script.is_some() { "about:blank".to_string() } else { url.to_string() };
-            let opened = tokio::task::spawn_blocking(move || open_target_http(port, &u)).await??;
+            let opened = crate::virtual_desktop::spawn_blocking(move || open_target_http(port, &u)).await??;
             *self.active_tab_id.lock().unwrap() = Some(opened.id.clone());
             let mut page = self.acquire_page(&opened, true).await?;
             if let Some(script) = init_script {
@@ -1678,13 +1789,13 @@ impl BrowserCdpTools {
     /// Ensure Virtual Chrome is running with CDP open when the user is in Virtual mode
     /// (or auto-boot the isolated Virtual Desktop during a coding run with Computer access).
     async fn ensure_virtual_chrome(&self, initial_url: Option<&str>) -> anyhow::Result<()> {
-        if is_cdp_reachable(self.port) {
+        if is_cdp_reachable(self.port()) {
             return Ok(());
         }
         let vdisp = match crate::virtual_desktop::active_virtual_display() {
             Some(d) => Some(d),
             None if self.coding_run_enabled && crate::virtual_desktop::status().available => {
-                let started = tokio::task::spawn_blocking(crate::virtual_desktop::start)
+                let started = crate::virtual_desktop::spawn_blocking(crate::virtual_desktop::start)
                     .await
                     .context("virtual desktop start task failed")??;
                 started.display
@@ -1692,26 +1803,31 @@ impl BrowserCdpTools {
             None => None,
         };
         if let Some(vdisp) = vdisp {
-            let url_owned = initial_url.map(str::to_string);
+            // A browser that went away comes back on the page it was on.
+            let url_owned = initial_url.map(str::to_string).or_else(|| self.last_url.lock().unwrap().clone().filter(|u| u.starts_with("http")));
+            let expected = url_owned.is_some();
             let disp_owned = vdisp.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::virtual_desktop::spawn_blocking(move || {
                 crate::virtual_desktop::launch_browser_in_virtual(&disp_owned, url_owned.as_deref())
             })
             .await
             .context("launch task failed")??;
             let deadline = Instant::now() + Duration::from_secs(6);
             while Instant::now() < deadline {
-                if is_cdp_reachable(self.port) {
+                if is_cdp_reachable(self.port()) {
+                    if expected {
+                        self.first_page_loaded().await;
+                    }
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
-            bail!("Virtual Chrome launched on {vdisp} but CDP port {} did not open within 6s", self.port);
+            bail!("Virtual Chrome launched on {vdisp} but CDP port {} did not open within 6s", self.port());
         }
         bail!(
             "Chrome CDP is not listening on 127.0.0.1:{}. Browser DOM tools work inside Virtual Computer Chrome (or Host Chrome launched with --remote-debugging-port={}). Fall back to `computer_act` / `computer_screen` on Host desktop.",
-            self.port,
-            self.port
+            self.port(),
+            self.port()
         )
     }
 
@@ -2160,9 +2276,9 @@ impl BrowserCdpTools {
                         .filter(|s| !s.is_empty())
                         .with_context(|| format!("step {i} switch requires tab_id"))?
                         .to_string();
-                    let port = self.port;
+                    let port = self.port();
                     let tid_c = tid.clone();
-                    tokio::task::spawn_blocking(move || activate_target_http(port, &tid_c)).await??;
+                    crate::virtual_desktop::spawn_blocking(move || activate_target_http(port, &tid_c)).await??;
                     *self.active_tab_id.lock().unwrap() = Some(tid.clone());
                     let t = self.resolve_active_target_async().await?;
                     page = Some(self.acquire_page(&t, true).await?);
@@ -2673,7 +2789,7 @@ impl BrowserCdpTools {
             let res = self.chrome(method, args.clone(), None).await?;
             return Ok(res);
         }
-        let port = self.port;
+        let port = self.port();
         match action.as_str() {
             "list" => {
                 if !is_cdp_reachable(port) {
@@ -2684,7 +2800,7 @@ impl BrowserCdpTools {
                         "tabs": [],
                     }));
                 }
-                let targets = tokio::task::spawn_blocking(move || list_page_targets(port)).await??;
+                let targets = crate::virtual_desktop::spawn_blocking(move || list_page_targets(port)).await??;
                 let active_id = self.active_tab_id.lock().unwrap().clone();
                 let tabs: Vec<Value> = targets
                     .iter()
@@ -2719,9 +2835,9 @@ impl BrowserCdpTools {
                     return Ok(json!({ "ok": true, "launched_chrome": true, "tab": { "id": target.id, "url": target.url, "title": target.title } }));
                 }
                 let url_owned = url.to_string();
-                let tab = tokio::task::spawn_blocking(move || open_target_http(port, &url_owned)).await??;
+                let tab = crate::virtual_desktop::spawn_blocking(move || open_target_http(port, &url_owned)).await??;
                 let tid = tab.id.clone();
-                let _ = tokio::task::spawn_blocking(move || activate_target_http(port, &tid)).await;
+                let _ = crate::virtual_desktop::spawn_blocking(move || activate_target_http(port, &tid)).await;
                 *self.active_tab_id.lock().unwrap() = Some(tab.id.clone());
                 if let Ok(mut page) = self.acquire_page(&tab, true).await {
                     page.wait_dom_settled(2200, 140).await;
@@ -2768,7 +2884,7 @@ impl BrowserCdpTools {
                     .context("`tab_id` is required for browser_tabs(action='switch')")?
                     .to_string();
                 let tid_c = tid.clone();
-                tokio::task::spawn_blocking(move || activate_target_http(port, &tid_c)).await??;
+                crate::virtual_desktop::spawn_blocking(move || activate_target_http(port, &tid_c)).await??;
                 *self.active_tab_id.lock().unwrap() = Some(tid.clone());
                 self.invalidate_pool().await;
                 crate::computer_use::mark_capture_stale();
@@ -2783,7 +2899,7 @@ impl BrowserCdpTools {
                     .context("`tab_id` is required for browser_tabs(action='close')")?
                     .to_string();
                 let tid_c = tid.clone();
-                tokio::task::spawn_blocking(move || close_target_http(port, &tid_c)).await??;
+                crate::virtual_desktop::spawn_blocking(move || close_target_http(port, &tid_c)).await??;
                 {
                     let mut guard = self.active_tab_id.lock().unwrap();
                     if guard.as_deref() == Some(tid.as_str()) {
@@ -3035,9 +3151,9 @@ impl BrowserCdpTools {
 
     /// Inject cookies into Virtual Chrome via CDP `Network.setCookie`.
     pub async fn inject_cookies(&self, cookies: &[Value]) -> anyhow::Result<usize> {
-        let port = self.port;
+        let port = self.port();
         let preferred = self.active_tab_id.lock().unwrap().clone();
-        let target = tokio::task::spawn_blocking(move || {
+        let target = crate::virtual_desktop::spawn_blocking(move || {
             let targets = list_page_targets(port)?;
             pick_active_target(&targets, preferred.as_deref())
         })
@@ -3149,7 +3265,7 @@ impl BrowserCdpTools {
                     crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())
                 ));
                 std::fs::create_dir_all(&frame_dir)?;
-                let port = self.port;
+                let port = self.port();
                 let preferred = self.active_tab_id.lock().unwrap().clone();
                 let dir_clone = frame_dir.clone();
                 let handle = tokio::spawn(async move {
@@ -3157,7 +3273,7 @@ impl BrowserCdpTools {
                     let interval = Duration::from_millis(1000 / fps);
                     while idx < 180 {
                         let tab_pref = preferred.clone();
-                        let target = tokio::task::spawn_blocking(move || {
+                        let target = crate::virtual_desktop::spawn_blocking(move || {
                             let targets = list_page_targets(port)?;
                             pick_active_target(&targets, tab_pref.as_deref())
                         })
@@ -3223,14 +3339,14 @@ impl Extension for BrowserCdpTools {
                 return Vec::new();
             }
             if !crate::virtual_desktop::status().available
-                && !is_cdp_reachable(self.port)
+                && !is_cdp_reachable(self.port())
                 && crate::computer_platform::find_chrome_binary().is_none()
             {
                 return Vec::new();
             }
         } else if !self.extension.is_connected()
             && crate::virtual_desktop::active_virtual_display().is_none()
-            && !is_cdp_reachable(self.port)
+            && !is_cdp_reachable(self.port())
         {
             return Vec::new();
         }
@@ -3444,7 +3560,32 @@ impl Extension for BrowserCdpTools {
         let args = &args;
         let presses = || self.gate.as_ref().map_or(0, |g| g.evidence.press_count());
         let before = presses();
-        let res = match stripped {
+        let mut res = self.run_tool(stripped, grant, args).await?;
+        if let Err(err) = &res
+            && !err.is::<Refused>()
+            && self.browser_died(err).await
+        {
+            crate::log::note(&format!("browser: `{stripped}` found the bot's Chrome gone, starting it again: {err:#}"));
+            res = match self.revive().await {
+                Ok(()) if can_repeat(stripped, args) => self.run_tool(stripped, grant, args).await?,
+                Ok(()) => res.map_err(|err| err.context("The browser had stopped and was started again. This action was not repeated, because it may already have gone through. Look at the page first")),
+                Err(again) => res.map_err(|err| err.context(format!("The browser stopped and could not be started again ({again:#})"))),
+            };
+        }
+        Some(match res {
+            Ok(val) => mcp_ok(&val.to_string()),
+            // The error came from something after the press. Without this it reads as "not sent".
+            Err(err) if presses() > before && !err.is::<Refused>() => {
+                mcp_err(&format!("{err:#}\nA send, payment or delete was already pressed in this call. Do not press it again. Look at the page first."))
+            }
+            Err(err) => mcp_err(&format!("{err:#}")),
+        })
+    }
+}
+
+impl BrowserCdpTools {
+    async fn run_tool(&self, tool: &str, grant: &Grant, args: &Value) -> Option<anyhow::Result<Value>> {
+        Some(match tool {
             "browser_dom" => self.handle_dom(args).await,
             "browser_click" | "browser_cdp_click" => self.handle_click(&grant.page, args).await,
             "browser_fill" => self.handle_fill(&grant.page, args).await,
@@ -3458,14 +3599,6 @@ impl Extension for BrowserCdpTools {
             "browser_screenshot" => self.handle_screenshot(args).await,
             "browser_wait" => self.handle_wait(args).await,
             _ => return None,
-        };
-        Some(match res {
-            Ok(val) => mcp_ok(&val.to_string()),
-            // The error came from something after the press. Without this it reads as "not sent".
-            Err(err) if presses() > before && !err.is::<Refused>() => {
-                mcp_err(&format!("{err:#}\nA send, payment or delete was already pressed in this call. Do not press it again. Look at the page first."))
-            }
-            Err(err) => mcp_err(&format!("{err:#}")),
         })
     }
 }
@@ -3516,7 +3649,7 @@ mod tests {
         let _keep = listener;
 
         let tools = Arc::new(BrowserCdpTools {
-            port,
+            fixed_port: Some(port),
             active_tab_id: Mutex::new(None),
             pool: tokio::sync::Mutex::new(None),
             recording: Mutex::new(None),
@@ -3527,6 +3660,7 @@ mod tests {
             ext_labels: Mutex::default(),
             chrome_tab: Mutex::default(),
             typed_at: Mutex::default(),
+            last_url: Mutex::default(),
         });
 
         let planner = Grant { run: "r".into(), page: "master".into(), unit: String::new() };
@@ -3750,5 +3884,123 @@ mod tests {
         // Enter in a text box only starts a new line here, so nothing was sent.
         assert_eq!(seen[..4], [State::Confirmed, State::Confirmed, State::Missing, State::Missing]);
         assert_ne!(seen[4], State::Confirmed);
+    }
+
+    #[test]
+    fn only_reading_is_done_again_after_a_restart() {
+        for (tool, args) in [("browser_dom", json!({})), ("browser_extract", json!({})), ("browser_tabs", json!({ "action": "open", "url": "https://a.b" }))] {
+            assert!(can_repeat(tool, &args), "{tool}");
+        }
+        for tool in ["browser_click", "browser_cdp_click", "browser_fill", "browser_batch", "browser_eval", "browser_upload", "browser_download"] {
+            assert!(!can_repeat(tool, &json!({})), "{tool}");
+        }
+        assert!(!can_repeat("browser_tabs", &json!({ "action": "close" })));
+    }
+
+    /// Two bots, two real Chromes, one page server on this machine. Run by hand with a throwaway HOME:
+    /// `cargo test -p tm-daemon --lib two_bots_work_at_once -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "starts two displays and two Chromes"]
+    async fn two_bots_work_at_once() {
+        use crate::virtual_desktop::{ComputerTarget, with_target};
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let submits = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::clone(&submits);
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let count = Arc::clone(&count);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.starts_with("POST /submit") {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let who = req.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
+                    let body = format!(
+                        "<title>{who}</title><h1>Page of {who}</h1><button style='position:fixed;left:0;top:0;width:100vw;height:60vh' \
+                         onclick=\"fetch('/submit',{{method:'POST'}});this.textContent='Saved for {who}'\">Save for {who}</button>"
+                    );
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let grant = Grant { run: "t".into(), page: "main".into(), unit: String::new() };
+        let bot = |id: &'static str| {
+            let (base, grant) = (base.clone(), grant.clone());
+            async move {
+                let target = ComputerTarget::virtual_for(id);
+                let on = target.clone();
+                tokio::task::spawn_blocking(move || on.ensure()).await.unwrap().unwrap();
+                let tools = BrowserCdpTools::with_extension_hub(0, ChromeExtensionHub::in_memory(), None);
+                let mut tools = Arc::try_unwrap(tools).ok().unwrap();
+                tools.fixed_port = None;
+                with_target(target.clone(), async {
+                    let begun = Instant::now();
+                    let opened = tools.call(&grant, "browser_tabs", &json!({ "action": "open", "url": format!("{base}/{id}") })).await.unwrap().to_string();
+                    assert!(!opened.contains("\"isError\":true"), "{opened}");
+                    let page = tools.call(&grant, "browser_dom", &json!({})).await.unwrap().to_string();
+                    println!("{id}: page read after {:?}", begun.elapsed());
+                    assert!(page.contains(&format!("Page of {id}")), "{page}");
+                    let shot = crate::virtual_desktop::spawn_blocking(|| crate::computer_use::watch_frame(None)).await.unwrap().unwrap();
+                    let act = json!({ "action": "click", "x": 500, "y": 500 });
+                    let named = tools.control_under(&act).await;
+                    println!("{id}: {named:?}");
+
+                    // The browser dies. Looking brings it back on the same page.
+                    let port = tools.port();
+                    let kill = |port: u16| {
+                        let out = std::process::Command::new("pkill").args(["-KILL", "-f", "--", &format!("--remote-debugging-port={port}")]).status();
+                        assert!(out.unwrap().success());
+                        std::thread::sleep(Duration::from_millis(400));
+                        assert!(!is_cdp_reachable(port));
+                    };
+                    kill(port);
+                    let begun = Instant::now();
+                    let again = tools.call(&grant, "browser_dom", &json!({})).await.unwrap().to_string();
+                    println!("{id}: back after {:?}", begun.elapsed());
+                    assert!(again.contains(&format!("Page of {id}")), "{again}");
+                    (shot.hash, named, tools.port())
+                })
+                .await
+            }
+        };
+        let (one, two) = tokio::join!(bot("e2e-one"), bot("e2e-two"));
+        assert_ne!(one.0, two.0, "each saw its own screen");
+        assert_ne!(one.2, two.2);
+        assert!(one.1.unwrap().contains("Save for e2e-one"));
+        assert!(two.1.unwrap().contains("Save for e2e-two"));
+        assert_eq!(submits.load(Ordering::SeqCst), 0, "nothing was pressed by looking");
+
+        // A press that finds the browser gone is reported, not done again.
+        with_target(ComputerTarget::virtual_for("e2e-one"), async {
+            let tools = BrowserCdpTools::with_extension_hub(0, ChromeExtensionHub::in_memory(), None);
+            let mut tools = Arc::try_unwrap(tools).ok().unwrap();
+            tools.fixed_port = None;
+            let ok = tools.call(&grant, "browser_click", &json!({ "text": "Save for e2e-one" })).await.unwrap().to_string();
+            assert!(ok.contains("clicked"), "{ok}");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(submits.load(Ordering::SeqCst), 1);
+
+            // The same key twice with nothing to show for it earns advice. One that works does not.
+            let dir = std::env::temp_dir().join(format!("tm-e2e-{}", std::process::id()));
+            let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(&dir));
+            let desktop = crate::computer_use::ComputerTools::new(true, Arc::new(crate::live::Live::new(store)));
+            let press = async |key: &str| desktop.call(&grant, "computer_act", &json!({ "action": "press", "key": key })).await.unwrap().to_string();
+            assert!(!press("F9").await.contains("did not change"));
+            let second = press("F9").await;
+            assert!(second.contains("did not change") && second.contains("browser_click"), "{second}");
+            tools.call(&grant, "browser_eval", &json!({ "js": "document.onkeydown=()=>{document.body.style.background=['red','blue','green','black'][window.n=((window.n||0)+1)%4];document.querySelector('button')?.remove();}" })).await;
+            for _ in 0..6 {
+                let out = press("Down").await;
+                assert!(!out.contains("did not change") && !out.contains("CIRCUIT_BREAKER"), "{out}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+        tokio::task::spawn_blocking(crate::virtual_desktop::stop_all).await.unwrap();
     }
 }

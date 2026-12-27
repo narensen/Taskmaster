@@ -20505,3 +20505,32 @@ async fn desktop_stream_rejects_unpaired_viewers() {
     socket.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 401"), "{:?}", response.lines().next());
 }
+
+/// A viewer that names a session must get that bot's screen or a refusal, never some other screen.
+#[tokio::test]
+async fn screen_requests_name_the_session_they_are_about() {
+    let tmp = repo("screen-session");
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let opts = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(opts).await.unwrap();
+    let base = server.url.trim_end_matches('/').to_string();
+    let answers = tokio::task::spawn_blocking(move || {
+        let paired: serde_json::Value =
+            ureq::post(&format!("{base}/api/pair")).send_json(serde_json::json!({ "code": code })).unwrap().into_json().unwrap();
+        let token = format!("Bearer {}", paired["token"].as_str().unwrap());
+        let status = |r: Result<ureq::Response, ureq::Error>| match r {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(err) => panic!("{err}"),
+        };
+        let named = serde_json::json!({ "session_id": "comp-nobody", "action": "wait", "watch": true });
+        [
+            status(ureq::get(&format!("{base}/api/computer/screen/stream?session_id=comp-nobody")).set("authorization", &token).call()),
+            status(ureq::post(&format!("{base}/api/computer/screen")).set("authorization", &token).send_json(named)),
+        ]
+    })
+    .await
+    .unwrap();
+    assert_eq!(answers, [404, 404]);
+}

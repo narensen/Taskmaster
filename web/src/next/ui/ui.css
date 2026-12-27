@@ -20,15 +20,18 @@
   padding: 8px 14px;
   background: var(--bot-btn-bg);
   color: var(--bot-btn-ink);
-  transition: opacity var(--dur-fast) var(--ease-out);
+  box-shadow: var(--key-face);
+  transition: transform var(--dur-fast) var(--ease-out), filter var(--dur-fast) var(--ease-out);
 }
+.tm-btn-accent:active:not(:disabled) { transform: translateY(1px) scale(0.98); }
 .tm-btn-accent:hover:not(:disabled) {
-  opacity: 0.9;
+  filter: brightness(1.07);
 }
 .tm-btn-accent:disabled {
   background: var(--surface-subtle);
   color: var(--muted);
   opacity: 1;
+  box-shadow: none;
 }
 
 .tm-btn-subtle {
@@ -124,6 +127,7 @@ button:disabled {
 .tm-bot-svg {
   fill: var(--mark-body);
 }
+.tm-bot-portrait { display: block; width: 100%; height: 100%; object-fit: contain; }
 .tm-eye {
   position: absolute;
   border-radius: 999px;

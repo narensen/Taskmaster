@@ -114,7 +114,11 @@ export async function lowContrast(page: Page): Promise<string[]> {
       });
       return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
     };
-    const parse = (s: string) => (s.match(/[\d.]+/g) ?? []).map(Number);
+    // A mixed colour is reported as `color(srgb 0.9 0.8 0.7)`, from 0 to 1.
+    const parse = (s: string) => {
+      const n = (s.match(/[\d.]+(?:e-?\d+)?/g) ?? []).map(Number);
+      return s.startsWith("color(srgb") ? n.map((v, i) => (i < 3 ? v * 255 : v)) : n;
+    };
     const bgOf = (el: Element | null): number[] => {
       while (el) {
         const c = parse(getComputedStyle(el).backgroundColor);

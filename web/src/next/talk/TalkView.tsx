@@ -10,6 +10,8 @@ import { HandoffAsk } from "../ui/AskView";
 import { BotMark } from "../ui/BotMark";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { WindowButtons } from "../ui/WindowBar";
+import type { World } from "../world/engine";
+import { WorldStage } from "../world/WorldStage";
 import "./talk.css";
 
 /** Said when the answer is taking a while, once for each thing asked. */
@@ -66,6 +68,12 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   const pause = useRef<number | undefined>(undefined);
   const markRef = useRef<HTMLSpanElement>(null);
   const mouthRef = useRef<HTMLSpanElement>(null);
+  const world = useRef<World | null>(null);
+  const [live, setLive] = useState(false);
+  const onWorld = useCallback((w: World | null) => {
+    world.current = w;
+    setLive(w !== null);
+  }, []);
   const wave = useRef<SVGPathElement>(null);
   const level = useRef(0);
   const wakeAnim = useRef<(() => void) | null>(null);
@@ -143,6 +151,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       onInterim: setInterim,
       onLevel: (n) => {
         level.current = n;
+        world.current?.setLevel(n > LEVEL_EPSILON ? Math.min(1, n) : 0);
         if (n > LEVEL_EPSILON) wakeAnim.current?.();
       },
       onTranscript: (text) => void heardRef.current(text),
@@ -313,7 +322,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
 
   return (
     <dialog
-      className="tm-talk"
+      className={`tm-talk ${live ? "is-live" : ""}`}
       aria-label={`Talk to ${botName}`}
       ref={dialog}
       data-testid="talk-view"
@@ -331,12 +340,13 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       <div className="tm-talk-heard">{interim || heard}</div>
 
       <div className="tm-talk-ground">
+        <WorldStage botId={botId} mode="talk" mood={mood} onWorld={onWorld} />
         <button type="button" className="tm-talk-bot" onClick={tap} aria-label={line}>
           <BotMark bot={bot} state={mood} size={220} markRef={markRef} mouthRef={mouthRef} />
         </button>
-        <svg className="tm-talk-line" viewBox="0 0 1000 80" preserveAspectRatio="none" aria-hidden>
+        {!live && <svg className="tm-talk-line" viewBox="0 0 1000 80" preserveAspectRatio="none" aria-hidden>
           <path ref={wave} d={FLAT} vectorEffect="non-scaling-stroke" />
-        </svg>
+        </svg>}
       </div>
 
       <div className="tm-talk-foot">

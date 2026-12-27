@@ -16,6 +16,7 @@
     "test:cloud": "node cloud/embed.mjs && playwright test --config cloud/playwright.config.ts"
   },
   "dependencies": {
+    "@fontsource-variable/gabarito": "^6.0.0",
     "@fontsource-variable/geist": "^5.3.0",
     "@fontsource-variable/manrope": "^5.3.0",
     "@fontsource/ubuntu-mono": "^5.3.0",

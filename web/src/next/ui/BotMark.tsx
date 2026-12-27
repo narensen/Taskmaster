@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, type CSSProperties, type ReactNode, type RefOb
 import type { Bot } from "../../api";
 import { botPalette } from "../store/humanize";
 import type { BotMoodState, BotShape } from "../store/types";
+import { usePortrait } from "../world/portraits";
 import { CHARACTERS } from "./characters";
 
 const DARK_EYES = "#151412";
@@ -214,6 +215,12 @@ export const BotMark = memo(function BotMark({
     return () => unregisterMark(el);
   }, [active, isRest]);
 
+  const palette = botPalette(bot);
+  const shape = shapeProp ?? palette.shape;
+  const fill = colorProp ?? palette.body;
+  // Small bots in lists are 3D stills. The large ones move, so they keep their parts.
+  const portrait = usePortrait(shape, fill, state, deleted || size >= 40 || Boolean(markRef));
+
   const setRootRef = (el: HTMLSpanElement | null) => {
     rootRef.current = el;
     if (markRef) markRef.current = el;
@@ -242,9 +249,21 @@ export const BotMark = memo(function BotMark({
     );
   }
 
-  const palette = botPalette(bot);
-  const shape = shapeProp ?? palette.shape;
-  const fill = colorProp ?? palette.body;
+  if (portrait) {
+    return (
+      <span
+        ref={setRootRef}
+        className={`tm-bot-mark is-${state} is-solid`}
+        data-bot-state={state}
+        data-character={shape}
+        style={{ "--mark-body": fill, "--mark-size": `${size}px` } as CSSProperties}
+        {...named}
+      >
+        <img className="tm-bot-portrait" src={portrait} alt="" draggable={false} />
+      </span>
+    );
+  }
+
   const { backTop, backSide, back, body, front, frontSide, frontTop, topOrigin, sideOrigin, eyes, mouth, pale } = CHARACTERS[shape];
   const x = eyes.x ?? 24;
   const ink = shape === "chad" ? "#FFFDF5" : pale ? DARK_EYES : eyeInk(fill);

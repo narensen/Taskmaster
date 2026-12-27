@@ -828,7 +828,8 @@ impl SupabaseBridge {
             if !claimed {
                 continue;
             }
-            let clear_payload = matches!(cmd.kind.as_str(), "t3_code.auth.finish" | "push.phone" | "voice.conversation");
+            let clear_payload = clears_payload(&cmd.kind);
+            let spoken = is_speech(&cmd.kind);
             let outcome = if matches!(cmd.kind.as_str(), "voice.duplex" | "voice.prepare") {
                 let relay = client.clone();
                 let machine = cfg.machine_id.clone();
@@ -866,12 +867,24 @@ impl SupabaseBridge {
                 execute_command(app, &cmd.kind, &cmd.payload_json).await
             };
             let finish_client = client.clone();
+            let late_client = client.clone();
             let cid = cmd.id;
+            let late_id = cid.clone();
             let _ = tokio::task::spawn_blocking(move || match outcome {
                 Ok(val) => finish_client.finish_command(&cid, clear_payload, true, Some(redact_json_value(val)), None),
                 Err(err) => finish_client.finish_command(&cid, clear_payload, false, None, Some(redact_text(&err))),
             })
             .await;
+            // One late write per spoken piece: the phone has read its answer long before this.
+            if spoken {
+                tokio::spawn(async move {
+                    tokio::time::sleep(SPEECH_KEPT).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        late_client.patch_row("tm_commands", &format!("id=eq.{late_id}"), &json!({"result_json": null}))
+                    })
+                    .await;
+                });
+            }
         }
 
         // 2.5 Merge any remote personal user memories saved from paired devices before pushing
@@ -2151,6 +2164,18 @@ async fn collect_snapshot(
     }
 }
 
+/// How long a phone may take to pick up what it said, or the voice that answers it.
+const SPEECH_KEPT: Duration = Duration::from_secs(60);
+
+fn is_speech(kind: &str) -> bool {
+    matches!(kind, "voice.transcribe" | "voice.speak")
+}
+
+/// Commands whose request must not stay in the relay table once it is answered.
+fn clears_payload(kind: &str) -> bool {
+    is_speech(kind) || matches!(kind, "t3_code.auth.finish" | "push.phone" | "voice.conversation")
+}
+
 fn redact_json_value(val: Value) -> Value {
     match val {
         Value::String(s) => Value::String(redact_text(&s)),
@@ -3343,6 +3368,15 @@ mod tests {
             hash_pairing_code("hello"),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn a_recording_does_not_stay_in_the_relay() {
+        for kind in ["voice.transcribe", "voice.speak"] {
+            assert!(is_speech(kind) && clears_payload(kind), "{kind}");
+        }
+        assert!(clears_payload("voice.conversation") && !is_speech("voice.conversation"));
+        assert!(!clears_payload("project.open"));
     }
 
     #[test]

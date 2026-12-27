@@ -551,6 +551,7 @@ async fn start_server(args: &ServeArgs, bind: SocketAddr) -> anyhow::Result<Serv
     options.holder = holder();
     options.push = tm_daemon::push::default_path();
     options.supabase = tm_daemon::supabase::default_path();
+    options.phone_link = tm_daemon::phone_link::default_path();
     options.offline = args.offline || tm_daemon::settings::offline_env_enabled();
     let offline = options.offline;
     let server = Server::serve(options).await?;

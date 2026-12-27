@@ -186,6 +186,12 @@ pub trait Auth: Send + Sync {
         Ok(None)
     }
 
+    /// Whether `code` is a one-time code still waiting for its device. Looking does not use it up,
+    /// and a wrong one is not counted.
+    fn offered(&self, _code: &str) -> bool {
+        false
+    }
+
     /// A token for a device that cannot open a link, such as an outside agent, made for a
     /// person who is already signed in. `None` when this way in cannot make one.
     fn mint(&self, _label: &str, _kind: &str) -> anyhow::Result<Option<String>> {
@@ -347,6 +353,10 @@ impl Auth for AnyAuth {
             }
         }
         Ok(None)
+    }
+
+    fn offered(&self, code: &str) -> bool {
+        self.0.iter().any(|auth| auth.offered(code))
     }
 
     fn mint(&self, label: &str, kind: &str) -> anyhow::Result<Option<String>> {
@@ -527,6 +537,14 @@ impl Auth for PairingAuth {
         }
         offers.push(offer.clone());
         Ok(Some(offer))
+    }
+
+    fn offered(&self, code: &str) -> bool {
+        let given = code.trim().to_uppercase();
+        let offers = self.offers.lock().unwrap();
+        offers.iter().fold(false, |found, offer| {
+            found | (offer.expires > Instant::now() && same(given.as_bytes(), offer.code.as_bytes()))
+        })
     }
 
     fn mint(&self, label: &str, kind: &str) -> anyhow::Result<Option<String>> {

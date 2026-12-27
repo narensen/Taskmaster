@@ -31,6 +31,9 @@ def outside():
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
     env.update(HOME=home, XDG_RUNTIME_DIR=str(run), XDG_CONFIG_HOME=home + "/c", XDG_DATA_HOME=home + "/d", XDG_CACHE_HOME=home + "/k", GSETTINGS_BACKEND="memory", NO_AT_BRIDGE="1",
                WEBKIT_SKIA_ENABLE_CPU_RENDERING="1" if a.cpu else "0", WEBKIT_SKIA_GPU_PAINTING_THREADS="0")
+    if not a.cpu and Path("/proc/driver/nvidia/version").exists() and os.environ.get("WEBKIT_DISABLE_DMABUF_RENDERER") not in ("1", "true"):
+        env.setdefault("WEBKIT_FORCE_DMABUF_RENDERER", "1")
+        env.setdefault("GDK_GL", "always")
     if not a.cap60:
         subprocess.run(["cc", "-shared", "-fPIC", "-o", home + "/vblank.so", str(HERE / "vblank.c"), "-ldl"], check=True)
         env["TM_FPS_HZ"] = str(a.hz)
@@ -79,6 +82,35 @@ def inside():
     ucm.connect("script-message-received::bench", heard)
     view.connect("web-process-terminated", lambda *_: (out.update(error="the web process crashed"), Gtk.main_quit()))
     win = Gtk.Window(); win.set_decorated(False); win.fullscreen(); win.add(view); win.show_all()
+    if os.environ.get("GDK_GL") == "always":
+        import ctypes
+        class _PyGBoxed(ctypes.Structure):
+            _fields_ = [("ob_refcnt", ctypes.c_ssize_t), ("ob_type", ctypes.c_void_p), ("boxed", ctypes.c_void_p)]
+        class _TimingsLayout(ctypes.Structure):
+            _fields_ = [("ref_count", ctypes.c_uint32), ("_pad", ctypes.c_uint32), ("frame_counter", ctypes.c_int64), ("cookie", ctypes.c_uint64), ("frame_time", ctypes.c_int64), ("drawn_time", ctypes.c_int64), ("request_time", ctypes.c_int64), ("presentation_time", ctypes.c_int64), ("refresh_interval", ctypes.c_int64), ("predicted_presentation_time", ctypes.c_int64)]
+        layout_ok = [True]
+        def _sync_fc():
+            gw = win.get_window()
+            if not gw: return True
+            fc = gw.get_frame_clock()
+            def _after(clock):
+                if not layout_ok[0]: return
+                t = clock.get_current_timings()
+                if t is None or t.get_refresh_interval() != 0: return
+                mon = gw.get_display().get_monitor_at_window(gw)
+                hz = mon.get_refresh_rate() if mon else 0
+                if hz <= 60_000: return
+                ptr = _PyGBoxed.from_address(id(t)).boxed
+                raw = _TimingsLayout.from_address(ptr)
+                if raw.frame_counter == t.get_frame_counter() and raw.frame_time == t.get_frame_time() and raw.presentation_time == t.get_presentation_time() and raw.refresh_interval == 0 and raw.predicted_presentation_time == t.get_predicted_presentation_time():
+                    iv = 1_000_000_000 // hz
+                    raw.refresh_interval = iv
+                    if t.get_refresh_interval() != iv: layout_ok[0] = False
+                else:
+                    layout_ok[0] = False
+            fc.connect("after-paint", _after)
+            return False
+        GLib.timeout_add(50, _sync_fc)
     view.load_uri(f"http://127.0.0.1:{port}/")
     if a.shot: GLib.timeout_add(7000, lambda: view.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, 0, None, lambda v, r: v.get_snapshot_finish(r).write_to_png(a.shot)) and False)
     GLib.timeout_add_seconds(100, lambda: (out.update(error="too slow"), Gtk.main_quit()) and False)

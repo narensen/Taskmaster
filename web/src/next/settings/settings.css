@@ -882,3 +882,33 @@
     min-width: 0;
   }
 }
+
+/* Per-bot engine, model, and backup picker grid (solid paper, single border, no shadow+border). */
+.tm-bot-engine-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 12px;
+  align-items: end;
+}
+
+.tm-bot-engine-grid .tm-settings-field {
+  min-width: 0;
+}
+
+.tm-bot-engine-row.is-highlighted {
+  background: var(--surface-subtle);
+  border-radius: var(--radius-md, 14px);
+  padding-inline: 12px;
+}
+
+.tm-bot-engine-note {
+  margin: 2px 0 0;
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+}
+
+@media (max-width: 768px) {
+  .tm-bot-engine-grid {
+    grid-template-columns: 1fr;
+  }
+}

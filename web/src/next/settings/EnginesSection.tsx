@@ -3,6 +3,7 @@ import { ExternalLink, RefreshCw, Square } from "lucide-react";
 import {
   api,
   followJob,
+  type Bot,
   type ComputerSettings,
   type Provider,
   type ProviderStatus,
@@ -10,8 +11,14 @@ import {
   type SetupJob,
 } from "../../api";
 import { ProviderLogo, providerName } from "../../providers/logos";
-import { store } from "../store/clientStore";
+import { store, useStore } from "../store/clientStore";
 import { QuickReplies } from "./QuickReplies";
+import {
+  isChatOnlyModel,
+  nextModelForEngineChange,
+  partitionEngines,
+  type EngineEntry,
+} from "./enginesLogic";
 import {
   CopyAction,
   SectionEmpty,
@@ -19,18 +26,6 @@ import {
   SectionLoading,
   SettingSubsection,
 } from "./sectionShared";
-
-const ENGINE_ORDER = ["claude", "grok", "agy", "codex", "opencode", "openrouter"];
-
-interface EngineEntry {
-  id: string;
-  name: string;
-  installed: boolean;
-  status?: ProviderStatus;
-  catalog?: Provider;
-  usage?: ProviderUsageEntry;
-  activeJob?: SetupJob;
-}
 
 function formatResetPhrase(raw?: string): string | null {
   if (!raw?.trim()) return null;
@@ -292,7 +287,9 @@ function InstalledEngineRow({
   }, [entry.activeJob]);
 
   const limitSentence = formatLimitSentence(entry.usage);
-  const needsSignIn = signedIn === false || (isApiKeyEngine && signedIn !== true);
+  const needsSignIn = !entry.local && (signedIn === false || (isApiKeyEngine && signedIn !== true));
+  const chosenModelObj = models.find((m) => m.id === selectedModel);
+  const chosenChatOnly = isChatOnlyModel(chosenModelObj);
 
   const startSignIn = async () => {
     if (isApiKeyEngine) {
@@ -356,14 +353,15 @@ function InstalledEngineRow({
     }
   };
 
-  const signInText =
-    signedIn === true
+  const signInText = entry.local
+    ? entry.status?.account || "Running locally"
+    : signedIn === true
       ? entry.status?.account
         ? `Signed in as ${entry.status.account}`
         : "Signed in"
       : signedIn === false
         ? "Not signed in"
-        : "Sign-in status not reported";
+        : "Sign-in status not known";
 
   return (
     <div className="tm-setting-row-block" data-testid={`engine-row-${entry.id}`}>
@@ -477,6 +475,7 @@ function InstalledEngineRow({
                 {models.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name || m.id}
+                    {isChatOnlyModel(m) ? " (chat only)" : ""}
                   </option>
                 ))}
               </select>
@@ -493,6 +492,11 @@ function InstalledEngineRow({
               Cancel
             </button>
           </div>
+          {chosenChatOnly && (
+            <p className="tm-bot-engine-note" data-testid={`engine-chat-only-${entry.id}`}>
+              Chat only, cannot use the computer
+            </p>
+          )}
           {isApiKeyEngine && (
             <div className="tm-setting-actions">
               <button
@@ -519,7 +523,161 @@ function InstalledEngineRow({
   );
 }
 
+function BotEngineRow({
+  bot,
+  installed,
+  catalogById,
+  defaultHarness,
+  highlighted,
+}: {
+  bot: Bot;
+  installed: EngineEntry[];
+  catalogById: Map<string, Provider>;
+  defaultHarness: string;
+  highlighted: boolean;
+}) {
+  const rowRef = useRef<HTMLDivElement>(null);
+  const [saving, setSaving] = useState(false);
+  const [rowError, setRowError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (highlighted && rowRef.current) {
+      rowRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [highlighted]);
+
+  const botHarness = bot.harness || "";
+  const effectiveEngine = botHarness || defaultHarness;
+  const effectiveCatalog = catalogById.get(effectiveEngine);
+  const models = effectiveCatalog?.models ?? [];
+  const catalogDefault = models.find((m) => m.default);
+  const botModel = bot.model || "";
+  const botBackup = bot.backup_harness || "";
+
+  const selectedModelObj = models.find((m) => m.id === botModel) ?? (botModel ? undefined : catalogDefault);
+  const showChatOnly = isChatOnlyModel(selectedModelObj);
+
+  const defaultLabel = defaultHarness
+    ? `Same as default (${providerName(defaultHarness)})`
+    : "Same as default";
+
+  const savePatch = async (patch: { harness?: string; model?: string; backup_harness?: string }) => {
+    setSaving(true);
+    setRowError(null);
+    const updated = await store.updateBot(bot.id, patch);
+    setSaving(false);
+    if (!updated) {
+      setRowError(`Couldn’t save engine settings for ${bot.name}. Try again.`);
+    }
+  };
+
+  const handleEngineChange = (nextEngine: string) => {
+    const nextModel = nextModelForEngineChange(botModel, botHarness, nextEngine, catalogById);
+    const nextBackup = botBackup && botBackup === nextEngine ? "" : botBackup;
+    void savePatch({
+      harness: nextEngine,
+      model: nextModel,
+      ...(nextBackup !== botBackup ? { backup_harness: nextBackup } : {}),
+    });
+  };
+
+  return (
+    <div
+      ref={rowRef}
+      className={`tm-setting-row-block tm-bot-engine-row ${highlighted ? "is-highlighted" : ""}`}
+      data-testid={`bot-engine-row-${bot.id}`}
+    >
+      <div className="tm-setting-label">
+        <span>{bot.name}</span>
+      </div>
+
+      <div className="tm-bot-engine-grid">
+        <label className="tm-settings-field" htmlFor={`bot-engine-${bot.id}`}>
+          <span>Engine</span>
+          <select
+            id={`bot-engine-${bot.id}`}
+            className="tm-select"
+            value={botHarness}
+            disabled={saving}
+            onChange={(e) => handleEngineChange(e.target.value)}
+            data-testid={`bot-engine-select-${bot.id}`}
+          >
+            <option value="">{defaultLabel}</option>
+            {botHarness && !installed.some((e) => e.id === botHarness) && (
+              <option value={botHarness}>{providerName(botHarness)}</option>
+            )}
+            {installed.map((entry) => (
+              <option key={entry.id} value={entry.id}>
+                {entry.name}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="tm-settings-field" htmlFor={`bot-model-${bot.id}`}>
+          <span>Model</span>
+          <select
+            id={`bot-model-${bot.id}`}
+            className="tm-select"
+            value={botModel}
+            disabled={saving}
+            onChange={(e) => void savePatch({ model: e.target.value })}
+            data-testid={`bot-model-select-${bot.id}`}
+          >
+            <option value="">
+              {catalogDefault
+                ? `Engine default (${catalogDefault.name || catalogDefault.id})`
+                : "Engine default"}
+            </option>
+            {botModel && !models.some((m) => m.id === botModel) && (
+              <option value={botModel}>{botModel}</option>
+            )}
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name || m.id}
+                {isChatOnlyModel(m) ? " (chat only)" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="tm-settings-field" htmlFor={`bot-backup-${bot.id}`}>
+          <span>If it fails, use</span>
+          <select
+            id={`bot-backup-${bot.id}`}
+            className="tm-select"
+            value={botBackup}
+            disabled={saving}
+            onChange={(e) => void savePatch({ backup_harness: e.target.value })}
+            data-testid={`bot-backup-select-${bot.id}`}
+          >
+            <option value="">None</option>
+            {botBackup && !installed.some((e) => e.id === botBackup) && (
+              <option value={botBackup}>{providerName(botBackup)}</option>
+            )}
+            {installed
+              .filter((entry) => entry.id !== effectiveEngine)
+              .map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {entry.name}
+                </option>
+              ))}
+          </select>
+        </label>
+      </div>
+
+      {showChatOnly && (
+        <p className="tm-bot-engine-note" data-testid={`bot-model-chat-only-${bot.id}`}>
+          Chat only, cannot use the computer
+        </p>
+      )}
+      {rowError && <SectionError message={rowError} />}
+    </div>
+  );
+}
+
 export function EnginesSection() {
+  const bots = useStore((s) => s.bots);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -529,102 +687,118 @@ export function EnginesSection() {
   const [jobs, setJobs] = useState<SetupJob[]>([]);
   const [usageList, setUsageList] = useState<ProviderUsageEntry[]>([]);
   const [computerSettings, setComputerSettings] = useState<ComputerSettings | null>(null);
+  const loadGenRef = useRef(0);
 
-  const load = useCallback(async (fresh = false) => {
+  const highlightedBotId = useMemo(() => {
+    if (typeof window === "undefined") return null;
+    return new URLSearchParams(window.location.search).get("bot");
+  }, []);
+
+  const load = useCallback((fresh = false) => {
+    const gen = ++loadGenRef.current;
     if (fresh) setRefreshing(true);
     else setLoading(true);
     setError(null);
     setPartialError(null);
 
-    // One batch of requests per open section (no background polling).
-    const [setupRes, catalogRes, usageRes, compRes] = await Promise.allSettled([
-      api.setup(),
-      api.providers(undefined, fresh),
-      api.providerUsage(),
-      api.computerSettings(),
-    ]);
+    // Progressive loading: render as soon as either /api/setup or /api/providers answers,
+    // and fill in the rest in place without waiting for all four calls.
+    let setupState: "pending" | "ok" | "err" = "pending";
+    let catalogState: "pending" | "ok" | "err" = "pending";
+    let settled = 0;
 
-    const setupOk = setupRes.status === "fulfilled";
-    const catalogOk = catalogRes.status === "fulfilled";
+    const onOneDone = () => {
+      if (loadGenRef.current !== gen) return;
+      settled += 1;
+      if (settled >= 4) {
+        setRefreshing(false);
+      }
+      if (setupState === "ok" || catalogState === "ok") {
+        setLoading(false);
+      } else if (setupState === "err" && catalogState === "err") {
+        setError("Couldn’t load AI engines on this computer.");
+        setLoading(false);
+      }
+    };
 
-    if (!setupOk && !catalogOk) {
-      setError("Couldn’t load AI engines on this computer.");
-      setLoading(false);
-      setRefreshing(false);
-      return;
-    }
+    (fresh ? api.setupFresh() : api.setup())
+      .then((res) => {
+        if (loadGenRef.current !== gen) return;
+        setupState = "ok";
+        setStatuses(res.providers);
+        setJobs(res.jobs);
+        onOneDone();
+      })
+      .catch(() => {
+        if (loadGenRef.current !== gen) return;
+        setupState = "err";
+        if (catalogState === "ok") {
+          setPartialError("Couldn’t check sign-in status for every engine.");
+        }
+        onOneDone();
+      });
 
-    if (setupOk) {
-      setStatuses(setupRes.value.providers);
-      setJobs(setupRes.value.jobs);
-    } else {
-      setPartialError("Couldn’t check sign-in status for every engine.");
-    }
+    api
+      .providers(undefined, fresh)
+      .then((list) => {
+        if (loadGenRef.current !== gen) return;
+        catalogState = "ok";
+        setCatalog(list);
+        if (setupState === "err") {
+          setPartialError("Couldn’t check sign-in status for every engine.");
+        }
+        onOneDone();
+      })
+      .catch(() => {
+        if (loadGenRef.current !== gen) return;
+        catalogState = "err";
+        if (setupState === "ok") {
+          setPartialError("Couldn’t load the model list for every engine.");
+        }
+        onOneDone();
+      });
 
-    if (catalogOk) {
-      setCatalog(catalogRes.value);
-    } else {
-      setPartialError("Couldn’t load the model list for every engine.");
-    }
+    api
+      .providerUsage()
+      .then((res) => {
+        if (loadGenRef.current !== gen) return;
+        setUsageList(res.usage ?? []);
+        onOneDone();
+      })
+      .catch(() => {
+        onOneDone();
+      });
 
-    if (usageRes.status === "fulfilled") {
-      setUsageList(usageRes.value.usage ?? []);
-    }
-    if (compRes.status === "fulfilled") {
-      setComputerSettings(compRes.value);
-    }
-
-    setLoading(false);
-    setRefreshing(false);
+    api
+      .computerSettings()
+      .then((res) => {
+        if (loadGenRef.current !== gen) return;
+        setComputerSettings(res);
+        onOneDone();
+      })
+      .catch(() => {
+        onOneDone();
+      });
   }, []);
 
   useEffect(() => {
-    void load(false);
+    load(false);
   }, [load]);
 
   // Frequency x cardinality: 1 section load x N engines (N <= ~10), O(1) Map lookups per row.
-  const { installed, notInstalled } = useMemo(() => {
-    const statusById = new Map(statuses.map((s) => [s.id, s]));
-    const catalogById = new Map(catalog.map((p) => [p.id, p]));
-    const usageById = new Map(usageList.map((u) => [u.provider, u]));
-    const jobById = new Map(
-      jobs.filter((j) => j.kind === "provider").map((j) => [j.target, j]),
-    );
+  const { installed, notInstalled } = useMemo(
+    () => partitionEngines(statuses, catalog, usageList, jobs, (id) => providerName(id, id)),
+    [statuses, catalog, usageList, jobs],
+  );
 
-    const allIds = new Set([...statusById.keys(), ...catalogById.keys()]);
-    const orderedIds = [
-      ...ENGINE_ORDER.filter((id) => allIds.has(id)),
-      ...[...allIds].filter((id) => !ENGINE_ORDER.includes(id)),
-    ];
-
-    const inst: EngineEntry[] = [];
-    const missing: EngineEntry[] = [];
-
-    for (const id of orderedIds) {
-      const status = statusById.get(id);
-      const cat = catalogById.get(id);
-      const isInstalled = status?.installed ?? cat?.installed ?? false;
-      const entry: EngineEntry = {
-        id,
-        name: status?.name || cat?.name || providerName(id, id),
-        installed: isInstalled,
-        status,
-        catalog: cat,
-        usage: usageById.get(id),
-        activeJob: jobById.get(id),
-      };
-      if (isInstalled) inst.push(entry);
-      else missing.push(entry);
-    }
-    return { installed: inst, notInstalled: missing };
-  }, [statuses, catalog, usageList, jobs]);
+  const catalogById = useMemo(() => new Map(catalog.map((p) => [p.id, p])), [catalog]);
 
   if (loading) {
     return <SectionLoading label="Checking installed engines…" />;
   }
 
   if (error) {
-    return <SectionError message={error} onRetry={() => void load(false)} />;
+    return <SectionError message={error} onRetry={() => load(false)} />;
   }
 
   if (installed.length === 0 && notInstalled.length === 0) {
@@ -638,7 +812,7 @@ export function EnginesSection() {
 
   return (
     <div className="tm-settings-section-body" data-testid="settings-engines">
-      {partialError && <SectionError message={partialError} onRetry={() => void load(true)} />}
+      {partialError && <SectionError message={partialError} onRetry={() => load(true)} />}
 
       <SettingSubsection
         title="Installed"
@@ -648,7 +822,7 @@ export function EnginesSection() {
             type="button"
             className="tm-btn-text"
             disabled={refreshing}
-            onClick={() => void load(true)}
+            onClick={() => load(true)}
             data-testid="engines-refresh"
           >
             <RefreshCw size={13} strokeWidth={1.7} aria-hidden />
@@ -670,24 +844,47 @@ export function EnginesSection() {
                 entry={entry}
                 computerSettings={computerSettings}
                 onSavedSettings={setComputerSettings}
-                onReload={() => void load(true)}
+                onReload={() => load(true)}
               />
             ))}
           </div>
         )}
       </SettingSubsection>
 
+      {bots.length > 0 && (
+        <SettingSubsection
+          title="Bots"
+          description="Pick an engine, model, and backup for each bot."
+          testId="engines-bots"
+        >
+          <div className="tm-setting-group">
+            {/* Frequency x cardinality: rendered once for B bots (typically <= 10). */}
+            {bots.map((bot) => (
+              <BotEngineRow
+                key={bot.id}
+                bot={bot}
+                installed={installed}
+                catalogById={catalogById}
+                defaultHarness={computerSettings?.default_harness ?? ""}
+                highlighted={highlightedBotId === bot.id}
+              />
+            ))}
+          </div>
+        </SettingSubsection>
+      )}
+
       <QuickReplies />
 
       {notInstalled.length > 0 && (
         <SettingSubsection
           title="Not installed"
-          description="Run an engine’s install command in a terminal, then check again."
+          description="Run an engine’s install or start command in a terminal, then check again."
           testId="engines-not-installed"
         >
           <div className="tm-setting-group">
             {notInstalled.map((entry) => {
               const cmd = entry.catalog?.install?.trim() || "";
+              const isPlainHint = entry.local && cmd.includes("Start ");
               return (
                 <div key={entry.id} className="tm-setting-row-block" data-testid={`engine-missing-${entry.id}`}>
                   <div className="tm-setting-label">
@@ -695,18 +892,26 @@ export function EnginesSection() {
                     <span>{entry.name}</span>
                   </div>
                   {cmd ? (
-                    <div className="tm-settings-cmd-line">
-                      <code className="tm-settings-code">{cmd}</code>
-                      <CopyAction
-                        text={cmd}
-                        label="Copy command"
-                        ariaLabel={`Copy install command for ${entry.name}`}
-                        onCopied={() => store.pushNotice(`${entry.name} install command copied.`)}
-                        testId={`engine-copy-${entry.id}`}
-                      />
-                    </div>
+                    isPlainHint ? (
+                      <p className="tm-setting-desc">{cmd}</p>
+                    ) : (
+                      <div className="tm-settings-cmd-line">
+                        <code className="tm-settings-code">{cmd}</code>
+                        <CopyAction
+                          text={cmd}
+                          label="Copy command"
+                          ariaLabel={`Copy command for ${entry.name}`}
+                          onCopied={() => store.pushNotice(`${entry.name} command copied.`)}
+                          testId={`engine-copy-${entry.id}`}
+                        />
+                      </div>
+                    )
                   ) : (
-                    <p className="tm-setting-desc">No install command reported for this engine.</p>
+                    <p className="tm-setting-desc">
+                      {entry.local
+                        ? "Start this local server on this computer, then check again."
+                        : "No install command reported for this engine."}
+                    </p>
                   )}
                 </div>
               );

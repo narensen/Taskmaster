@@ -174,6 +174,19 @@ pub fn parent_session_vars() -> Vec<String> {
 /// Every harness Taskmaster can drive, by the name used on the command line.
 pub const HARNESSES: [&str; 6] = ["claude", "agy", "grok", "codex", "opencode", "openrouter"];
 
+/// Local LLM servers that Taskmaster probes and exposes as engines when reachable.
+pub const LOCAL_PROVIDERS: [&str; 3] = ["ollama", "lmstudio", "vllm"];
+
+/// True when `id` is one of the built-in local LLM servers.
+pub fn is_local_provider(id: &str) -> bool {
+    LOCAL_PROVIDERS.contains(&id)
+}
+
+/// True when `id` is either a built-in CLI/API harness or a built-in local LLM server.
+pub fn is_known_provider(id: &str) -> bool {
+    HARNESSES.contains(&id) || LOCAL_PROVIDERS.contains(&id)
+}
+
 /// The one name a built-in provider is stored and looked up by. An adapter's own `id` is
 /// spelled differently, and saving that once sent a scheduled job to the wrong program.
 pub fn canonical_name(name: &str) -> &str {

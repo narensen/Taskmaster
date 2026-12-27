@@ -234,6 +234,8 @@ pub fn parse_openrouter_models(text: &str) -> anyhow::Result<Vec<ModelChoice>> {
             id: id.to_string(),
             name: name.to_string(),
             default: id == DEFAULT_MODEL,
+            capabilities: None,
+            context_length: None,
         });
     }
     if out.is_empty() {
@@ -543,10 +545,10 @@ async fn discover_mcp_tools(dict: &DictionaryAccess) -> Vec<Value> {
     .unwrap_or_default()
 }
 
-struct McpToolReply {
-    text: String,
+pub(crate) struct McpToolReply {
+    pub(crate) text: String,
     /// `(mime_type, base64_data)` images returned by multimodal MCP tools like `computer_screen`.
-    images: Vec<(String, String)>,
+    pub(crate) images: Vec<(String, String)>,
 }
 
 /// Invoke one tool on the daemon's MCP server (`task.dictionary`).
@@ -693,12 +695,12 @@ pub(crate) async fn discover_mcp_tools_pub(dict: &DictionaryAccess) -> (Vec<Valu
     (schemas, names)
 }
 
-pub(crate) async fn call_mcp_tool_pub(
+pub(crate) async fn call_mcp_tool_reply_pub(
     dict: &DictionaryAccess,
     name: &str,
     arguments: Value,
-) -> anyhow::Result<String> {
-    call_mcp_tool(dict, name, arguments).await.map(|r| r.text)
+) -> anyhow::Result<McpToolReply> {
+    call_mcp_tool(dict, name, arguments).await
 }
 
 fn safe_join(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {

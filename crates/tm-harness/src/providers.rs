@@ -27,6 +27,13 @@ pub struct ModelChoice {
     /// Set when the provider itself marks this model as its default.
     #[serde(default)]
     pub default: bool,
+    /// Capabilities reported by the server (e.g. `"tools"`, `"vision"`, `"completion"`).
+    /// `None` when the provider does not report capabilities; never guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    /// Reported context window length in tokens, when the server provides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
 }
 
 /// What the UI needs in order to install a harness and let someone pick a model.
@@ -157,21 +164,50 @@ pub(crate) fn spec(id: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|spec| spec.id == id)
 }
 
-/// Ask every harness which models it offers right now.
+/// Short "how to start" instruction shown when a local LLM server is not answering.
+pub fn local_server_hint(id: &str) -> &'static str {
+    match id {
+        "ollama" => "ollama serve",
+        "lmstudio" => "Start LM Studio's local server on port 1234",
+        "vllm" => "vllm serve <model> --port 8000",
+        _ => "",
+    }
+}
+
+/// Ask every harness (and reachable local LLM server) which models it offers right now.
 pub async fn provider_reports() -> Vec<ProviderReport> {
-    let (claude, agy, grok, codex, opencode, openrouter) = tokio::join!(
+    let (claude, agy, grok, codex, opencode, openrouter, ollama, lmstudio, vllm) = tokio::join!(
         provider_report("claude"),
         provider_report("agy"),
         provider_report("grok"),
         provider_report("codex"),
         provider_report("opencode"),
         provider_report("openrouter"),
+        provider_report("ollama"),
+        provider_report("lmstudio"),
+        provider_report("vllm"),
     );
-    vec![claude, agy, grok, codex, opencode, openrouter]
+    vec![claude, agy, grok, codex, opencode, openrouter, ollama, lmstudio, vllm]
 }
 
 /// What to show for a harness that has not answered yet.
 pub fn slow_report(id: &str) -> ProviderReport {
+    if crate::is_local_provider(id) {
+        let name = crate::native_agent::all_profiles()
+            .into_iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name)
+            .unwrap_or_else(|| id.to_string());
+        return ProviderReport {
+            id: id.to_string(),
+            name: name.clone(),
+            installed: false,
+            install: local_server_hint(id).to_string(),
+            login: String::new(),
+            models: Vec::new(),
+            error: Some(format!("{name} is slow to answer. Its models will show here when it does.")),
+        };
+    }
     match PROVIDERS.iter().find(|spec| spec.id == id) {
         Some(spec) => {
             let why = format!("{} is slow to answer. Its models will show here when it does.", spec.name);
@@ -189,8 +225,210 @@ pub fn slow_report(id: &str) -> ProviderReport {
     }
 }
 
+/// Parse Ollama's `/api/tags` JSON into [`ModelChoice`] entries with real capabilities & context length.
+pub fn parse_ollama_tags(text: &str, default_model: &str) -> anyhow::Result<Vec<ModelChoice>> {
+    let val: Value = serde_json::from_str(text.trim()).context("Ollama /api/tags is not JSON")?;
+    let Some(arr) = val.get("models").and_then(Value::as_array) else {
+        bail!("Ollama /api/tags has no `models` array");
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || out.iter().any(|m: &ModelChoice| m.id == id) {
+            continue;
+        }
+        let capabilities = item
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|caps| {
+                caps.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|caps| !caps.is_empty());
+        let context_length = item
+            .pointer("/details/context_length")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+        out.push(ModelChoice {
+            id: id.to_string(),
+            name: id.to_string(),
+            default: id == default_model,
+            capabilities,
+            context_length,
+        });
+    }
+    if !out.is_empty() && !out.iter().any(|m| m.default) {
+        out[0].default = true;
+    }
+    Ok(out)
+}
+
+/// Parse an OpenAI-compatible `/v1/models` JSON response (LM Studio, vLLM).
+/// Does not guess capabilities when the server does not report them.
+pub fn parse_local_openai_models(text: &str, default_model: &str) -> anyhow::Result<Vec<ModelChoice>> {
+    let val: Value = serde_json::from_str(text.trim()).context("local /models response is not JSON")?;
+    let Some(arr) = val.get("data").and_then(Value::as_array) else {
+        bail!("local /models response has no `data` array");
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || out.iter().any(|m: &ModelChoice| m.id == id) {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(id);
+        let capabilities = item
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|caps| {
+                caps.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|caps| !caps.is_empty());
+        let context_length = item
+            .get("context_length")
+            .or_else(|| item.get("max_model_len"))
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+        out.push(ModelChoice {
+            id: id.to_string(),
+            name: name.to_string(),
+            default: id == default_model,
+            capabilities,
+            context_length,
+        });
+    }
+    if !out.is_empty() && !out.iter().any(|m| m.default) {
+        out[0].default = true;
+    }
+    Ok(out)
+}
+
+async fn local_provider_report(id: &str) -> ProviderReport {
+    let profile = crate::native_agent::all_profiles()
+        .into_iter()
+        .find(|p| p.id == id);
+    let hint = local_server_hint(id).to_string();
+    let Some(profile) = profile else {
+        return ProviderReport {
+            id: id.to_string(),
+            name: id.to_string(),
+            installed: false,
+            install: hint,
+            login: String::new(),
+            models: Vec::new(),
+            error: None,
+        };
+    };
+    let name = profile.name.clone();
+    let probed = tokio::task::spawn_blocking(move || probe_local_provider_sync(&profile))
+        .await
+        .ok()
+        .flatten();
+    match probed {
+        Some(models) => {
+            let error = if models.is_empty() {
+                Some(format!("{name} is running, but no models are loaded yet."))
+            } else {
+                None
+            };
+            ProviderReport {
+                id: id.to_string(),
+                name,
+                installed: true,
+                install: hint,
+                login: String::new(),
+                models,
+                error,
+            }
+        }
+        None => ProviderReport {
+            id: id.to_string(),
+            name,
+            installed: false,
+            install: hint,
+            login: String::new(),
+            models: Vec::new(),
+            error: None,
+        },
+    }
+}
+
+fn probe_local_provider_sync(profile: &crate::native_agent::NativeProviderProfile) -> Option<Vec<ModelChoice>> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(300))
+        .timeout(Duration::from_millis(1500))
+        .build();
+    let trimmed = profile.base_url.trim_end_matches('/');
+    if profile.id == "ollama" {
+        let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+        let resp = agent.get(&format!("{root}/api/tags")).call().ok()?;
+        let text = resp.into_string().ok()?;
+        let mut models = parse_ollama_tags(&text, &profile.default_model).ok()?;
+        // If an older Ollama omits `capabilities` in /api/tags, try /api/show briefly for models missing it.
+        for m in models.iter_mut().take(8) {
+            if (m.capabilities.is_none() || m.context_length.is_none())
+                && let Ok(show_resp) = agent
+                    .post(&format!("{root}/api/show"))
+                    .set("Content-Type", "application/json")
+                    .send_json(serde_json::json!({ "model": m.id }))
+                && let Ok(val) = show_resp.into_json::<Value>()
+            {
+                if m.capabilities.is_none()
+                    && let Some(caps) = val.get("capabilities").and_then(Value::as_array)
+                {
+                    let list: Vec<String> = caps
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !list.is_empty() {
+                        m.capabilities = Some(list);
+                    }
+                }
+                if m.context_length.is_none()
+                    && let Some(info) = val.get("model_info").and_then(Value::as_object)
+                {
+                    m.context_length = info
+                        .iter()
+                        .find(|(k, _)| k.ends_with(".context_length"))
+                        .and_then(|(_, v)| v.as_u64())
+                        .filter(|&n| n > 0);
+                }
+            }
+        }
+        return Some(models);
+    }
+    let resp = agent.get(&format!("{trimmed}/models")).call().ok()?;
+    let text = resp.into_string().ok()?;
+    let models = parse_local_openai_models(&text, &profile.default_model).ok()?;
+    Some(models)
+}
+
 /// Ask one harness which models it offers right now.
 pub async fn provider_report(id: &str) -> ProviderReport {
+    if crate::is_local_provider(id) {
+        return local_provider_report(id).await;
+    }
     let Some(spec) = PROVIDERS.iter().find(|spec| spec.id == id) else {
         return ProviderReport {
             id: id.to_string(),
@@ -422,6 +660,8 @@ fn push_model(out: &mut Vec<ModelChoice>, id: &str, name: &str, default: bool) {
         id: id.to_string(),
         name: if name.is_empty() { id.to_string() } else { name.to_string() },
         default,
+        capabilities: None,
+        context_length: None,
     });
 }
 
@@ -620,8 +860,8 @@ claude-sonnet-4-6\tClaude Sonnet 4.6
         assert_eq!(
             models,
             vec![
-                ModelChoice { id: "gemini-3.8-flash-high".into(), name: "Gemini 3.8 Flash High".into(), default: false },
-                ModelChoice { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), default: false },
+                ModelChoice { id: "gemini-3.8-flash-high".into(), name: "Gemini 3.8 Flash High".into(), default: false, capabilities: None, context_length: None },
+                ModelChoice { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), default: false, capabilities: None, context_length: None },
             ]
         );
     }
@@ -739,7 +979,7 @@ claude-sonnet-4-6\tClaude Sonnet 4.6
             installed: true,
             install: "curl -fsSL https://x.ai/cli/install.sh | bash".into(),
             login: "grok login".into(),
-            models: vec![ModelChoice { id: "grok-4.7".into(), name: "grok-4.7".into(), default: true }],
+            models: vec![ModelChoice { id: "grok-4.7".into(), name: "grok-4.7".into(), default: true, capabilities: None, context_length: None }],
             error: None,
         };
         let json = serde_json::to_value(&report).unwrap();
@@ -762,6 +1002,68 @@ claude-sonnet-4-6\tClaude Sonnet 4.6
         let found = newest_json(&dir, Some("-cc.json")).unwrap();
         assert_eq!(found.file_name().unwrap(), "saved-cc.json");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ollama_tags_preserve_real_capabilities_and_context_length() {
+        let json = r#"{
+            "models": [
+                {
+                    "name": "qwen3.5:4b",
+                    "details": { "context_length": 262144 },
+                    "capabilities": ["completion", "vision", "tools", "thinking"]
+                },
+                {
+                    "name": "deepseek-coder:6.7b",
+                    "details": { "context_length": 16384 },
+                    "capabilities": ["completion"]
+                }
+            ]
+        }"#;
+        let models = parse_ollama_tags(json, "qwen3.5:4b").unwrap();
+        assert_eq!(models.len(), 2);
+        assert!(models[0].default);
+        assert_eq!(models[0].context_length, Some(262144));
+        assert_eq!(
+            models[0].capabilities.as_deref(),
+            Some(&["completion".to_string(), "vision".to_string(), "tools".to_string(), "thinking".to_string()][..])
+        );
+        assert_eq!(models[1].context_length, Some(16384));
+        assert_eq!(models[1].capabilities.as_deref(), Some(&["completion".to_string()][..]));
+    }
+
+    #[test]
+    fn local_openai_models_do_not_guess_missing_capabilities() {
+        let json = r#"{ "data": [ { "id": "local-llama" } ] }"#;
+        let models = parse_local_openai_models(json, "").unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "local-llama");
+        assert!(models[0].default);
+        assert_eq!(models[0].capabilities, None, "must not guess capabilities when server omits them");
+    }
+
+    #[test]
+    fn probe_local_provider_rejects_html_200_dev_server() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 29\r\n\r\n<html><body>Vite</body></html>";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let profile = crate::native_agent::NativeProviderProfile {
+            id: "lmstudio".into(),
+            name: "LM Studio (Local)".into(),
+            base_url: format!("http://{addr}/v1"),
+            local: true,
+            ..Default::default()
+        };
+        assert!(probe_local_provider_sync(&profile).is_none());
+        let _ = handle.join();
     }
 
     const CLAUDE_FIXTURE: &str = r#"{

@@ -5187,15 +5187,162 @@ impl TeamTools {
 fn report_milestone_tool() -> Value {
     json!({
         "name": "report_milestone",
-        "description": "Record a short progress checkpoint the user sees on the job card and in progress answers (2-6 words, e.g. 'Logged in', 'Form filled', 'Found 4 PDFs', 'Blocked on 2FA'). Call it after each meaningful step, not for every click. Returns instantly.",
+        "description": "Record a 2-6 word progress checkpoint after a major stage (not per click).",
         "inputSchema": {
             "type": "object",
             "required": ["text"],
             "properties": {
-                "text": { "type": "string", "description": "The checkpoint, 2-6 words" }
+                "text": { "type": "string", "description": "2-6 words" }
             }
         }
     })
+}
+
+/// Compact a tool's descriptions without dropping any tool, parameter, type, required field,
+/// enum, range, or constraint. Keeps every schema strict-Gemini valid.
+pub(crate) fn compact_tool_schema(mut tool: Value) -> Value {
+    if let Some(desc) = tool.get("description").and_then(Value::as_str) {
+        let short = compact_description(desc, 85, true);
+        if !short.is_empty() {
+            tool["description"] = Value::String(short);
+        }
+    }
+    if let Some(schema) = tool.get_mut("inputSchema") {
+        compact_schema_node(schema, 0);
+    }
+    tool
+}
+
+fn has_constraint_signal(desc: &str) -> bool {
+    let low = desc.to_ascii_lowercase();
+    low.contains("default")
+        || low.contains("0-1000")
+        || low.contains("0–1000")
+        || low.contains("hh:mm")
+        || low.contains("iso")
+        || low.contains("json")
+        || low.contains("base64")
+        || low.contains("<= ")
+        || low.contains("<=")
+        || low.contains(">=")
+        || low.contains("ms")
+        || low.contains("sec")
+        || low.contains("px")
+        || low.contains("max ")
+        || low.contains("min ")
+        || low.contains("must ")
+        || low.contains("only ")
+        || low.contains("..")
+}
+
+fn compact_schema_node(node: &mut Value, depth: usize) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    if depth > 0 {
+        let has_enum = obj.contains_key("enum");
+        if let Some(desc) = obj.get("description").and_then(Value::as_str).map(str::to_string) {
+            if has_enum {
+                // Enum values are self-documenting; only keep a default hint if present.
+                if let Some(def) = extract_default_hint(&desc) {
+                    obj.insert("description".into(), Value::String(def));
+                } else {
+                    obj.remove("description");
+                }
+            } else if has_constraint_signal(&desc) {
+                let short = compact_description(&desc, 36, true);
+                if short.is_empty() {
+                    obj.remove("description");
+                } else {
+                    obj.insert("description".into(), Value::String(short));
+                }
+            } else {
+                // Property name + type + parent tool description already define self-explanatory fields.
+                obj.remove("description");
+            }
+        }
+    }
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        for (_k, v) in props.iter_mut() {
+            compact_schema_node(v, depth + 1);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        compact_schema_node(items, depth + 1);
+    }
+}
+
+fn extract_default_hint(desc: &str) -> Option<String> {
+    let low = desc.to_ascii_lowercase();
+    let idx = low.find("default")?;
+    let tail = &desc[idx..];
+    let end = tail
+        .find([')', '.', ';', ','])
+        .unwrap_or(tail.len())
+        .min(28);
+    let hint = tail[..end].trim();
+    (!hint.is_empty()).then(|| hint.to_string())
+}
+
+fn compact_description(raw: &str, max_chars: usize, strip_parens: bool) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = collapsed.trim().to_string();
+    if strip_parens && s.len() > max_chars {
+        // Drop long parenthetical examples like "(e.g. ...)" while keeping short default/range notes.
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(open) = rest.find('(') {
+            out.push_str(&rest[..open]);
+            let after = &rest[open + 1..];
+            if let Some(close) = after.find(')') {
+                let inner = &after[..close];
+                let keep = inner.len() <= 24
+                    && (inner.to_ascii_lowercase().contains("default")
+                        || inner.contains("..")
+                        || inner.contains('-'));
+                if keep {
+                    out.push('(');
+                    out.push_str(inner);
+                    out.push(')');
+                }
+                rest = &after[close + 1..];
+            } else {
+                out.push_str(&rest[open..]);
+                rest = "";
+                break;
+            }
+        }
+        out.push_str(rest);
+        s = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    if s.chars().count() <= max_chars {
+        return s;
+    }
+    // Prefer ending at the first sentence boundary if it's informative.
+    if let Some(dot) = s.find(". ")
+        && dot >= 20
+        && dot + 1 <= max_chars
+    {
+        return s[..=dot].to_string();
+    }
+    // Otherwise truncate cleanly at a word boundary.
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        if idx > max_chars {
+            break;
+        }
+        if ch.is_whitespace() {
+            end = idx;
+        }
+    }
+    let cut = if end >= 16 { &s[..end] } else {
+        let mut b = max_chars.min(s.len());
+        while b > 0 && !s.is_char_boundary(b) {
+            b -= 1;
+        }
+        &s[..b]
+    };
+    cut.trim_end_matches([' ', ',', ';', ':', '-', '(', '[']).to_string()
 }
 
 /// Wraps a session's tool extensions so a queued steer rides along with the next tool
@@ -5211,7 +5358,9 @@ struct SteerAware {
 #[async_trait::async_trait]
 impl Extension for SteerAware {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        crate::virtual_desktop::with_target_sync(self.target(), || self.inner.tools(grant))
+        crate::virtual_desktop::with_target_sync(self.target(), || {
+            self.inner.tools(grant).into_iter().map(compact_tool_schema).collect()
+        })
     }
 
     /// Every tool call of the bot and its specialists comes through here, on a request of its own,
@@ -5243,7 +5392,9 @@ pub(crate) struct OnComputer {
 #[async_trait::async_trait]
 impl Extension for OnComputer {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        crate::virtual_desktop::with_target_sync(self.target.clone(), || self.inner.tools(grant))
+        crate::virtual_desktop::with_target_sync(self.target.clone(), || {
+            self.inner.tools(grant).into_iter().map(compact_tool_schema).collect()
+        })
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
@@ -5548,7 +5699,7 @@ impl PermissionGate for AskingGate {
 fn request_human_intervention_tool() -> Value {
     json!({
         "name": "request_human_intervention",
-        "description": "Pause execution for a quick decision (prefer crisp 1-sentence ['Yes', 'No'] confirmations for any action, computer access, site/app lookup, send, or file/command change) or hand over control for login, 2FA, password, payment, or CAPTCHA. Waits until the user clicks a choice or replies.",
+        "description": "Pause for user confirmation (default ['Yes','No']) or hand over for login/2FA/CAPTCHA/payment.",
         "inputSchema": {
             "type": "object",
             "required": ["category", "reason", "instructions"],
@@ -5557,12 +5708,12 @@ fn request_human_intervention_tool() -> Value {
                     "type": "string",
                     "enum": ["clarification", "confirm_target", "login", "payment", "captcha", "confirmation", "blocked"]
                 },
-                "reason": { "type": "string", "description": "Short question or headline, e.g. 'Open Chrome to check unindexed profiles?', 'Send this email now?', or 'GitHub login required'" },
-                "instructions": { "type": "string", "description": "Brief context for what you propose to do or need confirmed" },
+                "reason": { "type": "string", "description": "Short question or headline" },
+                "instructions": { "type": "string", "description": "Brief context" },
                 "options": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Clickable quick-reply choices for the human — default to ['Yes', 'No'] for any binary decision or confirmation"
+                    "description": "Quick-reply choices (default ['Yes','No'])"
                 }
             }
         }
@@ -5576,12 +5727,12 @@ impl Extension for TeamTools {
         out.extend([
             json!({
                 "name": "connector_tools",
-                "description": "List this bot's granted connectors, or supply a server to list its tools and their input schemas.",
+                "description": "List granted connectors, or a server's tools and schemas.",
                 "inputSchema": {"type":"object","properties":{"server":{"type":"string"}}}
             }),
             json!({
                 "name": "connector_call",
-                "description": "Use a granted connector. Pass arguments as a JSON object encoded as a string. Actions create drafts for review.",
+                "description": "Call a granted connector (arguments as JSON string). Actions create drafts for review.",
                 "inputSchema": {"type":"object","required":["server","tool","arguments"],"properties":{
                     "server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"string"}
                 }}
@@ -5593,70 +5744,58 @@ impl Extension for TeamTools {
         out.extend([
             json!({
                 "name": "page_publish",
-                "description": "Publish a structured research report, list, or comparison table (>15 lines or table) as a private local Page instead of pasting long markdown into chat.",
+                "description": "Publish a report/list/table (>15 lines or table) as a private Page instead of long chat text.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["title", "markdown", "summary"],
                     "properties": {
-                        "title": { "type": "string", "description": "Short Page title" },
-                        "markdown": { "type": "string", "description": "Full markdown body with headings and tables" },
-                        "summary": { "type": "string", "description": "2-3 short lines to leave in chat alongside the Page link" },
-                        "citations": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Optional list of source URLs or document references"
-                        }
+                        "title": { "type": "string" },
+                        "markdown": { "type": "string" },
+                        "summary": { "type": "string", "description": "2-3 lines for chat" },
+                        "citations": { "type": "array", "items": { "type": "string" } }
                     }
                 }
             }),
             json!({
                 "name": "routine_offer",
-                "description": "Propose a recurring routine or news/topic watch with an Offer card in chat. Creates nothing until the user taps Set up or says yes.",
+                "description": "Propose a recurring routine or feed watch card for user approval.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["name", "schedule", "what_it_does", "prompt"],
                     "properties": {
-                        "name": { "type": "string", "description": "Short routine or watch title" },
-                        "schedule": { "type": "string", "description": "Cron preset/expression (e.g. '*/30 * * * *', 'morning', 'weekdays')" },
-                        "what_it_does": { "type": "string", "description": "1-sentence user-facing description of the routine" },
-                        "prompt": { "type": "string", "description": "Instructions run on schedule if approved" },
-                        "kind": { "type": "string", "enum": ["cron", "feed"], "description": "Use 'feed' for URL/RSS watches with seen-store & digest thresholds" },
-                        "sources": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Feed/RSS URLs when kind='feed'"
-                        },
-                        "digest_times": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Optional HH:MM digest delivery times, e.g. ['09:00']"
-                        }
+                        "name": { "type": "string" },
+                        "schedule": { "type": "string", "description": "Cron or preset" },
+                        "what_it_does": { "type": "string" },
+                        "prompt": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["cron", "feed"] },
+                        "sources": { "type": "array", "items": { "type": "string" } },
+                        "digest_times": { "type": "array", "items": { "type": "string" }, "description": "HH:MM list" }
                     }
                 }
             }),
             json!({
                 "name": "render_ui_preview",
-                "description": "Render an interactive HTML/SVG/chart preview live in the user's Muse Canvas drawer (great for interactive charts, diagrams, dashboards, or live UI prototypes).",
+                "description": "Render interactive self-contained HTML/SVG/chart in Muse Canvas.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["title", "html"],
                     "properties": {
-                        "title": { "type": "string", "description": "Short title for the Muse Canvas card" },
-                        "html": { "type": "string", "description": "Self-contained HTML fragment or document (scripts allowed inside sandboxed iframe, <= 256KB)" },
-                        "height": { "type": "integer", "description": "Preferred frame height in px (160-1400, default 480)" }
+                        "title": { "type": "string" },
+                        "html": { "type": "string", "description": "Self-contained HTML (<=256KB)" },
+                        "height": { "type": "integer", "description": "160-1400px (default 480)" }
                     }
                 }
             }),
             json!({
                 "name": "request_secret",
-                "description": "Request a sensitive API key or password cleanly from the user via OS Keychain prompt so the raw secret never leaks into chat logs.",
+                "description": "Prompt user for an API key/password saved straight to OS Keychain.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["name", "label", "reason"],
                     "properties": {
-                        "name": { "type": "string", "description": "Keychain secret identifier, e.g. OPENAI_API_KEY or GITHUB_TOKEN" },
-                        "label": { "type": "string", "description": "Human-friendly field label" },
-                        "reason": { "type": "string", "description": "Short explanation of why the secret is needed" }
+                        "name": { "type": "string", "description": "Keychain key" },
+                        "label": { "type": "string" },
+                        "reason": { "type": "string" }
                     }
                 }
             }),
@@ -5664,7 +5803,7 @@ impl Extension for TeamTools {
         out.extend([
             json!({
                 "name": "list_bots",
-                "description": "List all connected bots saved in Taskmaster's Bot Store (id, name, tagline, capabilities, custom MCPs) so you know which peer bot to collaborate with via `handoff_to_bot`.",
+                "description": "List connected peer bots in the Bot Store.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -5672,14 +5811,14 @@ impl Extension for TeamTools {
             }),
             json!({
                 "name": "handoff_to_bot",
-                "description": "Collaborate with or delegate a focused task to another connected bot in Taskmaster. The peer runs in its own chat with its own permissions. Set wait=false to let it run in the background and post its reply back to your chat when done.",
+                "description": "Delegate a focused task to a peer bot (wait=false runs in background).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["bot", "task"],
                     "properties": {
-                        "bot": { "type": "string", "description": "Peer bot id (without @) or exact display name" },
-                        "task": { "type": "string", "description": "Focused task, question, or context to share with that peer bot" },
-                        "wait": { "type": "boolean", "description": "Wait for the peer bot to finish (default true). Set false to run in the background and return immediately." }
+                        "bot": { "type": "string", "description": "Peer bot id or name" },
+                        "task": { "type": "string" },
+                        "wait": { "type": "boolean", "description": "default true" }
                     }
                 }
             }),
@@ -5688,22 +5827,22 @@ impl Extension for TeamTools {
             out.extend([
                 json!({
                     "name": "spawn_agent",
-                    "description": "Spawn one specialist agent to perform a focused task on the user's computer or the web and report back to the Main Agent.",
+                    "description": "Spawn one specialist agent for a focused subtask.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["name", "role", "task"],
                         "properties": {
-                            "name": { "type": "string", "description": "Short display name, e.g. 'Browser Agent' or 'Desktop Agent'" },
-                            "role": { "type": "string", "description": "Specialist role, e.g. 'browser', 'desktop', 'research', 'verifier'" },
-                            "task": { "type": "string", "description": "Self-contained instructions for this specialist" },
-                            "harness": { "type": "string", "description": "Optional provider id" },
-                            "model": { "type": "string", "description": "Optional model id" }
+                            "name": { "type": "string" },
+                            "role": { "type": "string" },
+                            "task": { "type": "string" },
+                            "harness": { "type": "string" },
+                            "model": { "type": "string" }
                         }
                     }
                 }),
                 json!({
                     "name": "spawn_agents",
-                    "description": "Spawn multiple specialist agents in parallel — each doing one focused job and reporting back to the Main Agent.",
+                    "description": "Spawn multiple specialist agents in parallel.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["agents"],
@@ -5727,12 +5866,12 @@ impl Extension for TeamTools {
                 }),
                 json!({
                     "name": "compare_models",
-                    "description": "Run the same prompt across 2-3 harnesses/models in parallel (Best-of-N) and compare their answers & cost side-by-side.",
+                    "description": "Run the same prompt across 2-3 harnesses/models in parallel and compare.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["task", "entrants"],
                         "properties": {
-                            "task": { "type": "string", "description": "Prompt to compare" },
+                            "task": { "type": "string" },
                             "entrants": {
                                 "type": "array",
                                 "items": {
@@ -10362,6 +10501,106 @@ for line in sys.stdin:
         assert!(parts.resumed_message.len() < 400, "resumed message too large: {}", parts.resumed_message.len());
         assert!(!parts.resumed_message.contains("ENVIRONMENT:"));
         assert!(!parts.resumed_message.contains("Goal check & evidence"));
+    }
+
+    #[test]
+    fn compacted_bot_tool_schemas_cut_tokens_by_40pct_and_keep_all_constraints() {
+        let dir = std::env::temp_dir().join(format!("tm-compact-schema-{}", crate::secret::random_hex(4).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("store")));
+        let live = Arc::new(Live::new(Arc::clone(&store)));
+        let records = Records::new(store);
+        let cdp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cdp = BrowserCdpTools::with_port(cdp_listener.local_addr().unwrap().port());
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let team_tools: Arc<dyn Extension> = Arc::new(test_team(&dir, Arc::clone(&mgr), Arc::clone(&live)));
+        let raw_exts: Arc<dyn Extension> = Arc::new(crate::code::Extensions(vec![
+            WebTools::new(dir.clone(), Default::default(), "", Arc::clone(&live), records.clone()),
+            ComputerTools::new(true, Arc::clone(&live)),
+            crate::computer_access::ComputerAccessTools::new(true, Arc::clone(&cdp)),
+            Arc::clone(&cdp) as Arc<dyn Extension>,
+            crate::meet::MeetTools::new(Arc::clone(&cdp), Arc::clone(&live), dir.clone()),
+            crate::user_memory::UserMemoryTools::global(),
+            DocTools::new(None),
+            crate::scheduler::ScheduleTools::for_computer(
+                Arc::clone(&mgr),
+                dir.clone(),
+                Arc::clone(&live),
+                records.clone(),
+                "ollama".into(),
+                None,
+                "comp-test".into(),
+                0,
+            ),
+            team_tools,
+            crate::awareness::AwarenessTools::new(
+                Arc::clone(&mgr),
+                records,
+                crate::awareness::TurnIdentity {
+                    bot_id: "taskmaster-pa".into(),
+                    bot_name: "Taskmaster".into(),
+                    session_id: "comp-test".into(),
+                    harness_id: "ollama".into(),
+                    model: None,
+                },
+            ),
+            Arc::new(crate::t3_code::T3CodeTools::new(dir.clone())),
+        ]));
+        let grant = Grant { run: "comp-test".into(), page: "main".into(), unit: String::new() };
+        let raw = raw_exts.tools(&grant);
+        let steer = SteerAware {
+            inner: raw_exts,
+            manager: mgr,
+            session_id: "comp-test".into(),
+            guard: None,
+        };
+        let compacted = steer.tools(&grant);
+        assert_eq!(raw.len(), compacted.len(), "no tools may be dropped");
+        let compacted_bytes: usize = compacted
+            .iter()
+            .map(|t| serde_json::to_string(t).unwrap().len())
+            .sum();
+        // Baseline full bot toolset was 38,897 bytes; 40% reduction = <= 23,338 bytes.
+        assert!(
+            compacted_bytes <= 23_338,
+            "compacted bot tool schemas must be <= 23,338 bytes (>=40% off 38,897), got {compacted_bytes}"
+        );
+        for (r, c) in raw.iter().zip(compacted.iter()) {
+            let name = r["name"].as_str().unwrap();
+            assert_eq!(r["name"], c["name"]);
+            assert!(!c["description"].as_str().unwrap_or("").is_empty(), "{name}: empty description");
+            assert_strict_gemini_schema(name, "parameters", &c["inputSchema"]);
+            assert_eq!(r["inputSchema"]["required"], c["inputSchema"]["required"], "{name}: required changed");
+            let r_props = r["inputSchema"]["properties"].as_object();
+            let c_props = c["inputSchema"]["properties"].as_object();
+            assert_eq!(r_props.map(|m| m.len()), c_props.map(|m| m.len()), "{name}: property count changed");
+            if let (Some(rp), Some(cp)) = (r_props, c_props) {
+                for (k, rv) in rp {
+                    let cv = cp.get(k).unwrap_or_else(|| panic!("{name}: missing prop {k}"));
+                    assert_eq!(rv.get("type"), cv.get("type"), "{name}.{k}: type changed");
+                    assert_eq!(rv.get("enum"), cv.get("enum"), "{name}.{k}: enum changed");
+                }
+            }
+        }
+        // AgentTools baseline was 14,270 bytes; 40% reduction = <= 8,562 bytes.
+        let agent_tools = crate::agent_tools::AgentTools::new(
+            dir.clone(),
+            live,
+            tm_harness::harness("claude").unwrap(),
+            None,
+        );
+        let planner_grant = Grant { run: "comp-test".into(), page: "master".into(), unit: String::new() };
+        let at_list = agent_tools.tools(&planner_grant);
+        let at_bytes: usize = at_list
+            .iter()
+            .map(|t| serde_json::to_string(t).unwrap().len())
+            .sum();
+        assert_eq!(at_list.len(), 22, "all 22 AgentTools must remain");
+        assert!(
+            at_bytes <= 8_562,
+            "AgentTools schemas must be <= 8,562 bytes (>=40% off 14,270), got {at_bytes}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

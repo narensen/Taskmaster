@@ -2171,7 +2171,7 @@ impl Extension for AgentTools {
         let mut tools = vec![
             json!({
                 "name": "ask_user",
-                "description": "Ask the user a concise clarifying question (with optional multiple-choice options) when a missing decision would materially change the result.",
+                "description": "Ask user a concise clarifying question (optional choices).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["question"],
@@ -2183,93 +2183,93 @@ impl Extension for AgentTools {
             }),
             json!({
                 "name": "request_secret",
-                "description": "Request a private secret (API key, token, or sudo/CLI password) via a secure popup card. Stored in the OS keychain ('vault', default) or a 0600 file ('file') and never echoed in logs. For host commands/sudo/publish outside bwrap, prefer `host_exec` which also handles interactive password/OTP prompts automatically.",
+                "description": "Prompt for secret in keychain ('vault') or 0600 file ('file'). Prefer host_exec for sudo.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["name", "label", "reason"],
                     "properties": {
-                        "name": { "type": "string", "description": "Secret key name, e.g. STRIPE_API_KEY or SUDO_PASSWORD" },
+                        "name": { "type": "string" },
                         "label": { "type": "string" },
                         "reason": { "type": "string" },
-                        "delivery": { "type": "string", "enum": ["vault", "file"], "description": "Store in keychain ('vault') or write a 0600 file ('file') returning only its path" }
+                        "delivery": { "type": "string", "enum": ["vault", "file"], "description": "default vault" }
                     }
                 }
             }),
             json!({
                 "name": "cred_fetch",
-                "description": "Call an external API host using vaulted credentials injected host-side (configured via Settings/Cred Proxy) without exposing tokens to prompts or sandboxed code.",
+                "description": "Call external API with host-injected vaulted credentials.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["url"],
                     "properties": {
                         "url": { "type": "string" },
-                        "method": { "type": "string", "description": "HTTP method (GET, POST, PUT, PATCH, DELETE; default GET)" },
-                        "body": { "type": "object", "description": "Optional JSON request body object" }
+                        "method": { "type": "string", "description": "default GET" },
+                        "body": { "type": "object" }
                     }
                 }
             }),
             json!({
                 "name": "host_exec",
-                "description": "Run an audited command on the host PTY outside bwrap (sudo/apt/npm publish/cargo publish/gh/docker/deploy). Supports optional safe dry_run_command preview, enforces approval policy, and opens live UI cards for password/OTP/[y/N] prompts.",
+                "description": "Run audited host PTY command outside bwrap with approval and interactive password/OTP prompts.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["command"],
                     "properties": {
                         "command": { "type": "string" },
-                        "cwd": { "type": "string", "description": "Optional working directory (default active workspace)" },
-                        "dry_run_command": { "type": "string", "description": "Optional non-mutating preview command shown in the approval card" },
+                        "cwd": { "type": "string" },
+                        "dry_run_command": { "type": "string" },
                         "reason": { "type": "string" },
-                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (5-600, default 120)" }
+                        "timeout_secs": { "type": "integer", "description": "5-600, default 120" }
                     }
                 }
             }),
             json!({
                 "name": "ship_preflight",
-                "description": "Inspect publishable targets (npm/cargo/pypi/docker + git cleanliness) or run non-mutating dry-run preflights before asking user confirmation to publish.",
+                "description": "Inspect publishable targets or run non-mutating dry-run preflights.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["inspect", "dry_run"] },
-                        "target": { "type": "string", "description": "Target id (e.g. npm, cargo, pypi)" }
+                        "target": { "type": "string" }
                     }
                 }
             }),
             json!({
                 "name": "html_preview",
-                "description": "Verify and render self-contained HTML in headless Chromium into a PNG screenshot before calling `render_ui_preview`.",
+                "description": "Render self-contained HTML to PNG in headless Chromium before render_ui_preview.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["html"],
                     "properties": {
                         "title": { "type": "string" },
                         "html": { "type": "string" },
-                        "width": { "type": "integer", "description": "Viewport width in px (default 960)" },
-                        "height": { "type": "integer", "description": "Viewport height in px (default 640)" },
-                        "emit_stream": { "type": "boolean", "description": "Also emit directly to the run UI stream if valid" }
+                        "width": { "type": "integer", "description": "default 960" },
+                        "height": { "type": "integer", "description": "default 640" },
+                        "emit_stream": { "type": "boolean" }
                     }
                 }
             }),
             json!({
                 "name": "render_ui_preview",
-                "description": "Render an interactive self-contained HTML UI mockup, component preview, diagram, or chart inline in the run stream so the user can visually inspect it immediately.",
+                "description": "Render interactive HTML mockup/diagram/chart inline.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["title", "html"],
                     "properties": {
-                        "title": { "type": "string", "description": "Short caption for the visual" },
-                        "html": { "type": "string", "description": "Self-contained HTML (inline <style>/<script>); use CSS vars --background, --foreground, --muted, --border, --ink, --line" },
-                        "height": { "type": "integer", "description": "Frame height in CSS pixels (120-1600, default 520)" }
+                        "title": { "type": "string" },
+                        "html": { "type": "string", "description": "Self-contained HTML (CSS vars --background/--foreground/--muted/--border/--ink/--line)" },
+                        "height": { "type": "integer", "description": "120-1600px, default 520" }
                     }
                 }
             }),
             json!({
                 "name": "submit_output",
-                "description": "Submit a structured JSON output for the current delegated task or run when an output schema is expected.",
+                "description": "Submit structured JSON matching the expected output schema.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["json"],
                     "properties": {
-                        "json": { "type": "string", "description": "JSON-encoded result matching the required schema" }
+                        "json": { "type": "string" }
                     }
                 }
             }),
@@ -2277,13 +2277,13 @@ impl Extension for AgentTools {
         if matches!(role, WebRole::Worker) && *self.fast_path_escalation_enabled.read().unwrap() {
             tools.push(json!({
                 "name": "escalate_to_planner",
-                "description": "Escalate a fast-path single-unit task back to Master Planning when you discover multiple independent subsystems, shared contracts, or broad changes needing parallel planning. Pass partial-work findings and stop.",
+                "description": "Escalate fast-path task back to Master Planning with partial findings and stop.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["reason", "summary"],
                     "properties": {
-                        "reason": { "type": "string", "description": "Why multiple planned units are needed" },
-                        "summary": { "type": "string", "description": "Handover summary of findings, architecture discovered, and partial work already completed" },
+                        "reason": { "type": "string" },
+                        "summary": { "type": "string" },
                         "suggested_units": { "type": "array", "items": { "type": "string" } },
                         "files_touched": { "type": "array", "items": { "type": "string" } }
                     }
@@ -2293,48 +2293,48 @@ impl Extension for AgentTools {
         tools.extend([
             json!({
                 "name": "thread_read",
-                "description": "Read recent live events and follow-up notes for this run or another run id.",
+                "description": "Read recent live events and notes for a run.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "run": { "type": "string", "description": "Run id (defaults to current run)" },
-                        "after": { "type": "integer", "description": "Event cursor offset (default 0)" },
-                        "limit": { "type": "integer", "description": "Max events returned (1-200, default 40)" }
+                        "run": { "type": "string" },
+                        "after": { "type": "integer", "description": "default 0" },
+                        "limit": { "type": "integer", "description": "1-200, default 40" }
                     }
                 }
             }),
             json!({
                 "name": "thread_send",
-                "description": "Send a follow-up steer or queued note to an agent page in this run or another run.",
+                "description": "Send a follow-up steer or queued note to a run.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["message"],
                     "properties": {
-                        "run": { "type": "string", "description": "Target run id (defaults to current run)" },
-                        "to": { "type": "string", "description": "Target recipient (defaults to 'master')" },
+                        "run": { "type": "string" },
+                        "to": { "type": "string", "description": "default 'master'" },
                         "message": { "type": "string" },
-                        "queued": { "type": "boolean", "description": "Queue for next turn instead of immediate steer" }
+                        "queued": { "type": "boolean" }
                     }
                 }
             }),
             json!({
                 "name": "queue_control",
-                "description": "Inspect, edit, cancel, reorder, or promote-to-steer queued follow-up notes on a run.",
+                "description": "Manage queued follow-up notes on a run.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
                         "action": { "type": "string", "enum": ["list", "read", "edit", "cancel", "reorder", "promote_to_steer"] },
-                        "run": { "type": "string", "description": "Run id (defaults to current run)" },
-                        "note_id": { "type": "string", "description": "Queued note id" },
-                        "text": { "type": "string", "description": "Replacement text for action='edit'" },
-                        "before_id": { "type": "string", "description": "Target note id to insert before for action='reorder' (omit or empty moves to end)" }
+                        "run": { "type": "string" },
+                        "note_id": { "type": "string" },
+                        "text": { "type": "string" },
+                        "before_id": { "type": "string" }
                     }
                 }
             }),
             json!({
                 "name": "thread_transfer",
-                "description": "Fork run context snapshot into a reusable checkpoint or merge a fork's context back into a run.",
+                "description": "Fork run context or merge a fork back.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
@@ -2350,88 +2350,87 @@ impl Extension for AgentTools {
             }),
             json!({
                 "name": "worktree_handoff",
-                "description": "Move the current session into a dedicated git worktree on a new or existing branch.",
+                "description": "Move session into a dedicated git worktree.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["branch"],
                     "properties": {
-                        "branch": { "type": "string", "description": "Target git branch name" },
-                        "base_ref": { "type": "string", "description": "Optional base commit/branch when creating a new branch" },
-                        "continuation_prompt": { "type": "string", "description": "Optional queued note recorded for continuation in the new worktree" }
+                        "branch": { "type": "string" },
+                        "base_ref": { "type": "string" },
+                        "continuation_prompt": { "type": "string" }
                     }
                 }
             }),
             json!({
                 "name": "thread_launch",
-                "description": "Create and launch a new top-level Taskmaster run (separate thread/task with its own workspace/worktree and agent). Use delegate_task for subagents.",
+                "description": "Launch a new top-level Taskmaster run (use delegate_task for subagents).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["prompt"],
                     "properties": {
-                        "prompt": { "type": "string", "description": "Initial prompt or task description for the new top-level run" },
-                        "id": { "type": "string", "description": "Optional custom run id (letters, digits, '_', '-')" },
-                        "mode": { "type": "string", "enum": ["auto", "agent", "code"], "description": "Run mode: 'auto' (default), 'agent' (single agent), or 'code' (orchestrated swarm)" },
-                        "harness": { "type": "string", "description": "Optional provider harness id" },
-                        "model": { "type": "string", "description": "Optional model id for the new run" },
-                        "workspace": { "type": "string", "enum": ["worktree", "local"], "description": "Workspace mode: 'worktree' (default) or 'local'" },
-                        "base_ref": { "type": "string", "description": "Optional base branch or commit SHA when starting a worktree" },
-                        "yes": { "type": "boolean", "description": "Auto-approve and start building immediately (default true)" }
+                        "prompt": { "type": "string" },
+                        "id": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["auto", "agent", "code"], "description": "default 'auto'" },
+                        "harness": { "type": "string" },
+                        "model": { "type": "string" },
+                        "workspace": { "type": "string", "enum": ["worktree", "local"], "description": "default 'worktree'" },
+                        "base_ref": { "type": "string" },
+                        "yes": { "type": "boolean", "description": "default true" }
                     }
                 }
             }),
             json!({
                 "name": "thread_organize",
-                "description": "Organize a run thread: settle, unsettle, archive, unarchive, pin, unpin, snooze, unsnooze, or mark unread/read.",
+                "description": "Settle, archive, pin, snooze, or mark a run unread/read.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "run": { "type": "string", "description": "Target run id (defaults to current run)" },
+                        "run": { "type": "string" },
                         "action": {
                             "type": "string",
-                            "enum": ["settle", "unsettle", "archive", "unarchive", "pin", "unpin", "snooze", "unsnooze", "mark_unread", "mark_read"],
-                            "description": "Thread organization action"
+                            "enum": ["settle", "unsettle", "archive", "unarchive", "pin", "unpin", "snooze", "unsnooze", "mark_unread", "mark_read"]
                         },
-                        "snooze_hours": { "type": "integer", "description": "Hours to snooze when action='snooze' (default 24, clamped 1..=8760)" },
-                        "reason": { "type": "string", "description": "Optional note stored when settling a run" }
+                        "snooze_hours": { "type": "integer", "description": "1-8760, default 24" },
+                        "reason": { "type": "string" }
                     }
                 }
             }),
             json!({
                 "name": "environment_links",
-                "description": "List linked remote environments and enrolled remote runners (safe metadata only, never exposes secrets), optionally probing health.",
+                "description": "List linked remote environments/runners (metadata only).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "probe": { "type": "boolean", "description": "Probe configured HTTP nodes for reachability and version (default false)" },
-                        "kind": { "type": "string", "enum": ["all", "environment", "runner"], "description": "Filter link kind (default 'all')" }
+                        "probe": { "type": "boolean", "description": "default false" },
+                        "kind": { "type": "string", "enum": ["all", "environment", "runner"], "description": "default 'all'" }
                     }
                 }
             }),
             json!({
                 "name": "environment_handoff",
-                "description": "Hand off or queue continuation work onto a linked remote environment daemon or enrolled remote runner.",
+                "description": "Hand off or queue work on a linked remote environment or runner.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["environment_id", "prompt"],
                     "properties": {
-                        "environment_id": { "type": "string", "description": "Target environment id, runner id, or exact name from environment_links" },
-                        "prompt": { "type": "string", "description": "Continuation instruction or task brief to execute remotely" },
-                        "run": { "type": "string", "description": "Source run id (defaults to current run)" },
-                        "kind": { "type": "string", "enum": ["handoff", "run", "command"], "description": "Job kind when queueing on an enrolled runner (default 'handoff')" },
-                        "mode": { "type": "string", "enum": ["auto", "agent", "code"], "description": "Run mode on a remote daemon (default 'agent')" },
-                        "yes": { "type": "boolean", "description": "Auto-approve on remote daemon (default true)" }
+                        "environment_id": { "type": "string" },
+                        "prompt": { "type": "string" },
+                        "run": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["handoff", "run", "command"], "description": "default 'handoff'" },
+                        "mode": { "type": "string", "enum": ["auto", "agent", "code"], "description": "default 'agent'" },
+                        "yes": { "type": "boolean", "description": "default true" }
                     }
                 }
             }),
             json!({
                 "name": "mcp_servers_read",
-                "description": "List configured project MCP servers (secret keys appear only as names, never values).",
+                "description": "List configured project MCP servers (secret names only).",
                 "inputSchema": { "type": "object", "properties": {} }
             }),
             json!({
                 "name": "run_import",
-                "description": "List or import external Claude Code / Codex CLI session history into searchable Taskmaster runs.",
+                "description": "List or import Claude Code / Codex CLI sessions.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -2444,7 +2443,7 @@ impl Extension for AgentTools {
             }),
             json!({
                 "name": "mcp_server_update",
-                "description": "Add, update, toggle, or remove a project MCP server without putting raw secrets in JSON. Use `${VAR}` in `env`/`headers` or pass `secret_refs` naming keys already captured with `request_secret`.",
+                "description": "Add/update/toggle/remove project MCP server (use ${VAR} or secret_refs, no raw secrets).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["name"],
@@ -2456,7 +2455,7 @@ impl Extension for AgentTools {
                         "url": { "type": "string" },
                         "headers": { "type": "object" },
                         "env": { "type": "object" },
-                        "secret_refs": { "type": "object", "description": "Map of ENV_VAR -> secret name previously saved via `request_secret`" },
+                        "secret_refs": { "type": "object", "description": "ENV_VAR -> secret name" },
                         "roles": { "type": "array", "items": { "type": "string" } },
                         "enabled": { "type": "boolean" },
                         "require_approval": { "type": "boolean" },
@@ -2470,27 +2469,27 @@ impl Extension for AgentTools {
                 "type": "object",
                 "required": ["task"],
                 "properties": {
-                    "task": { "type": "string", "description": "Self-contained brief for the subagent" },
-                    "role": { "type": "string", "description": "Job-title role (e.g. 'Rust Architecture Researcher', 'Frontend UX Researcher')" },
-                    "title": { "type": "string", "description": "Optional display title overriding role label" },
-                    "type": { "type": "string", "enum": ["research", "review", "design", "test", "implementation", "computer", "general"], "description": "Specialist subagent type ('computer' grants desktop & Virtual Chrome CDP tools)" },
-                    "computer_use": { "type": "boolean", "description": "Grant desktop (computer_screen/computer_act) and Virtual Chrome CDP browser tools (requires Computer Access enabled)" },
-                    "harness": { "type": "string", "description": "Optional provider id (defaults to active harness)" },
-                    "model": { "type": "string", "description": "Optional model id" },
-                    "isolation": { "type": "string", "enum": ["inherit", "worktree"], "description": "Run in inherited workspace or isolated git worktree" },
-                    "writable": { "type": "boolean", "description": "Grant file write permissions inside worktree/workspace (default false)" },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (15-600, default 180)" },
-                    "output_schema": { "type": "string", "description": "Optional JSON Schema string requiring child to submit validated JSON via submit_output" }
+                    "task": { "type": "string" },
+                    "role": { "type": "string" },
+                    "title": { "type": "string" },
+                    "type": { "type": "string", "enum": ["research", "review", "design", "test", "implementation", "computer", "general"] },
+                    "computer_use": { "type": "boolean" },
+                    "harness": { "type": "string" },
+                    "model": { "type": "string" },
+                    "isolation": { "type": "string", "enum": ["inherit", "worktree"] },
+                    "writable": { "type": "boolean", "description": "default false" },
+                    "timeout_secs": { "type": "integer", "description": "15-600, default 180" },
+                    "output_schema": { "type": "string", "description": "JSON Schema string for submit_output" }
                 }
             });
             tools.push(json!({
                 "name": "delegate_task",
-                "description": "Spawn a specialist child subagent (use type='computer' for desktop & Virtual Chrome CDP setup when Computer Access is enabled; streams live inside the run thread and inherits .flow, LSP, git/PR, web, and sub-delegation tools) on the current or another configured harness/model.",
+                "description": "Spawn a specialist subagent on current or specified harness/model.",
                 "inputSchema": single_task_schema
             }));
             tools.push(json!({
                 "name": "delegate_tasks",
-                "description": "Spawn multiple orthogonal specialist subagents concurrently in parallel (up to 6 at once) and return all synthesized reports together.",
+                "description": "Spawn specialist subagents in parallel (up to 6).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["tasks"],
@@ -2501,7 +2500,7 @@ impl Extension for AgentTools {
                             "maxItems": 8,
                             "items": single_task_schema
                         },
-                        "max_concurrency": { "type": "integer", "description": "Max subagents to run simultaneously (1-6, default 4)" }
+                        "max_concurrency": { "type": "integer", "description": "1-6, default 4" }
                     }
                 }
             }));

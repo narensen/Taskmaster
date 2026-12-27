@@ -1439,9 +1439,9 @@ fn tool_json(entry: &CachedToolEntry) -> Value {
     let t = &entry.tool;
     let mut desc = format!("[MCP:{}] {}", entry.server, t.description);
     if entry.require_approval {
-        desc.push_str(" (requires approval)");
+        desc.push_str(" (approval)");
     }
-    let mut obj = json!({
+    let obj_raw = json!({
         "name": format!("mcp_{}__{}", entry.server, t.name),
         "description": desc,
         "inputSchema": if t.input_schema.is_object() {
@@ -1450,6 +1450,7 @@ fn tool_json(entry: &CachedToolEntry) -> Value {
             json!({ "type": "object", "properties": {} })
         }
     });
+    let mut obj = crate::computer_team::compact_tool_schema(obj_raw);
     if let Some(ref ann) = t.annotations {
         obj.as_object_mut().unwrap().insert("annotations".into(), json!(ann));
     }
@@ -1524,25 +1525,25 @@ impl McpHubExtension {
         if has_deferred {
             out.push(json!({
                 "name": "mcp_search_tools",
-                "description": "Search deferred external MCP tools by keyword and return their schemas on demand.",
+                "description": "Search deferred external MCP tools by keyword.",
                 "annotations": { "readOnlyHint": true },
                 "inputSchema": {
                     "type": "object",
                     "required": ["query"],
                     "properties": {
-                        "query": { "type": "string", "description": "Keyword or capability to match against tool names and descriptions" },
+                        "query": { "type": "string" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
                     }
                 }
             }));
             out.push(json!({
                 "name": "mcp_call_tool",
-                "description": "Call any external MCP tool discovered via mcp_search_tools using its qualified_name (mcp_<server>__<tool>).",
+                "description": "Call a deferred external MCP tool by qualified_name (mcp_<server>__<tool>).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["qualified_name"],
                     "properties": {
-                        "qualified_name": { "type": "string", "description": "Qualified name returned by mcp_search_tools" },
+                        "qualified_name": { "type": "string" },
                         "arguments": { "type": "object" }
                     }
                 }

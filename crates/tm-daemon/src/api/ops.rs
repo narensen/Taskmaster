@@ -1316,6 +1316,18 @@ pub(super) async fn list_computer_sessions(
     super::json_bytes_reply(&headers, Some(&etag), bytes)
 }
 
+#[derive(Deserialize)]
+pub(super) struct SearchSaidQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// `GET /api/computer/search?q=` where words were said in any bot's chat.
+pub(super) async fn search_computer_sessions(State(app): State<Arc<App>>, Query(q): Query<SearchSaidQuery>) -> Reply {
+    let words: String = q.q.chars().take(200).collect();
+    ok(json!({ "hits": app.computer_team.search_said(&words, 30) }))
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub(super) struct ClearComputerSessionsQuery {
     bot_id: Option<String>,
@@ -3111,6 +3123,8 @@ pub(crate) struct SaveUserMemoryBody {
     content: String,
     pinned: Option<bool>,
     importance: Option<u8>,
+    /// Set for a lesson that belongs to one bot, such as one that is put back.
+    bot_id: Option<String>,
 }
 
 /// `POST /api/memories` — save or update one personal memory about the user and trigger cloud sync.
@@ -3125,7 +3139,7 @@ pub(crate) async fn upsert_user_memory(
             &body.content,
             body.pinned,
             body.importance,
-            "user",
+            &body.bot_id.as_deref().map_or("user".into(), crate::user_memory::source_for),
         )
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     app.supabase.wake_sync();
@@ -3139,6 +3153,7 @@ pub(crate) async fn delete_user_memory(
 ) -> Reply {
     let removed = crate::user_memory::UserMemoryStore::global().delete(&id);
     if removed {
+        app.computer_team.forget_learned(&id);
         app.supabase.wake_sync();
         ok(json!({ "ok": true, "id": id }))
     } else {

@@ -115,3 +115,5 @@
 .tm-talk .tm-mouth { transform: scaleY(0.2); }
 .tm-talk .is-working { animation: tm-bot-busy 1.1s ease-in-out infinite; }
 .tm-talk .is-waiting { animation: tm-bot-hop 3.2s var(--ease-out) infinite; }
+
+.tm-talk:focus { outline: none; }

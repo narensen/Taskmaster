@@ -36,6 +36,7 @@ use crate::web_access::WebTools;
 const MAX_TURNS_PER_BOT: usize = 150;
 /// Turns kept in all. The history file is rewritten when a turn starts and ends.
 const MAX_SESSIONS: usize = 900;
+const MAX_LESSONS_TOLD: usize = 12;
 /// How much of the earlier conversation a new provider session is given.
 const HISTORY_TURNS: usize = 16;
 const HISTORY_CHARS: usize = 14_000;
@@ -442,6 +443,39 @@ fn local_label_blocking(messages: Vec<Value>, preferred: &str) -> Option<String>
     Some(reply["message"]["content"].as_str()?.trim().to_ascii_lowercase())
 }
 
+/// One place where the words someone looks for were said.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SaidHit {
+    pub session_id: String,
+    pub bot_id: String,
+    pub at: u64,
+    /// "you" or "bot".
+    pub by: &'static str,
+    pub snippet: String,
+}
+
+/// Lower case, one character for one, so a place in it is a place in the text.
+fn fold(text: &str) -> Vec<char> {
+    text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+}
+
+fn find_chars(text: &[char], word: &[char]) -> Option<usize> {
+    text.windows(word.len()).position(|w| w == word)
+}
+
+/// A line of the text around the first place the word is in.
+fn snippet_at(text: &str, word: &[char]) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let at = find_chars(&fold(text), word).unwrap_or(0);
+    let mut from = at.saturating_sub(36);
+    while from > 0 && from < at && !chars[from - 1].is_whitespace() {
+        from += 1;
+    }
+    let to = (from + 150).min(chars.len());
+    let line = chars[from..to].iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{}{line}{}", if from > 0 { "…" } else { "" }, if to < chars.len() { "…" } else { "" })
+}
+
 /// What a person said to a bot that is busy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -541,7 +575,8 @@ pub(crate) fn local_reply_claims_action(reply: &str) -> bool {
         "i'm checking",
         "right away",
         // Untrue: the same bot has a computer when its real engine answers.
-        "a chatbot",
+        "chatbot",
+        "chat bot",
         "language model",
         "text-based",
         "don't have a virtual",
@@ -1270,6 +1305,7 @@ fn session_persist_fingerprint(s: &ComputerSession) -> u64 {
     s.notices.len().hash(&mut h);
     s.job.milestones.len().hash(&mut h);
     s.job.asides.len().hash(&mut h);
+    s.job.learned.iter().for_each(|l| (&l.id, &l.text).hash(&mut h));
     s.job.steers.len().hash(&mut h);
     s.input_tokens.hash(&mut h);
     s.output_tokens.hash(&mut h);
@@ -1301,6 +1337,8 @@ fn strip_session_for_relay(s: &mut ComputerSession) {
     s.attachments.clear();
     s.artifacts.clear();
     s.ui_previews.clear();
+    // The phone does not show these, so they stay here.
+    s.job.learned.clear();
 }
 
 impl ComputerTeamManager {
@@ -3085,6 +3123,58 @@ impl ComputerTeamManager {
         self.emit_stream(ev);
     }
 
+    fn keep_learned(&self, session_id: &str, id: &str, text: &str) {
+        self.update_session(session_id, |s| {
+            s.job.learned.retain(|l| l.id != id);
+            s.job.learned.push(crate::bot_jobs::Learned { id: id.into(), text: text.into() });
+        });
+    }
+
+    /// The person took a lesson back, so no turn says it was learned. One pass per tap.
+    pub fn forget_learned(&self, memory_id: &str) {
+        let from: Vec<String> = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.values().filter(|s| s.job.learned.iter().any(|l| l.id == memory_id)).map(|s| s.id.clone()).collect()
+        };
+        if from.is_empty() {
+            return;
+        }
+        for id in from {
+            self.update_session(&id, |s| s.job.learned.retain(|l| l.id != memory_id));
+        }
+        self.persist_history();
+    }
+
+    /// Where words were said, newest first. Runs once per pause in typing over at most
+    /// `MAX_SESSIONS` turns, on the texts already in memory.
+    pub fn search_said(&self, query: &str, limit: usize) -> Vec<SaidHit> {
+        let words: Vec<Vec<char>> = query.split_whitespace().take(8).map(fold).collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let order = self.order.lock().unwrap().clone();
+        let sessions = self.sessions.lock().unwrap();
+        let mut hits: Vec<SaidHit> = order
+            .iter()
+            .filter_map(|id| sessions.get(id))
+            .filter_map(|s| {
+                // What a routine or another bot wrote is not something the person would look for.
+                let asked = s.title.as_deref().unwrap_or(if s.origin == "user" { &s.task } else { "" });
+                let (by, text) = [("you", asked), ("bot", s.final_reply.as_str())]
+                    .into_iter()
+                    .chain(s.job.asides.iter().flat_map(|a| [("you", a.question.as_str()), ("bot", a.answer.as_str())]))
+                    .find(|(_, text)| {
+                        let low = fold(text);
+                        words.iter().all(|w| find_chars(&low, w).is_some())
+                    })?;
+                Some(SaidHit { session_id: s.id.clone(), bot_id: s.bot_id.clone(), at: s.created_at, by, snippet: snippet_at(text, &words[0]) })
+            })
+            .collect();
+        hits.sort_by_key(|h| std::cmp::Reverse(h.at));
+        hits.truncate(limit);
+        hits
+    }
+
     fn emit_noted(&self, session_id: &str, memory_id: &str, content: &str) {
         let mut ev = ComputerStreamEvent::of(session_id, "noted");
         ev.text = Some(format!("Noted: {content}"));
@@ -4262,7 +4352,7 @@ impl ComputerTeamManager {
             extensions.push(meet_tools);
         }
         if bot.has_capability("memory") {
-            extensions.push(crate::user_memory::UserMemoryTools::global());
+            extensions.push(crate::user_memory::UserMemoryTools::for_bot(Arc::clone(crate::user_memory::UserMemoryStore::global()), &bot.id));
         }
         if bot.has_capability("docs") {
             extensions.push(doc_tools);
@@ -4299,6 +4389,7 @@ impl ComputerTeamManager {
             manager: Arc::clone(self),
             session_id: session_id.to_string(),
             guard: Some((gated_browser, commit_gate)),
+            remembers: bot.has_capability("memory"),
         });
         let exposed_tools = steer_aware.tools(&main_grant);
         let tool_count = exposed_tools.len();
@@ -4333,6 +4424,15 @@ impl ComputerTeamManager {
             crate::user_memory::UserMemoryStore::global().render_prompt_block(16)
         } else {
             String::new()
+        };
+        let (lessons_block, lesson_hint) = if bot.has_capability("memory") {
+            let after_something = self.get(session_id).is_some_and(|s| s.parent_session_id.is_some());
+            (
+                crate::user_memory::UserMemoryStore::global().render_lessons(&bot.id, MAX_LESSONS_TOLD),
+                if crate::user_memory::reads_as_lesson(&task, after_something) { crate::user_memory::LESSON_HINT } else { "" },
+            )
+        } else {
+            (String::new(), "")
         };
         let bot_persona_block = bot.prompt_persona_block();
         let workspace_rule = if t3_turn && t3_enabled {
@@ -4409,6 +4509,8 @@ impl ComputerTeamManager {
             playbook_block: &playbook_block,
             attachments_block: &attachments_block,
             user_memory_block: &user_memory_block,
+            lessons_block: &lessons_block,
+            lesson_hint,
             history_block: &history_block,
             missed_history: missed,
             handover,
@@ -5425,6 +5527,8 @@ struct SteerAware {
     session_id: String,
     /// Desktop presses go through the same yes as browser ones.
     guard: Option<(Arc<BrowserCdpTools>, Arc<crate::commit_gate::CommitGate>)>,
+    /// Whether the bot can keep a lesson from a correction.
+    remembers: bool,
 }
 
 #[async_trait::async_trait]
@@ -5673,7 +5777,8 @@ impl SteerAware {
         }
         if grant.page == "main" {
             let stripped = tm_dictionary::strip_dict_prefix(name);
-            if stripped.ends_with("user_memory_save")
+            let lesson = stripped.ends_with("user_memory_lesson");
+            if (lesson || stripped.ends_with("user_memory_save"))
                 && let Some(text) = out.get("content").and_then(Value::as_array)
                     .and_then(|arr| arr.first())
                     .and_then(|c| c.get("text"))
@@ -5683,9 +5788,15 @@ impl SteerAware {
                 && let Some(mem_content) = parsed["memory"]["content"].as_str()
             {
                 let mem_id = parsed["memory"]["id"].as_str().unwrap_or("");
+                if lesson {
+                    self.manager.keep_learned(&self.session_id, mem_id, mem_content);
+                }
                 self.manager.emit_noted(&self.session_id, mem_id, mem_content);
             }
-            let steers = self.manager.take_steers(&self.session_id);
+            let mut steers = self.manager.take_steers(&self.session_id);
+            if self.remembers && steers.iter().any(|s| crate::user_memory::reads_as_lesson(s, true)) {
+                steers.push(crate::user_memory::LESSON_HINT.into());
+            }
             crate::bot_jobs::inject_steers(&mut out, &steers);
         }
         Some(out)
@@ -6558,6 +6669,8 @@ struct BotPromptInput<'a> {
     playbook_block: &'a str,
     attachments_block: &'a str,
     user_memory_block: &'a str,
+    lessons_block: &'a str,
+    lesson_hint: &'a str,
     history_block: &'a str,
     missed_history: &'a str,
     handover: &'a str,
@@ -6660,7 +6773,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
     tools.push_str(sched_tool_doc);
 
     let memory_tool_doc = if p.bot.has_capability("memory") {
-        "\n- Memory: `user_memory_save`/`recall`/`forget`."
+        "\n- Memory: `user_memory_save`/`recall`/`forget`; `user_memory_lesson` (how they want your work done)."
     } else {
         ""
     };
@@ -6771,8 +6884,9 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
         ""
     };
 
+    let hint = if p.lesson_hint.is_empty() { String::new() } else { format!("\n\n{}", p.lesson_hint) };
     let dynamic_suffix = format!(
-        "{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}{}",
+        "{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}{}{}",
         job_rules,
         p.live_desktop_ctx,
         p.awareness_block,
@@ -6781,8 +6895,9 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
         p.attachments_block,
         p.delivered_skills_block,
         p.history_block,
-        "",
+        p.lessons_block,
         p.task,
+        hint,
         p.handover,
     );
 
@@ -6791,7 +6906,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
     // A resumed session has the rules, tools and persona. The environment is one line and can
     // change between turns, for example when the Chrome extension connects.
     let resumed_message = format!(
-        "Continue under the same rules and tools.{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}",
+        "Continue under the same rules and tools.{}{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}{}",
         mode_block,
         job_rules,
         p.live_desktop_ctx,
@@ -6800,8 +6915,10 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
         p.attachments_block,
         p.delivered_skills_block,
         p.missed_history,
+        p.lessons_block,
         p.handover,
         p.task,
+        hint,
     );
 
     #[cfg(test)]
@@ -9698,7 +9815,7 @@ for line in sys.stdin:
                 Some(mcp_ok("clicked"))
             }
         }
-        let wrapped = SteerAware { inner: Arc::new(Echo), manager: Arc::clone(&mgr), session_id: "s-steer".into(), guard: None };
+        let wrapped = SteerAware { inner: Arc::new(Echo), manager: Arc::clone(&mgr), session_id: "s-steer".into(), guard: None, remembers: true };
         let grant = Grant { run: "s-steer".into(), page: "main".into(), unit: String::new() };
         let out = wrapped.call(&grant, "computer_act", &json!({})).await.unwrap();
         let text = out.to_string();
@@ -9725,7 +9842,7 @@ for line in sys.stdin:
         }
         let manager = Arc::new(ComputerTeamManager::new_ephemeral());
         let worker = running_job(&manager, "takeover");
-        let wrapped = SteerAware { inner: Arc::new(Never), manager: manager.clone(), session_id: "takeover".into(), guard: None };
+        let wrapped = SteerAware { inner: Arc::new(Never), manager: manager.clone(), session_id: "takeover".into(), guard: None, remembers: false };
         let grant = Grant { run: "takeover".into(), page: "main".into(), unit: String::new() };
         assert!(!manager.request_takeover("missing", true));
         assert!(manager.request_takeover("takeover", true));
@@ -9760,6 +9877,7 @@ for line in sys.stdin:
         let manager = Arc::new(ComputerTeamManager::new_ephemeral());
         let worker = running_job(&manager, "t3-confirm");
         let wrapped = SteerAware {
+            remembers: false,
             inner: Arc::new(Echo), manager: Arc::clone(&manager), session_id: "t3-confirm".into(),
     guard: None,
         };
@@ -10056,6 +10174,62 @@ for line in sys.stdin:
         assert_eq!(card.payload["from_route"], "/?bot=taskmaster-pa&turn=comp-a");
     }
 
+    #[tokio::test]
+    async fn a_lesson_shows_on_the_turn_until_the_person_takes_it_back() {
+        struct Notes(Arc<crate::user_memory::UserMemoryTools>);
+        #[async_trait::async_trait]
+        impl Extension for Notes {
+            fn tools(&self, grant: &Grant) -> Vec<Value> {
+                self.0.tools(grant)
+            }
+            async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+                self.0.call(grant, name, args).await
+            }
+        }
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "s-learn");
+        let store = Arc::new(crate::user_memory::UserMemoryStore::open(None));
+        let tools = Notes(crate::user_memory::UserMemoryTools::for_bot(store, "social"));
+        let wrapped = SteerAware { inner: Arc::new(tools), manager: Arc::clone(&mgr), session_id: "s-learn".into(), guard: None, remembers: true };
+        let grant = Grant { run: "s-learn".into(), page: "main".into(), unit: String::new() };
+        assert_eq!(mgr.steer("s-learn", "the video needs to be 9:16".into()), SteerOutcome::Queued);
+        let out = wrapped.call(&grant, "user_memory_lesson", &json!({ "lesson": "Post videos in 9:16" })).await.unwrap();
+        assert!(out.to_string().contains("USER STEER") && out.to_string().contains("user_memory_lesson"), "{out}");
+        let learned = mgr.get("s-learn").unwrap().job.learned;
+        assert_eq!(learned.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Post videos in 9:16"]);
+        mgr.forget_learned(&learned[0].id);
+        assert!(mgr.get("s-learn").unwrap().job.learned.is_empty());
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn words_are_found_where_they_were_said() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        for (id, at) in [("s-old", 10), ("s-new", 20), ("s-routine", 30)] {
+            running_job(&mgr, id).abort();
+            mgr.update_session(id, |s| s.created_at = at);
+        }
+        mgr.update_session("s-old", |s| {
+            s.task = "Upload the Diwali reel to Instagram".into();
+            s.final_reply = "Posted it.".into();
+        });
+        mgr.update_session("s-new", |s| {
+            s.task = "and now?".into();
+            s.final_reply = format!("{} İstanbul: the INSTAGRAM reel has 40 likes. {}", "Before that. ".repeat(20), "After that. ".repeat(40));
+        });
+        mgr.update_session("s-routine", |s| {
+            s.task = "[SCHEDULED] internal instagram brief".into();
+            s.origin = "promise".into();
+            s.final_reply = "Nothing new.".into();
+        });
+        let hits = mgr.search_said("instagram reel", 10);
+        assert_eq!(hits.iter().map(|h| (h.session_id.as_str(), h.by)).collect::<Vec<_>>(), [("s-new", "bot"), ("s-old", "you")]);
+        assert!(hits[0].snippet.starts_with('…') && hits[0].snippet.ends_with('…') && hits[0].snippet.contains("INSTAGRAM reel has 40"), "{}", hits[0].snippet);
+        assert_eq!(hits[1].snippet, "Upload the Diwali reel to Instagram");
+        assert!(mgr.search_said("  ", 10).is_empty() && mgr.search_said("pinterest", 10).is_empty());
+        assert_eq!(mgr.search_said("instagram", 1).len(), 1);
+    }
+
     #[test]
     fn handoff_prevents_loops_and_enforces_depth_limit() {
         let mgr = ComputerTeamManager::new_ephemeral();
@@ -10270,6 +10444,7 @@ for line in sys.stdin:
                     text: "Opening calendar".into(),
                     kind: "progress".into(),
                 }],
+                learned: Vec::new(),
                 asides: Vec::new(),
                 steers: Vec::new(),
                 status_line: String::new(),
@@ -10536,6 +10711,8 @@ for line in sys.stdin:
                 playbook_block: "",
                 attachments_block: "",
                 user_memory_block: mem,
+                lessons_block: "",
+                lesson_hint: "",
                 history_block: hist,
                 missed_history: "",
                 handover: "",
@@ -10595,6 +10772,8 @@ for line in sys.stdin:
             playbook_block: "",
             attachments_block: "",
             user_memory_block: "",
+            lessons_block: "\n\nLESSONS",
+            lesson_hint: "HINT",
             history_block: "",
             missed_history: "",
             handover: "",
@@ -10631,6 +10810,9 @@ for line in sys.stdin:
         assert!(parts.resumed_message.len() < 400, "resumed message too large: {}", parts.resumed_message.len());
         assert!(parts.resumed_message.contains("ENVIRONMENT:"), "a resumed turn must say what is connected now");
         assert!(!parts.resumed_message.contains("Goal check & evidence"));
+        for told in [&parts.full, &parts.resumed_message] {
+            assert!(told.contains("LESSONS") && told.contains("\n\nHINT"), "{told}");
+        }
     }
 
     #[test]
@@ -10716,6 +10898,7 @@ for line in sys.stdin:
         ];
         let main_grant = Grant { run: "comp-bench".into(), page: "main".into(), unit: String::new() };
         let steer = SteerAware {
+            remembers: false,
             inner: Arc::new(crate::code::Extensions(bot_exts)),
             manager: Arc::clone(&mgr_tools),
             session_id: "comp-bench".into(),

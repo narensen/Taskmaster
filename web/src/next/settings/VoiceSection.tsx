@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api, type ComputerSettings, type VoiceStatusView } from "../../api";
+import { setTalkShortcut, talkShortcut, type TalkShortcut } from "../../desktop";
 import { setPrefs, usePrefs } from "../../prefs";
 import { store, useStore } from "../store/clientStore";
 import {
@@ -36,6 +37,22 @@ export function VoiceSection() {
   const [wakeDraft, setWakeDraft] = useState("");
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [installingVoice, setInstallingVoice] = useState(false);
+
+  const [shortcut, setShortcut] = useState<TalkShortcut | null>(null);
+  useEffect(() => {
+    void talkShortcut().then(setShortcut);
+  }, []);
+  const toggleShortcut = async (enabled: boolean) => {
+    setSavingKey("shortcut");
+    setSaveError(null);
+    try {
+      setShortcut(await setTalkShortcut(enabled));
+    } catch {
+      setSaveError("The desktop didn’t take the shortcut. You can add one yourself in its keyboard settings.");
+    } finally {
+      setSavingKey(null);
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -187,6 +204,29 @@ export function VoiceSection() {
           title="Offline voice isn’t installed yet."
           detail="Browser dictation and browser speech still work, or you can install offline voice below."
         />
+      )}
+
+      {shortcut && (
+        <SettingSubsection title="Talk" description="Say something to your bots while you are in another app.">
+          <div className="tm-setting-group">
+            <div className="tm-setting-row is-switch-row">
+              <div className="tm-setting-copy">
+                <div className="tm-setting-label">Talk from anywhere</div>
+                <p className="tm-setting-desc">
+                  Press <kbd className="tm-kbd">{shortcut.keys}</kbd> in any app to talk with the bot you last had open, and again to stop.
+                  This adds a shortcut to your desktop’s keyboard settings, where you can pick other keys.
+                </p>
+              </div>
+              <SettingSwitch
+                checked={shortcut.enabled}
+                disabled={savingKey !== null}
+                label="Talk from anywhere"
+                onChange={(next) => void toggleShortcut(next)}
+                testId="voice-shortcut-switch"
+              />
+            </div>
+          </div>
+        </SettingSubsection>
       )}
 
       <SettingSubsection

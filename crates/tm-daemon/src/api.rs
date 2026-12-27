@@ -93,6 +93,7 @@
 //! POST /api/computer/routines/{id}/remove remove a Computer routine
 //! POST /api/computer/routines/{id}/run    run a Computer routine immediately
 //! POST /api/computer/routines/clear-completed remove finished one-shot tasks
+//! GET  /api/computer/search?q=    where words were said in any bot's chat
 //! GET  /api/computer/settings     dedicated Computer Team & Routines settings
 //! POST /api/computer/settings     update dedicated Computer Team & Routines settings
 //! GET  /api/computer/macros       list saved Computer macros
@@ -870,6 +871,7 @@ fn router(app: Arc<App>) -> Router {
             "/api/computer/sessions/{id}",
             get(ops::get_computer_session).delete(ops::delete_computer_session),
         )
+        .route("/api/computer/search", get(ops::search_computer_sessions))
         .route("/api/computer/sessions/{id}/resume", post(ops::resume_computer_session))
         .route("/api/computer/sessions/{id}/cancel", post(ops::cancel_computer_session))
         .route("/api/computer/sessions/{id}/ask", post(ops::ask_computer_session))

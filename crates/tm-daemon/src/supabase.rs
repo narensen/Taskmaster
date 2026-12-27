@@ -3469,6 +3469,7 @@ mod tests {
                     text: "Fetched headlines".into(),
                     kind: "progress".into(),
                 }],
+                learned: vec![crate::bot_jobs::Learned { id: "mem-1".into(), text: "kept-here".into() }],
                 asides: vec![crate::bot_jobs::Aside {
                     ts: 102,
                     question: "how's it going".into(),

@@ -207,6 +207,33 @@
 .tm-reply-foot { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
 .tm-reply-copy { padding-left: 0; font-size: var(--text-xs); opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
 .tm-turn:hover .tm-reply-copy, .tm-turn:focus-within .tm-reply-copy { opacity: 1; }
+/* The newest reply shows what can be done with it. Older ones do when pointed at. */
+.tm-turn:last-of-type .tm-reply-copy { opacity: 1; }
+.tm-reply-foot { flex-wrap: wrap; }
+
+/* A lesson the bot took from this turn, and the way to take it back. */
+.tm-learned { display: flex; align-items: baseline; gap: 8px; margin: 8px 0 0; font-size: var(--text-sm); line-height: 1.5; color: var(--ink-secondary); }
+.tm-learned > svg { flex-shrink: 0; align-self: flex-start; margin-top: 4px; color: var(--bot-accent-ink); }
+.tm-learned > span { min-width: 0; overflow-wrap: anywhere; }
+.tm-learned > button { flex-shrink: 0; padding-block: 0; font-size: var(--text-xs); }
+
+.tm-routine-form {
+  display: grid; gap: 8px; margin: 10px 0 4px; padding: 14px; border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--ink) 4%, transparent); font-size: var(--text-sm);
+  transform-origin: 30% 0; animation: tm-routine-in 200ms var(--ease-out);
+}
+@keyframes tm-routine-in { from { opacity: 0; transform: translateY(-4px) scale(0.985); } }
+.tm-routine-form label { color: var(--muted); }
+.tm-routine-form textarea { resize: vertical; }
+.tm-routine-when { display: flex; align-items: center; gap: 10px; }
+.tm-routine-when .tm-pick { width: 190px; }
+.tm-routine-when .tm-input { width: auto; font-variant-numeric: tabular-nums; }
+:root[data-theme="dark"] .tm-routine-when input { color-scheme: dark; }
+.tm-routine-actions { display: flex; gap: 8px; }
+.tm-routine-problem { margin: 0; color: var(--danger); }
+.tm-routine-made { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: 8px 0 0; font-size: var(--text-sm); }
+:root[data-motion="reduced"] .tm-routine-form { animation: none; }
+@media (prefers-reduced-motion: reduce) { .tm-routine-form { animation: none; } }
 
 /* What was looked at after the work. Words carry the state, so colour is never needed to read it. */
 .tm-checked {

@@ -98,7 +98,7 @@ test("hints are the app's own, also above the conversation window", async ({ ope
   await expect(tip).toBeVisible();
   await expect(tip).toHaveText("New bot");
   await page.getByTestId("rail-palette-btn").hover();
-  await expect(tip).toContainText("Jump to");
+  await expect(tip).toContainText("Find anything");
   await page.mouse.move(600, 500);
   await expect(tip).toBeHidden();
 

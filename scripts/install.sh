@@ -93,6 +93,11 @@ Icon=$icon
 StartupWMClass=taskmaster-desktop
 Categories=Development;
 Terminal=false
+Actions=talk;
+
+[Desktop Action talk]
+Name=Talk
+Exec="$full/taskmaster-desktop" --talk
 EOF
     installed_desktop=1
     echo "installed the desktop app in $full/taskmaster-desktop"

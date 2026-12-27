@@ -13,6 +13,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod settings;
+mod shortcut;
 mod single_instance;
 mod supervisor;
 #[cfg(target_os = "linux")]
@@ -561,6 +562,17 @@ fn set_keep_working_on_close(
 }
 
 #[tauri::command]
+async fn get_talk_shortcut() -> shortcut::TalkShortcut {
+    shortcut::state(&shortcut::gsettings)
+}
+
+#[tauri::command]
+async fn set_talk_shortcut(enabled: bool) -> Result<shortcut::TalkShortcut, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    shortcut::set(&shortcut::gsettings, enabled, &exe)
+}
+
+#[tauri::command]
 fn set_start_on_login(
     enabled: bool,
     state: tauri::State<'_, AppState>,
@@ -951,9 +963,16 @@ fn preferred_port() -> u16 {
 
 fn main() {
     let start_hidden = std::env::args().any(|arg| arg == "--hidden");
+    let start_talking = std::env::args().any(|arg| arg == "--talk");
+    let ask = match (start_talking, start_hidden) {
+        (true, _) => single_instance::Ask::Talk,
+        (_, true) => single_instance::Ask::Nothing,
+        _ => single_instance::Ask::Show,
+    };
+    let start_hidden = start_hidden && !start_talking;
 
     // Enforce a single desktop instance before touching GTK, WebKit, or tm-daemon.
-    let instance_guard = match single_instance::acquire_at(single_instance::socket_path(), !start_hidden) {
+    let instance_guard = match single_instance::acquire_at(single_instance::socket_path(), ask) {
         Ok(single_instance::AcquireResult::Primary(guard)) => Some(guard),
         Ok(single_instance::AcquireResult::Secondary) => return,
         Err(err) => {
@@ -1009,6 +1028,8 @@ fn main() {
             set_start_on_login,
             restart_daemon,
             quit_app,
+            get_talk_shortcut,
+            set_talk_shortcut,
             toggle_orb_window,
             open_main_route,
             restore_main_window,
@@ -1057,7 +1078,7 @@ fn main() {
             })?;
             let bound_port = daemon.port().unwrap_or(port);
             let script = build_init_script(&daemon.token)?;
-            let url = format!("{}/", daemon.url).parse()?;
+            let url = format!("{}/{}", daemon.url, if start_talking { "?talk=1" } else { "" }).parse()?;
 
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("Taskmaster")
@@ -1091,7 +1112,7 @@ fn main() {
                 install_daemon_state(&st, daemon);
                 if let Some(guard) = instance_guard.lock().unwrap().take() {
                     let handle = app.handle().clone();
-                    let listener = guard.spawn_listener(move || {
+                    let listener = guard.spawn_listener(move |ask| {
                         if program_file.replaced() {
                             handle.state::<AppState>().quitting.store(true, Ordering::Release);
                             handle.exit(0);
@@ -1100,6 +1121,11 @@ fn main() {
                         let h = handle.clone();
                         let _ = handle.run_on_main_thread(move || {
                             show_main_window(&h);
+                            if ask == single_instance::Ask::Talk
+                                && let Some(win) = h.get_webview_window("main")
+                            {
+                                let _ = win.eval("window.dispatchEvent(new Event('taskmaster:talk'));");
+                            }
                         });
                         true
                     });

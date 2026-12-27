@@ -414,7 +414,7 @@ test("failure text is calm and technical details stay behind a disclosure", asyn
   const limitAsk = page.getByTestId("limit-ask-sess-limit");
   await expect(limitAsk).toContainText("Reached your Claude usage limit.");
   await expect(limitAsk).toContainText("Resets 21:30");
-  await expect(limitAsk.getByRole("link", { name: "Switch" })).toBeVisible();
+  await expect(limitAsk.getByRole("button", { name: "Switch" })).toBeVisible();
   await expect(limitAsk.getByRole("button", { name: "Retry" })).toBeVisible();
 });
 

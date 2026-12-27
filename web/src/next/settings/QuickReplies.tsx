@@ -44,7 +44,7 @@ export function QuickReplies() {
     setSaving(true);
     setError(null);
     try {
-      setSettings(await api.updateComputerSettings({ ...previous, ...patch }));
+      setSettings(await api.updateComputerSettings({ ...(await api.computerSettings()), ...patch }));
     } catch {
       setSettings(previous);
       setError("Couldn’t save that. Try again.");

@@ -7,6 +7,7 @@ import {
   SectionError,
   SectionLoading,
   SettingSubsection,
+  listOf,
 } from "./sectionShared";
 
 const CATEGORY_ORDER = [
@@ -223,7 +224,7 @@ export function MemorySection() {
     try {
       // One request per open section; filtering runs client-side with zero extra calls.
       const list = await api.memories();
-      setMemories(list);
+      setMemories(listOf(list));
     } catch {
       setError("Couldn’t load saved memory.");
     } finally {

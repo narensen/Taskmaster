@@ -345,7 +345,7 @@ export function PromisesPage({
             <div className="tm-page-empty" data-testid="promises-empty">
               <p>No promises scheduled yet.</p>
               <p className="tm-page-empty-sub">
-                Write a sentence above — or tell any bot in its room when to check back.
+                Write a sentence above, or tell any bot in its room when to check back.
               </p>
             </div>
           ) : (

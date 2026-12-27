@@ -13,6 +13,7 @@ import {
   SectionError,
   SectionLoading,
   SettingSubsection,
+  listOf,
 } from "./sectionShared";
 
 function humanizeConnectionName(slug: string, presetTitle?: string): string {
@@ -466,7 +467,7 @@ export function ConnectionsSection() {
       setLoading(false);
       return;
     }
-    setServers(srvRes.value);
+    setServers(listOf(srvRes.value));
     if (presetRes.status === "fulfilled") {
       setPresets(presetRes.value.presets ?? []);
     }

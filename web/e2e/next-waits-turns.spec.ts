@@ -473,7 +473,7 @@ test("interrupted turns offer Carry on, paused turns note auto-retry, and peer t
   // Paused turn: reset time, Switch, Retry, and auto-retry sentence.
   const paused = page.getByTestId("limit-ask-sess-paused");
   await expect(paused).toContainText("Resets 14:30. The bot will retry by itself.");
-  await expect(paused.getByRole("link", { name: "Switch" })).toBeVisible();
+  await expect(paused.getByRole("button", { name: "Switch" })).toBeVisible();
   await expect(paused.getByRole("button", { name: "Retry" })).toBeVisible();
 
   // Peer turn: names Scout without showing task, and tapping Scout opens Scout's room.
@@ -535,4 +535,25 @@ test("daily-path polish: composer keeps focus after sending and bot menu closes 
   await page.getByTestId("rail-bot-scout-bot").click();
   await expect(page.getByRole("heading", { level: 1, name: "Scout" })).toBeVisible();
   await expect(page.getByRole("menu")).toHaveCount(0);
+});
+
+test("what is typed while a message is being sent stays in the box", async ({ openFixture, page }) => {
+  await mockApi(page, { sessions: [makeSession()] });
+  let release = () => {};
+  const held = new Promise<void>((done) => { release = done; });
+  await page.route("**/api/computer/sessions", async (route) => {
+    if (route.request().method() === "POST") await held;
+    await route.fallback();
+  });
+  await openFixture("/");
+  const input = page.getByTestId("composer-input");
+  await input.fill("First");
+  await page.keyboard.press("Enter");
+  await expect(input).toHaveValue("");
+  await expect(input).toBeFocused();
+  await page.keyboard.type("Second");
+  release();
+  await expect(page.getByTestId("bot-reply").last()).toContainText('Handled "First".');
+  await expect(input).toHaveValue("Second");
+  await expect(input).toBeFocused();
 });

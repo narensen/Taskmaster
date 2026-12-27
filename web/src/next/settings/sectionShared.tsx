@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { Component, useEffect, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 
 /** Plain, quiet loading state shared by all Settings sections. */
@@ -28,6 +28,24 @@ export function SectionError({
       )}
     </div>
   );
+}
+
+/** An older or half-started service may leave a list out. The page shows what did arrive. */
+export function listOf<T>(value: T[] | null | undefined): T[] {
+  return Array.isArray(value) ? value : [];
+}
+
+/** Keeps a broken section to itself, so the rest of Settings stays usable. */
+export class SectionGuard extends Component<{ label: string; children: ReactNode }, { broken: boolean }> {
+  state = { broken: false };
+  static getDerivedStateFromError() {
+    return { broken: true };
+  }
+  render() {
+    if (!this.state.broken) return this.props.children;
+    // A full reload also recovers from a part of the app that failed to download.
+    return <SectionError message={`${this.props.label} couldn’t open.`} onRetry={() => window.location.reload()} />;
+  }
 }
 
 /** Quiet empty state with a primary line and optional guidance. */

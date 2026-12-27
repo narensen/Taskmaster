@@ -70,6 +70,7 @@ export function NeedsPage({ onMobileBack }: { onMobileBack: () => void }) {
                       "--bot-accent-ink": resolvedTheme === "dark" ? pal.accentDark : pal.accentLight,
                     } as CSSProperties)
                   : ({
+                      "--bot-accent": "var(--muted)",
                       "--bot-accent-ink": "var(--muted)",
                     } as CSSProperties);
                 return (

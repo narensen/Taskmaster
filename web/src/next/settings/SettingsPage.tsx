@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useSyncExternalStore, type ComponentType } from "react";
 import { ArrowLeft, ChevronRight } from "lucide-react";
 import { go } from "../store/router";
-import { SectionLoading } from "./sectionShared";
+import { SectionGuard, SectionLoading } from "./sectionShared";
 import "./settings.css";
 
 export type SettingsSectionId =
@@ -205,9 +205,11 @@ export function SettingsPage({
 
               <div className="tm-settings-detail-scroll">
                 <div className="tm-settings-detail-col">
+                  <SectionGuard key={activeDef.id} label={activeDef.label}>
                   <Suspense fallback={<SectionLoading label={`Loading ${activeDef.label.toLowerCase()}…`} />}>
                     <ActiveComponent />
                   </Suspense>
+                  </SectionGuard>
                 </div>
               </div>
             </>

@@ -259,10 +259,14 @@ export const Composer = memo(function Composer({
     setDraft("");
     writeSavedDraft(botId, "");
     const ok = await store.sendMessage(botId, text, ids);
-    if (ok) setAttached([]);
+    // The box stays open while a message goes out, so keep what was written or added meanwhile.
+    if (ok) setAttached((now) => now.filter((d) => !ids.includes(d.id)));
     else {
-      setDraft(text);
-      writeSavedDraft(botId, text);
+      const here = botIdRef.current === botId;
+      const since = (here ? draftRef.current : readSavedDraft(botId)).trim();
+      const back = since ? `${text}\n${since}` : text;
+      if (here) setDraft(back);
+      writeSavedDraft(botId, back);
     }
     setSending(false);
     requestAnimationFrame(() => {
@@ -341,7 +345,6 @@ export const Composer = memo(function Composer({
           onKeyDown={onKeyDown}
           aria-label={isRunning ? `Add to what ${botName} is doing` : `Message ${botName}`}
           placeholder={isRunning ? `Add something while ${botName} works…` : `Message ${botName}…`}
-          disabled={sending}
           data-testid="composer-input"
         />
 

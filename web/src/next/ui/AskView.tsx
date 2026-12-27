@@ -108,9 +108,13 @@ export function LimitAsk({
       <div className="tm-ask-title">{session.limit?.sentence || "Paused because the service reached a limit."}</div>
       {bodyText && <p className="tm-ask-body">{bodyText}</p>}
       <div className="tm-ask-actions">
-        <a href="/providers" className="tm-btn-subtle">
+        <button
+          type="button"
+          className="tm-btn-subtle"
+          onClick={() => go(`/settings/engines?bot=${encodeURIComponent(botId)}`)}
+        >
           {isAuth ? "Sign in or switch" : "Switch"}
-        </a>
+        </button>
         <button
           type="button"
           className="tm-btn-accent"
@@ -310,7 +314,7 @@ export function CardAsk({
               disabled={busy}
               onClick={async () => {
                 await store.answerCard(botId, card.id, { choice: ["Connect"], via: "tap" });
-                go("/connectors");
+                go("/settings/connections");
               }}
             >
               Open connections

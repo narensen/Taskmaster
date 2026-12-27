@@ -69,6 +69,9 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  /* A long list fades out. The padding lets the last bot scroll clear of the fade. */
+  padding-bottom: 24px;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
 }
 
 .tm-rail-bot {
@@ -326,7 +329,7 @@
   font-size: var(--text-base);
   color: var(--ink);
 }
-.tm-page-empty-sub {
+.tm-page-empty .tm-page-empty-sub {
   font-size: var(--text-sm);
   color: var(--muted);
 }

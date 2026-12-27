@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type FormEvent } from "react";
 import { MoreHorizontal, X } from "lucide-react";
-import type { Bot, BotPage } from "../../api";
+import { api, type Bot, type BotPage } from "../../api";
 import { store } from "../store/clientStore";
 import { botPalette, resolveBotShape } from "../store/humanize";
 import { go } from "../store/router";
@@ -11,7 +11,7 @@ import { CHARACTERS } from "../ui/characters";
 const SHAPES: BotShape[] = ["chad", "lumi", "pip", "nova", "bolt", "hex", "rex", "orb", "milo", "ink", "cap", "fin", "dune"];
 const SWATCHES = ["#E65A24", "#2563EB", "#159957", "#7C4DFF", "#D62E49", "#C99600", "#0F9680", "#4C6A7B"];
 
-type SubPanel = null | "rename" | "look" | "job" | "pages" | "clear" | "delete";
+type SubPanel = null | "rename" | "look" | "job" | "pages" | "signin" | "clear" | "delete";
 
 export const BotMenu = memo(function BotMenu({
   bot,
@@ -119,6 +119,20 @@ export const BotMenu = memo(function BotMenu({
     close();
   };
 
+  const openBrowser = async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await api.loginVirtualChrome(undefined, bot.id);
+      close();
+      store.pushNotice(`${bot.name}’s browser is open on your screen. Close it when you have signed in.`);
+    } catch {
+      store.pushNotice(`Couldn’t open ${bot.name}’s browser. Check that Chrome is installed.`, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const confirmDelete = async () => {
     if (saving) return;
     setSaving(true);
@@ -178,6 +192,15 @@ export const BotMenu = memo(function BotMenu({
                 }}
               >
                 Engine &amp; model
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="tm-menu-item"
+                data-testid="bot-menu-signin"
+                onClick={() => setPanel("signin")}
+              >
+                Sign in to websites
               </button>
               {pages.length > 0 && (
                 <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("pages")}>
@@ -313,6 +336,21 @@ export const BotMenu = memo(function BotMenu({
                     {p.title}
                   </button>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {panel === "signin" && (
+            <div className="tm-menu-panel">
+              <p className="tm-menu-confirm">
+                Opens {bot.name}’s own browser on your screen. Sign in to the sites {bot.name} should use, then close it.
+                If {bot.name} is browsing now, that window closes first.
+              </p>
+              <div className="tm-menu-panel-foot">
+                <button type="button" className="tm-btn-text" onClick={() => setPanel(null)}>Cancel</button>
+                <button type="button" className="tm-btn-accent" disabled={saving} onClick={() => void openBrowser()} data-testid="bot-signin-open">
+                  {saving ? "Opening…" : "Open browser"}
+                </button>
               </div>
             </div>
           )}

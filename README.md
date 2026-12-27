@@ -2,19 +2,110 @@
 
 # Taskmaster
 
-**Taskmaster runs coding agents from several providers in parallel, each in its own git worktree behind an OS sandbox.**<br />
-A plan's shared contracts are committed before any worker starts, a worker's edits outside its owned files are dropped at merge, and the run state is rebuilt from an append-only event log after a crash.
+**Bots that live on your computer and get things done, each on an island of its own.**<br />
+Talk to them, give them work, make them promise to do it again. They run on the AI subscriptions and local models you already have, and ask before anything is paid, deleted or sent. For code, the same app runs a whole team of agents in parallel.
 
 [![CI](https://github.com/narensen/Taskmaster/actions/workflows/ci.yml/badge.svg)](https://github.com/narensen/Taskmaster/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/narensen/Taskmaster?display_name=tag&style=flat&color=1f1f1f&labelColor=0a0a0a)](https://github.com/narensen/Taskmaster/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-1f1f1f.svg?style=flat&labelColor=0a0a0a)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.93.1%20%C2%B7%202024%20edition-1f1f1f.svg?style=flat&labelColor=0a0a0a)](Cargo.toml)
 
-[Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Guarantees & limits](#core-guarantees--known-limits) · [Bots and clients](docs/SURFACES.md) · [Install](docs/SURFACES.md#install) · [Guide](docs/GUIDE.md)
+[Meet the bots](#meet-the-bots) · [What is different](#what-is-different) · [Phone](#on-your-phone) · [Quickstart](#quickstart) · [Coding runs](#coding-runs) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Guarantees & limits](#core-guarantees--known-limits) · [Install](docs/SURFACES.md#install) · [Guide](docs/GUIDE.md)
+
+<img src=".github/readme/islands.webp" width="100%" alt="Flying between the bots' floating islands at night: out to all six, then to a green dinosaur, a blue star and back to the orange Taskmaster robot and its conversation" />
 
 </div>
 
+## Meet the bots
+
+Every bot is a small character with a colour, a desk and an island. You look at the island and talk to the bot on the sheet of paper beside it.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset=".github/readme/room-light.webp" />
+  <img src=".github/readme/room-dark.webp" width="100%" alt="The Taskmaster bot on its island, beside a conversation where it promises a brief every Friday and keeps a lesson for next time" />
+</picture>
+
+The island is not decoration. It only shows what is true:
+
+| You see | It means |
+| --- | --- |
+| The bot at its desk, screen lit | It is working |
+| A turning exclamation mark | It needs you |
+| Closed eyes | It is asleep or stopped |
+| Lanterns along the edge | Today's jobs: lit when done, pale when promised, red when failed |
+| The sun or the moon | The time of day |
+
+All of it is also there in words, for screen readers and for anyone who turns the 3D off.
+
+**Taskmaster** is always there. Add others with **+**: say in a sentence what the bot is for, then pick its shape and colour. Right-click a bot in the list for its settings.
+
+### What to use them for
+
+| Say | What happens |
+| --- | --- |
+| *"Compare these three venues and draft a visit request."* | It reads the sites, answers in the chat, and the request waits for your OK. |
+| *"Every Friday, turn the week's notes into a one-page brief."* | It becomes a promise, kept on schedule and listed under **Promises**. |
+| *"Tell me when Sam replies."* | It looks again quietly and says nothing until there is something to say. |
+| *"Rename these scans by date and put them in Invoices."* | It works on your files, then checks that the result is really there. |
+| *"Fix the failing build in this project."* | It starts a [coding run](#coding-runs) or hands the work to T3 Code, and reports back. |
+
+## What is different
+
+- **Your engines, one picked for each bot.** Claude Code, Codex, Grok Build, Antigravity, OpenCode, OpenRouter, or local models through Ollama, LM Studio and vLLM. Give a bot a backup for when its engine reaches a limit. A local bot stays local unless you choose a cloud backup.
+- **A computer of its own.** On Linux a bot can work on a separate virtual desktop with its own browser, while you keep using your screen. You can watch its window live. This is off until you turn on computer use.
+- **The yes is in the code, not in the prompt.** Paying and deleting always ask. Sending asks unless you dictated or were already shown those words. The check sits at the button itself, whichever way the bot tries to press it.
+- **"Done" is checked.** What a job touched is looked at again without asking a model, and marked confirmed, missing or unclear.
+- **It learns from corrections.** Say it once and the bot keeps it for next time. The lesson is shown where it was learned, with **Forget** beside it.
+- **Work you can repeat.** Finished work offers **Do it again** and **Make it a routine**.
+- **Talk that stays open.** Speak over a bot to stop its voice. Keep talking while it works: it answers, passes it on to the job, or does it next. Speech is turned into text on your computer.
+- **It picks up again.** Jobs interrupted by a restart, a limit or a closed lid continue or say plainly what happened. If something may already have been sent, it is not sent twice.
+- **Bots write first, within limits.** A morning catch-up, reminders and follow-ups, with quiet hours that you set.
+
+<p align="center">
+  <img src=".github/readme/talk.webp" width="82%" alt="Talk: the bot listens while it drafts a document, and answers 'I'll do that next, right after this.'" />
+</p>
+
+## On your phone
+
+<p align="center">
+  <img src=".github/readme/phone-home.webp" width="31%" alt="Phone: the bot's island above the list of bots" />
+  <img src=".github/readme/phone-chat.webp" width="31%" alt="Phone: a chat comparing hotels, with Do it again and Make it a routine" />
+  <img src=".github/readme/phone-inbox.webp" width="31%" alt="Phone: the inbox, where a bot asks before it runs a migration" />
+</p>
+
+The Android app has the same bots, chats, Talk and approvals. Share a link, text or a photo to a bot from any app.
+
+Turn on **Settings → Devices → Reach this computer from anywhere** and scan the code once. The phone then finds your computer by its key, over an encrypted [iroh](https://iroh.computer) connection:
+
+- **Same Wi-Fi:** straight across, with nothing in between.
+- **Far away:** straight when the networks allow it, else through a relay that cannot read it.
+- **Your computer does the work,** so it has to be on and awake. Wi-Fi, Tailscale and your own Supabase project also still work.
+
+The app is built from source for now: see [mobile/README.md](mobile/README.md).
+
 ---
+
+## Quickstart
+
+```bash
+# Linux x86_64 / aarch64: installs taskmaster, tm, tm-daemon, tm-review, tm-flow and the web app
+curl -fsSL https://raw.githubusercontent.com/narensen/Taskmaster/main/scripts/install-online.sh | sh
+taskmaster setup && taskmaster doctor      # detect provider CLIs, check git and the sandbox
+taskmaster serve .                          # web app at http://127.0.0.1:8737
+taskmaster run "Add dark mode and a command palette, then wire tests"   # plan, approve, build
+```
+
+Building from source, desktop installers and the phone app are in [docs/SURFACES.md#install](docs/SURFACES.md#install).
+
+## Coding runs
+
+For code, Taskmaster plans first, then builds with agents from several providers in parallel, each in its own git worktree behind an OS sandbox. Shared contracts are committed before any worker starts, edits outside a worker's own files are dropped at merge, and a crashed run is rebuilt from its event log. Find it under **Studio** or on the command line.
+
+- **Plans:** contracts and acceptance tests are committed before workers start. A plan may split into 2–16 units (`MAX_UNITS = 16`); concurrency is set by `--parallel` (default 4).
+- **Repairs:** a failing unit gets two repairs per tier (worker, mid, master) before it fails. Review runs for at most two rounds, and the verifier is a different harness from the reviewer.
+- **Checks:** the project's own typecheck, lint, build and test commands run before a run is called done; a project whose tests could not run fails with `verify: nothing ran`.
+- **Multi-repo runs:** one run can span several repositories, each with its own worktree, pinned base commit, checks and publish target.
+- **Providers:** Claude Code, Codex, Grok Build, Antigravity (ACP), OpenCode, OpenRouter, and the built-in Native Agent. `--worker auto` routes from the local scorecard.
 
 ## Architecture
 
@@ -37,7 +128,7 @@ A plan's shared contracts are committed before any worker starts, a worker's edi
                               merge owned files ─► review ─► verify ─► merge to base / Undo
 ```
 
-The daemon also hosts the assistant bots, Inbox approvals, watches, connectors, voice and the phone relay. Those surfaces are described in [docs/SURFACES.md](docs/SURFACES.md).
+The daemon also hosts the assistant bots, Inbox approvals, watches, connectors, voice and the phone connection. Those surfaces are described in [docs/SURFACES.md](docs/SURFACES.md).
 
 Source files worth reading first:
 
@@ -82,18 +173,6 @@ tinydb greenfield, one prompt, scored by a hidden 24-check grader. Every row is 
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) also has tinydb brownfield, the TB-15 suite and calcx on 2.0 (`e999251`). [bench/README.md](bench/README.md) records tipjar, where one agent was faster than Taskmaster on a two-page static site.
 
-## Quickstart
-
-```bash
-# Linux x86_64 / aarch64: installs taskmaster, tm, tm-daemon, tm-review, tm-flow and the web app
-curl -fsSL https://raw.githubusercontent.com/narensen/Taskmaster/main/scripts/install-online.sh | sh
-taskmaster setup && taskmaster doctor      # detect provider CLIs, check git and the sandbox
-taskmaster serve .                          # web app at http://127.0.0.1:8737
-taskmaster run "Add dark mode and a command palette, then wire tests"   # plan, approve, build
-```
-
-Building from source, desktop installers and the phone app are in [docs/SURFACES.md#install](docs/SURFACES.md#install).
-
 ## Core Guarantees & Known Limits
 
 - **Worker confinement (Linux/macOS):** ACP workers (Antigravity, Grok Build, OpenCode) run under bubblewrap on Linux or Seatbelt on macOS, with a read-only filesystem outside the worktree, scratch and caches; Codex uses its own sandbox. Claude Code is confined only when bubblewrap is usable. A worker whose harness is not confined gets no shell, and the run log says so once.
@@ -102,22 +181,6 @@ Building from source, desktop installers and the phone app are in [docs/SURFACES
 - **Crash recovery:** run state is replayed from `events.jsonl`, and in-flight commands are recovered from `inflight.json` or derived from the phase. Interrupted runs resume with `taskmaster resume` or `serve --auto-resume`.
 - **Outbound actions:** sending a draft requires the reviewed payload to equal the stored draft (`Review the current draft before sending.`). Daemon fetches are HTTPS-only and refused when the host resolves to a private or local address.
 - **Limits:** Taskmaster's own OS sandbox is bubblewrap (Linux) or Seatbelt (macOS); neither exists on Windows, where Claude Code runs unconfined. Codex relies on its own `--sandbox`. Desktop input from the phone needs a direct connection, and physical-device input and a deployed Supabase relay still need live verification. The benchmark suite is small, single-run and custom; there is no public-benchmark (SWE-bench, Terminal-Bench) result.
-
-## Coding runs
-
-- **Plans:** contracts and acceptance tests are committed before workers start. A plan may split into 2–16 units (`MAX_UNITS = 16`); concurrency is set by `--parallel` (default 4).
-- **Repairs:** a failing unit gets two repairs per tier (worker, mid, master) before it fails. Review runs for at most two rounds, and the verifier is a different harness from the reviewer.
-- **Checks:** the project's own typecheck, lint, build and test commands run before a run is called done; a project whose tests could not run fails with `verify: nothing ran`.
-- **Multi-repo runs:** one run can span several repositories, each with its own worktree, pinned base commit, checks and publish target.
-- **Providers:** Claude Code, Codex, Grok Build, Antigravity (ACP), OpenCode, OpenRouter, and the built-in Native Agent. `--worker auto` routes from the local scorecard.
-
-## Bots and clients
-
-The same daemon runs assistant bots, an Inbox where drafts wait for approval, scheduled watches, MCP connectors, local Ollama chat, voice, the Chrome extension, and phone clients over Wi-Fi, Tailscale or a Supabase relay. Screenshots, themes (Dark with Obsidian or Soft Slate, Light, White Gold) and setup are in [docs/SURFACES.md](docs/SURFACES.md).
-
-<p align="center">
-  <img src=".github/readme/hero.gif" width="100%" alt="Animated banner: orbital rings circle the Taskmaster emblem while a typed line cycles through chat, voice, feed watches, draft review and coding runs" />
-</p>
 
 ## CLI
 
@@ -139,7 +202,7 @@ The full list is in `taskmaster --help` and [docs/SURFACES.md#cli--terminal-ui](
 - Project settings live in `.taskmaster/config.json`, user defaults in `~/.taskmaster/config.json` ([config.example.json](config.example.json)). Secrets and host tokens stay in the OS keychain or mode-`0600` files. Telemetry is off unless enabled.
 - `--offline` or `TASKMASTER_OFFLINE=1` disables web search, fetch and advisory lookups.
 - Computer access is off until **Local computer use** is enabled in Settings.
-- The server binds `127.0.0.1` by default. With `--lan`, a pairing code or link is what keeps other devices out.
+- The server binds `127.0.0.1` by default. With `--lan`, a pairing code or link is what keeps other devices out. **Reach this computer from anywhere** is off by default; a stranger who finds the address can only offer a one-time pairing code.
 
 ## Develop
 

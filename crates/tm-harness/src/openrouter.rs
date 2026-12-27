@@ -557,7 +557,8 @@ async fn call_mcp_tool(dict: &DictionaryAccess, name: &str, args: Value) -> anyh
     let token = dict.bearer_token.clone();
     let name = name.to_string();
     tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
+        // A command runs for hours and a question waits for the person, so only the connection has a clock.
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).build();
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -973,7 +974,8 @@ impl OpenRouterSession {
                     if let Some(ref t) = turn_timing {
                         t.note_spawned();
                     }
-                    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(180)).build();
+                    // Silence ends it, never the length of the answer.
+                    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(600)).build();
                     #[allow(clippy::result_large_err)]
                     let send_req = |payload: &Value| {
                         agent

@@ -2,7 +2,7 @@
 //!
 //! On Unix, binds a per-user Unix domain socket under `$XDG_RUNTIME_DIR` (or
 //! `$XDG_STATE_HOME/taskmaster`). If another instance is already listening, the new
-//! process sends `SHOW` (unless launched with `--hidden`), waits briefly for an ack,
+//! process sends `SHOW` (`TALK` with `--talk`, nothing to show with `--hidden`), waits briefly for an ack,
 //! and exits so only one desktop shell and one daemon ever run.
 
 use std::ffi::OsString;
@@ -87,6 +87,25 @@ const REPLACED: &str = "REPLACED";
 #[cfg(unix)]
 const LEAVE_WITHIN: Duration = Duration::from_secs(45);
 
+/// What a second launch asks of the app that is already open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    Nothing,
+    Show,
+    Talk,
+}
+
+impl Ask {
+    #[cfg(unix)]
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Nothing => "PING",
+            Self::Show => "SHOW",
+            Self::Talk => "TALK",
+        }
+    }
+}
+
 /// Result of attempting to acquire the single-instance lock.
 pub enum AcquireResult {
     /// We are the primary instance.
@@ -138,14 +157,13 @@ impl Drop for ListenerHandle {
 }
 
 #[cfg(unix)]
-fn notify_existing(path: &Path, show_existing: bool) -> bool {
+fn notify_existing(path: &Path, ask: Ask) -> bool {
     let Ok(mut stream) = UnixStream::connect(path) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let cmd = if show_existing { b"SHOW\n" } else { b"PING\n" };
-    if stream.write_all(cmd).is_err() {
+    if stream.write_all(format!("{}\n", ask.word()).as_bytes()).is_err() {
         return false;
     }
     let _ = stream.flush();
@@ -164,10 +182,10 @@ fn notify_existing(path: &Path, show_existing: bool) -> bool {
 
 /// Acquire the single-instance socket at `path`.
 /// If a primary instance is already running, notifies it and returns `AcquireResult::Secondary`.
-pub fn acquire_at(path: PathBuf, show_existing: bool) -> std::io::Result<AcquireResult> {
+pub fn acquire_at(path: PathBuf, ask: Ask) -> std::io::Result<AcquireResult> {
     #[cfg(unix)]
     {
-        if notify_existing(&path, show_existing) {
+        if notify_existing(&path, ask) {
             return Ok(AcquireResult::Secondary);
         }
         if let Some(parent) = path.parent() {
@@ -187,7 +205,7 @@ pub fn acquire_at(path: PathBuf, show_existing: bool) -> std::io::Result<Acquire
             }
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
                 // Another instance won the bind race.
-                if notify_existing(&path, show_existing) {
+                if notify_existing(&path, ask) {
                     Ok(AcquireResult::Secondary)
                 } else {
                     Err(err)
@@ -198,17 +216,17 @@ pub fn acquire_at(path: PathBuf, show_existing: bool) -> std::io::Result<Acquire
     }
     #[cfg(not(unix))]
     {
-        let _ = show_existing;
+        let _ = ask;
         Ok(AcquireResult::Primary(InstanceGuard { path }))
     }
 }
 
 impl InstanceGuard {
-    /// `on_show` returns whether this app stays; `false` means it is leaving for a newer version.
+    /// `on_ask` hears `Ask::Show` or `Ask::Talk`. It returns whether this app stays; `false` means it is leaving for a newer version.
     /// Start accepting activation requests from future launches.
     pub fn spawn_listener(
         mut self,
-        on_show: impl Fn() -> bool + Send + 'static,
+        on_ask: impl Fn(Ask) -> bool + Send + 'static,
     ) -> ListenerHandle {
         let path = self.path.clone();
         #[cfg(unix)]
@@ -225,7 +243,11 @@ impl InstanceGuard {
                             let mut line = String::new();
                             let mut reader = BufReader::new(&stream);
                             if reader.read_line(&mut line).is_ok() {
-                                let stays = line.trim() != "SHOW" || on_show();
+                                let stays = match line.trim() {
+                                    "SHOW" => on_ask(Ask::Show),
+                                    "TALK" => on_ask(Ask::Talk),
+                                    _ => true,
+                                };
                                 let _ = stream.write_all(if stays { "OK\n".into() } else { format!("{REPLACED}\n") }.as_bytes());
                                 let _ = stream.flush();
                             }
@@ -241,7 +263,7 @@ impl InstanceGuard {
         }
         #[cfg(not(unix))]
         {
-            let _ = on_show;
+            let _ = on_ask;
             ListenerHandle { path }
         }
     }
@@ -280,28 +302,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let sock = dir.join("test.sock");
 
-        let guard = match acquire_at(sock.clone(), true).unwrap() {
+        let guard = match acquire_at(sock.clone(), Ask::Show).unwrap() {
             AcquireResult::Primary(g) => g,
             AcquireResult::Secondary => panic!("first instance must be primary"),
         };
 
         let shown = Arc::new(AtomicUsize::new(0));
         let shown_cb = Arc::clone(&shown);
-        let handle = guard.spawn_listener(move || {
-            shown_cb.fetch_add(1, Ordering::SeqCst);
+        let talks = Arc::new(AtomicUsize::new(0));
+        let talks_cb = Arc::clone(&talks);
+        let handle = guard.spawn_listener(move |ask| {
+            if ask == Ask::Talk { &talks_cb } else { &shown_cb }.fetch_add(1, Ordering::SeqCst);
             true
         });
+        assert!(matches!(acquire_at(sock.clone(), Ask::Talk).unwrap(), AcquireResult::Secondary));
+        assert_eq!((talks.load(Ordering::SeqCst), shown.load(Ordering::SeqCst)), (1, 0));
 
-        // Second launch with show_existing=true activates the primary.
+        // Second launch with `Show` activates the primary.
         assert!(matches!(
-            acquire_at(sock.clone(), true).unwrap(),
+            acquire_at(sock.clone(), Ask::Show).unwrap(),
             AcquireResult::Secondary
         ));
         assert_eq!(shown.load(Ordering::SeqCst), 1);
 
-        // Second launch with --hidden (show_existing=false) does not show the window.
+        // Second launch with --hidden (`Nothing`) does not show the window.
         assert!(matches!(
-            acquire_at(sock.clone(), false).unwrap(),
+            acquire_at(sock.clone(), Ask::Nothing).unwrap(),
             AcquireResult::Secondary
         ));
         assert_eq!(shown.load(Ordering::SeqCst), 1);
@@ -313,7 +339,7 @@ mod tests {
         let stale = UnixListener::bind(&sock).unwrap();
         drop(stale);
         assert!(sock.exists());
-        let recovered = acquire_at(sock.clone(), true).unwrap();
+        let recovered = acquire_at(sock.clone(), Ask::Show).unwrap();
         assert!(matches!(recovered, AcquireResult::Primary(_)));
         drop(recovered);
 
@@ -336,9 +362,9 @@ mod tests {
         assert!(stamp.replaced());
 
         let sock = dir.join("test.sock");
-        let AcquireResult::Primary(guard) = acquire_at(sock.clone(), true).unwrap() else { panic!("first") };
+        let AcquireResult::Primary(guard) = acquire_at(sock.clone(), Ask::Show).unwrap() else { panic!("first") };
         let (leave, left) = std::sync::mpsc::channel();
-        let handle = guard.spawn_listener(move || {
+        let handle = guard.spawn_listener(move |_| {
             leave.send(()).unwrap();
             !stamp.replaced()
         });
@@ -347,7 +373,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             drop(handle);
         });
-        assert!(matches!(acquire_at(sock.clone(), true).unwrap(), AcquireResult::Primary(_)), "the new one opens");
+        assert!(matches!(acquire_at(sock.clone(), Ask::Show).unwrap(), AcquireResult::Primary(_)), "the new one opens");
         old.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

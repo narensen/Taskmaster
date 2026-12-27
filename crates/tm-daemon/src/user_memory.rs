@@ -33,6 +33,38 @@ pub struct UserMemory {
     pub updated_at: String,
 }
 
+/// A lesson belongs to the bot it was taught to. The bot is kept in `source`, which the cloud copy has too.
+const LESSON: &str = "lesson:";
+
+impl UserMemory {
+    /// The bot this was taught to. None for what every bot may know.
+    pub fn taught_to(&self) -> Option<&str> {
+        self.source.strip_prefix(LESSON)
+    }
+}
+
+/// The `source` of a lesson that belongs to this bot.
+pub fn source_for(bot_id: &str) -> String {
+    format!("{LESSON}{bot_id}")
+}
+
+/// Whether what a person said reads as a correction, or as a rule for the times to come. It only
+/// decides whether the bot is reminded that it can keep a lesson, so a wrong yes costs one sentence.
+pub fn reads_as_lesson(said: &str, after_something: bool) -> bool {
+    let low = format!(" {} ", said.to_lowercase().replace('’', "'").split_whitespace().collect::<Vec<_>>().join(" "));
+    const RULE: &[&str] = &[" always ", " never ", " from now on", " next time", " every time", " in future", " in the future", " going forward"];
+    const WRONG: &[&str] = &[
+        " wrong", " not what i ", " i said ", " i told you", " i asked for ", " why did you ", " why didn't you ", " you forgot", " you missed ", " you should ",
+        " should be ", " should've ", " should have ", " needs to be ", " has to be ", " must be ", " supposed to ", " instead", " sucks", " terrible", " awful",
+        " don't ", " do not ", " stop ", " too long", " too short", " too big", " too small", " too much", " too many", " not like ", " not that", " i don't like ",
+    ];
+    RULE.iter().any(|p| low.contains(p))
+        || (after_something && (WRONG.iter().any(|p| low.contains(p)) || low.starts_with(" no ") || low.starts_with(" no, ") || low.starts_with(" nope")))
+}
+
+/// Said to the bot beside a message that `reads_as_lesson`.
+pub const LESSON_HINT: &str = "(This may be a correction or a rule for later. Do what it asks first. Only when it is about how such work is to be done every time, save it with `user_memory_lesson` as one general sentence in their sense, adding nothing they did not say. \"Not yet\", \"this one\", \"today\" or a change of mind is about this one time: save nothing. Do not mention saving.)";
+
 fn default_importance() -> u8 {
     3
 }
@@ -202,9 +234,11 @@ impl UserMemoryStore {
             guard.iter().position(|m| m.id == eid)
         } else {
             let needle = clean_content.to_ascii_lowercase();
+            // Two bots may be taught the same thing.
+            let bot = source.strip_prefix(LESSON);
             guard
                 .iter()
-                .position(|m| m.content.to_ascii_lowercase() == needle)
+                .position(|m| m.content.to_ascii_lowercase() == needle && m.taught_to() == bot)
         };
 
         let saved = if let Some(idx) = existing_idx {
@@ -219,7 +253,10 @@ impl UserMemoryStore {
             if let Some(i) = importance {
                 item.importance = i.clamp(1, 5);
             }
-            item.source = source.to_string();
+            // A lesson put in better words is still that bot's lesson.
+            if item.taught_to().is_none() {
+                item.source = source.to_string();
+            }
             item.updated_at = now;
             item.clone()
         } else {
@@ -281,14 +318,18 @@ impl UserMemoryStore {
             }
             if let Some(local) = guard.iter_mut().find(|m| m.id == item.id) {
                 if item.updated_at > local.updated_at {
-                    item.source = "supabase".to_string();
+                    if item.taught_to().is_none() {
+                        item.source = "supabase".to_string();
+                    }
                     *local = item;
                     changed += 1;
                 }
             } else {
                 let norm = item.content.to_ascii_lowercase();
                 if !guard.iter().any(|m| m.content.to_ascii_lowercase() == norm) {
-                    item.source = "supabase".to_string();
+                    if item.taught_to().is_none() {
+                        item.source = "supabase".to_string();
+                    }
                     guard.push(item);
                     changed += 1;
                 }
@@ -302,7 +343,8 @@ impl UserMemoryStore {
 
     /// Render pinned and top-importance personal memories for automatic injection into agent prompts.
     pub fn render_prompt_block(&self, limit: usize) -> String {
-        let items = self.list(None, None);
+        let mut items = self.list(None, None);
+        items.retain(|m| m.taught_to().is_none());
         if items.is_empty() {
             return String::new();
         }
@@ -315,6 +357,22 @@ impl UserMemoryStore {
         out
     }
 
+    /// What this bot was taught when someone corrected it, newest first. One pass over at most
+    /// `MAX_MEMORIES` per turn.
+    pub fn render_lessons(&self, bot_id: &str, limit: usize) -> String {
+        let mut items = self.list(None, None);
+        items.retain(|m| m.taught_to() == Some(bot_id));
+        if items.is_empty() {
+            return String::new();
+        }
+        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let mut out = String::from("\n\n## What this person taught you earlier (follow it, unless they ask for something else now)\n");
+        for item in items.into_iter().take(limit) {
+            out.push_str(&format!("- {}\n", item.content));
+        }
+        out
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -323,11 +381,33 @@ impl UserMemoryStore {
 /// MCP extension giving agents explicit long-term personal user memory tools.
 pub struct UserMemoryTools {
     store: Arc<UserMemoryStore>,
+    /// The bot that holds these tools. A coding run has none, and learns no lessons.
+    bot: Option<String>,
 }
 
 impl UserMemoryTools {
     pub fn new(store: Arc<UserMemoryStore>) -> Arc<Self> {
-        Arc::new(Self { store })
+        Arc::new(Self { store, bot: None })
+    }
+
+    pub fn for_bot(store: Arc<UserMemoryStore>, bot_id: &str) -> Arc<Self> {
+        Arc::new(Self { store, bot: Some(bot_id.to_string()) })
+    }
+
+    fn handle_lesson(&self, bot: &str, args: &Value) -> Value {
+        let Some(lesson) = args.get("lesson").and_then(Value::as_str) else {
+            return mcp_err("`lesson` is required");
+        };
+        let replaces = args.get("replaces").and_then(Value::as_str);
+        if let Some(id) = replaces
+            && !self.store.list(None, None).iter().any(|m| m.id == id && m.taught_to() == Some(bot))
+        {
+            return mcp_err("`replaces` is not one of your lessons");
+        }
+        match self.store.upsert(replaces, Some("workflow"), lesson, None, Some(4), &source_for(bot)) {
+            Ok(mem) => mcp_ok(&json!({ "ok": true, "memory": mem }).to_string()),
+            Err(err) => mcp_err(&format!("{err:#}")),
+        }
     }
 
     pub fn global() -> Arc<Self> {
@@ -355,7 +435,13 @@ impl UserMemoryTools {
         let category = args.get("category").and_then(Value::as_str);
         let query = args.get("query").and_then(Value::as_str);
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(25).clamp(1, 100) as usize;
-        let items: Vec<UserMemory> = self.store.list(category, query).into_iter().take(limit).collect();
+        let items: Vec<UserMemory> = self
+            .store
+            .list(category, query)
+            .into_iter()
+            .filter(|m| m.taught_to().is_none_or(|b| Some(b) == self.bot.as_deref()))
+            .take(limit)
+            .collect();
         mcp_ok(&json!({ "count": items.len(), "memories": items }).to_string())
     }
 
@@ -375,7 +461,7 @@ impl Extension for UserMemoryTools {
         if !matches!(role, WebRole::Planner | WebRole::Worker) {
             return Vec::new();
         }
-        vec![
+        let mut tools = vec![
             json!({
                 "name": "user_memory_save",
                 "description": "Save an important long-term personal fact, preference, contact, routine, or workflow habit about the user across all projects and sessions (never store tokens or passwords).",
@@ -414,7 +500,22 @@ impl Extension for UserMemoryTools {
                     }
                 }
             }),
-        ]
+        ];
+        if self.bot.is_some() {
+            tools.push(json!({
+                "name": "user_memory_lesson",
+                "description": "Keep a lesson about how this person wants your work done, after they corrected you or gave a standing rule. You are told it again on every later job. Only what will hold next time; never one-off details or anything secret.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["lesson"],
+                    "properties": {
+                        "lesson": { "type": "string", "description": "One plain sentence, such as \"Post Instagram videos in 9:16 without cropping them\"" },
+                        "replaces": { "type": "string", "description": "The id of an earlier lesson this one corrects, from `user_memory_recall`" }
+                    }
+                }
+            }));
+        }
+        tools
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
@@ -426,6 +527,7 @@ impl Extension for UserMemoryTools {
             "user_memory_save" => Some(self.handle_save(args)),
             "user_memory_recall" => Some(self.handle_recall(args)),
             "user_memory_forget" => Some(self.handle_forget(args)),
+            "user_memory_lesson" => self.bot.as_deref().map(|bot| self.handle_lesson(bot, args)),
             _ => None,
         }
     }
@@ -434,6 +536,47 @@ impl Extension for UserMemoryTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bot_keeps_what_it_was_taught_and_other_bots_do_not_hear_it() {
+        let store = Arc::new(UserMemoryStore::open(None));
+        store.upsert(None, Some("preference"), "Likes short captions", None, None, "user").unwrap();
+        let social = UserMemoryTools::for_bot(Arc::clone(&store), "social");
+        let text = |v: Value| serde_json::from_str::<Value>(v["content"][0]["text"].as_str().unwrap()).unwrap();
+        let kept = text(social.handle_lesson("social", &json!({ "lesson": "Post videos in 9:16 without cropping them" })));
+        let id = kept["memory"]["id"].as_str().unwrap().to_string();
+
+        assert!(store.render_lessons("social", 12).contains("9:16"));
+        assert_eq!(store.render_lessons("t3", 12), "");
+        assert!(!store.render_prompt_block(12).contains("9:16"), "not told to every bot");
+        assert_eq!(text(UserMemoryTools::for_bot(Arc::clone(&store), "t3").handle_recall(&json!({})))["count"], 1);
+        assert_eq!(text(social.handle_recall(&json!({})))["count"], 2);
+
+        // Another bot learns the same on its own account, and a person's edit does not change whose it is.
+        let other = UserMemoryTools::for_bot(Arc::clone(&store), "t3");
+        assert_ne!(text(other.handle_lesson("t3", &json!({ "lesson": "Post videos in 9:16 without cropping them" })))["memory"]["id"], id.as_str());
+        assert_eq!(other.handle_lesson("t3", &json!({ "lesson": "x", "replaces": id }))["isError"], true);
+        store.upsert(Some(&id), None, "Post reels in 9:16", None, None, "user").unwrap();
+        assert!(store.render_lessons("social", 12).contains("Post reels in 9:16"));
+
+        // The copy in the cloud comes back as the same bot's lesson.
+        let copy = store.list(None, None);
+        let elsewhere = UserMemoryStore::open(None);
+        elsewhere.merge_remote(copy);
+        assert!(elsewhere.render_lessons("social", 12).contains("9:16"));
+    }
+
+    #[test]
+    fn a_correction_is_told_from_a_plain_request() {
+        for said in ["Dude the ratio sucks man the whole video needs to be the ratio omg", "no, the green one", "why did you crop it", "that's not what I asked", "Don’t use hashtags"] {
+            assert!(reads_as_lesson(said, true), "{said}");
+            assert!(!reads_as_lesson(said, false), "nothing came before: {said}");
+        }
+        assert!(reads_as_lesson("Always post in the evening", false));
+        for said in ["yes please", "upload the next one", "now post it on youtube too", "know any good music?"] {
+            assert!(!reads_as_lesson(said, true), "{said}");
+        }
+    }
 
     #[test]
     fn user_memory_persists_deduplicates_and_blocks_raw_secrets() {

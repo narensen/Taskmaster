@@ -92,6 +92,9 @@ pub struct JobState {
     pub asides: Vec<Aside>,
     #[serde(default)]
     pub steers: Vec<SteerNote>,
+    /// Lessons the bot kept from this turn, by their id in the person's memory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learned: Vec<Learned>,
     /// Plain-text status line, recomputed whenever the session is read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status_line: String,
@@ -100,6 +103,12 @@ pub struct JobState {
     pub client_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "JobRecoveryMeta::is_empty")]
     pub recovery: JobRecoveryMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Learned {
+    pub id: String,
+    pub text: String,
 }
 
 const MAX_CLIENT_IDS: usize = 40;

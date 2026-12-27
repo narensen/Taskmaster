@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api, type UserMemory } from "../../api";
 import { store } from "../store/clientStore";
@@ -33,6 +34,7 @@ function categoryLabel(cat: string): string {
   if (CATEGORY_LABEL[key]) return CATEGORY_LABEL[key]!;
   return key ? key.charAt(0).toUpperCase() + key.slice(1) : "Other facts";
 }
+const CATEGORY_CHOICES = CATEGORY_ORDER.map((c) => ({ value: c, label: categoryLabel(c) }));
 
 function snippetOf(text: string): string {
   const clean = text.trim().replace(/\s+/g, " ");
@@ -118,19 +120,14 @@ function MemoryItem({
           <div className="tm-settings-form-row">
             <label className="tm-settings-field" htmlFor={`mem-cat-${memory.id}`}>
               <span>Group</span>
-              <select
+              <Select
                 id={`mem-cat-${memory.id}`}
                 className="tm-select"
                 value={category}
-                onChange={(e) => setCategory(e.target.value)}
+                onChange={setCategory}
                 disabled={busy !== null}
-              >
-                {CATEGORY_ORDER.map((c) => (
-                  <option key={c} value={c}>
-                    {categoryLabel(c)}
-                  </option>
-                ))}
-              </select>
+                options={CATEGORY_CHOICES}
+              />
             </label>
             <label className="tm-check-label">
               <input
@@ -340,19 +337,14 @@ export function MemorySection() {
           </label>
           <label className="tm-settings-field tm-settings-field-compact" htmlFor="tm-memory-new-cat">
             <span>Group</span>
-            <select
+            <Select
               id="tm-memory-new-cat"
               className="tm-select"
               value={newCategory}
-              onChange={(e) => setNewCategory(e.target.value)}
+              onChange={setNewCategory}
               disabled={savingNew}
-            >
-              {CATEGORY_ORDER.map((c) => (
-                <option key={c} value={c}>
-                  {categoryLabel(c)}
-                </option>
-              ))}
-            </select>
+              options={CATEGORY_CHOICES}
+            />
           </label>
           <button
             type="submit"

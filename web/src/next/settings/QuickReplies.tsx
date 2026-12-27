@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import { useEffect, useState } from "react";
 import { api, type ComputerSettings, type ModelChoice } from "../../api";
 import { SectionError, SettingSubsection, SettingSwitch } from "./sectionShared";
@@ -88,18 +89,14 @@ export function QuickReplies() {
         {on && options.length > 0 && (
           <div className="tm-setting-row">
             <label className="tm-setting-label" htmlFor="quick-replies-model">Model</label>
-            <select
+            <Select
               id="quick-replies-model"
               className="tm-select"
               value={picked}
               disabled={saving}
-              onChange={(e) => void save({ fast_chat_model: e.target.value })}
-            >
-              <option value="">Best installed</option>
-              {options.map((m) => (
-                <option key={m.id} value={m.id}>{m.name || m.id}</option>
-              ))}
-            </select>
+              onChange={(v) => void save({ fast_chat_model: v })}
+              options={[{ value: "", label: "Best installed" }, ...options.map((m) => ({ value: m.id, label: m.name || m.id }))]}
+            />
           </div>
         )}
       </div>

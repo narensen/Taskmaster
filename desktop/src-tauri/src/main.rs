@@ -795,6 +795,8 @@ fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
             if let Some(settings) = inner.settings() {
                 settings.set_enable_media_stream(true);
                 settings.set_enable_webaudio(true);
+                // A mouse wheel moves in big steps. Without this the page jumps by each of them.
+                settings.set_enable_smooth_scrolling(true);
             }
             // A dead web process leaves an empty window. Main and orb keep separate recovery
             // trackers and `main_intentional_restart` is tied strictly to the main window's view.

@@ -142,23 +142,32 @@ def _detect_status() -> dict[str, Any]:
     }
 
 
+def _whisper(device: str, compute_type: str):
+    """The copy on this computer first. Asking the model's website whether there is a newer one can wait
+    for the best part of a minute on a slow connection, and it did so at the first word of every start."""
+    from faster_whisper import WhisperModel  # type: ignore
+
+    try:
+        return WhisperModel(DEFAULT_STT_MODEL, device=device, compute_type=compute_type, local_files_only=True)
+    except Exception:
+        return WhisperModel(DEFAULT_STT_MODEL, device=device, compute_type=compute_type)
+
+
 def _load_stt():
     global _STT_MODEL, _STT_NAME
     if _STT_MODEL is not None:
         return _STT_MODEL, _STT_NAME
     if not _has_mod("faster_whisper"):
         return None, None
-    from faster_whisper import WhisperModel  # type: ignore
-
     cuda = _cuda_available()
     if cuda:
         try:
-            _STT_MODEL = WhisperModel(DEFAULT_STT_MODEL, device="cuda", compute_type="int8_float16")
+            _STT_MODEL = _whisper("cuda", "int8_float16")
             _STT_NAME = DEFAULT_STT_MODEL
             return _STT_MODEL, _STT_NAME
         except Exception:
             pass
-    _STT_MODEL = WhisperModel(DEFAULT_STT_MODEL, device="cpu", compute_type="int8")
+    _STT_MODEL = _whisper("cpu", "int8")
     _STT_NAME = DEFAULT_STT_MODEL
     return _STT_MODEL, _STT_NAME
 
@@ -250,8 +259,11 @@ def _handle_transcribe(req: dict[str, Any]) -> dict[str, Any]:
         audio_input,
         language=language,
         vad_filter=bool(use_vad),
-        vad_parameters={"min_silence_duration_ms": 300} if use_vad else None,
-        beam_size=1,
+        vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 240} if use_vad else None,
+        # Five guesses instead of one cost about 30 ms on a graphics card and read a noisy voice better.
+        beam_size=5 if getattr(getattr(model, "model", None), "device", "cpu") == "cuda" else 1,
+        # Each thing said stands alone. Carrying the last one over makes noise repeat it.
+        condition_on_previous_text=False,
     )
     text = " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
     stt_ms = round((time.perf_counter() - t_stt) * 1000.0, 2)

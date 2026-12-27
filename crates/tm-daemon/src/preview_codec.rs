@@ -198,7 +198,7 @@ fn next_pnm_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     (*pos > start).then(|| &bytes[start..*pos])
 }
 
-fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
@@ -556,7 +556,7 @@ fn inflate_deflate(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn resize_rgb(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32, Vec<u8>) {
+pub(crate) fn resize_rgb(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32, Vec<u8>) {
     let dw = dw.max(1);
     let dh = dh.max(1);
     let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 3];

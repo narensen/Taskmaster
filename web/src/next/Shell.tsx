@@ -161,7 +161,8 @@ const Rail = memo(function Rail({
             type="button"
             className="tm-icon-btn"
             aria-label="Jump to"
-            title={`Jump to (${MOD}+K)`}
+            data-tip="Jump to"
+            data-keys={`${MOD} K`}
             onClick={onOpenPalette}
             data-testid="rail-palette-btn"
           >
@@ -173,7 +174,7 @@ const Rail = memo(function Rail({
             className="tm-icon-btn"
             aria-label="New bot"
             aria-expanded={addingBot}
-            title="New bot"
+            data-tip="New bot"
             onClick={() => onToggleAddBot(!addingBot)}
             data-testid="rail-new-bot-btn"
           >

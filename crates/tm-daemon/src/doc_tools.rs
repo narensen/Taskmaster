@@ -640,8 +640,25 @@ pub fn save_uploaded_file(name: &str, data_base64: &str) -> Result<DocArtifact> 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_base64.trim())
         .context("invalid base64 file payload")?;
+    save_file_bytes(name, &bytes)
+}
+
+/// Copy a file the person picked from their own folders. Its size is known before it is read.
+pub fn save_picked_file(path: &Path) -> Result<DocArtifact> {
+    let meta = std::fs::metadata(path).with_context(|| format!("{} isn’t there any more", path.display()))?;
+    if !path.is_absolute() || !meta.is_file() {
+        bail!("only a file can be attached");
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).context("this file name cannot be read")?;
+    if meta.len() > MAX_UPLOAD_BYTES as u64 {
+        bail!("{name} is over the 25 MB limit.");
+    }
+    save_file_bytes(name, &std::fs::read(path).with_context(|| format!("{name} could not be read"))?)
+}
+
+fn save_file_bytes(name: &str, bytes: &[u8]) -> Result<DocArtifact> {
     if bytes.is_empty() {
-        bail!("uploaded file is empty");
+        bail!("{name} is empty");
     }
     if bytes.len() > MAX_UPLOAD_BYTES {
         bail!("uploaded file exceeds 25 MB limit");
@@ -651,7 +668,7 @@ pub fn save_uploaded_file(name: &str, data_base64: &str) -> Result<DocArtifact> 
     let dir = doc_dir(&id)?;
     std::fs::create_dir_all(&dir)?;
     let file_path = dir.join(&safe);
-    std::fs::write(&file_path, &bytes)?;
+    std::fs::write(&file_path, bytes)?;
     let title = Path::new(&safe)
         .file_stem()
         .and_then(|s| s.to_str())

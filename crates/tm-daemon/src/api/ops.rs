@@ -1721,6 +1721,57 @@ pub(super) async fn upload_computer_file(
     ok(json!(artifact))
 }
 
+#[derive(Deserialize)]
+pub(super) struct BrowseQuery {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+pub(super) async fn browse_files(Query(q): Query<BrowseQuery>) -> Reply {
+    let folder = tokio::task::spawn_blocking(move || crate::file_browse::open(q.path.as_deref(), q.hidden))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err}")))?;
+    ok(json!(folder))
+}
+
+pub(super) async fn browse_thumb(Query(q): Query<BrowseQuery>) -> Reply {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    let path = q.path.unwrap_or_default();
+    let (mime, bytes) = tokio::task::spawn_blocking(move || crate::file_browse::thumb(&path))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "no picture"))?;
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=600")], bytes).into_response())
+}
+
+/// A small JSON file the person chose, such as saved settings. It is read, not copied.
+pub(super) async fn browse_json(Query(q): Query<BrowseQuery>) -> Reply {
+    let path = q.path.unwrap_or_default();
+    let value = tokio::task::spawn_blocking(move || crate::file_browse::json(&path))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(value)
+}
+
+#[derive(Deserialize)]
+pub(super) struct PickFileBody {
+    path: String,
+}
+
+/// Attach a file that is already on this computer.
+pub(super) async fn pick_computer_file(Json(body): Json<PickFileBody>) -> Reply {
+    let artifact = tokio::task::spawn_blocking(move || crate::doc_tools::save_picked_file(std::path::Path::new(&body.path)))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!(artifact))
+}
+
 pub(super) async fn list_computer_docs() -> Reply {
     let docs = tokio::task::spawn_blocking(|| crate::doc_tools::list_artifacts(60))
         .await

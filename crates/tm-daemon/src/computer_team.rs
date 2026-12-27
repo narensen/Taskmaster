@@ -452,8 +452,8 @@ fn triage_messages(task: &str) -> Vec<Value> {
     messages
 }
 
-/// Detect when a local small-talk reply falsely claims to have performed, checked, or scheduled
-/// an action despite having zero tools.
+/// Detect when a local small-talk reply says it did or will do something, despite having zero
+/// tools, or denies what the bot can do with them.
 pub(crate) fn local_reply_claims_action(reply: &str) -> bool {
     let low = reply.to_ascii_lowercase();
     const CLAIMS: &[&str] = &[
@@ -482,7 +482,33 @@ pub(crate) fn local_reply_claims_action(reply: &str) -> bool {
         "already scheduled",
         "already sent",
         "already checked",
+        // A promise nothing will keep.
+        "i'll check",
+        "i'll look",
+        "i'll get ",
+        "i'll do ",
+        "i'll find",
+        "i'll send",
+        "i'll set",
+        "i'll open",
+        "i'll remind",
+        "i will check",
+        "i will look",
+        "i will send",
+        "let me check",
+        "let me look",
+        "i'm checking",
+        "right away",
+        // Untrue: the same bot has a computer when its real engine answers.
+        "a chatbot",
+        "language model",
+        "text-based",
+        "don't have a virtual",
+        "don't have access",
+        "can't access",
+        "cannot access",
     ];
+    let low = low.replace('’', "'");
     CLAIMS.iter().any(|p| low.contains(p))
 }
 
@@ -3691,7 +3717,7 @@ impl ComputerTeamManager {
             let memory = if bot.has_capability("memory") {
                 crate::user_memory::UserMemoryStore::global().render_prompt_block(8).chars().take(1200).collect()
             } else { String::new() };
-            let sys = format!("{bot_bio} You are talking with someone you know. Reply warmly in one to three short natural sentences, plain words, no lists or headings, unless they ask for more. You cannot do anything in this reply: never say you did, are doing or will do something, and never invent facts, plans or messages. {memory}");
+            let sys = format!("{bot_bio} You are talking with someone you know. Reply warmly in one to three short natural sentences, plain words, no lists or headings, unless they ask for more. You are more than this chat: with your tools you use a computer, a browser, files and reminders, so never say you are only a chatbot or cannot do such things. In this one reply you have no tools: never say you did, are doing, will do or will check something, and never invent facts, plans or messages. {memory}");
             let tail: String = history_ctx.chars().rev().take(3200).collect::<String>().chars().rev().collect();
             let prompt = format!("{tail}\nUser: {task}");
             turn_timing.note_prompt_built();
@@ -9813,6 +9839,9 @@ for line in sys.stdin:
         }
         assert!(local_reply_claims_action("I've scheduled that reminder for 5pm."));
         assert!(local_reply_claims_action("I checked your inbox and found 2 emails."));
+        assert!(local_reply_claims_action("I’ll check that Confu thread for you right away"));
+        assert!(local_reply_claims_action("Not exactly, I'm more of a chatbot."));
+        assert!(!local_reply_claims_action("I'll be here when you get back. Sleep well!"));
         assert!(!local_reply_claims_action("Hey! Doing great, how can I help?"));
     }
 

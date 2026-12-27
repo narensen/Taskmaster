@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type ComputerSettings } from "../../api";
 import { store, useStore } from "../store/clientStore";
@@ -214,15 +215,14 @@ export function CheckinsSection() {
             <div className="tm-setting-copy">
               <label className="tm-setting-label" htmlFor="checkin-limit">Most messages a day</label>
             </div>
-            <select
+            <Select
               id="checkin-limit"
               className="tm-select tm-time tm-tabular"
-              value={limit}
-              onChange={(e) => void save({ checkin_daily_limit: Number(e.target.value) })}
+              value={String(limit)}
+              onChange={(v) => void save({ checkin_daily_limit: Number(v) })}
               data-testid="checkin-limit"
-            >
-              {limits.map((n) => <option key={n} value={n}>{n}</option>)}
-            </select>
+              options={limits.map((n) => ({ value: String(n), label: String(n) }))}
+            />
           </div>
         </div>
       </SettingSubsection>

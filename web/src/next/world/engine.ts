@@ -28,13 +28,20 @@ interface Place {
   alarm: Group;
   state: BotMoodState;
   grow: number;
+  /** 0 when put away, 1 when it stands there. Islands come and go through this, never at once. */
+  show: number;
 }
 
-/** Breathing and drifting run at about 50 frames a second. Flights, drags and hops use every frame. */
+/** Breathing and drifting run at about 45 frames a second under the hand and 30 away from it. Flights, drags and hops use every frame. */
 const AMBIENT_MS = 24;
+const AMBIENT_AWAY_MS = 33;
 const CALM_AFTER_MS = 45_000;
 const FOV = 30;
-const FLIGHT_S = 1.15;
+/** How much a flight leans towards its start: it leaves promptly and spends longer arriving. */
+const LEAN = 0.35;
+/** The look settles on the new bot before the camera has finished moving. */
+const AIM_EARLY = 0.86;
+const SCROLL_PAUSE_MS = 180;
 /** Where the bot stands on its island. */
 const STAND = new Vector3(-0.35, 0, 0.1);
 
@@ -103,7 +110,11 @@ class World {
   private readonly aim = new Vector3(0, 1, 0);
   private readonly fromEye = new Vector3();
   private readonly fromAim = new Vector3();
+  /** How fast both were moving in the last frame, so a flight that changes its mind bends instead of stopping. */
+  private readonly eyeSpeed = new Vector3();
+  private readonly aimSpeed = new Vector3();
   private flight = 1;
+  private flightS = 1.2;
   private arc = 0;
   private orbit = 0;
   private orbitSpeed = 0;
@@ -112,9 +123,18 @@ class World {
   private lookY = 0;
   private wantX = 0;
   private wantY = 0;
+  private near3d = false;
   private level = 0;
   private heard = 0;
   private flying = false;
+  /** Where the light, the shadow and the motes are centred. It travels with the camera. */
+  private readonly spot = new Vector3();
+  private readonly fromSpot = new Vector3();
+  private wide = 0;
+  private readonly keep = new Set<string>();
+  private lampsDue = false;
+  private lampsHome: string | null = null;
+  private scrolledAt = -Infinity;
   private bank = 0;
   private mood: BotMoodState | null = null;
 
@@ -190,6 +210,8 @@ class World {
     this.canvas.addEventListener("pointermove", this.hover);
     window.addEventListener("pointermove", this.look, { passive: true });
     window.addEventListener("keydown", this.input, { passive: true });
+    window.addEventListener("wheel", this.scrolling, { passive: true, capture: true });
+    window.addEventListener("scroll", this.scrolling, { passive: true, capture: true });
     window.addEventListener("focus", this.wakeNow);
     document.addEventListener("visibilitychange", this.wakeNow);
   }
@@ -280,11 +302,11 @@ class World {
     this.focusId = id;
     this.ensure(id);
     this.lookAhead();
-    this.dress();
     this.orbitSpeed = 0;
     if (had && !this.still) this.fly();
     else this.jump();
-    if (!this.still) this.places.get(id)?.character.hop(this.time + (had && !this.still ? FLIGHT_S * 0.5 : 0.05), 0.42);
+    this.dress();
+    if (!this.still) this.places.get(id)?.character.hop(this.time + (had && !this.still ? this.flightS * 0.55 : 0.05), 0.42);
     this.wake();
   }
 
@@ -378,7 +400,7 @@ class World {
     alarm.visible = false;
     group.add(land, drift, stand, desk, alarm);
     this.scene.add(group);
-    const place: Place = { bot, at, group, character, built, drift, shade, glow: 0, screen, alarm, state: "rest", grow: id === this.focusId || this.still ? 1 : 0 };
+    const place: Place = { bot, at, group, character, built, drift, shade, glow: 0, screen, alarm, state: "rest", grow: id === this.focusId || this.still ? 1 : 0, show: id === this.focusId || this.still ? 1 : 0 };
     this.places.set(id, place);
     this.lookAhead();
     this.applyState(place, this.states.get(id) ?? "rest");
@@ -414,7 +436,10 @@ class World {
 
   /** The day around the island's front edge, midnight on the left to midnight on the right. */
   private hangLamps() {
-    for (const lamp of this.lamps.children) lamp.traverse((o) => { if (o instanceof Mesh && o.material !== this.postMat) (o.material as MeshStandardMaterial).dispose(); });
+    // Halfway through a flight nobody looks at them, so that is when they change island.
+    this.lampsDue = this.flight < 0.45 && this.lampsHome !== this.focusId;
+    if (this.lampsDue) return;
+    this.lampsHome = this.focusId;
     this.lamps.clear();
     const place = this.focusId ? this.places.get(this.focusId) : null;
     if (!place) return;
@@ -424,13 +449,13 @@ class World {
       const day = Math.min(1, Math.max(0, (mark.atMs - start.getTime()) / 86_400_000));
       const lit = mark.status !== "scheduled" && mark.status !== "stopped";
       const color = mark.status === "failed" ? "#e2473f" : lit ? place.bot.accent : "#fff8ec";
-      const glass = new Mesh(lampGeo, new MeshStandardMaterial({ color, emissive: color, emissiveIntensity: lit ? (this.theme === "dark" ? 1.3 : 0.6) : 0.05, roughness: 0.2 }));
+      const glass = new Mesh(lampGeo, this.glassFor(color, lit ? (this.theme === "dark" ? 1.3 : 0.6) : 0.05));
       const post = new Mesh(postGeo, this.postMat);
       post.castShadow = true;
       const lamp = new Group();
       lamp.add(glass, post);
       if (lit && this.theme === "dark") {
-        const pool = contact(color, 0.5);
+        const pool = this.poolFor(color).clone();
         pool.scale.setScalar(0.34);
         lamp.add(pool);
       }
@@ -442,25 +467,54 @@ class World {
     this.lamps.position.copy(place.at);
   }
 
+  /** A few colours for the life of the app. Throwing them away would mean building the same shader again in the middle of a flight. */
+  private readonly glasses = new Map<string, MeshStandardMaterial>();
+  private readonly pools = new Map<string, ReturnType<typeof contact>>();
+  private glassFor(color: string, glow: number) {
+    const key = `${color}|${glow}`;
+    let m = this.glasses.get(key);
+    if (!m) this.glasses.set(key, (m = new MeshStandardMaterial({ color, emissive: color, emissiveIntensity: glow, roughness: 0.2 })));
+    return m;
+  }
+  private poolFor(color: string) {
+    let m = this.pools.get(color);
+    if (!m) this.pools.set(color, (m = contact(color, 0.5)));
+    return m;
+  }
+
+  /** Colours on their way to the next island's. The page behind fades over the same time. */
+  private readonly tones: { now: Color; to: Color }[] = [];
+  private tinting = 0;
+  private tone(now: Color, to: Color | string) {
+    let t = this.tones.find((x) => x.now === now);
+    if (!t) {
+      this.tones.push((t = { now, to: new Color() }));
+      now.set(to);
+    }
+    t.to.set(to);
+    if (this.still || !this.warm) now.copy(t.to);
+    else if (!now.equals(t.to)) this.tinting = 1.4;
+  }
+
   private dress() {
     const dark = this.theme === "dark";
     const accent = this.bots.find((b) => b.id === this.focusId)?.accent ?? "#e65a24";
     const sky = skyFor(accent, this.theme);
-    this.air.color.set(sky.low);
+    this.tone(this.air.color, sky.low);
     const hour = new Date().getHours() + new Date().getMinutes() / 60;
     const daytime = hour >= 6 && hour < 18;
     this.key.color.set(dark ? "#c9d4ff" : daytime ? "#fff0d6" : "#ffe2c4");
     this.key.intensity = dark ? 2.1 : 2.4;
-    this.fill.color.set(dark ? sky.low : "#ffffff");
-    this.fill.groundColor.set(dark ? "#1a1420" : "#c9a184");
+    this.tone(this.fill.color, dark ? sky.low : "#ffffff");
+    this.tone(this.fill.groundColor, dark ? "#1a1420" : "#c9a184");
     this.fill.intensity = dark ? 1.1 : 0.85;
     this.flat.intensity = dark ? 0.1 : 0.2;
     this.scene.environmentIntensity = dark ? 0.42 : 0.45;
     this.gl.toneMappingExposure = dark ? 1 : 0.98;
-    this.rim.color.set(accent).lerp(new Color(dark ? "#a9b8ff" : "#ffffff"), 0.45);
+    this.tone(this.rim.color, new Color(accent).lerp(new Color(dark ? "#a9b8ff" : "#ffffff"), 0.45));
     this.rim.intensity = dark ? 2.4 : 1.5;
-    this.cloudMat.color.set(dark ? new Color(sky.low).lerp(new Color("#ffffff"), 0.12) : "#ffffff");
-    this.cloudMat.emissive.set(dark ? "#000000" : sky.low);
+    this.tone(this.cloudMat.color, dark ? new Color(sky.low).lerp(new Color("#ffffff"), 0.12) : "#ffffff");
+    this.tone(this.cloudMat.emissive, dark ? "#000000" : sky.low);
     this.cloudMat.emissiveIntensity = 0.25;
     this.orbBall.dress(daytime ? (dark ? "#ffcf8a" : "#fff3cf") : dark ? "#f4efe2" : "#fffdf6", dark ? 0.32 : 0.6, !daytime);
     this.stars.visible = dark;
@@ -547,17 +601,33 @@ class World {
       .forEach((p) => this.near.add(p.id));
   }
 
+  private home() {
+    return (this.focusId ? this.places.get(this.focusId)?.at : null) ?? slot(0);
+  }
+
   private jump() {
     this.flight = 1;
+    this.eyeSpeed.set(0, 0, 0);
+    this.aimSpeed.set(0, 0, 0);
+    this.spot.copy(this.home());
+    this.wide = this.mode === "overview" ? 1 : 0;
+    if (this.lampsDue) this.hangLamps();
     this.pose(this.eye, this.aim);
   }
 
   private fly() {
     this.fromEye.copy(this.eye);
     this.fromAim.copy(this.aim);
+    this.fromSpot.copy(this.spot);
+    this.eyeSpeed.copy(this.nowEye);
+    this.aimSpeed.copy(this.nowAim);
+    this.keep.clear();
+    for (const [id, place] of this.places) if (place.show > 0) this.keep.add(id);
     const to = new Vector3();
     this.pose(to, new Vector3());
-    this.arc = Math.min(3.2, to.distanceTo(this.fromEye) * 0.16);
+    const far = to.distanceTo(this.fromEye);
+    this.flightS = Math.min(1.65, 1.02 + far * 0.03);
+    this.arc = this.mode === "room" ? Math.min(2.6, far * 0.13) : 0;
     this.flight = 0;
   }
 
@@ -599,12 +669,15 @@ class World {
     this.lastInput = performance.now();
     if (calm) this.wake();
   };
+  /** Text under a moving hand comes first. Breathing waits for it. */
+  private readonly scrolling = () => { this.scrolledAt = performance.now(); };
   private readonly wakeNow = () => { this.lastInput = performance.now(); this.wake(); };
 
   private readonly look = (e: PointerEvent) => {
     this.input();
     this.wantX = (e.clientX / window.innerWidth) * 2 - 0.8;
     this.wantY = (e.clientY / window.innerHeight) * 2 - 1;
+    this.near3d = e.target === this.canvas;
     if (!this.drag || e.pointerId !== this.drag.id) return;
     const dx = e.clientX - this.drag.x;
     this.drag.x = e.clientX;
@@ -702,8 +775,13 @@ class World {
     this.last = at;
     const dt = Math.min(0.05, gap / 1000);
     this.time += dt;
-    if (this.still) for (const place of this.places.values()) place.grow = 1;
+    if (this.still) for (const [id, place] of this.places) { place.grow = 1; place.show = this.wanted(id) ? 1 : 0; }
     const fast = this.step(dt);
+    const moving = performance.now() - this.scrolledAt < SCROLL_PAUSE_MS;
+    if (!fast && !this.still && moving) {
+      this.timer = window.setTimeout(() => { this.timer = 0; this.wake(); }, SCROLL_PAUSE_MS / 2);
+      return;
+    }
     // A still picture shows each pose already reached.
     this.paint(this.still ? 10 : dt);
     if (this.still) return void (this.last = 0);
@@ -715,8 +793,17 @@ class World {
     const busy = [...this.states.values()].includes("working");
     const calm = !document.hasFocus() || performance.now() - this.lastInput > CALM_AFTER_MS;
     if (calm && !busy && this.mode !== "talk") return void (this.last = 0);
-    this.timer = window.setTimeout(() => { this.timer = 0; this.wake(); }, AMBIENT_MS - 8);
+    this.timer = window.setTimeout(() => { this.timer = 0; this.wake(); }, (this.near3d || this.mode !== "room" ? AMBIENT_MS : AMBIENT_AWAY_MS) - 8);
   };
+
+  private readonly nowEye = new Vector3();
+  private readonly nowAim = new Vector3();
+
+  /** In a room only the few islands ahead are drawn, and on the way there those that were in view. */
+  private wanted(id: string) {
+    if (id === this.focusId || this.mode === "overview") return true;
+    return this.mode === "room" ? this.near.has(id) || (this.flight < 0.4 && this.keep.has(id)) : this.flight < 0.2 && this.keep.has(id);
+  }
 
   /** Moves everything on by `dt`. True while something needs every frame. */
   private step(dt: number): boolean {
@@ -729,22 +816,54 @@ class World {
     } else this.orbitSpeed = 0;
 
     if (this.flight < 1) {
-      this.flight = Math.min(1, this.flight + dt / FLIGHT_S);
-      const p = this.flight;
-      // Leaves from rest, and spends most of the time arriving.
-      const k = 1 - (1 - p) ** 4 * (1 + 4 * p);
+      this.flight = Math.min(1, this.flight + dt / this.flightS);
+      const p = this.flight + LEAN * this.flight * (1 - this.flight);
+      const q = Math.min(1, p / AIM_EARLY);
+      const wasEye = this.eye.clone();
+      const wasAim = this.aim.clone();
       const eye = new Vector3();
       const aim = new Vector3();
       this.pose(eye, aim);
-      this.eye.lerpVectors(this.fromEye, eye, k);
-      this.aim.lerpVectors(this.fromAim, aim, k);
-      this.eye.y += Math.sin(Math.PI * k) * this.arc;
+      const pace = this.flightS / (1 + LEAN);
+      glideTo(this.eye, this.fromEye, eye, this.eyeSpeed, pace, p);
+      glideTo(this.aim, this.fromAim, aim, this.aimSpeed, pace * AIM_EARLY, q);
+      this.eye.y += Math.sin(Math.PI * p) ** 2 * this.arc;
+      this.spot.lerpVectors(this.fromSpot, this.home(), q * q * (3 - 2 * q));
+      if (dt > 0) {
+        this.nowEye.subVectors(this.eye, wasEye).divideScalar(dt);
+        this.nowAim.subVectors(this.aim, wasAim).divideScalar(dt);
+      }
+      if (this.lampsDue && this.flight >= 0.45) this.hangLamps();
       fast = true;
-    } else this.pose(this.eye, this.aim);
+    } else {
+      this.nowEye.set(0, 0, 0);
+      this.nowAim.set(0, 0, 0);
+      this.spot.copy(this.home());
+      this.pose(this.eye, this.aim);
+    }
+    const open = this.mode === "overview" ? 1 : 0;
+    if (Math.abs(open - this.wide) > 0.002) {
+      this.wide += (open - this.wide) * (1 - Math.exp(-dt * 4.5));
+      fast = true;
+    } else this.wide = open;
+    if (this.tinting > 0) {
+      this.tinting -= dt;
+      const k = this.tinting > 0 ? 1 - Math.exp(-dt * 4.5) : 1;
+      for (const t of this.tones) t.now.lerp(t.to, k);
+      fast = true;
+    }
+    for (const [id, place] of this.places) {
+      const want = this.wanted(id) ? 1 : 0;
+      if (place.show === want) continue;
+      const by = dt / (want ? 0.6 : 0.4);
+      place.show = want ? Math.min(1, place.show + by) : Math.max(0, place.show - by);
+      fast = true;
+    }
 
     const front = this.focusId ? this.places.get(this.focusId) : null;
     if (front?.character.lively || this.flying) fast = true;
-    if (!this.still && Math.abs(this.wantX - this.lookX) + Math.abs(this.wantY - this.lookY) > 0.02) fast = true;
+    // Over the island the view follows the hand at once. Over the text it follows at the pace of breathing, so the text comes first.
+    if (!this.still && this.near3d && Math.abs(this.wantX - this.lookX) + Math.abs(this.wantY - this.lookY) > 0.02) fast = true;
     this.heard += (this.level - this.heard) * (1 - Math.exp(-dt * 18));
     if (this.level > 0.01 || this.heard > 0.01) fast = true;
     for (const place of this.places.values()) if (place.grow < 1 && place.group.visible) fast = true;
@@ -772,21 +891,20 @@ class World {
     this.screenMap.offset.y = -(now * 0.11) % 1;
     this.flying = this.paper.step(now);
     this.air.near = away + 2;
-    this.air.far = this.mode === "overview" ? away * 3.4 + 24 : away * 1.1 + 20;
+    this.air.far = away * (1.1 + 2.3 * this.wide) + 20 + 4 * this.wide;
 
     for (const [id, place] of this.places) {
       const here = id === this.focusId;
-      // In a room only the few islands ahead are drawn. The rest are behind the camera or lost in the air.
-      place.group.visible = here || this.mode === "overview" || (this.mode === "room" && (this.flight < 1 || this.near.has(id)));
+      place.group.visible = place.show > 0;
       if (!place.group.visible) continue;
       if (place.grow < 1) place.grow = Math.min(1, place.grow + dt / 0.7);
-      const g = 1 - (1 - place.grow) ** 4;
+      const g = (1 - (1 - place.grow) ** 4) * place.show * place.show * (3 - 2 * place.show);
       place.group.scale.setScalar(0.2 + 0.8 * g);
       const bob = this.still ? 0 : Math.sin(now * 0.7 + place.at.x) * (here ? 0.025 : 0.09);
       place.group.position.y = place.at.y - (1 - g) * 2.5 + bob;
       place.drift.rotation.y = this.still ? 0 : now * 0.035;
       place.drift.position.y = this.still ? 0 : Math.sin(now * 0.5 + place.at.z) * 0.07;
-      if (here) this.lamps.position.y = place.group.position.y;
+      if (id === this.lampsHome) this.lamps.position.y = place.group.position.y;
       place.character.update(now, dt, here ? this.lookX : 0, here ? this.lookY : 0, here ? this.heard : 0);
       const up = Math.min(1, place.character.height);
       place.shade.scale.setScalar(0.92 - up * 0.3);
@@ -798,11 +916,13 @@ class World {
         place.alarm.rotation.y = now * 1.6;
       }
     }
-    this.lamps.visible = this.mode === "room" && this.flight > 0.45;
-    // The lanterns come up one after another, from morning to night.
+    // The lanterns go out on the island left behind, and come up one after another on the next, from morning to night.
+    const left = this.lampsHome !== this.focusId;
+    const lit = this.still ? (this.mode === "room" ? 1 : 0) : this.mode === "room" ? (left ? Math.max(0, 1 - this.flight / 0.3) : 2) : Math.max(0, 1 - this.flight / 0.3);
+    this.lamps.visible = lit > 0 && !(left && this.still);
     if (this.lamps.visible) {
       this.lamps.children.forEach((lamp, i) => {
-        const p = this.still ? 1 : Math.max(0, Math.min(1, (this.flight - 0.45 - Math.min(0.2, i * 0.02)) / 0.3));
+        const p = lit <= 1 ? lit : Math.max(0, Math.min(1, (this.flight - 0.5 - Math.min(0.2, i * 0.02)) / 0.3));
         lamp.scale.setScalar(Math.max(0.001, 1 + 2.2 * (p - 1) ** 3 + 1.2 * (p - 1) ** 2));
       });
     }
@@ -811,7 +931,7 @@ class World {
     const today = new Date();
     const hour = today.getHours() + today.getMinutes() / 60;
     const day = ((hour + 18) % 12) / 12;
-    const at = this.places.get(this.focusId ?? "")?.at ?? this.aim;
+    const at = this.spot;
     const swing = (0.5 - day) * 2;
     const depth = 26;
     const reach = this.eye.distanceTo(this.aim) + depth;
@@ -831,11 +951,11 @@ class World {
     this.key.target.position.copy(at);
     this.key.target.updateMatrixWorld();
 
-    this.clouds.position.copy(this.mode === "overview" ? this.aim : at);
+    this.clouds.position.lerpVectors(at, this.aim, this.wide);
     for (const cloud of this.clouds.children) {
       const u = cloud.userData as { a: number; d: number; y: number; s: number };
       const a = u.a + now * 0.012;
-      const far = this.mode === "overview" ? 2.6 : 1;
+      const far = 1 + 1.6 * this.wide;
       cloud.position.set(Math.cos(a) * u.d * far, u.y - 0.4, -Math.abs(Math.sin(a)) * u.d * far - 1.5);
       cloud.scale.setScalar(u.s * far);
       cloud.quaternion.copy(this.camera.quaternion);
@@ -885,6 +1005,14 @@ class World {
       this.measure();
     } else if (this.slow >= 3) this.setStill(true);
   }
+}
+
+/** From `a`, moving at `v` a second, to rest at `b`, with no jolt at either end. */
+function glideTo(out: Vector3, a: Vector3, b: Vector3, v: Vector3, seconds: number, p: number) {
+  const [p3, p4, p5] = [p * p * p, p ** 4, p ** 5];
+  const k = 10 * p3 - 15 * p4 + 6 * p5;
+  const s = (p - 6 * p3 + 8 * p4 - 3 * p5) * seconds;
+  out.set(a.x + (b.x - a.x) * k + v.x * s, a.y + (b.y - a.y) * k + v.y * s, a.z + (b.z - a.z) * k + v.z * s);
 }
 
 let world: World | null = null;

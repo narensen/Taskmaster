@@ -1877,6 +1877,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "md-5",
  "ring",
  "rusqlite",
  "serde",

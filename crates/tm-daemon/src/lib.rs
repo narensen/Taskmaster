@@ -48,6 +48,7 @@ pub mod dexter;
 pub mod t3_code;
 pub mod dev_tools;
 pub mod doc_tools;
+pub mod file_browse;
 mod checker;
 mod code;
 mod checks;

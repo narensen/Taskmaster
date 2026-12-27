@@ -884,6 +884,10 @@ fn router(app: Arc<App>) -> Router {
             post(ops::upload_computer_file)
                 .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024)),
         )
+        .route("/api/computer/browse", get(ops::browse_files))
+        .route("/api/computer/browse/thumb", get(ops::browse_thumb))
+        .route("/api/computer/browse/json", get(ops::browse_json))
+        .route("/api/computer/files/pick", post(ops::pick_computer_file))
         .route("/api/computer/docs", get(ops::list_computer_docs))
         .route("/api/computer/docs/{id}", get(ops::get_computer_doc))
         .route("/api/computer/docs/{id}/open", post(ops::open_computer_doc))
@@ -1116,7 +1120,9 @@ fn router(app: Arc<App>) -> Router {
 fn required_scope(method: &Method, path: &str) -> &'static str {
     if matches!(path, "/api/voice/duplex" | "/api/voice/prepare") { return "runs:write"; }
     if path.starts_with("/api/connect/supabase") || matches!(path,
-        "/api/connect/network" | "/api/t3-code/connect" | "/api/t3-code/sync") {
+        "/api/connect/network" | "/api/t3-code/connect" | "/api/t3-code/sync"
+        // The person's own folders are for their own app, not for a device that may only read runs.
+        | "/api/computer/browse" | "/api/computer/browse/thumb" | "/api/computer/browse/json" | "/api/computer/files/pick") {
         return "admin";
     }
     if *method == Method::GET || *method == Method::HEAD || path == "/api/auth/logout" {

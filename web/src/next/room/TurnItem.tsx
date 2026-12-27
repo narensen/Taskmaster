@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronRight, Copy, Download, ExternalLink, FileText, Play, RotateCcw } from "lucide-react";
 import { api, type Bot, type ComputerSession, type SessionNotice } from "../../api";
 import { store, useStore } from "../store/clientStore";
@@ -23,6 +23,7 @@ import { CardAsk, HandoffAsk, LimitAsk } from "../ui/AskView";
 import { BotMark } from "../ui/BotMark";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { CheckedFoot } from "./CheckedFoot";
+import { restWhenFar } from "./farTurns";
 import { LiveWork, StreamingReply } from "./LiveWork";
 import { sameTurnSlice, selectTurnSlice, useRoomStore } from "./roomSelectors";
 
@@ -75,6 +76,12 @@ export const TurnItem = memo(function TurnItem({
     return resolvePeerSession(src, bots);
   }, [turn, summary, bots]);
 
+  const turnRef = useRef<HTMLElement>(null);
+  const there = Boolean(summary);
+  useEffect(() => {
+    if (isSettled && there && turnRef.current) return restWhenFar(turnRef.current);
+  }, [isSettled, there]);
+
   if (!summary) return null;
 
   const nonUser = isNonUserSession(turn ?? summary);
@@ -110,6 +117,7 @@ export const TurnItem = memo(function TurnItem({
 
   return (
     <article
+      ref={turnRef}
       className={`tm-turn ${isSettled ? "is-settled" : "is-active"} ${botFirst ? "is-bot-first" : ""} ${marked ? "is-marked" : ""}`}
       data-session-id={summary.id}
       data-marked={marked ? "true" : undefined}

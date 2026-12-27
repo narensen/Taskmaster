@@ -75,7 +75,7 @@ export function NewBotInline({
             role="radio"
             aria-checked={shape === s}
             aria-label={CHARACTERS[s].name}
-            title={CHARACTERS[s].name}
+            data-tip={CHARACTERS[s].name}
             className={`tm-new-bot-shape ${shape === s ? "is-picked" : ""}`}
             onClick={() => setShape(s)}
           >

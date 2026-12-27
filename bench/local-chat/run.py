@@ -37,13 +37,16 @@ i'm so tired
 what do you think makes a good friend
 ok cool
 im bored, chat with me
-who are you
-what can you do""".splitlines()
+who are you""".splitlines()
 
 WORK = """did anyone from the university reply
 what's the weather in Chennai
 any news from my landlord
 is the build done
+what can you do
+you have a virtual computer right?
+can you see my screen
+do you have access to my calendar
 what's on tomorrow
 who won the match last night
 how much did i spend on food this month

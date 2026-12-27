@@ -213,7 +213,7 @@ export function LiveWindow({
             type="button"
             className="tm-icon-btn"
             aria-label="Press Enter on screen"
-            title="Press Enter"
+            data-tip="Press Enter"
             onClick={() => runAction({ action: "key", key: "Return", wait_after: 0.05, capture_after: true })}
           >
             <CornerDownLeft size={15} strokeWidth={1.7} aria-hidden />

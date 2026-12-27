@@ -93,6 +93,51 @@ button:disabled {
   border-color: var(--bot-accent-ink);
 }
 
+/* A choice from a list: a key that opens a sheet of paper. */
+.tm-pick { display: flex; width: 100%; min-width: 0; }
+button.tm-select { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; text-align: left; cursor: pointer; transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
+button.tm-select:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 5%, var(--surface)); }
+button.tm-select[aria-expanded="true"] { border-color: var(--bot-accent-ink); }
+button.tm-select:focus-visible { outline: 2px solid var(--bot-accent-ink); outline-offset: 2px; }
+.tm-select svg { flex-shrink: 0; color: var(--muted); transition: transform var(--dur-mid) var(--ease-out); }
+.tm-select[aria-expanded="true"] svg { transform: rotate(180deg); }
+.tm-pick-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tm-pick-list {
+  position: fixed; inset: auto; margin: 0; padding: 0; max-width: min(460px, calc(100vw - 20px)); border: 0; border-radius: var(--radius-md); overflow: hidden;
+  background: color-mix(in srgb, var(--ink) 4%, var(--paper)); color: var(--ink); font-size: var(--text-sm); line-height: 1.4;
+  box-shadow: 0 0 0 1px var(--rule), var(--lift); transform-origin: 50% 0; animation: tm-pick-in 150ms var(--ease-out);
+}
+.tm-pick-list:popover-open { display: flex; flex-direction: column; }
+.tm-pick-list[data-side="top"] { transform-origin: 50% 100%; }
+@keyframes tm-pick-in { from { opacity: 0; transform: scale(0.97, 0.93); } }
+.tm-pick-find { display: flex; align-items: center; gap: 8px; flex-shrink: 0; padding: 10px 14px 9px; border-bottom: 1px solid var(--rule); color: var(--muted); }
+.tm-pick-find input { flex: 1; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--ink); }
+.tm-pick-find input:focus { outline: none; }
+.tm-pick-find input::placeholder { color: var(--muted); }
+.tm-pick-items { min-height: 0; padding: 5px; overflow-y: auto; overscroll-behavior: contain; }
+.tm-pick-item { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 6px 12px 6px 8px; border-radius: 9px; cursor: pointer; }
+.tm-pick-item.is-active { background: color-mix(in srgb, var(--bot-accent) 18%, transparent); }
+.tm-pick-item svg { flex-shrink: 0; color: var(--bot-accent-ink); visibility: hidden; }
+.tm-pick-item[aria-selected="true"] { font-weight: 600; }
+.tm-pick-item[aria-selected="true"] svg { visibility: visible; }
+.tm-pick-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tm-pick-note { flex-shrink: 0; font-size: var(--text-xs); font-weight: 400; color: var(--muted); }
+.tm-pick-none { padding: 12px; color: var(--muted); }
+
+/* One hint for the whole page. Dark on light and light on dark, so it never looks like a control. */
+.tm-tip {
+  position: fixed; inset: auto; margin: 0; padding: 5px 10px; border: 0; border-radius: 9px; overflow: visible; pointer-events: none;
+  background: var(--ink); color: var(--paper); font-size: var(--text-xs); font-weight: 500; line-height: 1.45; white-space: nowrap;
+  box-shadow: 0 6px 18px -6px rgba(0, 0, 0, 0.45); transform-origin: var(--at, 50%) -4px; animation: tm-tip-in 160ms var(--ease-out);
+}
+.tm-tip:popover-open { display: flex; align-items: center; gap: 8px; }
+.tm-tip::before { content: ""; position: absolute; left: calc(var(--at, 50%) - 5px); top: -3px; width: 10px; height: 10px; border-radius: 3px; background: inherit; transform: rotate(45deg); z-index: -1; }
+.tm-tip[data-side="top"] { transform-origin: var(--at, 50%) calc(100% + 4px); }
+.tm-tip[data-side="top"]::before { top: auto; bottom: -3px; }
+.tm-tip.is-next { animation: none; }
+.tm-tip kbd { font-family: inherit; font-size: 11px; opacity: 0.7; }
+@keyframes tm-tip-in { from { opacity: 0; transform: scale(0.88); } }
+
 .tm-kbd {
   font-family: var(--font-mono);
   font-size: 11px;

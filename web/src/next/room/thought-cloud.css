@@ -1,0 +1,44 @@
+/* A thought, drawn as one: over the answer in the conversation, and over the bot's head on its island. */
+.tm-cloud { --cloud: color-mix(in oklab, var(--bot-accent) 13%, var(--paper)); position: relative; width: fit-content; max-width: 100%; isolation: isolate; }
+:root[data-theme="dark"] .tm-cloud { --cloud: color-mix(in oklab, var(--bot-accent) 24%, var(--paper)); }
+.tm-cloud i { position: absolute; border-radius: 50%; background: var(--cloud); }
+.tm-cloud-body { position: relative; z-index: 1; display: flex; align-items: center; gap: 14px; min-height: 40px; padding: 7px 18px; border-radius: 22px; background: var(--cloud); }
+.tm-cloud-puffs { position: absolute; inset: 0; z-index: 0; }
+.tm-cloud-puffs i:nth-child(1) { left: 14px; top: -9px; width: 34px; height: 34px; }
+.tm-cloud-puffs i:nth-child(2) { left: 38px; top: -15px; width: 46px; height: 46px; }
+.tm-cloud-puffs i:nth-child(3) { left: 74px; top: -8px; width: 32px; height: 32px; }
+.tm-cloud-puffs i:nth-child(4) { right: 20px; top: -7px; width: 30px; height: 30px; }
+.tm-cloud-puffs i:nth-child(5) { right: 34px; bottom: -6px; width: 34px; height: 26px; }
+.tm-cloud-tail i:nth-child(1) { left: 20px; bottom: -13px; width: 12px; height: 12px; }
+.tm-cloud-tail i:nth-child(2) { left: 11px; bottom: -22px; width: 6px; height: 6px; }
+.tm-cloud-line { min-width: 0; overflow-wrap: anywhere; line-height: 1.4; }
+
+/* In the conversation: room for the puffs above and the tail below. */
+.tm-work-row > .tm-cloud { margin: 14px 0 20px; }
+.tm-work-row .tm-cloud .tm-work-time { margin-left: 0; }
+
+/* Over the bot's head. The world sets where it is on every picture it draws. */
+.tm-mull { position: absolute; left: 0; top: 0; z-index: 1; pointer-events: none; will-change: transform; }
+.tm-mull > .tm-cloud { --cloud: var(--paper); position: absolute; left: -26px; bottom: 26px; width: max-content; max-width: none; white-space: nowrap; transform-origin: 22px calc(100% + 22px); }
+:root[data-theme="dark"] .tm-mull > .tm-cloud { --cloud: color-mix(in oklab, var(--sky-low) 80%, #fff); }
+.tm-mull .tm-cloud-body { min-height: 36px; padding: 5px 16px; }
+.tm-mull .tm-cloud-line { font-family: var(--font-display); font-size: 15px; font-weight: 600; color: var(--ink); }
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduced"]) .tm-cloud { animation: tm-cloud-in 420ms cubic-bezier(0.34, 1.4, 0.5, 1); }
+  :root:not([data-motion="reduced"]) .tm-cloud-line { animation: tm-cloud-line 240ms var(--ease-out); }
+  :root:not([data-motion="reduced"]) .tm-cloud-puffs i { animation: tm-cloud-puff 3.4s ease-in-out infinite; }
+  :root:not([data-motion="reduced"]) .tm-cloud-puffs i:nth-child(2) { animation-delay: -1.1s; }
+  :root:not([data-motion="reduced"]) .tm-cloud-puffs i:nth-child(3) { animation-delay: -2.2s; }
+  :root:not([data-motion="reduced"]) .tm-cloud-puffs i:nth-child(4) { animation-delay: -0.6s; }
+  :root:not([data-motion="reduced"]) .tm-cloud-puffs i:nth-child(5) { animation-delay: -1.7s; }
+  :root:not([data-motion="reduced"]) .tm-cloud-tail i { animation: tm-cloud-tail 1.8s ease-in-out infinite; }
+  :root:not([data-motion="reduced"]) .tm-cloud-tail i:nth-child(1) { animation-delay: 0.25s; }
+}
+:root[data-tm-hidden="true"] .tm-cloud i,
+:root[data-talk-open="true"] .tm-shell :root[data-theme="dark"] .tm-cloud { --cloud: color-mix(in oklab, var(--bot-accent) 24%, var(--paper)); }
+.tm-cloud i { animation: none !important; }
+@keyframes tm-cloud-in { from { opacity: 0; transform: scale(0.6); } }
+@keyframes tm-cloud-line { from { opacity: 0; transform: translateY(5px); } }
+@keyframes tm-cloud-puff { 50% { transform: translateY(-2.5px) scale(1.07); } }
+@keyframes tm-cloud-tail { 50% { transform: translate(2px, -3px) scale(1.15); } }

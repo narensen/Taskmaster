@@ -7,6 +7,9 @@ import { botPalette } from "../store/humanize";
 import type { BotMoodState, DayMark } from "../store/types";
 import { BotMark } from "../ui/BotMark";
 import { botMenuFrom, openBotMenu } from "../ui/botMenuAt";
+import { Cloud, useMusing } from "../room/ThoughtCloud";
+import { humanizeStep } from "../store/humanize";
+import { stepWord } from "../store/thoughtLine";
 import type { Label, World, WorldMode } from "./engine";
 import { subscribeWorld, worldFailed, worldRuns } from "./support";
 import "./world.css";
@@ -42,6 +45,35 @@ const IslandLabel = memo(function IslandLabel({ bot, onPick, place }: { bot: Bot
       <span className="tm-island-state">{status.runningStartedAt !== null ? "Working" : status.line}</span>
     </button>
   );
+});
+
+/** One word over the bot's head: what its last step was, or that it is thinking. The sentence itself is in the conversation. */
+const Mull = memo(function Mull({ id, world }: { id: string; world: World }) {
+  const spot = useRef<HTMLDivElement>(null);
+  const word = useStore(useCallback((s) => {
+    const run = s.sessions.findLast((x) => normalizeBotId(x.bot_id) === id && (s.sessionDetails[x.id]?.status ?? x.status) === "running");
+    const step = run && s.sessionDetails[run.id]?.steps?.at(-1);
+    return step ? stepWord(humanizeStep(step.tool, step.summary)) : "";
+  }, [id]));
+  const musing = useMusing(!word);
+  useEffect(() => {
+    world.setHead((x, y) => {
+      if (spot.current) spot.current.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
+    });
+    return () => world.setHead(null);
+  }, [world]);
+  const text = `${word || musing}…`;
+  return (
+    <div ref={spot} className="tm-mull" aria-hidden data-testid="mull">
+      <Cloud><span key={text} className="tm-cloud-line">{text}</span></Cloud>
+    </div>
+  );
+});
+
+/** Only while it works. */
+const MullWhenBusy = memo(function MullWhenBusy({ id, world }: { id: string; world: World }) {
+  const busy = useStore(useCallback((s) => selectBotRailStatus(s, id).state === "working", [id]));
+  return busy ? <Mull id={id} world={world} /> : null;
 });
 
 export const WorldStage = memo(function WorldStage({
@@ -141,6 +173,7 @@ export const WorldStage = memo(function WorldStage({
     <div ref={host} className={`tm-world ${world ? "is-live" : ""}`} data-mode={mode} data-testid="world">
       {!runs && <span className="tm-world-flat"><BotMark bot={bot} size={168} state={mood ?? "rest"} /></span>}
       {world && mode !== "talk" && bots.map((b) => <Pulse key={b.id} id={b.id} world={world} />)}
+      {world && mode === "room" && <MullWhenBusy key={botId} id={botId} world={world} />}
       {world && mode === "overview" && onPick && (
         <div className="tm-island-labels">
           {bots.map((b) => <IslandLabel key={b.id} bot={b} onPick={onPick} place={place} />)}

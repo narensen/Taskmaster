@@ -107,6 +107,7 @@ class World {
   private onPick: ((id: string) => void) | null = null;
   private onMenu: ((id: string, x: number, y: number) => void) | null = null;
   private onLabels: ((labels: Label[]) => void) | null = null;
+  private onHead: ((x: number, y: number) => void) | null = null;
 
   private host: HTMLElement | null = null;
   private readonly hosts: HTMLElement[] = [];
@@ -369,6 +370,11 @@ class World {
     this.onPick = fn;
     this.onMenu = menu;
   }
+  setHead(cb: ((x: number, y: number) => void) | null) {
+    this.onHead = cb;
+    this.wake();
+  }
+
   setLabels(fn: ((labels: Label[]) => void) | null) { this.onLabels = fn; this.wake(); }
 
   /** Loudness of the voice, from 0 to 1. */
@@ -1055,6 +1061,7 @@ class World {
     this.gl.render(this.scene, this.camera);
     if (this.checks < 4 && this.mode === "room" && this.flight >= 1) this.checkGround();
     if (this.onLabels) this.label();
+    if (this.onHead) this.head();
   }
 
   private checks = 0;
@@ -1071,6 +1078,17 @@ class World {
     this.ground.customProgramCacheKey = () => `ground${go}`;
     this.ground.needsUpdate = true;
   }
+
+  /** Where the top of the bot in front is, in pixels of the pane. One point per picture. */
+  private head() {
+    const place = this.places.get(this.focusId ?? "");
+    if (!place) return;
+    const p = this.crown.copy(place.group.position).add(STAND);
+    p.y += 1.85 + place.character.height;
+    p.project(this.camera);
+    this.onHead!((p.x * 0.5 + 0.5) * this.fullW - this.bleedX, (0.5 - p.y * 0.5) * this.fullH - this.bleedY);
+  }
+  private readonly crown = new Vector3();
 
   private label() {
     const p = new Vector3();

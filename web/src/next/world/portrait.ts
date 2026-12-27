@@ -1,7 +1,7 @@
 import { Color, NeutralToneMapping, DirectionalLight, Group, HemisphereLight, PMREMGenerator, PerspectiveCamera, Scene, SRGBColorSpace, Vector4, WebGLRenderer, WebGLRenderTarget, type Texture } from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { BotShape } from "../store/types";
-import { getSharedStage } from "./busy";
+import { getSharedStage, isWorldBusy } from "./busy";
 import { Character } from "./character";
 import { REEL_FRAMES, type PortraitPose, type ReelKind } from "./portraits";
 
@@ -43,9 +43,9 @@ function makeTarget(w: number, h: number): WebGLRenderTarget {
   return rt;
 }
 
-/** Copy bottom-up WebGL RGBA pixels into a top-down 2D canvas. */
-function blitFlipped(buf: Uint8Array, w: number, h: number, dst: CanvasRenderingContext2D, dstX = 0) {
-  const img = dst.createImageData(w, h);
+/** Copy bottom-up WebGL RGBA pixels into a top-down 2D canvas, reusing ImageData when supplied. */
+function blitFlipped(buf: Uint8Array, w: number, h: number, dst: CanvasRenderingContext2D, dstX = 0, reusable?: ImageData): ImageData {
+  const img = reusable && reusable.width === w && reusable.height === h ? reusable : dst.createImageData(w, h);
   const out = img.data;
   const rowBytes = w * 4;
   for (let y = 0; y < h; y++) {
@@ -53,6 +53,13 @@ function blitFlipped(buf: Uint8Array, w: number, h: number, dst: CanvasRendering
     out.set(buf.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
   }
   dst.putImageData(img, dstX, 0);
+  return img;
+}
+
+async function waitForCalm(): Promise<void> {
+  while (isWorldBusy()) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
 }
 
 /** Takes stills and short moves of the bots. Reuses the world's WebGL context & PMREM when active to avoid a 2nd GPU context. */
@@ -66,8 +73,15 @@ export class Studio {
   private stillBuf: Uint8Array | null = null;
   private stillCanvas: HTMLCanvasElement | null = null;
   private stillCtx: CanvasRenderingContext2D | null = null;
+  private stillImg: ImageData | null = null;
+  private stripRT: WebGLRenderTarget | null = null;
+  private stripBuf: Uint8Array | null = null;
+  private stripCanvas: HTMLCanvasElement | null = null;
+  private stripCtx: CanvasRenderingContext2D | null = null;
+  private stripImg: ImageData | null = null;
   private cellRT: WebGLRenderTarget | null = null;
   private cellBuf: Uint8Array | null = null;
+  private cellImg: ImageData | null = null;
   private verified = false;
   private compiled = false;
   private readonly savedViewport = new Vector4();
@@ -159,13 +173,14 @@ export class Studio {
         if (!this.compiled) {
           await this.gl.compileAsync(this.scene, this.camera);
           this.compiled = true;
+          await waitForCalm();
         }
         this.withSharedTarget(rt, () => {
           this.gl.clear();
           this.gl.render(this.scene, this.camera);
           this.gl.readRenderTargetPixels(rt, 0, 0, PX, PX, buf);
         });
-        blitFlipped(buf, PX, PX, ctx);
+        this.stillImg = blitFlipped(buf, PX, PX, ctx, 0, this.stillImg ?? undefined);
         still = canvas.toDataURL("image/png");
       } else {
         await this.gl.compileAsync(this.scene, this.camera);
@@ -214,22 +229,28 @@ export class Studio {
         if (!this.compiled) {
           await this.gl.compileAsync(this.scene, wide);
           this.compiled = true;
+          await waitForCalm();
         }
-        const strip = Object.assign(document.createElement("canvas"), { width: stripW, height: CELL });
-        const pen = strip.getContext("2d")!;
+        const strip = (this.stripCanvas ??= Object.assign(document.createElement("canvas"), { width: stripW, height: CELL }));
+        const pen = (this.stripCtx ??= strip.getContext("2d")!);
         const singlePass = this.gl.capabilities.maxTextureSize >= stripW;
         if (singlePass) {
-          const rt = makeTarget(stripW, CELL);
-          const buf = new Uint8Array(stripW * CELL * 4);
-          try {
-            // Render all 32 frames into one off-screen GPU target and read back once.
+          const rt = (this.stripRT ??= makeTarget(stripW, CELL));
+          const buf = (this.stripBuf ??= new Uint8Array(stripW * CELL * 4));
+          // Render 32 frames into the reusable GPU strip in 8-frame slices so the main thread never stalls, then read back once.
+          for (let slice = 0; slice < REEL_FRAMES; slice += 8) {
+            if (slice > 0) await waitForCalm();
+            if (!this.stripRT) return null;
+            const end = Math.min(REEL_FRAMES, slice + 8);
             this.withSharedTarget(rt, () => {
               this.gl.autoClear = false;
               this.gl.setScissorTest(true);
-              this.gl.setViewport(0, 0, stripW, CELL);
-              this.gl.setScissor(0, 0, stripW, CELL);
-              this.gl.clear();
-              for (let i = 0; i < REEL_FRAMES; i++) {
+              if (slice === 0) {
+                this.gl.setViewport(0, 0, stripW, CELL);
+                this.gl.setScissor(0, 0, stripW, CELL);
+                this.gl.clear();
+              }
+              for (let i = slice; i < end; i++) {
                 const at = i / REEL_FRAMES;
                 const looks = (kind === "hello" && at > 0.02 && at < 0.66) || (kind === "glance" && at > 0.12 && at < 0.55);
                 const x = i * CELL;
@@ -238,12 +259,13 @@ export class Studio {
                 this.gl.render(this.scene, wide);
                 for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
               }
-              this.gl.readRenderTargetPixels(rt, 0, 0, stripW, CELL, buf);
+              if (end === REEL_FRAMES) {
+                this.gl.readRenderTargetPixels(rt, 0, 0, stripW, CELL, buf);
+              }
             });
-          } finally {
-            rt.dispose();
+            if (end < REEL_FRAMES) await new Promise((r) => setTimeout(r, 8));
           }
-          blitFlipped(buf, stripW, CELL, pen);
+          this.stripImg = blitFlipped(buf, stripW, CELL, pen, 0, this.stripImg ?? undefined);
         } else {
           const rt = (this.cellRT ??= makeTarget(CELL, CELL));
           const buf = (this.cellBuf ??= new Uint8Array(CELL * CELL * 4));
@@ -255,7 +277,7 @@ export class Studio {
               this.gl.render(this.scene, wide);
               this.gl.readRenderTargetPixels(rt, 0, 0, CELL, CELL, buf);
             });
-            blitFlipped(buf, CELL, CELL, pen, i * CELL);
+            this.cellImg = blitFlipped(buf, CELL, CELL, pen, i * CELL, this.cellImg ?? undefined);
             for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
             if (i % 8 === 7) await new Promise((r) => setTimeout(r, 8));
           }
@@ -326,8 +348,16 @@ export class Studio {
   close() {
     this.stillRT?.dispose();
     this.stillRT = null;
+    this.stillBuf = null;
+    this.stillImg = null;
+    this.stripRT?.dispose();
+    this.stripRT = null;
+    this.stripBuf = null;
+    this.stripImg = null;
     this.cellRT?.dispose();
     this.cellRT = null;
+    this.cellBuf = null;
+    this.cellImg = null;
     this.scene.environment = null;
     if (this.ownEnv) this.ownEnv.dispose();
     if (this.ownsGl) {

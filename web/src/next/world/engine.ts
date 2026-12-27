@@ -8,8 +8,9 @@ import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment
 import type { BotMoodState, BotShape, DayMark } from "../store/types";
 import { Confetti, Lamp, breeze, clock, contact, motes, screenPattern, stars } from "./air";
 import { holdWorldBusy, registerSharedStage, setWorldBusy } from "./busy";
-import { Character, prepare } from "./character";
+import { Character } from "./character";
 import { DESK, ISLAND_R, buildIsland, type Built } from "./island";
+import { buildIslandAsync, prepareBlueprintAsync } from "./meshPool";
 import { skyFor } from "./sky";
 import { LIGHT } from "./quality";
 import { markWorldLive, takeBootWebGL } from "./support";
@@ -167,13 +168,15 @@ class World {
   private lastInput = performance.now();
   private slow = 0;
   private counted = 0;
+  private sampleCount = 0;
+  private fastStreak = 0;
   private building = 0;
   private buildingIdle = false;
+  private buildingBotKey: string | null = null;
   private cachedHour = 12;
   private cachedHourAt = -Infinity;
   private shadowAtMs = -Infinity;
   private shadowDirty = true;
-  private readonly lastKeyPos = new Vector3(Infinity, Infinity, Infinity);
   private readonly tmpWasEye = new Vector3();
   private readonly tmpWasAim = new Vector3();
   private readonly tmpEye = new Vector3();
@@ -305,6 +308,8 @@ class World {
   }
 
   private moveTo(host: HTMLElement) {
+    // Keep Studio quiet across the route/Talk attach frames.
+    holdWorldBusy(250);
     if (this.host) this.size.unobserve(this.host);
     this.host = host;
     host.prepend(this.canvas);
@@ -471,26 +476,46 @@ class World {
   }
 
   private buildMore() {
-    if (this.building || !this.nextUnbuilt()) return;
-    // One piece at a time between frames so startup stays responsive while visible neighbours and top rail bots are ready before the first switch.
-    const run = () => {
+    if (this.building || this.buildingBotKey || !this.nextUnbuilt()) return;
+    const next = this.nextUnbuilt();
+    if (!next) return;
+    const step = this.ready.get(next.id);
+    if (!step) {
+      // Build heavy island (~50k tris) and character Poisson (~46k tris) geometry off the main thread.
+      const key = `${next.id}|${next.shape}|${next.accent}`;
+      this.buildingBotKey = key;
+      void Promise.all([
+        buildIslandAsync(next.shape, next.accent, next.id),
+        prepareBlueprintAsync(next.shape),
+      ]).then(([built]) => {
+        if (this.buildingBotKey === key) this.buildingBotKey = null;
+        const cur = this.bots.find((b) => b.id === next.id);
+        if (cur && cur.shape === next.shape && cur.accent === next.accent && !this.places.has(next.id)) {
+          this.ready.set(next.id, { built, solid: true });
+        } else {
+          built.land.dispose();
+          built.drift.dispose();
+        }
+        this.buildMore();
+      });
+      return;
+    }
+    // Mount one already-built island on a quiet frame (< 0.5 ms main-thread work).
+    const mount = () => {
       this.building = 0;
       this.buildingIdle = false;
-      const next = this.nextUnbuilt();
-      if (!next) return;
+      const target = this.nextUnbuilt();
+      if (!target) return;
       if (this.flight >= 1 && !this.drag && performance.now() - this.scrolledAt > 300 && this.host && !this.away && !document.hidden) {
-        const step = this.ready.get(next.id);
-        if (!step) this.ready.set(next.id, { built: buildIsland(next.shape, next.accent, next.id), solid: false });
-        else if (!step.solid) {
-          prepare(next.shape);
-          step.solid = true;
-        } else this.ensure(next.id);
-        this.wake();
+        if (this.ready.has(target.id)) {
+          this.ensure(target.id);
+          this.wake();
+        }
       }
       this.buildMore();
     };
     this.buildingIdle = false;
-    this.building = window.setTimeout(run, 50);
+    this.building = window.setTimeout(mount, 50);
   }
 
   private readonly ready = new Map<string, { built: Built; solid: boolean }>();
@@ -786,6 +811,7 @@ class World {
     this.aimSpeed.set(0, 0, 0);
     this.spot.copy(this.home());
     this.wide = this.mode === "overview" ? 1 : 0;
+    this.shadowDirty = true;
     if (this.lampsDue) this.hangLamps();
     this.pose(this.eye, this.aim);
   }
@@ -979,6 +1005,7 @@ class World {
     const user3d = this.drag !== null || this.flight < 1;
     this.syncBusy();
     if (!user3d && !this.still && moving) {
+      this.last = 0;
       this.timer = window.setTimeout(() => { this.timer = 0; this.wake(); }, SCROLL_PAUSE_MS / 2);
       return;
     }
@@ -999,6 +1026,12 @@ class World {
     }
     const calm = !document.hasFocus() || performance.now() - this.lastInput > CALM_AFTER_MS;
     if (calm && !busy && this.mode !== "talk") return void (this.last = 0);
+    // On desktop, keep ambient 3D animation synced to the monitor's native refresh rate while active.
+    if (!LIGHT) {
+      this.raf = requestAnimationFrame(this.frame);
+      return;
+    }
+    this.last = 0;
     this.timer = window.setTimeout(() => { this.timer = 0; this.wake(); }, (this.near3d || this.mode !== "room" ? AMBIENT_MS : AMBIENT_AWAY_MS) - 8);
   };
 
@@ -1040,6 +1073,7 @@ class World {
         this.nowAim.subVectors(this.aim, wasAim).divideScalar(dt);
       }
       if (this.lampsDue && this.flight >= 0.45) this.hangLamps();
+      if (this.flight >= 1) this.shadowDirty = true;
       fast = true;
     } else {
       this.nowEye.set(0, 0, 0);
@@ -1185,13 +1219,12 @@ class World {
     this.key.target.position.copy(at);
     this.key.target.updateMatrixWorld();
 
-    // Update the full 2048px shadow map every frame while the light/island moves, and at 60 Hz when stationary (e.g. Talk/drag at 200 Hz).
-    const keyMoved = this.key.position.distanceToSquared(this.lastKeyPos) > 1e-6;
-    if (this.shadowDirty || this.still || keyMoved || wall - this.shadowAtMs >= 16) {
+    // Keep the full 2048px PCF shadow map at 60 Hz during continuous motion (e.g. 200 Hz flights/drags/talk),
+    // and force an immediate crisp shadow update on jumps, landings, lamp changes, and frustum swaps.
+    if (this.shadowDirty || this.still || wall - this.shadowAtMs >= 16) {
       this.gl.shadowMap.needsUpdate = true;
       this.shadowAtMs = wall;
       this.shadowDirty = false;
-      this.lastKeyPos.copy(this.key.position);
     }
 
     this.clouds.position.lerpVectors(at, this.aim, this.wide);
@@ -1248,12 +1281,27 @@ class World {
     this.onLabels!(out);
   }
 
-  /** A machine that cannot keep up gets fewer pixels first, then a still picture. */
+  /** A machine that cannot keep up gets fewer pixels first, then a still picture; transient spikes recover once frames run fast again. */
   private gauge(gap: number) {
     if (gap > 250) return;
+    if (gap < 20) {
+      this.fastStreak++;
+      if (this.slow > 0 && this.fastStreak >= 180) {
+        this.slow = Math.max(0, this.slow - 1);
+        this.fastStreak = 0;
+        if (this.slow === 0) {
+          this.width = 0;
+          this.measure();
+        }
+      }
+    } else {
+      this.fastStreak = 0;
+    }
+    this.sampleCount++;
     this.counted = this.counted * 0.94 + gap * 0.06;
-    if (this.counted < 34) return;
+    if (this.sampleCount < 30 || this.counted < 34) return;
     this.counted = 0;
+    this.sampleCount = 0;
     this.slow++;
     if (this.slow === 1) {
       this.width = 0;

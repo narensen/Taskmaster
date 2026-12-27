@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from "react";
 import type { BotMoodState, BotShape } from "../store/types";
 import { isWorldBusy } from "./busy";
+import { hasBlueprint } from "./character";
+import { prepareBlueprintAsync } from "./meshPool";
 import type { Studio } from "./portrait";
 import { LIGHT } from "./quality";
 import { worldRuns } from "./support";
@@ -95,6 +97,10 @@ async function shootAll() {
     while (wanted.size) {
       await waitForCalm();
       const [key, look] = wanted.entries().next().value!;
+      if (!hasBlueprint(look[0])) {
+        await prepareBlueprintAsync(look[0]);
+        await waitForCalm();
+      }
       const still = await studio.shoot(...look);
       if (still) {
         ready.set(key, still);
@@ -109,6 +115,10 @@ async function shootAll() {
     while (reelsWanted.size && !wanted.size) {
       await waitForCalm();
       const [key, look] = reelsWanted.entries().next().value!;
+      if (!hasBlueprint(look[0])) {
+        await prepareBlueprintAsync(look[0]);
+        await waitForCalm();
+      }
       const reel = await studio.reel(...look);
       if (reel) reels.set(key, reel);
       else given.add(key);

@@ -5,7 +5,8 @@ import {
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { BotMoodState, BotShape } from "../store/types";
 import { CHARACTERS } from "../ui/characters";
-import { inflate, type Surface } from "./inflate";
+import { buildBlueprintRaw, type BlueprintInput, type RawBlueprint } from "./blueprintBuild";
+import { geometryFromRaw } from "./inflate";
 import { Spring } from "./motion";
 import { SOLIDS, type Part, type Tone } from "./parts";
 import { LIGHT } from "./quality";
@@ -34,50 +35,43 @@ function face(shape: BotShape): Part[] {
   return [{ tone: "blush", dots: [[x - wide, eyes.y + 2.7 * s, 1.35 * s, 0.85 * s], [x + wide, eyes.y + 2.7 * s, 1.35 * s, 0.85 * s]], puff: 0.16, on: true }, smile];
 }
 
-function blueprint(shape: BotShape): Blueprint {
-  const hit = blueprints.get(shape);
-  if (hit) return hit;
-  const layers: Surface[] = [];
-  const top: Surface = (x, y) => layers.reduce((z, s) => Math.max(z, s(x, y)), -Infinity);
-  const rawParts = [...SOLIDS[shape].parts, ...face(shape)].map((part) => {
-    const { geometry, surface } = inflate(part, top);
-    if (part.on) {
-      const below = [...layers];
-      layers.push((x, y) => below.reduce((z, s) => Math.max(z, s(x, y)), -Infinity) + Math.max(0, surface(x, y)));
-    } else layers.push(surface);
-    return { geometry, tone: part.tone, moves: part.moves };
-  });
-  // Losslessly merge static parts that share the same animation pivot and material tone to cut WebGL draw calls.
-  const parts: Blueprint["parts"] = [];
-  const buckets = new Map<string, { tone: Tone; moves?: "top" | "side" | "lids"; geos: BufferGeometry[] }>();
-  for (const p of rawParts) {
-    if (p.tone === "smile") {
-      parts.push(p);
-      continue;
-    }
-    const key = `${p.moves ?? ""}|${p.tone}`;
-    const b = buckets.get(key);
-    if (b) b.geos.push(p.geometry);
-    else buckets.set(key, { tone: p.tone, moves: p.moves, geos: [p.geometry] });
-  }
-  for (const b of buckets.values()) {
-    if (b.geos.length === 1) {
-      parts.push({ geometry: b.geos[0]!, tone: b.tone, moves: b.moves });
-    } else {
-      const merged = mergeGeometries(b.geos, false)!;
-      for (const g of b.geos) g.dispose();
-      parts.push({ geometry: merged, tone: b.tone, moves: b.moves });
-    }
-  }
+export function hasBlueprint(shape: BotShape): boolean {
+  return blueprints.has(shape);
+}
+
+export function blueprintInput(shape: BotShape, light = LIGHT): BlueprintInput {
   const { eyes, mouth } = CHARACTERS[shape];
   const x = eyes.x ?? 24;
-  const made = {
-    parts,
-    eyeZ: Math.max(0, top(x + eyes.gap, eyes.y)),
-    mouthZ: Math.max(0, top(x, mouth?.y ?? eyes.y + 4.4 * eyes.scale)),
+  return {
+    parts: [...SOLIDS[shape].parts, ...face(shape)],
+    eyeX: x + eyes.gap,
+    eyeY: eyes.y,
+    mouthX: x,
+    mouthY: mouth?.y ?? eyes.y + 4.4 * eyes.scale,
+    light,
+  };
+}
+
+export function installBlueprint(shape: BotShape, raw: RawBlueprint): Blueprint {
+  const hit = blueprints.get(shape);
+  if (hit) return hit;
+  const made: Blueprint = {
+    parts: raw.parts.map((p) => ({
+      geometry: geometryFromRaw(p.mesh),
+      tone: p.tone,
+      moves: p.moves,
+    })),
+    eyeZ: raw.eyeZ,
+    mouthZ: raw.mouthZ,
   };
   blueprints.set(shape, made);
   return made;
+}
+
+function blueprint(shape: BotShape): Blueprint {
+  const hit = blueprints.get(shape);
+  if (hit) return hit;
+  return installBlueprint(shape, buildBlueprintRaw(blueprintInput(shape, LIGHT)));
 }
 
 /** Works out the solid shape of a bot ahead of time. Each shape is worked out once. */

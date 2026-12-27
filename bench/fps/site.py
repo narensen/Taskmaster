@@ -66,9 +66,14 @@ def serve(dist):
             body = body if isinstance(body, bytes) else json.dumps(body).encode()
             self.send_response(200); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
         def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            if self.path == "/bench/stream-on": streaming.set()
-            if self.path == "/bench/stream-off": streaming.clear()
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            p = self.path.split("?")[0]
+            if p == "/api/computer/sessions/batch":
+                ids = json.loads(raw or b"{}").get("ids", [])
+                by_id = {s["id"]: s for s in DONE + LIVE}
+                return self.send({"sessions": [by_id[i] for i in ids if i in by_id]})
+            if p == "/bench/stream-on": streaming.set()
+            if p == "/bench/stream-off": streaming.clear()
             self.send({"ok": True})
         def do_GET(self):
             p = self.path.split("?")[0]

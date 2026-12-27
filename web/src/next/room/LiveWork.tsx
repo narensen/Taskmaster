@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ComputerSession } from "../../api";
 import { useSessionStreamText, useSessionStreamThought } from "../store/clientStore";
@@ -95,11 +95,16 @@ export const StreamingReply = memo(function StreamingReply({
   );
 });
 
+const EMPTY_STEPS: string[] = [];
+
 export const LiveWork = memo(function LiveWork({ turn }: { turn: ComputerSession }) {
   const [open, setOpen] = useState(false);
   const isRunning = turn.status === "running";
-  const steps = collectPlainSteps(turn);
-  const stepCount = turn.steps?.length || steps.length;
+  const rawStepCount = turn.steps?.length ?? 0;
+  // Collapsed settled turns only display the count; defer humanizing step labels until expanded.
+  const needSteps = isRunning || open || rawStepCount === 0;
+  const steps = useMemo(() => (needSteps ? collectPlainSteps(turn) : EMPTY_STEPS), [needSteps, turn]);
+  const stepCount = rawStepCount || steps.length;
   const thought = streamedText(turn.stream_thought ?? "").trim();
   const hasRealThought = Boolean(thought);
 

@@ -2924,6 +2924,8 @@ export const api = {
   },
   getComputerSession: (id: string) =>
     call<ComputerSession>("GET", `/api/computer/sessions/${enc(id)}`, undefined, 15_000),
+  getComputerSessionsBatch: (ids: string[]) =>
+    call<{ sessions: ComputerSession[] }>("POST", "/api/computer/sessions/batch", { ids }, 15_000),
   resumeComputerSession: (id: string, note?: string, opts?: { handoff_id?: string; harness?: string; model?: string }) =>
     call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, {
       note,

@@ -1,6 +1,6 @@
 import {
   CapsuleGeometry, Color, ConeGeometry, CylinderGeometry, LatheGeometry, OctahedronGeometry, SphereGeometry, TorusGeometry, Vector2,
-  BufferAttribute, type BufferGeometry,
+  BufferAttribute, BufferGeometry,
 } from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
@@ -81,16 +81,14 @@ function paint(geo: BufferGeometry, color: Paint, sway: number | ((y: number) =>
   return g;
 }
 
-const AROUND = LIGHT ? 72 : 120;
-
 /** The coast: how far the edge lies from a true circle at one angle. */
 const coast = (a: number, phase: number, wob: number) =>
   1 + wob * (Math.sin(a * 2 + phase) * 0.5 + Math.sin(a * 3 - phase * 1.3) * 0.35 + Math.sin(a * 5 + phase * 2.1) * 0.15);
 
-interface Slab { r: number; y: number; tall: number; phase: number; wob: number; color: Paint; drip?: number; rings?: number; rough?: number; sway?: number }
+interface Slab { r: number; y: number; tall: number; phase: number; wob: number; color: Paint; drip?: number; rings?: number; rough?: number; sway?: number; around: number }
 
 /** One layer of the island: a thick slab with a soft rim and an uneven coast. */
-function slab({ r, y, tall, phase, wob, color, drip = 0, rings = 5, rough = 0, sway = 0 }: Slab) {
+function slab({ r, y, tall, phase, wob, color, drip = 0, rings = 5, rough = 0, sway = 0, around }: Slab) {
   const line: Vector2[] = [];
   for (let i = 0; i < rings; i++) line.push(new Vector2((r * 0.93 * i) / rings, y));
   const lip = Math.min(0.17, tall * 0.42);
@@ -100,7 +98,7 @@ function slab({ r, y, tall, phase, wob, color, drip = 0, rings = 5, rough = 0, s
   }
   const rim = line.length;
   line.push(new Vector2(r * 0.996, y - tall * 0.62), new Vector2(r * 0.975, y - tall * 0.82), new Vector2(r * 0.93, y - tall * 0.95), new Vector2(r * 0.84, y - tall), new Vector2(0, y - tall));
-  const geo = new LatheGeometry(line, AROUND);
+  const geo = new LatheGeometry(line, around);
   // The outline runs from the top down, so its faces have to be turned to look outwards.
   const index = geo.getIndex()!;
   for (let i = 0; i < index.count; i += 3) {
@@ -111,7 +109,7 @@ function slab({ r, y, tall, phase, wob, color, drip = 0, rings = 5, rough = 0, s
   const p = geo.getAttribute("position") as BufferAttribute;
   const row = line.length;
   // LatheGeometry lays out vertices column-by-column; precompute each column's angle, coast scale, and drip factor once.
-  const cols = AROUND + 1;
+  const cols = around + 1;
   for (let col = 0; col < cols; col++) {
     const baseIdx = col * row;
     const sampleIdx = baseIdx + 1;
@@ -132,7 +130,7 @@ function slab({ r, y, tall, phase, wob, color, drip = 0, rings = 5, rough = 0, s
     }
   }
   geo.computeVertexNormals();
-  closeSeam(geo, AROUND * row, 1, row);
+  closeSeam(geo, around * row, 1, row);
   return paint(geo, color, sway);
 }
 
@@ -339,10 +337,61 @@ function clear(x: number, z: number, r: number) {
   return !(z > 0.5 && Math.hypot(x, z) + r > 1.72);
 }
 
+export interface RawIslandMesh {
+  position: Float32Array;
+  normal: Float32Array;
+  color: Float32Array;
+  sway: Float32Array;
+  index: Uint16Array | Uint32Array;
+}
+
+export interface RawIsland {
+  land: RawIslandMesh;
+  drift: RawIslandMesh;
+  front: number;
+  shorePhase: number;
+  shoreWob: number;
+}
+
 export interface Built { land: BufferGeometry; drift: BufferGeometry; edge: (day: number) => [number, number] }
 
-/** The whole island is one mesh with painted corners, so it costs one draw. Built once per bot. */
-export function buildIsland(shape: BotShape, accentHex: string, id: string): Built {
+function toRawIslandMesh(geo: BufferGeometry): RawIslandMesh {
+  return {
+    position: geo.getAttribute("position").array as Float32Array,
+    normal: geo.getAttribute("normal").array as Float32Array,
+    color: geo.getAttribute("color").array as Float32Array,
+    sway: geo.getAttribute("sway").array as Float32Array,
+    index: geo.getIndex()!.array as Uint16Array | Uint32Array,
+  };
+}
+
+function fromRawIslandMesh(raw: RawIslandMesh): BufferGeometry {
+  const geo = new BufferGeometry();
+  geo.setAttribute("position", new BufferAttribute(raw.position, 3));
+  geo.setAttribute("normal", new BufferAttribute(raw.normal, 3));
+  geo.setAttribute("color", new BufferAttribute(raw.color, 3));
+  geo.setAttribute("sway", new BufferAttribute(raw.sway, 1));
+  geo.setIndex(new BufferAttribute(raw.index, 1));
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+export function islandFromRaw(raw: RawIsland): Built {
+  const { front, shorePhase, shoreWob } = raw;
+  return {
+    land: fromRawIslandMesh(raw.land),
+    drift: fromRawIslandMesh(raw.drift),
+    // Midnight on the left, midnight on the right, along the real coast.
+    edge: (day) => {
+      const a = Math.PI * (0.97 - day * 0.94);
+      const d = front * coast(a, shorePhase, shoreWob);
+      return [Math.cos(a) * d, Math.sin(a) * d];
+    },
+  };
+}
+
+function buildIslandCore(shape: BotShape, accentHex: string, id: string, light: boolean) {
+  const around = light ? 72 : 120;
   const land = LANDS[shape];
   const r = seeded(id + shape);
   const accent = new Color(accentHex);
@@ -429,16 +478,16 @@ export function buildIsland(shape: BotShape, accentHex: string, id: string): Bui
     const shoal = sea.clone().lerp(new Color("#ffffff"), 0.4);
     const inner = ISLAND_R * 0.8;
     // Paler over the sand, with a line of foam where it meets the shore.
-    list.push(slab({ r: ISLAND_R, y: -0.09, tall: 0.42, phase, wob: 0.05, rings: 34, sway: -1, color: (x, _y, z, out) => {
+    list.push(slab({ r: ISLAND_R, y: -0.09, tall: 0.42, phase, wob: 0.05, rings: 34, sway: -1, around, color: (x, _y, z, out) => {
       const edge = Math.hypot(x, z) / (inner * coast(Math.atan2(z, x), phase + 1, 0.06));
       out.copy(sea).lerp(shoal, Math.max(0, 1 - Math.abs(edge - 1) * 4.5)).lerp(seaside, Math.max(0, 1 - Math.abs(edge - 1.035) * 32));
     } }));
-    list.push(slab({ r: inner, y: 0, tall: 0.3, phase: phase + 1, wob: 0.06, rings: 26, color: ground }));
-  } else list.push(slab({ r: ISLAND_R, y: 0, tall: 0.3, phase, wob: 0.05, rings: 32, drip: 0.2, color: ground }));
-  list.push(slab({ r: ISLAND_R * 0.945, y: -0.26, tall: 0.56, phase, wob: 0.055, rough: 0.012, color: lower(soil, soil.clone().lerp(deep, 0.4), -0.35, -0.85) }));
-  list.push(slab({ r: ISLAND_R * 0.76, y: -0.74, tall: 0.5, phase: phase + 0.5, wob: 0.08, rough: 0.03, color: lower(soil.clone().lerp(deep, 0.55), deep, -0.75, -1.25) }));
-  list.push(slab({ r: ISLAND_R * 0.52, y: -1.16, tall: 0.42, phase: phase + 1.2, wob: 0.11, rough: 0.045, color: lower(deep, deep.clone().multiplyScalar(0.8), -1.2, -1.6) }));
-  list.push(slab({ r: ISLAND_R * 0.27, y: -1.5, tall: 0.36, phase: phase + 2, wob: 0.14, rough: 0.06, color: deep.clone().multiplyScalar(0.78) }));
+    list.push(slab({ r: inner, y: 0, tall: 0.3, phase: phase + 1, wob: 0.06, rings: 26, around, color: ground }));
+  } else list.push(slab({ r: ISLAND_R, y: 0, tall: 0.3, phase, wob: 0.05, rings: 32, drip: 0.2, around, color: ground }));
+  list.push(slab({ r: ISLAND_R * 0.945, y: -0.26, tall: 0.56, phase, wob: 0.055, rough: 0.012, around, color: lower(soil, soil.clone().lerp(deep, 0.4), -0.35, -0.85) }));
+  list.push(slab({ r: ISLAND_R * 0.76, y: -0.74, tall: 0.5, phase: phase + 0.5, wob: 0.08, rough: 0.03, around, color: lower(soil.clone().lerp(deep, 0.55), deep, -0.75, -1.25) }));
+  list.push(slab({ r: ISLAND_R * 0.52, y: -1.16, tall: 0.42, phase: phase + 1.2, wob: 0.11, rough: 0.045, around, color: lower(deep, deep.clone().multiplyScalar(0.8), -1.2, -1.6) }));
+  list.push(slab({ r: ISLAND_R * 0.27, y: -1.5, tall: 0.36, phase: phase + 2, wob: 0.14, rough: 0.06, around, color: deep.clone().multiplyScalar(0.78) }));
 
   // Stones that came loose and float along underneath.
   const loose: BufferGeometry[] = [];
@@ -457,9 +506,27 @@ export function buildIsland(shape: BotShape, accentHex: string, id: string): Bui
   };
   const front = (land.sea ? ISLAND_R * 0.8 : ISLAND_R) * 0.885;
   const [shorePhase, shoreWob] = land.sea ? [phase + 1, 0.06] : [phase, 0.05];
+  return { landGeo: join(list), driftGeo: join(loose), front, shorePhase, shoreWob };
+}
+
+/** Builds transferable typed arrays for a Web Worker without touching the main thread. */
+export function buildIslandRaw(shape: BotShape, accentHex: string, id: string, light = LIGHT): RawIsland {
+  const { landGeo, driftGeo, front, shorePhase, shoreWob } = buildIslandCore(shape, accentHex, id, light);
   return {
-    land: join(list),
-    drift: join(loose),
+    land: toRawIslandMesh(landGeo),
+    drift: toRawIslandMesh(driftGeo),
+    front,
+    shorePhase,
+    shoreWob,
+  };
+}
+
+/** The whole island is one mesh with painted corners, so it costs one draw. Built once per bot. */
+export function buildIsland(shape: BotShape, accentHex: string, id: string, light = LIGHT): Built {
+  const { landGeo, driftGeo, front, shorePhase, shoreWob } = buildIslandCore(shape, accentHex, id, light);
+  return {
+    land: landGeo,
+    drift: driftGeo,
     // Midnight on the left, midnight on the right, along the real coast.
     edge: (day) => {
       const a = Math.PI * (0.97 - day * 0.94);

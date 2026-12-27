@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { api, type Bot } from "../../api";
 import { VoiceController, type VoicePhase } from "../../voice";
-import { store, useStore } from "../store/clientStore";
+import { getBotSessions, useRoomStore } from "../room/roomSelectors";
+import { store } from "../store/clientStore";
 import { catchUpText, formatPosted, humanizeFailure, humanizeStep, isBotFirst, isNonUserSession, nonUserSessionLabel } from "../store/humanize";
-import { indexSessionsByBot } from "../store/selectors";
 import type { BotMoodState } from "../store/types";
 import { HandoffAsk } from "../ui/AskView";
 import { BotMark } from "../ui/BotMark";
@@ -54,8 +54,6 @@ export function spokenPart(reply: string): string {
 }
 
 export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | null; botId: string; botName: string; onClose: () => void }) {
-  const sessions = useStore((s) => s.sessions);
-  const details = useStore((s) => s.sessionDetails);
   const [phase, setPhase] = useState<VoicePhase>("idle");
   const [heard, setHeard] = useState("");
   const [interim, setInterim] = useState("");
@@ -89,25 +87,41 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   const cutInAt = useRef(-Infinity);
   const stopped = useRef<string | null>(null);
 
-  const list = useMemo(() => indexSessionsByBot(sessions).get(botId) ?? [], [sessions, botId]);
-  const running = list.findLast((s) => (details[s.id]?.status ?? s.status) === "running");
-  const lastAsked = list.findLast((s) => !isNonUserSession(s));
-  // What the bot starts by itself while someone waits is never taken for their answer.
+  const { running, lastAsked, session, news, status } = useRoomStore(
+    useCallback(
+      (s) => {
+        const list = getBotSessions(s.sessions, botId);
+        const curRunning = list.findLast((x) => (s.sessionDetails[x.id]?.status ?? x.status) === "running");
+        const curLastAsked = list.findLast((x) => !isNonUserSession(x));
+        // What the bot starts by itself while someone waits is never taken for their answer.
+        const own = curRunning && !isBotFirst(curRunning) ? curRunning : undefined;
+        const awaitedId = awaiting.current?.id ?? (own && own.id !== stopped.current && !awaiting.current ? own.id : undefined);
+        const latest = awaitedId
+          ? list.find((x) => x.id === awaitedId)
+          : asked
+            ? curLastAsked
+            : curRunning ?? list.findLast((x) => !isBotFirst(x));
+        const curSession = latest ? s.sessionDetails[latest.id] : undefined;
+        const curStatus = curSession?.status ?? latest?.status;
+        const last = list[list.length - 1];
+        const curNews = last && isBotFirst(last) ? s.sessionDetails[last.id] : undefined;
+        return { running: curRunning, lastAsked: curLastAsked, session: curSession, news: curNews, status: curStatus };
+      },
+      [botId, asked],
+    ),
+    (a, b) =>
+      a.running === b.running &&
+      a.lastAsked === b.lastAsked &&
+      a.session === b.session &&
+      a.news === b.news &&
+      a.status === b.status,
+  );
   const own = running && !isBotFirst(running) ? running : undefined;
   if (own && own.id !== stopped.current && !awaiting.current) awaiting.current = { id: own.id };
-  const latest = awaiting.current?.id
-    ? list.find((s) => s.id === awaiting.current!.id)
-    : asked
-      ? lastAsked
-      : running ?? list.findLast((s) => !isBotFirst(s));
-  const session = latest ? details[latest.id] : undefined;
-  const status = session?.status ?? latest?.status;
   const runningId = useRef<string | null>(null);
   runningId.current = running?.id ?? null;
   const lastAskedId = useRef<string | null>(null);
   lastAskedId.current = lastAsked?.id ?? null;
-  const last = list[list.length - 1];
-  const news = last && isBotFirst(last) ? details[last.id] : undefined;
   const needs = session?.status === "needs_human" && session.handoff ? session.handoff : null;
   const needsRef = useRef(false);
   needsRef.current = !!needs;

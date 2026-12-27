@@ -898,6 +898,7 @@ fn router(app: Arc<App>) -> Router {
                 .post(ops::start_computer_session)
                 .delete(ops::clear_computer_sessions),
         )
+        .route("/api/computer/sessions/batch", post(ops::batch_computer_sessions))
         .route(
             "/api/computer/sessions/{id}",
             get(ops::get_computer_session).delete(ops::delete_computer_session),

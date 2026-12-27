@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { expect, lowContrast, test, type Page } from "./fixtures";
+import { choose } from "./pick";
 
 interface MockOptions {
   setup?: {
@@ -798,7 +799,7 @@ test("Engines: lists installed and missing engines, chooses default model, start
 
   // Choose model action
   await page.getByTestId("engine-action-claude").click();
-  await page.locator("#engine-model-claude").selectOption("claude-opus-4-6");
+  await choose(page.locator("#engine-model-claude"), "claude-opus-4-6");
   await page.getByTestId("engine-model-form-claude").getByRole("button", { name: "Save" }).click();
   await expect(claudeRow).toContainText("Default model: Claude Opus 4.6");
   expect(apiState.calls).toContain("POST /api/computer/settings");
@@ -1189,10 +1190,14 @@ test("Engines: quick replies on this computer turn on with a model and stay on",
   ]);
   // The bot's own engine stays behind it, so work never lands on the small model alone.
   expect(saved.postDataJSON()).toMatchObject({ fast_chat_enabled: true, fast_chat_fallback: true });
-  await page.locator("#quick-replies-model").selectOption("llama3.2:3b");
+  // A save reads the settings first, so the reload has to wait for its answer.
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith("/api/computer/settings") && (r.request().postData() ?? "").includes("llama3.2:3b")),
+    choose(page.locator("#quick-replies-model"), "llama3.2:3b"),
+  ]);
   await page.reload();
   await expect(toggle).toBeChecked();
-  await expect(page.locator("#quick-replies-model")).toHaveValue("llama3.2:3b");
+  await expect(page.locator("#quick-replies-model")).toHaveAttribute("data-value", "llama3.2:3b");
 });
 
 test("Check-ins: the switch, time, quiet hours and daily limit are saved and stay", async ({ openFixture, page }) => {
@@ -1214,7 +1219,7 @@ test("Check-ins: the switch, time, quiet hours and daily limit are saved and sta
   await page.getByLabel("Quiet from").fill("21:30");
   await page.getByLabel("Quiet until").fill("06:15");
   await page.getByLabel("Quiet until").blur();
-  await page.getByLabel("Most messages a day").selectOption("5");
+  await choose(page.getByLabel("Most messages a day"), "5");
   await expect.poll(() => saves.at(-1)).toMatchObject({
     checkins_enabled: true, checkin_time: "07:45", checkin_quiet: "21:30-06:15", checkin_daily_limit: 5,
     // Everything else goes back as it came.
@@ -1226,7 +1231,7 @@ test("Check-ins: the switch, time, quiet hours and daily limit are saved and sta
   await expect(page.getByLabel("Catch-up time")).toHaveValue("07:45");
   await expect(page.getByLabel("Quiet from")).toHaveValue("21:30");
   await expect(page.getByLabel("Quiet until")).toHaveValue("06:15");
-  await expect(page.getByLabel("Most messages a day")).toHaveValue("5");
+  await expect(page.getByLabel("Most messages a day")).toHaveAttribute("data-value", "5");
 });
 
 test("Check-ins: an impossible quiet time is not saved, and a failed save goes back", async ({ openFixture, page }) => {
@@ -1391,15 +1396,15 @@ test("Engines: renders progressively while /api/setup is slow, and supports loca
   await expect(page.getByTestId("engines-bots")).toBeVisible();
   await expect(page.getByTestId("bot-engine-select-scout-bot")).toHaveCount(0);
   await page.getByTestId("bot-engine-toggle-scout-bot").click();
-  await page.getByTestId("bot-engine-select-scout-bot").selectOption("ollama");
+  await choose(page.getByTestId("bot-engine-select-scout-bot"), "ollama");
   await expect.poll(() => botPatches.some((p) => p.harness === "ollama" && p.model === "")).toBe(true);
 
-  await page.getByTestId("bot-model-select-scout-bot").selectOption("deepseek-coder:6.7b");
+  await choose(page.getByTestId("bot-model-select-scout-bot"), "deepseek-coder:6.7b");
   await expect(page.getByTestId("bot-model-chat-only-scout-bot")).toContainText(
     "Chat only, cannot use the computer",
   );
 
-  await page.getByTestId("bot-backup-select-scout-bot").selectOption("claude");
+  await choose(page.getByTestId("bot-backup-select-scout-bot"), "claude");
   await expect.poll(() => botPatches.some((p) => p.backup_harness === "claude")).toBe(true);
 });
 

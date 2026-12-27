@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createServer } from "vite";
+
+const WEB_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+let server;
+let follow;
+let files;
+let gate;
+let voice;
+before(async () => {
+  server = await createServer({ root: WEB_ROOT, server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "error" });
+  follow = await server.ssrLoadModule("/src/next/room/follow.ts");
+  files = await server.ssrLoadModule("/src/next/ui/files.ts");
+  gate = await server.ssrLoadModule("/src/voiceGate.ts");
+  voice = await server.ssrLoadModule("/src/voice.ts");
+});
+after(() => server?.close());
+
+describe("following a growing reply", () => {
+  it("lets go for the person and not for text that got shorter", () => {
+    const { nextFollow } = follow;
+    assert.equal(nextFollow(true, { up: true, down: false, left: 10, byHand: true }), false);
+    assert.equal(nextFollow(true, { up: true, down: false, left: 300, byHand: false }), true);
+    assert.equal(nextFollow(true, { up: true, down: false, left: 0, byHand: true }), true);
+    assert.equal(nextFollow(false, { up: true, down: false, left: 10, byHand: true }), false);
+    assert.equal(nextFollow(false, { up: false, down: true, left: 200, byHand: true }), false);
+    assert.equal(nextFollow(false, { up: false, down: true, left: 12, byHand: true }), true);
+  });
+  it("glides to the end without passing it", () => {
+    let left = 300;
+    let last = Infinity;
+    let frames = 0;
+    while (left > 0.5) {
+      const by = follow.glide(left, 1 / 60);
+      assert.ok(by > 0 && by <= left && by <= last);
+      last = by;
+      left -= by;
+      frames++;
+    }
+    assert.ok(frames < 60, `${frames} frames`);
+  });
+});
+
+describe("choosing files", () => {
+  const e = (name, modified, size = 1, dir = false) => ({ name, path: `/${name}`, dir, size, modified });
+  it("puts folders first, then the newest files", () => {
+    const all = [e("b2.txt", 5), e("z", 9, 0, true), e("b10.txt", 7, 40), e("A", 1, 0, true)];
+    const names = (q, sort) => { const r = files.arrange(all, q, sort); return [...r.folders, ...r.files].map((x) => x.name); };
+    assert.deepEqual(names("", "new"), ["A", "z", "b10.txt", "b2.txt"]);
+    assert.deepEqual(names("", "name"), ["A", "z", "b2.txt", "b10.txt"]);
+    assert.deepEqual(names("B1", "size"), ["b10.txt"]);
+  });
+  it("names the way to a folder, sizes and kinds", () => {
+    assert.deepEqual(files.crumbs("/home/a/x/y", "/home/a"), [{ name: "Home", path: "/home/a" }, { name: "x", path: "/home/a/x" }, { name: "y", path: "/home/a/x/y" }]);
+    assert.deepEqual(files.crumbs("/home/ab", "/home/a").map((c) => c.path), ["/", "/home", "/home/ab"]);
+    assert.deepEqual([12, 1500, 999_999, 25_000_000].map(files.sizeText), ["12 B", "1.5 kB", "1 MB", "25 MB"]);
+    assert.equal(files.extOf(".bashrc"), "");
+    assert.equal(files.kindOf("Trip.JPG"), "picture");
+  });
+});
+
+describe("telling a voice from the room", () => {
+  const RATE = 48_000;
+  let seed = 7;
+  const noise = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x3fffffff - 1; };
+  const room = (seconds, level) => Float32Array.from({ length: seconds * RATE }, () => noise() * level);
+  /** A pitch with its overtones, on and off like syllables. */
+  const speak = (into, from, seconds, level) => {
+    for (let i = 0; i < seconds * RATE; i++) {
+      const t = i / RATE;
+      const beat = Math.max(0, Math.sin(2 * Math.PI * 2.5 * t)) ** 0.5;
+      let s = 0;
+      for (let h = 1; h <= 8; h++) s += Math.sin(2 * Math.PI * 130 * h * t) / h;
+      into[from * RATE + i] += s * beat * level;
+    }
+    return into;
+  };
+  const feed = (g, sound) => { for (let i = 0; i < sound.length; i += 1024) g.push(sound.subarray(i, i + 1024)); return g; };
+
+  it("hears nobody in noise, however loud", () => {
+    for (const level of [0.002, 0.02, 0.2]) assert.equal(feed(new gate.SpeechGate(RATE), room(5, level)).heard, false, `level ${level}`);
+  });
+  it("finds where someone began and stopped", () => {
+    const g = feed(new gate.SpeechGate(RATE), speak(room(5, 0.004), 2, 1.5, 0.08));
+    assert.ok(g.heard);
+    assert.ok(Math.abs(g.start / RATE - 2) < 0.2, `start ${g.start / RATE}`);
+    assert.ok(Math.abs(g.end / RATE - 3.5) < 0.4, `end ${g.end / RATE}`);
+    assert.ok(g.silenceMs > 1000);
+  });
+  it("knows its own words when they come back through the microphone", () => {
+    assert.ok(voice.isOwnEcho("Oh.", "Oh, that is all I have."));
+    assert.ok(voice.isOwnEcho("all", "Oh, that is all I have."));
+    assert.ok(!voice.isOwnEcho("stop", "Oh, that is all I have."));
+    assert.ok(!voice.isOwnEcho("", "Oh, that is all I have."));
+  });
+});

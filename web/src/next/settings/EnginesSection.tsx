@@ -1,3 +1,4 @@
+import { Select, type Choice } from "../ui/Select";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ChevronDown, ExternalLink, RefreshCw, Square } from "lucide-react";
 import {
@@ -5,6 +6,7 @@ import {
   followJob,
   type Bot,
   type ComputerSettings,
+  type ModelChoice,
   type Provider,
   type ProviderStatus,
   type ProviderUsageEntry,
@@ -28,6 +30,22 @@ import {
   SettingSubsection,
   listOf,
 } from "./sectionShared";
+
+/** A saved choice stays in its list, even when the engine no longer offers it. */
+function modelChoices(models: ModelChoice[], saved: string, first: string): Choice[] {
+  return [
+    { value: "", label: first },
+    ...(saved && !models.some((m) => m.id === saved) ? [{ value: saved, label: saved }] : []),
+    ...models.map((m) => ({ value: m.id, label: m.name || m.id, note: isChatOnlyModel(m) ? "Chat only" : undefined })),
+  ];
+}
+function engineChoices(engines: EngineEntry[], saved: string, first: string): Choice[] {
+  return [
+    { value: "", label: first },
+    ...(saved && !engines.some((e) => e.id === saved) ? [{ value: saved, label: providerName(saved) }] : []),
+    ...engines.map((e) => ({ value: e.id, label: e.name })),
+  ];
+}
 
 function formatResetPhrase(raw?: string): string | null {
   if (!raw?.trim()) return null;
@@ -461,27 +479,14 @@ function InstalledEngineRow({
           <div className="tm-settings-form-row">
             <label className="tm-settings-field" htmlFor={`engine-model-${entry.id}`}>
               <span>Default model for bots</span>
-              <select
+              <Select
                 id={`engine-model-${entry.id}`}
                 className="tm-select"
                 value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
+                onChange={setSelectedModel}
                 disabled={busy}
-              >
-                <option value="">
-                  {catalogDefault ? `Engine default (${catalogDefault.name || catalogDefault.id})` : "Engine default"}
-                </option>
-                {selectedModel &&
-                  !models.some((m) => m.id === selectedModel) && (
-                    <option value={selectedModel}>{selectedModel}</option>
-                  )}
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name || m.id}
-                    {isChatOnlyModel(m) ? " (chat only)" : ""}
-                  </option>
-                ))}
-              </select>
+                options={modelChoices(models, selectedModel, catalogDefault ? `Engine default (${catalogDefault.name || catalogDefault.id})` : "Engine default")}
+              />
             </label>
             <button type="submit" className="tm-btn-accent" disabled={busy || !computerSettings}>
               {busy ? "Saving…" : "Save"}
@@ -619,75 +624,41 @@ function BotEngineRow({
       <div className="tm-bot-engine-grid" id={`bot-engine-panel-${bot.id}`}>
         <label className="tm-settings-field" htmlFor={`bot-engine-${bot.id}`}>
           <span>Engine</span>
-          <select
+          <Select
             id={`bot-engine-${bot.id}`}
             className="tm-select"
             value={botHarness}
             disabled={saving}
-            onChange={(e) => handleEngineChange(e.target.value)}
+            onChange={handleEngineChange}
             data-testid={`bot-engine-select-${bot.id}`}
-          >
-            <option value="">{defaultLabel}</option>
-            {botHarness && !installed.some((e) => e.id === botHarness) && (
-              <option value={botHarness}>{providerName(botHarness)}</option>
-            )}
-            {installed.map((entry) => (
-              <option key={entry.id} value={entry.id}>
-                {entry.name}
-              </option>
-            ))}
-          </select>
+            options={engineChoices(installed, botHarness, defaultLabel)}
+          />
         </label>
 
         <label className="tm-settings-field" htmlFor={`bot-model-${bot.id}`}>
           <span>Model</span>
-          <select
+          <Select
             id={`bot-model-${bot.id}`}
             className="tm-select"
             value={botModel}
             disabled={saving}
-            onChange={(e) => void savePatch({ model: e.target.value })}
+            onChange={(v) => void savePatch({ model: v })}
             data-testid={`bot-model-select-${bot.id}`}
-          >
-            <option value="">
-              {catalogDefault
-                ? `Default (${catalogDefault.name || catalogDefault.id})`
-                : "Engine default"}
-            </option>
-            {botModel && !models.some((m) => m.id === botModel) && (
-              <option value={botModel}>{botModel}</option>
-            )}
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name || m.id}
-                {isChatOnlyModel(m) ? " (chat only)" : ""}
-              </option>
-            ))}
-          </select>
+            options={modelChoices(models, botModel, catalogDefault ? `Default (${catalogDefault.name || catalogDefault.id})` : "Engine default")}
+          />
         </label>
 
         <label className="tm-settings-field" htmlFor={`bot-backup-${bot.id}`}>
           <span>If it fails, use</span>
-          <select
+          <Select
             id={`bot-backup-${bot.id}`}
             className="tm-select"
             value={botBackup}
             disabled={saving}
-            onChange={(e) => void savePatch({ backup_harness: e.target.value })}
+            onChange={(v) => void savePatch({ backup_harness: v })}
             data-testid={`bot-backup-select-${bot.id}`}
-          >
-            <option value="">None</option>
-            {botBackup && !installed.some((e) => e.id === botBackup) && (
-              <option value={botBackup}>{providerName(botBackup)}</option>
-            )}
-            {installed
-              .filter((entry) => entry.id !== effectiveEngine)
-              .map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {entry.name}
-                </option>
-              ))}
-          </select>
+            options={engineChoices(installed.filter((e) => e.id !== effectiveEngine), botBackup, "None")}
+          />
         </label>
       </div>
       )}

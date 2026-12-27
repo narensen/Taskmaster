@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent } from "react";
 import { ArrowLeft, AudioLines, Monitor, Orbit, X } from "lucide-react";
 import type { BotPage } from "../../api";
 import { welcomeCards } from "../../components/botWelcome";
@@ -12,6 +12,7 @@ import { LiveScreenClient } from "../window/screenStream";
 import { BotMenu } from "./BotMenu";
 import { Composer } from "./Composer";
 import { DayLine } from "./DayLine";
+import { followEnd, type Follower } from "./follow";
 import {
   normalizeBotId,
   sameRefArray,
@@ -168,9 +169,21 @@ export function RoomView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const topSentinelRef = useRef<HTMLDivElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
-  const followRef = useRef(true);
+  const followRef = useRef<Follower | null>(null);
+  /** The oldest turn on the page and where it was, kept while older ones load above it. */
+  const anchorRef = useRef<{ id: string; top: number } | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const fillDraftRef = useRef<((next: string) => void) | null>(null);
+
+  useLayoutEffect(() => {
+    if (!scrollRef.current || !columnRef.current) return;
+    const follower = followEnd(scrollRef.current, columnRef.current, prefersReducedMotion);
+    followRef.current = follower;
+    return () => {
+      follower.dispose();
+      followRef.current = null;
+    };
+  }, []);
 
   const markTurn = useCallback((sessionId: string) => {
     setMarkedSessionId(sessionId);
@@ -268,6 +281,12 @@ export function RoomView({
     if (hit) setOpenPage(hit);
   }, [focusPageId, pages]);
 
+  const loadOlder = useCallback(() => {
+    const first = scrollRef.current?.querySelector<HTMLElement>("[data-session-id]");
+    anchorRef.current = first ? { id: first.dataset.sessionId!, top: first.offsetTop } : null;
+    void store.loadOlderTurns(botId);
+  }, [botId]);
+
   // Load older turns automatically when scrolling near top of transcript.
   useEffect(() => {
     const sentinel = topSentinelRef.current;
@@ -275,21 +294,24 @@ export function RoomView({
     if (!sentinel || !scroller || !hasOlder) return;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && !loadingOlder) {
-          const prevHeight = scroller.scrollHeight;
-          void store.loadOlderTurns(botId).then(() => {
-            requestAnimationFrame(() => {
-              const diff = scroller.scrollHeight - prevHeight;
-              if (diff > 0) scroller.scrollTop += diff;
-            });
-          });
-        }
+        if (entries.some((e) => e.isIntersecting) && !loadingOlder) loadOlder();
       },
       { root: scroller, rootMargin: "120px 0px 0px 0px" },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [botId, hasOlder, loadingOlder]);
+  }, [botId, hasOlder, loadingOlder, loadOlder]);
+
+  // Older turns go in above. What the person was reading stays put, before anything is painted.
+  const firstId = visibleIds[0] ?? null;
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    const scroller = scrollRef.current;
+    if (!anchor || !scroller || anchor.id === firstId) return;
+    anchorRef.current = null;
+    const el = scroller.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(anchor.id)}"]`);
+    if (el && el.offsetTop > anchor.top) scroller.scrollTop += el.offsetTop - anchor.top;
+  }, [firstId]);
 
   // Scroll to requested turn (even if older than the initial page) and briefly mark it.
   // If the turn is gone, open the room normally at the latest turn.
@@ -297,13 +319,11 @@ export function RoomView({
     if (!focusSessionId) return;
     if (!ready) return;
     let cancelled = false;
-    followRef.current = false;
+    followRef.current?.release();
     void store.ensureSessionLoaded(botId, focusSessionId).then((found) => {
       if (cancelled) return;
       if (!found) {
-        followRef.current = true;
-        const scroller = scrollRef.current;
-        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+        followRef.current?.toEnd(true);
         return;
       }
       requestAnimationFrame(() => {
@@ -314,9 +334,7 @@ export function RoomView({
             el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
             markTurn(focusSessionId);
           } else {
-            followRef.current = true;
-            const scroller = scrollRef.current;
-            if (scroller) scroller.scrollTop = scroller.scrollHeight;
+            followRef.current?.toEnd(true);
           }
         });
       });
@@ -329,6 +347,7 @@ export function RoomView({
   // Scroll to bottom when opening a room normally or when new turns / queued prompts arrive.
   const latestId = visibleIds[visibleIds.length - 1] ?? null;
   const queuedCount = queuedMessages.length;
+  const shownBot = useRef<string | null>(null);
   const wroteRef = useRef({ focusSessionId, pendingPrompt, queuedCount });
   useEffect(() => {
     const was = wroteRef.current;
@@ -336,54 +355,13 @@ export function RoomView({
     // On an older turn, stay there until the person writes something.
     const wrote = was.focusSessionId === focusSessionId && ((pendingPrompt && pendingPrompt !== was.pendingPrompt) || queuedCount > was.queuedCount);
     if (focusSessionId && !wrote) return;
-    followRef.current = true;
-    const scroller = scrollRef.current;
-    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    followRef.current?.toEnd(shownBot.current !== botId);
+    shownBot.current = botId;
   }, [botId, latestId, pendingPrompt, queuedCount, focusSessionId]);
-
-  // Follow a growing reply while the person is at the end, and leave them alone once they scroll up.
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    const column = columnRef.current;
-    if (!scroller || !column) return;
-    // Turns above settle to their real height after paint, and the browser moves the scroll
-    // position for that by itself. Only going up right after real input is the person's doing.
-    let last = scroller.scrollTop;
-    let touched = -Infinity;
-    let cachedScrollHeight = scroller.scrollHeight;
-    let cachedClientHeight = scroller.clientHeight;
-    const onInput = () => { touched = performance.now(); };
-    const inputs = ["wheel", "touchmove", "pointerdown", "keydown"] as const;
-    for (const name of inputs) scroller.addEventListener(name, onInput, { passive: true });
-    const onScroll = () => {
-      const top = scroller.scrollTop;
-      const dist = cachedScrollHeight - top - cachedClientHeight;
-      if (dist < 80) followRef.current = true;
-      else if (followRef.current && top < last && (performance.now() - touched < 1200 || scroller.scrollHeight === cachedScrollHeight)) {
-        followRef.current = false;
-      }
-      last = top;
-    };
-    const observer = new ResizeObserver(() => {
-      cachedScrollHeight = scroller.scrollHeight;
-      cachedClientHeight = scroller.clientHeight;
-      if (followRef.current && cachedScrollHeight - scroller.scrollTop - cachedClientHeight > 1) {
-        scroller.scrollTop = cachedScrollHeight;
-      }
-    });
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    observer.observe(scroller);
-    observer.observe(column);
-    return () => {
-      scroller.removeEventListener("scroll", onScroll);
-      for (const name of inputs) scroller.removeEventListener(name, onInput);
-      observer.disconnect();
-    };
-  }, []);
 
   const jumpToSession = useCallback(
     (sessionId: string) => {
-      followRef.current = false;
+      followRef.current?.release();
       void store.ensureSessionLoaded(botId, sessionId).then((found) => {
         if (!found) return;
         requestAnimationFrame(() => {
@@ -602,7 +580,7 @@ export function RoomView({
                       type="button"
                       className="tm-btn-text"
                       disabled={loadingOlder}
-                      onClick={() => void store.loadOlderTurns(botId)}
+                      onClick={loadOlder}
                     >
                       {loadingOlder ? "Loading earlier…" : "Load earlier"}
                     </button>

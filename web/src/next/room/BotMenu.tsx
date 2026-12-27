@@ -261,7 +261,7 @@ export const BotMenu = memo(function BotMenu({
                     role="radio"
                     aria-checked={shape === s}
                     aria-label={CHARACTERS[s].name}
-                    title={CHARACTERS[s].name}
+                    data-tip={CHARACTERS[s].name}
                     className={`tm-look-choice ${shape === s ? "is-picked" : ""}`}
                     onClick={() => setShape(s)}
                   >

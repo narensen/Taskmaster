@@ -1,3 +1,4 @@
+import { Select } from "../ui/Select";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowUpRight, ExternalLink, Pause, Play, Trash2, X } from "lucide-react";
 import type { Bot, ComputerRoutine, FollowUp } from "../../api";
@@ -311,17 +312,14 @@ export function PromisesPage({
                 disabled={submitting}
               />
               {bots.length > 1 && (
-                <select
+                <Select
                   className="tm-select tm-promise-bot-pick"
                   aria-label="Bot to keep this promise"
                   value={targetBotId}
-                  onChange={(e) => setTargetBotId(e.target.value)}
+                  onChange={setTargetBotId}
                   disabled={submitting}
-                >
-                  {bots.map((b) => (
-                    <option key={b.id} value={b.id}>{b.name}</option>
-                  ))}
-                </select>
+                  options={bots.map((b) => ({ value: b.id, label: b.name }))}
+                />
               )}
               <button type="submit" className="tm-btn-accent" disabled={submitting || !sentence.trim()}>
                 {submitting ? "Sending…" : "Add"}

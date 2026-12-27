@@ -1,4 +1,4 @@
-import { StrictMode } from "react";
+import { StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import "@fontsource-variable/geist/wght.css";
 import "@fontsource-variable/gabarito/wght.css";
@@ -7,11 +7,13 @@ import "./styles/tokens.css";
 import "./ui/ui.css";
 import { AuthGate } from "./ui/AuthGate";
 import { CrashGuard } from "./ui/CrashGuard";
+import { installTips } from "./ui/tip";
 import { WindowButtons, useWindowDrag } from "./ui/WindowBar";
 import { Shell } from "./Shell";
 
 function Frame() {
   useWindowDrag();
+  useEffect(installTips, []);
   return (
     <>
       <CrashGuard place="app">

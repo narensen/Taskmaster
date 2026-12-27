@@ -1,8 +1,12 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ArrowUp, Mic, MicOff, Paperclip, Square, X } from "lucide-react";
-import { api, type DocArtifact } from "../../api";
+import { api, type BrowseEntry, type DocArtifact } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
 import { store } from "../store/clientStore";
+import { filesAreHere } from "../ui/filesHere";
+
+const FilePicker = lazy(() => import("../ui/FilePicker").then((m) => ({ default: m.FilePicker })));
+const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
 const DRAFT_PREFIX = "taskmaster.next.draft.v1:";
 const DRAFT_SAVE_DEBOUNCE_MS = 300;
@@ -53,7 +57,7 @@ const ComposerBar = memo(function ComposerBar({
           type="button"
           className="tm-icon-btn"
           aria-label="Attach file"
-          title="Attach file"
+          data-tip="Attach file"
           disabled={uploading || isRunning}
           onClick={onPickFile}
         >
@@ -63,7 +67,7 @@ const ComposerBar = memo(function ComposerBar({
           type="button"
           className={`tm-icon-btn ${voicePhase === "listening" ? "is-recording" : ""}`}
           aria-label={voicePhase === "listening" ? "Stop voice input" : "Voice input"}
-          title={voicePhase === "listening" ? "Stop listening" : "Dictate"}
+          data-tip={voicePhase === "listening" ? "Stop listening" : "Dictate"}
           onClick={onToggleVoice}
         >
           {voicePhase === "listening" ? (
@@ -226,7 +230,7 @@ export const Composer = memo(function Composer({
     setUploading(true);
     try {
       for (const file of Array.from(files)) {
-        if (file.size > 25 * 1024 * 1024) {
+        if (file.size > MAX_FILE_BYTES) {
           store.pushNotice(`${file.name} is over the 25 MB limit.`, "error");
           continue;
         }
@@ -289,9 +293,33 @@ export const Composer = memo(function Composer({
     }
   };
 
-  const onPickFile = useCallback(() => {
+  const [picking, setPicking] = useState(false);
+  const closePicker = useCallback(() => {
+    setPicking(false);
+    // The page behind a window takes focus only once the window is gone.
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }, [inputRef]);
+  const systemPicker = useCallback(() => {
+    setPicking(false);
     fileRef.current?.click();
   }, []);
+  const onPickFile = useCallback(() => {
+    if (filesAreHere()) setPicking(true);
+    else fileRef.current?.click();
+  }, []);
+  const attachPicked = useCallback(async (files: BrowseEntry[]) => {
+    closePicker();
+    setUploading(true);
+    for (const file of files) {
+      try {
+        const doc = await api.pickComputerFile(file.path);
+        setAttached((prev) => [...prev.filter((d) => d.id !== doc.id), doc]);
+      } catch (err) {
+        store.pushNotice(err instanceof Error ? err.message : `Could not attach ${file.name}.`, "error");
+      }
+    }
+    setUploading(false);
+  }, [closePicker]);
 
   const voicePhaseRef = useRef(voicePhase);
   voicePhaseRef.current = voicePhase;
@@ -360,6 +388,11 @@ export const Composer = memo(function Composer({
           onStop={onStop}
         />
       </div>
+      {picking && (
+        <Suspense fallback={null}>
+          <FilePicker title="Attach files" action="Attach" multiple maxBytes={MAX_FILE_BYTES} onPick={(files) => void attachPicked(files)} onClose={closePicker} onSystem={systemPicker} />
+        </Suspense>
+      )}
     </form>
   );
 });

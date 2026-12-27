@@ -333,7 +333,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       }}
     >
       <WindowButtons />
-      <button type="button" className="tm-icon-btn tm-talk-close" aria-label="End conversation" title="End conversation" onClick={onClose}>
+      <button type="button" className="tm-icon-btn tm-talk-close" aria-label="End conversation" data-tip="End conversation" onClick={onClose}>
         <X size={20} strokeWidth={1.7} aria-hidden />
       </button>
 

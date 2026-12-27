@@ -1628,6 +1628,23 @@ export async function call<T>(method: "GET" | "POST" | "DELETE", path: string, b
 
 const enc = encodeURIComponent;
 
+export interface BrowseEntry {
+  name: string;
+  path: string;
+  dir: boolean;
+  size: number;
+  modified: number;
+}
+export interface BrowseFolder {
+  /** Empty for the list of recent files. */
+  path: string;
+  parent: string | null;
+  home: string;
+  places: { id: string; name: string; path: string }[];
+  entries: BrowseEntry[];
+  cut: boolean;
+}
+
 export interface SearchHit {
   title: string;
   url: string;
@@ -2879,6 +2896,20 @@ export const api = {
     call<{ ok: boolean; id: string }>("POST", `/api/bots/${enc(id)}/delete`, {}),
   uploadComputerFile: (body: { name: string; data_base64: string }) =>
     call<DocArtifact>("POST", "/api/computer/files", body),
+  /** A folder on the computer the daemon runs on. `recent:` lists the files used lately. */
+  browse: (path: string, hidden = false) =>
+    call<BrowseFolder>("GET", `/api/computer/browse?path=${enc(path)}&hidden=${hidden}`),
+  /** A small picture of a file, or null when it has none. */
+  browseThumb: async (path: string) => {
+    const bearer = token();
+    const response = await fetch(`${server()}/api/computer/browse/thumb?path=${enc(path)}`, {
+      headers: bearer ? { authorization: `Bearer ${bearer}` } : {},
+    });
+    return response.ok ? response.blob() : null;
+  },
+  /** A small JSON file the person chose, read but not kept. */
+  browseJson: (path: string) => call<unknown>("GET", `/api/computer/browse/json?path=${enc(path)}`),
+  pickComputerFile: (path: string) => call<DocArtifact>("POST", "/api/computer/files/pick", { path }),
   computerDocs: () => call<{ docs: DocArtifact[] }>("GET", "/api/computer/docs"),
   openComputerDoc: (id: string) =>
     call<{ ok: boolean; path: string }>("POST", `/api/computer/docs/${enc(id)}/open`, {}),

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, lazy, Suspense } from "react";
 import { RefreshCw } from "lucide-react";
 import {
   api,
@@ -23,6 +23,9 @@ import {
   SettingSubsection,
   SettingSwitch,
 } from "./sectionShared";
+import { filesAreHere } from "../ui/filesHere";
+
+const FilePicker = lazy(() => import("../ui/FilePicker").then((m) => ({ default: m.FilePicker })));
 
 interface DrawingModeInfo {
   mode: "gpu" | "cpu" | string;
@@ -198,14 +201,13 @@ export function AdvancedSection() {
     }
   };
 
-  const importSettings = async (files: FileList | null) => {
-    const file = files?.[0];
-    if (!file) return;
+  const [picking, setPicking] = useState(false);
+  const importSettings = async (read: () => Promise<unknown>) => {
     setTransferBusy("import");
     setTransferError(null);
     setTransferNote(null);
     try {
-      const parsed = JSON.parse(await file.text()) as unknown;
+      const parsed = await read();
       const body =
         parsed && typeof parsed === "object" && "settings" in parsed
           ? (parsed as { settings: unknown }).settings
@@ -435,7 +437,7 @@ export function AdvancedSection() {
                 type="button"
                 className="tm-btn-subtle"
                 disabled={transferBusy !== null}
-                onClick={() => importInputRef.current?.click()}
+                onClick={() => (filesAreHere() ? setPicking(true) : importInputRef.current?.click())}
                 data-testid="advanced-import-btn"
               >
                 {transferBusy === "import" ? "Importing…" : "Import settings"}
@@ -447,11 +449,30 @@ export function AdvancedSection() {
                 className="sr-only"
                 aria-label="Choose settings file to import"
                 onChange={(e) => {
-                  void importSettings(e.target.files);
+                  const file = e.target.files?.[0];
+                  if (file) void importSettings(async () => JSON.parse(await file.text()) as unknown);
                   e.target.value = "";
                 }}
               />
             </div>
+            {picking && (
+              <Suspense fallback={null}>
+                <FilePicker
+                  title="Import settings"
+                  action="Import"
+                  accept={["json"]}
+                  onPick={([file]) => {
+                    setPicking(false);
+                    if (file) void importSettings(() => api.browseJson(file.path));
+                  }}
+                  onClose={() => setPicking(false)}
+                  onSystem={() => {
+                    setPicking(false);
+                    importInputRef.current?.click();
+                  }}
+                />
+              </Suspense>
+            )}
             {transferNote && (
               <p className="tm-setting-desc" role="status" data-testid="advanced-transfer-note">
                 {transferNote}

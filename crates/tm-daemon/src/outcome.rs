@@ -1000,7 +1000,7 @@ fn only_looks(step: &ComputerStep) -> bool {
     match tool {
         "computer_files" => !acts(&["write", "edit", "move", "copy", "mkdir", "zip", "unzip"]),
         "computer_schedule" => acts(&["list"]),
-        "report_milestone" | "request_human_intervention" | "request_secret" | "computer_screen" | "browser_dom" | "browser_extract" | "computer_inspect_point" | "list_bots" | "connector_tools"
+        "report_milestone" | "tell_person" | "finish_goal" | "request_human_intervention" | "request_secret" | "computer_screen" | "browser_dom" | "browser_extract" | "computer_inspect_point" | "list_bots" | "connector_tools"
         | "web_search" | "web_fetch" | "read_file" | "doc_inspect" | "routine_offer" | "render_ui_preview" => true,
         _ => tool.starts_with("user_memory"),
     }

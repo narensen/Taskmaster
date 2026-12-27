@@ -2972,6 +2972,12 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
             app.supabase.wake_sync();
             Ok(json!({ "ok": true, "bot": bot }))
         }
+        "bot.afk" => {
+            let id = payload["bot_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("bot_id is required")?;
+            let on = payload["on"].as_bool().ok_or("on is required")?;
+            let bot = crate::api::ops::switch_afk(app, id, on).map_err(|e| format!("{e:#}"))?;
+            Ok(json!({ "ok": true, "bot": bot }))
+        }
         "voice.transcribe" => {
             let body: crate::api::ops::VoiceTranscribeBody = serde_json::from_value(payload.clone())
                 .map_err(|e| format!("invalid voice.transcribe payload: {e}"))?;
@@ -3501,6 +3507,7 @@ mod tests {
                 }],
                 status_line: "Done in 4s".into(),
                 recovery: Default::default(),
+                ..Default::default()
             },
         };
         let rows = collect_bot_message_rows("mach-1", &[sess]);

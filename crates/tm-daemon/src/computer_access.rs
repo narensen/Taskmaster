@@ -33,8 +33,8 @@ use crate::web_access::WebRole;
 const MAX_CLIPBOARD_HISTORY: usize = 15;
 const MAX_MACROS: usize = 48;
 const MAX_MACRO_STEPS: usize = 12;
-const TERMINAL_DEFAULT_TIMEOUT_SECS: u64 = 90;
-const TERMINAL_MAX_TIMEOUT_SECS: u64 = 300;
+const TERMINAL_DEFAULT_TIMEOUT_SECS: u64 = 15 * 60;
+const TERMINAL_MAX_TIMEOUT_SECS: u64 = 24 * 3600;
 const TERMINAL_MAX_COMMAND_BYTES: usize = 32 * 1024;
 const TERMINAL_MAX_CAPTURE_BYTES: usize = 128 * 1024;
 const TERMINAL_MAX_OUTPUT_CHARS: usize = 16 * 1024;
@@ -863,8 +863,8 @@ impl Extension for ComputerAccessTools {
                         "timeout_secs": {
                             "type": "integer",
                             "minimum": 1,
-                            "maximum": 300,
-                            "description": "Timeout in seconds before terminating the process group (default 90, max 300)."
+                            "maximum": TERMINAL_MAX_TIMEOUT_SECS,
+                            "description": "Timeout in seconds before terminating the process group (default 900). Give a build, a download or a long script as many hours as it needs."
                         },
                         "stdin": {
                             "type": "string",

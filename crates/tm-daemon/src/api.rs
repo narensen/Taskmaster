@@ -108,6 +108,7 @@
 //! POST /api/bots/{id}           update a bot by id
 //! POST /api/bots/{id}/clone     clone any bot into a new custom bot
 //! POST /api/bots/{id}/pin       pin or unpin a bot
+//! POST /api/bots/{id}/afk       {on} finish without asking, except for money and secrets
 //! POST /api/bots/{id}/reset     restore a built-in bot to factory defaults
 //! POST /api/bots/{id}/delete    delete a custom bot
 //! GET  /api/web-access            Phase 1 web access settings, vault status, and cache stats
@@ -135,6 +136,7 @@
 //! GET  /api/runs/{id}/tour        graph-backed Change-Stack Tour, blast-radius graph, taint & supply-chain badges
 //! POST /api/runs/{id}/hunk        accept or revert a single diff hunk in ReviewLens 2.0
 //! POST /api/runs/{id}/pr/stack    push multi-phase/layer run as chained stacked PRs
+//! GET  /api/phone/notes           ?after=&wait= what a paired phone should notify about (held open)
 //! GET  /api/phone/app             updates for the paired phone app (page, apk)
 //! POST /api/file                  safe inline file edit inside the project root
 //! GET  /api/file/raw              serve raw bytes + MIME for images, PDFs, Office docs, audio/video, fonts
@@ -1001,6 +1003,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/bots/{id}", post(ops::update_bot))
         .route("/api/bots/{id}/clone", post(ops::clone_bot))
         .route("/api/bots/{id}/pin", post(ops::pin_bot))
+        .route("/api/bots/{id}/afk", post(ops::afk_bot))
         .route("/api/bots/{id}/reset", post(ops::reset_bot))
         .route("/api/bots/{id}/delete", post(ops::delete_bot))
         .route("/api/inbox/bots", get(ops::bot_inbox))
@@ -1093,6 +1096,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/pairing", post(connect::create_pairing))
         .route("/api/devices", get(connect::devices))
         .route("/api/phone/app", get(phone_app::overview))
+        .route("/api/phone/notes", get(alerts::phone_notes))
         .route("/api/phone/app/page", get(phone_app::page))
         .route("/api/phone/app/apk", get(phone_app::apk))
         .route("/api/devices/agent", post(connect::mint_agent))
@@ -2329,6 +2333,7 @@ impl App {
         let head = match progress.state.as_str() {
             "met" => format!("goal met: {}", progress.condition),
             "stopped" => format!("goal not met, stopped after {} of {} turns: {}", progress.attempts, progress.max_turns, progress.condition),
+            _ if progress.max_turns == crate::goals::NO_CAP => format!("goal not met yet (turn {}): {}", progress.attempts, progress.condition),
             _ => format!("goal not met yet ({} of {} turns): {}", progress.attempts, progress.max_turns, progress.condition),
         };
         self.live().push(
@@ -2700,7 +2705,7 @@ fn prompt_and_goal(prompt: Option<String>, goal: Option<&str>, max_turns: Option
     let goal = goal.and_then(|text| crate::goals::GoalSpec::new(text, max_turns)).or_else(|| {
         parsed.map(|mut spec| {
             if let Some(cap) = max_turns {
-                spec.max_turns = cap.clamp(1, crate::goals::MAX_ALLOWED_TURNS);
+                spec.max_turns = cap;
             }
             spec
         })

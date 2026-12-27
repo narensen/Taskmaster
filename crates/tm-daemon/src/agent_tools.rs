@@ -439,7 +439,7 @@ impl AgentTools {
         let Some(command) = args.get("command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return mcp_err("`command` is required");
         };
-        let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(120).clamp(5, 600);
+        let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(900).clamp(5, 24 * 3600);
         let dry_run_command = args.get("dry_run_command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let reason = args.get("reason").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
 
@@ -786,7 +786,7 @@ impl AgentTools {
             .unwrap_or("inherit")
             .trim()
             .to_ascii_lowercase();
-        let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(180).clamp(15, 600);
+        let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(24 * 3600).clamp(15, 24 * 3600);
         let output_schema = parse_optional_schema(args.get("output_schema"))?;
         let root = self.root.read().unwrap().clone();
 
@@ -941,7 +941,7 @@ impl AgentTools {
             effort: None,
             dictionary: child_dict,
             timeout: Duration::from_secs(timeout_secs),
-            stall: Some(Duration::from_secs(90)),
+            stall: None,
             read_only: !writable,
             code_mode: false,
             shell: None,
@@ -2219,7 +2219,7 @@ impl Extension for AgentTools {
                         "cwd": { "type": "string", "description": "Optional working directory (default active workspace)" },
                         "dry_run_command": { "type": "string", "description": "Optional non-mutating preview command shown in the approval card" },
                         "reason": { "type": "string" },
-                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (5-600, default 120)" }
+                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 900; give long work hours)" }
                     }
                 }
             }),
@@ -2479,7 +2479,7 @@ impl Extension for AgentTools {
                     "model": { "type": "string", "description": "Optional model id" },
                     "isolation": { "type": "string", "enum": ["inherit", "worktree"], "description": "Run in inherited workspace or isolated git worktree" },
                     "writable": { "type": "boolean", "description": "Grant file write permissions inside worktree/workspace (default false)" },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (15-600, default 180)" },
+                    "timeout_secs": { "type": "integer", "description": "Only when the answer is worthless after this many seconds. No limit otherwise" },
                     "output_schema": { "type": "string", "description": "Optional JSON Schema string requiring child to submit validated JSON via submit_output" }
                 }
             });

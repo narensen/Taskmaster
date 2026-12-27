@@ -5,7 +5,7 @@ import { useSessionStream } from "../store/clientStore";
 import { formatElapsed, humanizeStep, streamedText, withoutSilentWord } from "../store/humanize";
 import { NextMarkdown } from "../ui/NextMarkdown";
 
-/** 1 tick/sec per active turn (typically 0-1); updates only its own text node. */
+/** 1 tick/sec per active turn while visible (typically 0-1); updates only its own text node. */
 const ElapsedClock = memo(function ElapsedClock({ startUnix }: { startUnix: number }) {
   const spanRef = useRef<HTMLSpanElement>(null);
 
@@ -16,9 +16,24 @@ const ElapsedClock = memo(function ElapsedClock({ startUnix }: { startUnix: numb
       const next = formatElapsed(Math.floor(Date.now() / 1000) - startUnix);
       if (el.textContent !== next) el.textContent = next;
     };
-    paint();
-    const t = window.setInterval(paint, 1000);
-    return () => window.clearInterval(t);
+    let timer: number | null = null;
+    const sync = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      paint();
+      if (timer === null) timer = window.setInterval(paint, 1000);
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      if (timer !== null) window.clearInterval(timer);
+    };
   }, [startUnix]);
 
   return (

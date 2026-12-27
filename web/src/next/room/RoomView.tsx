@@ -41,7 +41,7 @@ const TalkView = lazy(() => import("../talk/TalkView"));
 
 const EMPTY_PAGES: BotPage[] = [];
 
-/** 1 tick/sec for 1 mounted room header while running; updates only its own text node. */
+/** 1 tick/sec for 1 mounted room header while running and visible; updates only its own text node. */
 const RunningStatusText = memo(function RunningStatusText({ startUnix }: { startUnix: number }) {
   const spanRef = useRef<HTMLSpanElement>(null);
 
@@ -52,9 +52,24 @@ const RunningStatusText = memo(function RunningStatusText({ startUnix }: { start
       const next = `Working for ${formatElapsed(Math.floor(Date.now() / 1000) - startUnix)}`;
       if (el.textContent !== next) el.textContent = next;
     };
-    paint();
-    const t = window.setInterval(paint, 1000);
-    return () => window.clearInterval(t);
+    let timer: number | null = null;
+    const sync = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      paint();
+      if (timer === null) timer = window.setInterval(paint, 1000);
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      if (timer !== null) window.clearInterval(timer);
+    };
   }, [startUnix]);
 
   return (
@@ -344,7 +359,7 @@ export function RoomView({
       const top = scroller.scrollTop;
       const dist = cachedScrollHeight - top - cachedClientHeight;
       if (dist < 80) followRef.current = true;
-      else if (top < last && (performance.now() - touched < 1200 || scroller.scrollHeight === cachedScrollHeight)) {
+      else if (followRef.current && top < last && (performance.now() - touched < 1200 || scroller.scrollHeight === cachedScrollHeight)) {
         followRef.current = false;
       }
       last = top;

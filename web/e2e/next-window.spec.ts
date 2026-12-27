@@ -75,3 +75,50 @@ test("a broken screen says so, and the rest still works", async ({ openFixture, 
   await expect(page.getByTestId("settings-page")).toBeVisible();
   await expect(page.getByTestId("crash-guard")).toHaveCount(0);
 });
+
+test("Settings -> Advanced shows desktop drawing mode and offers Restart the window in slow mode", async ({ openFixture, page }) => {
+  await page.addInitScript(() => {
+    const w = window as unknown as { __calls: string[]; __TAURI__: unknown };
+    w.__calls = [];
+    const win = {
+      label: "main",
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      startDragging: async () => undefined,
+      isMaximized: async () => false,
+      onResized: async () => () => undefined,
+    };
+    w.__TAURI__ = {
+      core: {
+        invoke: async (cmd: string) => {
+          w.__calls.push(cmd);
+          if (cmd === "get_drawing_mode") {
+            return { mode: "cpu", is_slow: true, crashes_in_window: 2 };
+          }
+          if (cmd === "app_version") return "3.0.0";
+          return null;
+        },
+      },
+      window: { getCurrentWindow: () => win },
+    };
+  });
+
+  await openFixture("/settings/advanced");
+  await expect(page.getByTestId("advanced-drawing-mode")).toContainText("Drawing: Processor");
+  const restartBtn = page.getByTestId("advanced-restart-window-btn");
+  await expect(restartBtn).toBeVisible();
+  await restartBtn.click();
+  expect(await calls(page)).toContain("restart_webview");
+});
+
+test("composer draft survives a page reload", async ({ openFixture, page }) => {
+  await openFixture("/");
+  const input = page.getByTestId("composer-input");
+  await expect(input).toBeVisible();
+  await input.fill("Keep this draft across a webview crash");
+  // Wait past the 300 ms save debounce.
+  await page.waitForTimeout(450);
+  await page.reload();
+  await expect(page.getByTestId("composer-input")).toHaveValue("Keep this draft across a webview crash");
+});

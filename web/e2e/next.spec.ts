@@ -444,6 +444,63 @@ test("live window opens while working with a screen frame and closes with Escape
   await expect(win).toBeVisible();
 });
 
+test("live window streams with session_id via object URLs and sends session_id on takeover actions", async ({ openFixture, page }) => {
+  const streamUrls: string[] = [];
+  const actBodies: Record<string, unknown>[] = [];
+  const working = makeSession({
+    id: "sess-stream-1",
+    status: "running",
+    final_reply: "",
+    steps: [{ seq: 1, ts: NOW - 5, agent: "main", tool: "browser_open", summary: "Open example.com", ok: true }],
+    latest_screen: {
+      mime: "image/svg+xml",
+      data: SAMPLE_SCREEN_B64,
+      info: "example.com",
+    },
+  });
+  await mockBotApi(page, { sessions: [working] });
+  await page.route("**/api/computer/screen/stream*", async (route) => {
+    streamUrls.push(route.request().url());
+    const line = JSON.stringify({
+      mime: "image/svg+xml",
+      data: SAMPLE_SCREEN_B64,
+      info: "example.com",
+      hash: "stream-h1",
+      unchanged: false,
+    });
+    await route.fulfill({
+      status: 200,
+      contentType: "application/x-ndjson",
+      body: `${line}\n`,
+    });
+  });
+  await page.route("**/api/computer/act", async (route) => {
+    actBodies.push(route.request().postDataJSON() as Record<string, unknown>);
+    await route.fulfill({
+      status: 200,
+      json: {
+        ok: true,
+        result: "clicked",
+        screen: { mime: "image/svg+xml", data: SAMPLE_SCREEN_B64, info: "after-click", hash: "click-h2" },
+      },
+    });
+  });
+
+  await openFixture("/");
+  const win = page.getByTestId("live-window");
+  await expect(win).toBeVisible();
+  const img = win.locator("img");
+  await expect(img).toHaveAttribute("src", /^blob:/);
+  await expect.poll(() => streamUrls.length).toBeGreaterThan(0);
+  expect(streamUrls[0]).toContain("session_id=sess-stream-1");
+
+  await page.getByTestId("window-takeover-btn").click();
+  await img.click({ position: { x: 40, y: 40 } });
+  await expect.poll(() => actBodies.length).toBe(1);
+  expect(actBodies[0]?.session_id).toBe("sess-stream-1");
+  expect(actBodies[0]?.action).toBe("click");
+});
+
 test("on a phone the live view leaves the current work and the composer in view", async ({ openFixture, page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await mockBotApi(page, {

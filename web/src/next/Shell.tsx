@@ -24,25 +24,53 @@ import { Palette } from "./ui/Palette";
 import { skyFor } from "./world/sky";
 import "./shell.css";
 
-/** Shared 1 s clock active only while at least one working bot is shown in the rail. */
+/** Shared 1 s clock active only while visible and at least one working bot is shown in the rail. */
 const clockListeners = new Set<() => void>();
 let clockTimer: number | null = null;
+let clockVisBound = false;
 let clockSec = Math.floor(Date.now() / 1000);
 
-function subscribeClock(cb: () => void) {
-  if (clockListeners.size === 0) {
-    clockSec = Math.floor(Date.now() / 1000);
-    clockTimer = window.setInterval(() => {
-      clockSec = Math.floor(Date.now() / 1000);
-      for (const listener of clockListeners) listener();
-    }, 1000);
-  }
-  clockListeners.add(cb);
-  return () => {
-    clockListeners.delete(cb);
-    if (clockListeners.size === 0 && clockTimer !== null) {
+function tickClock() {
+  clockSec = Math.floor(Date.now() / 1000);
+  for (const listener of clockListeners) listener();
+}
+
+function syncClockTimer() {
+  const hidden = typeof document !== "undefined" && document.hidden;
+  if (clockListeners.size === 0 || hidden) {
+    if (clockTimer !== null) {
       window.clearInterval(clockTimer);
       clockTimer = null;
+    }
+    return;
+  }
+  tickClock();
+  if (clockTimer === null) {
+    clockTimer = window.setInterval(tickClock, 1000);
+  }
+}
+
+function subscribeClock(cb: () => void) {
+  const wasEmpty = clockListeners.size === 0;
+  clockListeners.add(cb);
+  if (wasEmpty) {
+    if (!clockVisBound && typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", syncClockTimer);
+      clockVisBound = true;
+    }
+    syncClockTimer();
+  }
+  return () => {
+    clockListeners.delete(cb);
+    if (clockListeners.size === 0) {
+      if (clockTimer !== null) {
+        window.clearInterval(clockTimer);
+        clockTimer = null;
+      }
+      if (clockVisBound && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", syncClockTimer);
+        clockVisBound = false;
+      }
     }
   };
 }

@@ -69,6 +69,7 @@ pub struct WebviewRecovery {
     crashes: VecDeque<Instant>,
     last_crash: Option<Instant>,
     cpu_since: Option<Instant>,
+    stopped: bool,
     window: Duration,
     cpu_threshold: usize,
     min_cpu_reload_gap: Duration,
@@ -101,6 +102,7 @@ impl WebviewRecovery {
             crashes: VecDeque::new(),
             last_crash: None,
             cpu_since: None,
+            stopped: false,
             window,
             cpu_threshold: cpu_threshold.max(1),
             min_cpu_reload_gap,
@@ -132,6 +134,11 @@ impl WebviewRecovery {
         self.mode
     }
 
+    #[cfg(test)]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
     pub fn crashes_in_window(&mut self, now: Instant) -> usize {
         self.prune(now);
         self.crashes.len()
@@ -151,6 +158,7 @@ impl WebviewRecovery {
             if self.cpu_since.is_none() {
                 self.cpu_since = Some(now);
             }
+            self.stopped = true;
             return RecoveryAction::Stop;
         }
 
@@ -164,14 +172,29 @@ impl WebviewRecovery {
             if prev_mode == DrawingMode::Cpu
                 && prev_crash.is_some_and(|t| now.saturating_duration_since(t) < self.min_cpu_reload_gap)
             {
+                self.stopped = true;
                 return RecoveryAction::Stop;
             }
+            self.stopped = false;
             return RecoveryAction::Reload(DrawingMode::Cpu);
         }
 
         self.mode = DrawingMode::Gpu;
         self.cpu_since = None;
+        self.stopped = false;
         RecoveryAction::Reload(DrawingMode::Gpu)
+    }
+
+    /// If automatic reloads stopped after repeated crashes, allow one reload when the person
+    /// explicitly opens the window again (tray click or second launch) without resetting the
+    /// crash count so a subsequent crash still stops instead of looping.
+    pub fn try_recover_on_reopen(&mut self, now: Instant) -> Option<DrawingMode> {
+        if !self.stopped {
+            return None;
+        }
+        self.stopped = false;
+        self.prune(now);
+        Some(self.mode)
     }
 
     /// Return to the graphics card once CPU mode has stayed crash-free for `stable_return`.
@@ -196,6 +219,7 @@ impl WebviewRecovery {
         self.crashes.clear();
         self.last_crash = None;
         self.cpu_since = None;
+        self.stopped = false;
     }
 }
 
@@ -413,5 +437,37 @@ mod tests {
         assert!(!body.contains("1700000000"));
 
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
+    #[test]
+    fn reopen_after_stop_tries_once_without_resetting_crash_count() {
+        let t0 = Instant::now();
+        let mut rec = WebviewRecovery::default();
+
+        assert_eq!(rec.on_crash(t0), RecoveryAction::Reload(DrawingMode::Gpu));
+        assert_eq!(
+            rec.on_crash(t0 + Duration::from_secs(1)),
+            RecoveryAction::Reload(DrawingMode::Cpu)
+        );
+        // Rapid third crash stops automatic reloads.
+        assert_eq!(rec.on_crash(t0 + Duration::from_secs(2)), RecoveryAction::Stop);
+        assert!(rec.is_stopped());
+        assert_eq!(rec.crashes_in_window(t0 + Duration::from_secs(2)), 3);
+
+        // Reopening the window allows one retry, preserving the crash count and CPU mode.
+        assert_eq!(
+            rec.try_recover_on_reopen(t0 + Duration::from_secs(3)),
+            Some(DrawingMode::Cpu)
+        );
+        assert!(!rec.is_stopped());
+        assert_eq!(rec.crashes_in_window(t0 + Duration::from_secs(3)), 3);
+
+        // Calling reopen again while not stopped is a no-op.
+        assert_eq!(rec.try_recover_on_reopen(t0 + Duration::from_secs(4)), None);
+
+        // If that retry immediately crashes again, crash count was NOT reset so it stops again.
+        assert_eq!(rec.on_crash(t0 + Duration::from_secs(4)), RecoveryAction::Stop);
+        assert!(rec.is_stopped());
+        assert_eq!(rec.crashes_in_window(t0 + Duration::from_secs(4)), 4);
     }
 }

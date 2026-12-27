@@ -73,8 +73,12 @@ struct AppState {
     quitting: Arc<AtomicBool>,
     pending_reconnect: AtomicBool,
     instance_listener: Mutex<Option<single_instance::ListenerHandle>>,
-    webview_recovery: Mutex<webview_recovery::WebviewRecovery>,
-    intentional_webview_restart: AtomicBool,
+    /// Recovery state for the main window only (reported in Settings -> Advanced).
+    main_webview_recovery: Mutex<webview_recovery::WebviewRecovery>,
+    /// Separate recovery state for the floating orb so orb crashes cannot push the main window to CPU mode.
+    orb_webview_recovery: Mutex<webview_recovery::WebviewRecovery>,
+    /// Tied strictly to the main window's webview; orb termination never consumes this flag.
+    main_intentional_restart: AtomicBool,
 }
 
 impl Default for AppState {
@@ -96,10 +100,13 @@ impl Default for AppState {
             quitting: Arc::new(AtomicBool::new(false)),
             pending_reconnect: AtomicBool::new(false),
             instance_listener: Mutex::new(None),
-            webview_recovery: Mutex::new(webview_recovery::WebviewRecovery::from_initial_env(
+            main_webview_recovery: Mutex::new(webview_recovery::WebviewRecovery::from_initial_env(
                 initial_cpu,
             )),
-            intentional_webview_restart: AtomicBool::new(false),
+            orb_webview_recovery: Mutex::new(webview_recovery::WebviewRecovery::from_initial_env(
+                initial_cpu,
+            )),
+            main_intentional_restart: AtomicBool::new(false),
         }
     }
 }
@@ -213,7 +220,7 @@ fn apply_drawing_mode_env(mode: webview_recovery::DrawingMode) {
 fn check_stable_gpu_return(app: &tauri::AppHandle, restart_if_hidden: bool) {
     let state = app.state::<AppState>();
     let returned = {
-        let mut rec = state.webview_recovery.lock().unwrap();
+        let mut rec = state.main_webview_recovery.lock().unwrap();
         rec.maybe_return_to_gpu(Instant::now())
     };
     if !returned {
@@ -236,7 +243,7 @@ fn check_stable_gpu_return(app: &tauri::AppHandle, restart_if_hidden: bool) {
 fn restart_main_webview_inner(app: &tauri::AppHandle, record_user_restart: bool) {
     let state = app.state::<AppState>();
     {
-        let mut rec = state.webview_recovery.lock().unwrap();
+        let mut rec = state.main_webview_recovery.lock().unwrap();
         rec.reset_to_gpu();
     }
     #[cfg(target_os = "linux")]
@@ -259,7 +266,7 @@ fn restart_main_webview_inner(app: &tauri::AppHandle, record_user_restart: bool)
         {
             handle
                 .state::<AppState>()
-                .intentional_webview_restart
+                .main_intentional_restart
                 .store(true, Ordering::Release);
             let terminated = win
                 .with_webview(|wv| {
@@ -270,7 +277,7 @@ fn restart_main_webview_inner(app: &tauri::AppHandle, record_user_restart: bool)
             if !terminated {
                 handle
                     .state::<AppState>()
-                    .intentional_webview_restart
+                    .main_intentional_restart
                     .store(false, Ordering::Release);
                 let _ = win.eval("window.location.reload();");
             }
@@ -290,6 +297,34 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = win.show();
         let _ = win.set_focus();
         let state = app.state::<AppState>();
+        let reopen_mode = state
+            .main_webview_recovery
+            .lock()
+            .unwrap()
+            .try_recover_on_reopen(Instant::now());
+        if let Some(mode) = reopen_mode {
+            #[cfg(target_os = "linux")]
+            apply_drawing_mode_env(mode);
+            let line = webview_recovery::format_mode_log(
+                webview_recovery::unix_now_secs(),
+                "reopen_retry",
+                mode,
+                "show_window",
+            );
+            log_webview_event(&line);
+            #[cfg(target_os = "linux")]
+            {
+                let _ = win.with_webview(|wv| {
+                    use webkit2gtk::WebViewExt;
+                    wv.inner().reload();
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = win.eval("window.location.reload();");
+            }
+            return;
+        }
         if state.pending_reconnect.swap(false, Ordering::AcqRel) {
             let url = state.daemon_url.lock().unwrap().clone();
             let token = state.daemon_token.lock().unwrap().clone();
@@ -496,7 +531,7 @@ fn get_background_state(state: tauri::State<'_, AppState>) -> BackgroundState {
 #[tauri::command]
 fn get_drawing_mode(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> DrawingModeInfo {
     check_stable_gpu_return(&app, false);
-    let mut rec = state.webview_recovery.lock().unwrap();
+    let mut rec = state.main_webview_recovery.lock().unwrap();
     let mode = rec.mode();
     let crashes_in_window = rec.crashes_in_window(Instant::now());
     DrawingModeInfo {
@@ -706,12 +741,46 @@ fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminationOutcome {
+    IntentionalReload,
+    Crash {
+        action: webview_recovery::RecoveryAction,
+        mode: webview_recovery::DrawingMode,
+        crashes: usize,
+    },
+}
+
+fn decide_web_process_termination(
+    state: &AppState,
+    is_main: bool,
+    now: Instant,
+) -> TerminationOutcome {
+    if is_main
+        && state
+            .main_intentional_restart
+            .swap(false, Ordering::AcqRel)
+    {
+        return TerminationOutcome::IntentionalReload;
+    }
+    let mut rec = if is_main {
+        state.main_webview_recovery.lock().unwrap()
+    } else {
+        state.orb_webview_recovery.lock().unwrap()
+    };
+    let action = rec.on_crash(now);
+    let mode = rec.mode();
+    let crashes = rec.crashes_in_window(now);
+    TerminationOutcome::Crash { action, mode, crashes }
+}
+
 /// Lock native WebView magnification and zoom level across Linux WebKitGTK and macOS WKWebView,
 /// and enable microphone permission requests on Linux WebKitGTK so Voice Mode works in-app.
 fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
     #[cfg(target_os = "linux")]
     {
         let app_handle = app.clone();
+        let is_main = win.label() == "main";
         let _ = win.with_webview(move |wv| {
             use webkit2gtk::glib::object::ObjectExt;
             use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
@@ -727,44 +796,44 @@ fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
                 settings.set_enable_media_stream(true);
                 settings.set_enable_webaudio(true);
             }
-            // A dead web process leaves an empty window. Reload on the graphics card after a
-            // first crash, switch to CPU drawing only after repeated crashes in a short window,
-            // and stop reloading if crashes continue to avoid looping.
+            // A dead web process leaves an empty window. Main and orb keep separate recovery
+            // trackers and `main_intentional_restart` is tied strictly to the main window's view.
+            // Note: `WEBKIT_SKIA_ENABLE_CPU_RENDERING` is process-wide, so only the main window
+            // updates it (any newly spawned orb web process inherits the current value, while an
+            // orb crash cannot force the main window into slow CPU drawing).
             inner.connect_web_process_terminated(move |view, why| {
                 let state = app_handle.state::<AppState>();
-                if state
-                    .intentional_webview_restart
-                    .swap(false, Ordering::AcqRel)
-                {
-                    apply_drawing_mode_env(webview_recovery::DrawingMode::Gpu);
-                    view.reload();
-                    return;
-                }
-                let now = Instant::now();
-                let (action, mode, crashes) = {
-                    let mut rec = state.webview_recovery.lock().unwrap();
-                    let action = rec.on_crash(now);
-                    let mode = rec.mode();
-                    let crashes = rec.crashes_in_window(now);
-                    (action, mode, crashes)
-                };
-                apply_drawing_mode_env(mode);
-                let reason = format!("{why:?}");
-                eprintln!(
-                    "the web view stopped ({reason}); mode={} action={}",
-                    mode.as_str(),
-                    action.as_str()
-                );
-                let line = webview_recovery::format_crash_log(
-                    webview_recovery::unix_now_secs(),
-                    &reason,
-                    mode,
-                    action,
-                    crashes,
-                );
-                log_webview_event(&line);
-                if matches!(action, webview_recovery::RecoveryAction::Reload(_)) {
-                    view.reload();
+                match decide_web_process_termination(&state, is_main, Instant::now()) {
+                    TerminationOutcome::IntentionalReload => {
+                        apply_drawing_mode_env(webview_recovery::DrawingMode::Gpu);
+                        view.reload();
+                    }
+                    TerminationOutcome::Crash { action, mode, crashes } => {
+                        if is_main {
+                            apply_drawing_mode_env(mode);
+                        }
+                        let reason = if is_main {
+                            format!("{why:?}")
+                        } else {
+                            format!("orb_{why:?}")
+                        };
+                        eprintln!(
+                            "the web view stopped ({reason}); mode={} action={}",
+                            mode.as_str(),
+                            action.as_str()
+                        );
+                        let line = webview_recovery::format_crash_log(
+                            webview_recovery::unix_now_secs(),
+                            &reason,
+                            mode,
+                            action,
+                            crashes,
+                        );
+                        log_webview_event(&line);
+                        if matches!(action, webview_recovery::RecoveryAction::Reload(_)) {
+                            view.reload();
+                        }
+                    }
                 }
             });
             inner.connect_permission_request(|_view, req| {
@@ -1102,4 +1171,58 @@ fn main() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orb_crashes_do_not_consume_main_restart_flag_or_push_main_to_cpu() {
+        let state = AppState::default();
+        let t0 = Instant::now();
+
+        // Main window requests an intentional restart.
+        state.main_intentional_restart.store(true, Ordering::Release);
+
+        // Two orb crashes happen before main finishes terminating.
+        let orb1 = decide_web_process_termination(&state, false, t0);
+        let orb2 = decide_web_process_termination(&state, false, t0 + Duration::from_secs(1));
+        assert!(matches!(
+            orb1,
+            TerminationOutcome::Crash {
+                mode: webview_recovery::DrawingMode::Gpu,
+                ..
+            }
+        ));
+        assert!(matches!(
+            orb2,
+            TerminationOutcome::Crash {
+                mode: webview_recovery::DrawingMode::Cpu,
+                ..
+            }
+        ));
+
+        // Main's intentional restart flag must still be intact, and main's recovery state must still be GPU with 0 crashes.
+        assert!(state.main_intentional_restart.load(Ordering::Acquire));
+        assert_eq!(
+            state.main_webview_recovery.lock().unwrap().mode(),
+            webview_recovery::DrawingMode::Gpu
+        );
+        assert_eq!(
+            state
+                .main_webview_recovery
+                .lock()
+                .unwrap()
+                .crashes_in_window(t0 + Duration::from_secs(2)),
+            0
+        );
+
+        // Main's own termination consumes the intentional restart flag cleanly.
+        assert_eq!(
+            decide_web_process_termination(&state, true, t0 + Duration::from_secs(2)),
+            TerminationOutcome::IntentionalReload
+        );
+        assert!(!state.main_intentional_restart.load(Ordering::Acquire));
+    }
 }

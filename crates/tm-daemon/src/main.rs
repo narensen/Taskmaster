@@ -552,8 +552,11 @@ async fn start_server(args: &ServeArgs, bind: SocketAddr) -> anyhow::Result<Serv
     options.push = tm_daemon::push::default_path();
     options.supabase = tm_daemon::supabase::default_path();
     options.offline = args.offline || tm_daemon::settings::offline_env_enabled();
+    let offline = options.offline;
     let server = Server::serve(options).await?;
-    server.warm_providers();
+    if !offline {
+        server.warm_providers();
+    }
     println!("taskmaster: api {}  code {code}", server.url);
     // The same code as a link: open it on this machine, or on a device that can reach one
     // of these addresses, and it signs in with nothing to type.

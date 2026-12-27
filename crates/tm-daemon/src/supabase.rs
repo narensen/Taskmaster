@@ -689,11 +689,23 @@ impl SupabaseBridge {
         tokio::spawn(async move {
             loop {
                 let Some(app) = weak.upgrade() else { return };
+                // 1 look/min at the settings while the relay is off, or at once on `wake_sync()`.
+                if !app.supabase.config().enabled {
+                    let supabase = Arc::clone(&app.supabase);
+                    drop(app);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                        _ = supabase.wake.notified() => {}
+                    }
+                    continue;
+                }
                 let active = app.supabase.sync_cycle(&app).await;
                 let secs = if active { ACTIVE_POLL_SECS } else { IDLE_POLL_SECS };
+                let supabase = Arc::clone(&app.supabase);
+                drop(app);
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
-                    _ = app.supabase.wake.notified() => {}
+                    _ = supabase.wake.notified() => {}
                 }
             }
         });
@@ -1735,7 +1747,7 @@ async fn collect_snapshot(
 
     // Runs (active + top 12 most recent)
     let listed = body_of(
-        crate::api::list_runs(State(app.clone()), Query(crate::api::RunsQuery::default())).await,
+        crate::api::list_runs(State(app.clone()), Query(crate::api::RunsQuery::default()), axum::http::HeaderMap::new()).await,
     )
     .await
     .unwrap_or_else(|_| json!({ "runs": [] }));
@@ -1785,7 +1797,7 @@ async fn collect_snapshot(
     }
 
     // Computer capabilities, sessions & conditional screen preview upload
-    let comp_caps = body_of(crate::api::ops::computer_status(State(app.clone())).await)
+    let comp_caps = body_of(crate::api::ops::computer_status(State(app.clone()), axum::http::HeaderMap::new()).await)
         .await
         .unwrap_or_else(|_| json!({}));
     let comp_enabled = comp_caps["enabled"].as_bool().unwrap_or(false);
@@ -2606,7 +2618,7 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
         }
         "computer.status" => {
             let capabilities = body_of(
-                crate::api::ops::computer_status(State(app.clone())).await,
+                crate::api::ops::computer_status(State(app.clone()), axum::http::HeaderMap::new()).await,
             )
             .await?;
             let chrome_extension = crate::chrome_extension::ChromeExtensionHub::global().status();

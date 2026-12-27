@@ -881,6 +881,46 @@ pub fn build_report_from(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogFileStamp {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn log_file_stamp(path: &Path) -> Option<LogFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(LogFileStamp {
+        len: meta.len(),
+        mtime_nanos,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LogReplyKey {
+    path: Option<PathBuf>,
+    stamp: Option<LogFileStamp>,
+    limit: usize,
+    session_filter: Option<String>,
+    only_issues: bool,
+    issue_tag_filter: Option<String>,
+}
+
+static LOGS_REPLY_CACHE: std::sync::OnceLock<
+    Mutex<Option<(LogReplyKey, String, axum::body::Bytes)>>,
+> = std::sync::OnceLock::new();
+
 pub fn query(
     limit: usize,
     session_filter: Option<&str>,
@@ -889,6 +929,41 @@ pub fn query(
 ) -> ComputerLogsReport {
     let path = log_path();
     build_report_from(path.as_deref(), limit.clamp(1, 200), session_filter, only_issues, issue_tag_filter)
+}
+
+/// Stat-cached serialized JSON + ETag for `GET /api/computer/logs`.
+/// Frequency × cardinality: log panel loads × tail lines (<= 2 MiB); steady-state reads are O(1)
+/// with 0 file reads and 0 JSON parses when `computer-logs.jsonl` is unchanged.
+pub(crate) fn query_cached_json(
+    limit: usize,
+    session_filter: Option<&str>,
+    only_issues: bool,
+    issue_tag_filter: Option<&str>,
+) -> (String, axum::body::Bytes) {
+    let limit = limit.clamp(1, 200);
+    let path = log_path();
+    let stamp = path.as_deref().and_then(log_file_stamp);
+    let key = LogReplyKey {
+        path: path.clone(),
+        stamp,
+        limit,
+        session_filter: session_filter.map(str::to_string),
+        only_issues,
+        issue_tag_filter: issue_tag_filter.map(str::to_string),
+    };
+    let cache = LOGS_REPLY_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((cached_key, etag, bytes)) = cache.lock().unwrap().as_ref()
+        && *cached_key == key
+    {
+        return (etag.clone(), bytes.clone());
+    }
+    let report = build_report_from(path.as_deref(), limit, session_filter, only_issues, issue_tag_filter);
+    let bytes = axum::body::Bytes::from(
+        serde_json::to_vec(&report).unwrap_or_else(|_| b"{}".to_vec()),
+    );
+    let etag = crate::api::content_etag(&bytes);
+    *cache.lock().unwrap() = Some((key, etag.clone(), bytes.clone()));
+    (etag, bytes)
 }
 
 pub fn export_raw_jsonl() -> String {
@@ -1206,6 +1281,34 @@ mod tests {
         // Second run is a no-op because marker file exists.
         assert!(cleanup_logs_in_dir(&state_dir).unwrap().is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_cached_json_reuses_etag_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "tm-clogs-cache-{}",
+            crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("computer-logs.jsonl");
+        std::fs::write(&path, "{\"kind\":\"session\",\"ts\":\"2026-01-01T00:00:00Z\",\"session_id\":\"s1\",\"task\":\"t1\",\"mode\":\"virtual\",\"harness\":\"claude\",\"status\":\"done\",\"duration_ms\":10,\"step_count\":1,\"screen_count\":0,\"act_count\":0,\"read_file_count\":0,\"error_count\":0,\"ocr_miss_count\":0,\"circuit_breaker_count\":0,\"final_reply_preview\":\"ok\",\"issues\":[],\"steps\":[]}\n").unwrap();
+
+        with_test_log_path(Some(path.clone()), || {
+            let (etag1, bytes1) = query_cached_json(80, None, false, None);
+            let (etag2, bytes2) = query_cached_json(80, None, false, None);
+            assert_eq!(etag1, etag2);
+            assert_eq!(bytes1, bytes2);
+
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{{\"kind\":\"session\",\"ts\":\"2026-01-01T00:01:00Z\",\"session_id\":\"s2\",\"task\":\"t2\",\"mode\":\"virtual\",\"harness\":\"claude\",\"status\":\"done\",\"duration_ms\":12,\"step_count\":1,\"screen_count\":0,\"act_count\":0,\"read_file_count\":0,\"error_count\":0,\"ocr_miss_count\":0,\"circuit_breaker_count\":0,\"final_reply_preview\":\"ok2\",\"issues\":[],\"steps\":[]}}").unwrap();
+            drop(f);
+
+            let (etag3, bytes3) = query_cached_json(80, None, false, None);
+            assert_ne!(etag1, etag3);
+            assert_ne!(bytes1, bytes3);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

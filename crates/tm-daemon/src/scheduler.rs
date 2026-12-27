@@ -189,24 +189,39 @@ fn unix_local_clock(sys_unix: u64) -> Option<WallClock> {
         localtime_stamp: Option<FileStamp>,
     }
 
-    static TZ_STATE: OnceLock<Mutex<Option<TzKey>>> = OnceLock::new();
-    let tz_key = TzKey {
-        tz_env: std::env::var_os("TZ"),
-        link_target: std::fs::read_link("/etc/localtime").ok(),
-        localtime_stamp: file_stamp(Path::new("/etc/localtime")),
-    };
+    struct TzCache {
+        key: TzKey,
+        checked_at: std::time::Instant,
+    }
+
+    static TZ_STATE: OnceLock<Mutex<Option<TzCache>>> = OnceLock::new();
+    let tz_env = std::env::var_os("TZ");
     let ts = libc::time_t::try_from(sys_unix).ok()?;
     let mut guard = TZ_STATE
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref() != Some(&tz_key) {
-        unsafe extern "C" {
-            fn tzset();
+    let need_recheck = !matches!(
+        guard.as_ref(),
+        Some(c) if c.key.tz_env == tz_env && c.checked_at.elapsed() < Duration::from_secs(30)
+    );
+    if need_recheck {
+        let tz_key = TzKey {
+            tz_env,
+            link_target: std::fs::read_link("/etc/localtime").ok(),
+            localtime_stamp: file_stamp(Path::new("/etc/localtime")),
+        };
+        if guard.as_ref().map(|c| &c.key) != Some(&tz_key) {
+            unsafe extern "C" {
+                fn tzset();
+            }
+            // SAFETY: serialized by TZ_STATE with all localtime_r calls in this process.
+            unsafe { tzset() };
         }
-        // SAFETY: serialized by TZ_STATE with all localtime_r calls in this process.
-        unsafe { tzset() };
-        *guard = Some(tz_key);
+        *guard = Some(TzCache {
+            key: tz_key,
+            checked_at: std::time::Instant::now(),
+        });
     }
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: localtime_r writes into our stack-allocated `tm`; serialized with tzset() by TZ_STATE.
@@ -3586,91 +3601,101 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
             .await;
         }
         // 6 ticks/min (every 10s) × at most MAX_ROUTINES (48) routines + open project schedules.
+        // Run all blocking disk/clock/routine checks in one `spawn_blocking` call per tick so async
+        // worker threads never stall on file I/O.
         loop {
             let Some(app) = app.upgrade() else { return };
-            let now = tokio::task::spawn_blocking(local_clock_now)
-                .await
-                .unwrap_or_else(|_| {
-                    let unix_secs = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    WallClock::from_unix_offset(unix_secs, 0, "UTC")
-                });
-
-            // 1. Due Computer Team routines, follow-up expiries, and daily morning catch-up.
-            if let Ok(rpath) = routines_path() {
-                let statuses = app.computer_team.session_statuses();
-                // Every bot has its own computer, so a routine there no longer has to wait for work on the
-                // person's screen.
-                let host_busy = false;
-                let (claimed, expired_follow_ups) =
-                    claim_due_and_expired_routines_at(&rpath, &now, &statuses, host_busy);
-                crate::checkins::tick_with_expired(&app, &rpath, &now, expired_follow_ups);
-                for routine in claimed {
-                    let team = Arc::clone(&app.computer_team);
-                    let project = app.project();
-                    let live = app.live();
-                    let records = app.records();
-                    let rpath_c = rpath.clone();
-                    crate::log::note(&format!(
-                        "scheduler: firing computer {} `{}` ({})",
-                        routine.kind, routine.name, routine.id
-                    ));
-                    tokio::spawn(async move {
-                        if let Err(err) = execute_claimed_routine(team, project.clone(), live, records, routine.clone()).await {
-                            let now_unix = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            handle_routine_failure_at(
-                                &rpath_c,
-                                &routine.id,
-                                None,
-                                &format!("{err:#}"),
-                                now_unix,
-                                Some(&project),
-                            );
-                            crate::log::note(&format!(
-                                "scheduler: computer routine `{}` failed: {err:#}",
-                                routine.name
-                            ));
-                        }
-                    });
+            let app_tick = Arc::clone(&app);
+            let ctxs = app.all_ctxs();
+            let tick_res = tokio::task::spawn_blocking(move || {
+                let now = local_clock_now();
+                let mut claimed_routines = Vec::new();
+                let mut rpath_out = None;
+                if let Ok(rpath) = routines_path() {
+                    let statuses = app_tick.computer_team.session_statuses();
+                    let host_busy = false;
+                    let (claimed, expired_follow_ups) =
+                        claim_due_and_expired_routines_at(&rpath, &now, &statuses, host_busy);
+                    crate::checkins::tick_with_expired(&app_tick, &rpath, &now, expired_follow_ups);
+                    claimed_routines = claimed;
+                    rpath_out = Some(rpath);
                 }
-            }
+                let mut due_project_schedules = Vec::new();
+                for ctx in ctxs {
+                    let project = ctx.path.clone();
+                    let due_code = claim_due_schedules(&project, &now);
+                    if !due_code.is_empty() {
+                        due_project_schedules.push((ctx, project, due_code));
+                    }
+                }
+                (rpath_out, claimed_routines, due_project_schedules)
+            })
+            .await;
 
-            // 2. Due project coding schedules (`.taskmaster/schedules.json`) across all open projects.
-            for ctx in app.all_ctxs() {
-                let project = ctx.path.clone();
-                let due_code = claim_due_schedules(&project, &now);
-                for sched in due_code {
-                    let app_c = Arc::clone(&app);
-                    let proj_c = project.clone();
-                    let sched_ctx = Arc::clone(&ctx);
-                    crate::log::note(&format!(
-                        "scheduler: launching project schedule `{}` ({})",
-                        sched.name, sched.id
-                    ));
-                    tokio::spawn(crate::api::SCOPED_PROJECT.scope(sched_ctx, async move {
-                        let sid = sched.id.clone();
-                        match app_c.launch_scheduled_run(sched).await {
-                            Ok(run_id) => {
-                                let _ = mark_ran(&proj_c, &sid, &run_id);
-                            }
-                            Err(err) => {
+            if let Ok((rpath_opt, claimed, due_project_schedules)) = tick_res {
+                if let Some(rpath) = rpath_opt {
+                    for routine in claimed {
+                        let team = Arc::clone(&app.computer_team);
+                        let project = app.project();
+                        let live = app.live();
+                        let records = app.records();
+                        let rpath_c = rpath.clone();
+                        crate::log::note(&format!(
+                            "scheduler: firing computer {} `{}` ({})",
+                            routine.kind, routine.name, routine.id
+                        ));
+                        tokio::spawn(async move {
+                            if let Err(err) = execute_claimed_routine(team, project.clone(), live, records, routine.clone()).await {
                                 let now_unix = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
                                     .map(|d| d.as_secs())
                                     .unwrap_or(0);
-                                handle_schedule_failure(&proj_c, &sid, &err.1, now_unix);
+                                handle_routine_failure_at(
+                                    &rpath_c,
+                                    &routine.id,
+                                    None,
+                                    &format!("{err:#}"),
+                                    now_unix,
+                                    Some(&project),
+                                );
                                 crate::log::note(&format!(
-                                    "scheduler: project schedule `{sid}` could not start: {}",
-                                    err.1
+                                    "scheduler: computer routine `{}` failed: {err:#}",
+                                    routine.name
                                 ));
                             }
-                        }
-                    }));
+                        });
+                    }
+                }
+
+                for (ctx, project, due_code) in due_project_schedules {
+                    for sched in due_code {
+                        let app_c = Arc::clone(&app);
+                        let proj_c = project.clone();
+                        let sched_ctx = Arc::clone(&ctx);
+                        crate::log::note(&format!(
+                            "scheduler: launching project schedule `{}` ({})",
+                            sched.name, sched.id
+                        ));
+                        tokio::spawn(crate::api::SCOPED_PROJECT.scope(sched_ctx, async move {
+                            let sid = sched.id.clone();
+                            match app_c.launch_scheduled_run(sched).await {
+                                Ok(run_id) => {
+                                    let _ = mark_ran(&proj_c, &sid, &run_id);
+                                }
+                                Err(err) => {
+                                    let now_unix = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0);
+                                    handle_schedule_failure(&proj_c, &sid, &err.1, now_unix);
+                                    crate::log::note(&format!(
+                                        "scheduler: project schedule `{sid}` could not start: {}",
+                                        err.1
+                                    ));
+                                }
+                            }
+                        }));
+                    }
                 }
             }
 

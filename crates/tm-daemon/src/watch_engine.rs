@@ -412,6 +412,7 @@ pub struct WatchEngineStore {
     root: Option<PathBuf>,
     mem: Mutex<HashMap<String, SeenStoreDisk>>,
     runs_cache: Mutex<HashMap<PathBuf, (WatchFileStamp, Vec<WatchRun>)>>,
+    rev: std::sync::atomic::AtomicU64,
 }
 
 static GLOBAL_WATCH_STORE: OnceLock<Arc<WatchEngineStore>> = OnceLock::new();
@@ -428,8 +429,13 @@ impl WatchEngineStore {
                 root,
                 mem: Mutex::new(HashMap::new()),
                 runs_cache: Mutex::new(HashMap::new()),
+                rev: std::sync::atomic::AtomicU64::new(1),
             })
         })
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn for_test(root: PathBuf) -> Self {
@@ -437,6 +443,7 @@ impl WatchEngineStore {
             root: Some(root),
             mem: Mutex::new(HashMap::new()),
             runs_cache: Mutex::new(HashMap::new()),
+            rev: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -469,6 +476,7 @@ impl WatchEngineStore {
     }
 
     fn save_disk(&self, routine_id: &str, disk: &SeenStoreDisk) {
+        self.rev.fetch_add(1, std::sync::atomic::Ordering::Release);
         if let Some(p) = self.path_for(routine_id) {
             let _ = crate::log::write_private_json(&p, disk);
             // The next read fills it. Two saves at once could otherwise keep one's runs under the other's stamp.

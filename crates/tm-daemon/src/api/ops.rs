@@ -767,10 +767,100 @@ fn computer_caps(project: &std::path::Path, enabled: bool) -> crate::computer_us
     caps
 }
 
-pub(crate) async fn computer_status(State(app): State<Arc<App>>) -> Reply {
-    let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
-    let enabled = settings.computer_use || crate::computer_use::computer_use_env_enabled();
-    ok(json!(computer_caps(&app.project(), enabled)))
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OpsFileStamp {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn ops_file_stamp(path: &std::path::Path) -> Option<OpsFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(OpsFileStamp {
+        len: meta.len(),
+        mtime_nanos,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+static COMPUTER_STATUS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, PartialEq, Eq)]
+struct ComputerStatusCacheKey {
+    project: std::path::PathBuf,
+    settings_stamp: Option<OpsFileStamp>,
+    env_enabled: bool,
+    rev: u64,
+}
+
+struct CachedComputerStatus {
+    key: ComputerStatusCacheKey,
+    at: std::time::Instant,
+    etag: String,
+    bytes: axum::body::Bytes,
+}
+
+static COMPUTER_STATUS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedComputerStatus>>> =
+    std::sync::OnceLock::new();
+
+fn invalidate_computer_status_cache() {
+    COMPUTER_STATUS_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
+    if let Some(cache) = COMPUTER_STATUS_CACHE.get() {
+        *cache.lock().unwrap() = None;
+    }
+}
+
+/// Frequency × cardinality: app bootstrap & status checks × 1 host probe.
+/// Caches capabilities for 2 s (invalidated immediately on toggle/mode/stop) and runs disk/probe
+/// work off the async thread, returning ETag/304 when unchanged.
+pub(crate) async fn computer_status(
+    State(app): State<Arc<App>>,
+    headers: axum::http::HeaderMap,
+) -> Reply {
+    let project = app.project();
+    let settings_file = crate::settings::settings_file(&project);
+    let key = ComputerStatusCacheKey {
+        project: project.clone(),
+        settings_stamp: ops_file_stamp(&settings_file),
+        env_enabled: crate::computer_use::computer_use_env_enabled(),
+        rev: COMPUTER_STATUS_REV.load(std::sync::atomic::Ordering::Acquire),
+    };
+    let cache = COMPUTER_STATUS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some(hit) = cache.lock().unwrap().as_ref()
+        && hit.key == key
+        && hit.at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return super::json_bytes_reply(&headers, Some(&hit.etag), hit.bytes.clone());
+    }
+    let proj_c = project.clone();
+    let env_enabled = key.env_enabled;
+    let bytes = tokio::task::spawn_blocking(move || {
+        let settings = crate::settings::Settings::load(&proj_c).unwrap_or_default();
+        let enabled = settings.computer_use || env_enabled;
+        let mut caps = crate::computer_use::detect_capabilities(enabled);
+        caps.bot_desktop = enabled;
+        axum::body::Bytes::from(serde_json::to_vec(&caps).unwrap_or_else(|_| b"{}".to_vec()))
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
+    let etag = super::content_etag(&bytes);
+    *cache.lock().unwrap() = Some(CachedComputerStatus {
+        key,
+        at: std::time::Instant::now(),
+        etag: etag.clone(),
+        bytes: bytes.clone(),
+    });
+    super::json_bytes_reply(&headers, Some(&etag), bytes)
 }
 
 pub(crate) async fn computer_toggle(
@@ -780,6 +870,7 @@ pub(crate) async fn computer_toggle(
     let file = crate::settings::settings_file(&app.project());
     crate::settings::write_setting_at(&file, "computer_use", json!(body.enabled), false)
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    invalidate_computer_status_cache();
     let caps = computer_caps(
         &app.project(),
         body.enabled || crate::computer_use::computer_use_env_enabled(),
@@ -1341,12 +1432,18 @@ pub(crate) async fn start_computer_session(
 pub(super) async fn get_computer_session(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
+    headers: axum::http::HeaderMap,
 ) -> Reply {
     let session = app
         .computer_team
         .get(&id)
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")))?;
-    ok(json!(session))
+    // Not cached: a finished job can still change, for example when its check comes in.
+    let bytes = axum::body::Bytes::from(
+        serde_json::to_vec(&session).unwrap_or_else(|_| b"{}".to_vec()),
+    );
+    let etag = super::content_etag(&bytes);
+    super::json_bytes_reply(&headers, Some(&etag), bytes)
 }
 
 pub(super) async fn delete_computer_session(
@@ -1384,6 +1481,7 @@ pub(crate) async fn computer_mode(
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    invalidate_computer_status_cache();
     ok(json!(computer_caps(&app.project(), enabled)))
 }
 
@@ -1393,6 +1491,7 @@ pub(super) async fn computer_virtual_stop(State(app): State<Arc<App>>) -> Reply 
     tokio::task::spawn_blocking(crate::virtual_desktop::stop)
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
+    invalidate_computer_status_cache();
     ok(json!(computer_caps(&app.project(), enabled)))
 }
 
@@ -1553,17 +1652,23 @@ pub(super) struct ComputerLogsQuery {
 
 pub(super) async fn get_computer_logs(
     axum::extract::Query(q): axum::extract::Query<ComputerLogsQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Reply {
     let limit = q.limit.unwrap_or(80).clamp(1, 200);
     let session_id = q.session_id.filter(|s| !s.trim().is_empty());
     let only_issues = q.only_issues.unwrap_or(false);
     let issue = q.issue.filter(|s| !s.trim().is_empty());
-    let report = tokio::task::spawn_blocking(move || {
-        crate::computer_logs::query(limit, session_id.as_deref(), only_issues, issue.as_deref())
+    let (etag, bytes) = tokio::task::spawn_blocking(move || {
+        crate::computer_logs::query_cached_json(
+            limit,
+            session_id.as_deref(),
+            only_issues,
+            issue.as_deref(),
+        )
     })
     .await
     .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
-    ok(json!(report))
+    super::json_bytes_reply(&headers, Some(&etag), bytes)
 }
 
 pub(super) async fn export_computer_logs() -> axum::response::Response {
@@ -2966,30 +3071,98 @@ pub(crate) async fn delete_user_memory(
     }
 }
 
+static BOTS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn bump_bots_rev() {
+    BOTS_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BotsReplyKey {
+    rev: u64,
+    stamp: Option<OpsFileStamp>,
+}
+
+static BOTS_REPLY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(BotsReplyKey, String, axum::body::Bytes)>>,
+> = std::sync::OnceLock::new();
+
+fn static_bot_catalog() -> &'static (
+    Vec<crate::bots::AvatarPreset>,
+    Vec<crate::bots::ColorThemePreset>,
+    Vec<Value>,
+) {
+    static CATALOG: std::sync::OnceLock<(
+        Vec<crate::bots::AvatarPreset>,
+        Vec<crate::bots::ColorThemePreset>,
+        Vec<Value>,
+    )> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        (
+            crate::bots::avatar_presets(),
+            crate::bots::color_presets(),
+            vec![
+                json!({ "id": "computer", "label": "Computer Control", "desc": "Mouse, keyboard, local files, apps & screen capture" }),
+                json!({ "id": "browser", "label": "Browser CDP", "desc": "Fast DOM web automation, tabs, uploads & downloads" }),
+                json!({ "id": "meet", "label": "Live Meetings", "desc": "Join Jitsi/Meet calls muted with Taskmaster Logo camera, captions & TTS" }),
+                json!({ "id": "docs", "label": "Docs & Decks Studio", "desc": "Generate PowerPoint, Word, Excel workbooks & PDFs with preview" }),
+                json!({ "id": "memory", "label": "Personal Memory", "desc": "Remember preferences, contacts & workflow facts across chats" }),
+                json!({ "id": "routines", "label": "Autopilot Routines", "desc": "Schedule one-shot follow-ups & recurring cron tasks" }),
+                json!({ "id": "web", "label": "Web Research", "desc": "Live search & page extraction with source citations" }),
+                json!({ "id": "code", "label": "Code & Repo", "desc": "Explore the repository and coding runs. Includes the built-in T3 Code MCP connector." }),
+                json!({ "id": "team", "label": "Subagent Team", "desc": "Spawn parallel specialist workers for big multi-part requests" }),
+            ],
+        )
+    })
+}
+
 /// `GET /api/bots` — list all bots (Taskmaster Chad PA first, plus specialist & custom bots) and cute avatar presets.
+/// Frequency × cardinality: app bootstrap & refreshBots × bot count (<= 200); cached bytes + ETag/304
+/// when `connectors != 1`.
 pub(crate) async fn list_bots(
     State(app): State<Arc<App>>,
     Query(options): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
 ) -> Reply {
-    let store = crate::bots::BotStore::global();
-    let bots = store.list();
-    let avatars = crate::bots::avatar_presets();
-    let color_presets = crate::bots::color_presets();
-    let capabilities = vec![
-        json!({ "id": "computer", "label": "Computer Control", "desc": "Mouse, keyboard, local files, apps & screen capture" }),
-        json!({ "id": "browser", "label": "Browser CDP", "desc": "Fast DOM web automation, tabs, uploads & downloads" }),
-        json!({ "id": "meet", "label": "Live Meetings", "desc": "Join Jitsi/Meet calls muted with Taskmaster Logo camera, captions & TTS" }),
-        json!({ "id": "docs", "label": "Docs & Decks Studio", "desc": "Generate PowerPoint, Word, Excel workbooks & PDFs with preview" }),
-        json!({ "id": "memory", "label": "Personal Memory", "desc": "Remember preferences, contacts & workflow facts across chats" }),
-        json!({ "id": "routines", "label": "Autopilot Routines", "desc": "Schedule one-shot follow-ups & recurring cron tasks" }),
-        json!({ "id": "web", "label": "Web Research", "desc": "Live search & page extraction with source citations" }),
-        json!({ "id": "code", "label": "Code & Repo", "desc": "Explore the repository and coding runs. Includes the built-in T3 Code MCP connector." }),
-        json!({ "id": "team", "label": "Subagent Team", "desc": "Spawn parallel specialist workers for big multi-part requests" }),
-    ];
+    let want_connectors = options.get("connectors").is_some_and(|v| v == "1");
+    let (avatars, color_presets, capabilities) = static_bot_catalog();
+    if !want_connectors {
+        let store = crate::bots::BotStore::global();
+        let bots_stamp = crate::bots::BotStore::default_path()
+            .as_deref()
+            .and_then(ops_file_stamp);
+        let rev = BOTS_REV.load(std::sync::atomic::Ordering::Acquire);
+        let cache = BOTS_REPLY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Some((cached_key, etag, bytes)) = cache.lock().unwrap().as_ref()
+            && cached_key.rev == rev
+            && cached_key.stamp == bots_stamp
+        {
+            return super::json_bytes_reply(&headers, Some(etag), bytes.clone());
+        }
+        let bots = store.list();
+        let key = BotsReplyKey {
+            rev,
+            stamp: bots_stamp,
+        };
+        let bytes = axum::body::Bytes::from(
+            serde_json::to_vec(&json!({
+                "bots": bots,
+                "connectors": Value::Null,
+                "avatars": avatars,
+                "color_presets": color_presets,
+                "capabilities": capabilities,
+                "default_bot_id": crate::bots::DEFAULT_BOT_ID,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec()),
+        );
+        let etag = super::content_etag(&bytes);
+        *cache.lock().unwrap() = Some((key, etag.clone(), bytes.clone()));
+        return super::json_bytes_reply(&headers, Some(&etag), bytes);
+    }
+    let bots = crate::bots::BotStore::global().list();
     ok(json!({
         "bots": bots,
-        "connectors": (options.get("connectors").is_some_and(|v| v == "1"))
-            .then(|| crate::mcp_user::connector_summaries(&app.project())),
+        "connectors": Some(crate::mcp_user::connector_summaries(&app.project())),
         "avatars": avatars,
         "color_presets": color_presets,
         "capabilities": capabilities,
@@ -3005,6 +3178,7 @@ pub(crate) async fn upsert_bot(
     let saved = crate::bots::BotStore::global()
         .upsert(body)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    bump_bots_rev();
     app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": saved }))
 }
@@ -3022,6 +3196,7 @@ pub(crate) async fn update_bot(
     let saved = crate::bots::BotStore::global()
         .upsert(body)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    bump_bots_rev();
     app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": saved }))
 }
@@ -3042,6 +3217,7 @@ pub(crate) async fn clone_bot(
     let cloned = crate::bots::BotStore::global()
         .clone_bot(&id, name.as_deref())
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    bump_bots_rev();
     app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": cloned }))
 }
@@ -3062,6 +3238,7 @@ pub(crate) async fn pin_bot(
     let bot = crate::bots::BotStore::global()
         .toggle_pin(&id, pinned)
         .map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
+    bump_bots_rev();
     app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": bot }))
 }
@@ -3071,6 +3248,7 @@ pub(crate) async fn reset_bot(State(app): State<Arc<App>>, UrlPath(id): UrlPath<
     let bot = crate::bots::BotStore::global()
         .reset_builtin(&id)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    bump_bots_rev();
     app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": bot }))
 }
@@ -3080,6 +3258,7 @@ pub(crate) async fn delete_bot(State(app): State<Arc<App>>, UrlPath(id): UrlPath
     crate::bots::BotStore::global()
         .delete(&id)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    bump_bots_rev();
     app.supabase.wake_sync();
     ok(json!({ "ok": true, "id": id }))
 }
@@ -3165,12 +3344,77 @@ pub(crate) async fn create_bot_converse(
             card = Some(c);
         }
     }
+    bump_bots_rev();
     app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": bot, "card": card, "session": session }))
 }
 
-pub(crate) async fn bot_inbox(Query(query): Query<HashMap<String, String>>) -> Reply {
+#[derive(Clone, PartialEq, Eq)]
+struct InboxReplyKey {
+    bots_rev: u64,
+    bots_stamp: Option<OpsFileStamp>,
+    cards_rev: u64,
+    watch_rev: u64,
+}
+
+static INBOX_REPLY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(InboxReplyKey, String, axum::body::Bytes)>>,
+> = std::sync::OnceLock::new();
+
+/// Frequency × cardinality: 6 polls/min (+ per room refresh) × bots + open cards + watch runs.
+/// Steady-state `offset=0` polls hit O(1) cached bytes + ETag/304 without spawning blocking tasks.
+pub(crate) async fn bot_inbox(
+    Query(query): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
+) -> Reply {
     let offset = query.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+    if offset == 0 {
+        let key = InboxReplyKey {
+            bots_rev: BOTS_REV.load(std::sync::atomic::Ordering::Acquire),
+            bots_stamp: crate::bots::BotStore::default_path()
+                .as_deref()
+                .and_then(ops_file_stamp),
+            cards_rev: crate::bot_cards::BotCardsStore::global().rev(),
+            watch_rev: crate::watch_engine::WatchEngineStore::global().rev(),
+        };
+        let cache = INBOX_REPLY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Some((cached_key, etag, bytes)) = cache.lock().unwrap().as_ref()
+            && *cached_key == key
+        {
+            return super::json_bytes_reply(&headers, Some(etag), bytes.clone());
+        }
+        let bytes = tokio::task::spawn_blocking(move || {
+            let all_bots = crate::bots::BotStore::global().list();
+            let existing_bots: std::collections::HashSet<String> =
+                all_bots.iter().map(|b| b.id.clone()).collect();
+            let (cards, open_count) =
+                crate::bot_cards::BotCardsStore::global().inbox_for_bots(&existing_bots, 0);
+            let bots: Vec<_> = all_bots
+                .into_iter()
+                .map(|bot| json!({ "id": bot.id, "name": bot.name }))
+                .collect();
+            let mut watch_runs: Vec<_> = crate::watch_engine::WatchEngineStore::global()
+                .list_runs(None, None)
+                .into_iter()
+                .filter(|r| r.bot_id.is_empty() || existing_bots.contains(&r.bot_id))
+                .collect();
+            watch_runs.truncate(40);
+            axum::body::Bytes::from(
+                serde_json::to_vec(&json!({
+                    "bots": bots,
+                    "cards": cards,
+                    "open_count": open_count,
+                    "watch_runs": watch_runs,
+                }))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+            )
+        })
+        .await
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not load the inbox"))?;
+        let etag = super::content_etag(&bytes);
+        *cache.lock().unwrap() = Some((key, etag.clone(), bytes.clone()));
+        return super::json_bytes_reply(&headers, Some(&etag), bytes);
+    }
     let feed = tokio::task::spawn_blocking(move || {
         let all_bots = crate::bots::BotStore::global().list();
         let existing_bots: std::collections::HashSet<String> =
@@ -3181,29 +3425,57 @@ pub(crate) async fn bot_inbox(Query(query): Query<HashMap<String, String>>) -> R
             .into_iter()
             .map(|bot| json!({ "id": bot.id, "name": bot.name }))
             .collect();
-        // One disk scan per initial visit, independent of bot count.
-        let mut watch_runs = if offset == 0 {
-            crate::watch_engine::WatchEngineStore::global()
-                .list_runs(None, None)
-                .into_iter()
-                .filter(|r| r.bot_id.is_empty() || existing_bots.contains(&r.bot_id))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        watch_runs.truncate(40);
-        json!({ "bots": bots, "cards": cards, "open_count": open_count, "watch_runs": watch_runs })
+        json!({ "bots": bots, "cards": cards, "open_count": open_count, "watch_runs": Vec::<Value>::new() })
     }).await.map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not load the inbox"))?;
     ok(feed)
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BotCardsReplyKey {
+    bot_id: String,
+    status: Option<String>,
+    rev: u64,
+}
+
+static BOT_CARDS_REPLY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<BotCardsReplyKey, (String, axum::body::Bytes)>>,
+> = std::sync::OnceLock::new();
+
+/// Frequency × cardinality: 6 polls/min while room is open × cards for 1 bot; cached bytes + ETag/304.
 pub(crate) async fn list_bot_cards(
     UrlPath(id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
 ) -> Reply {
-    let status = query.get("status").map(|s| s.trim()).filter(|s| !s.is_empty());
-    let cards = crate::bot_cards::BotCardsStore::global().list_for_bot(&id, status);
-    ok(json!({ "cards": cards }))
+    let status = query
+        .get("status")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let store = crate::bot_cards::BotCardsStore::global();
+    let rev = store.rev();
+    let key = BotCardsReplyKey {
+        bot_id: id.clone(),
+        status: status.clone(),
+        rev,
+    };
+    let cache = BOT_CARDS_REPLY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some((etag, bytes)) = cache.lock().unwrap().get(&key).cloned() {
+        return super::json_bytes_reply(&headers, Some(&etag), bytes);
+    }
+    let cards = store.list_for_bot(&id, status.as_deref());
+    let bytes = axum::body::Bytes::from(
+        serde_json::to_vec(&json!({ "cards": cards }))
+            .unwrap_or_else(|_| b"{\"cards\":[]}".to_vec()),
+    );
+    let etag = super::content_etag(&bytes);
+    {
+        let mut map = cache.lock().unwrap();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, (etag.clone(), bytes.clone()));
+    }
+    super::json_bytes_reply(&headers, Some(&etag), bytes)
 }
 
 pub(crate) async fn answer_bot_card(
@@ -3459,8 +3731,45 @@ pub(crate) async fn send_bot_draft_card(
     ok(json!({ "ok": true, "card": updated, "result": call_res }))
 }
 
-pub(crate) async fn list_bot_pages(UrlPath(id): UrlPath<String>) -> Reply {
-    ok(json!({ "pages": crate::bot_cards::BotPagesStore::global().list_for_bot(&id) }))
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BotPagesReplyKey {
+    bot_id: String,
+    rev: u64,
+}
+
+static BOT_PAGES_REPLY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<BotPagesReplyKey, (String, axum::body::Bytes)>>,
+> = std::sync::OnceLock::new();
+
+/// Frequency × cardinality: 6 polls/min while room is open × pages for 1 bot; cached bytes + ETag/304.
+pub(crate) async fn list_bot_pages(
+    UrlPath(id): UrlPath<String>,
+    headers: axum::http::HeaderMap,
+) -> Reply {
+    let store = crate::bot_cards::BotPagesStore::global();
+    let rev = store.rev();
+    let key = BotPagesReplyKey {
+        bot_id: id.clone(),
+        rev,
+    };
+    let cache = BOT_PAGES_REPLY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some((etag, bytes)) = cache.lock().unwrap().get(&key).cloned() {
+        return super::json_bytes_reply(&headers, Some(&etag), bytes);
+    }
+    let pages = store.list_for_bot(&id);
+    let bytes = axum::body::Bytes::from(
+        serde_json::to_vec(&json!({ "pages": pages }))
+            .unwrap_or_else(|_| b"{\"pages\":[]}".to_vec()),
+    );
+    let etag = super::content_etag(&bytes);
+    {
+        let mut map = cache.lock().unwrap();
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, (etag.clone(), bytes.clone()));
+    }
+    super::json_bytes_reply(&headers, Some(&etag), bytes)
 }
 
 pub(crate) async fn get_bot_page(UrlPath((bot_id, page_id)): UrlPath<(String, String)>) -> Reply {
@@ -5177,12 +5486,19 @@ pub(crate) async fn fire_event_workflows(
 }
 
 /// Spawn the daemon's durable workflow recovery & continuation supervisor.
+/// Frequency × cardinality: 1 tick / 30 s (or immediate wake on workflow mutation) when idle,
+/// 1 tick / 2 s while any project has enabled scheduled workflows or active executions × open projects.
 pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
     tokio::spawn(async move {
-        // Initial crash recovery pass on startup.
+        // Initial crash recovery pass on startup (off the async worker thread).
         if let Some(app) = weak.upgrade() {
             for ctx in app.all_ctxs() {
-                let resumable = crate::workflows::recover_interrupted_on_startup(&ctx.path);
+                let path = ctx.path.clone();
+                let resumable = tokio::task::spawn_blocking(move || {
+                    crate::workflows::recover_interrupted_on_startup(&path)
+                })
+                .await
+                .unwrap_or_default();
                 for exec_id in resumable {
                     let app_c = app.clone();
                     let ctx_c = ctx.clone();
@@ -5192,18 +5508,35 @@ pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
                 }
             }
         }
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
-            interval.tick().await;
             let Some(app) = weak.upgrade() else {
                 break;
             };
+            let ctxs = app.all_ctxs();
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            for ctx in app.all_ctxs() {
-                let due = crate::workflows::claim_due_scheduled_workflows(&ctx.path, now_secs);
+            let mut any_pending = false;
+            for ctx in ctxs {
+                let path = ctx.path.clone();
+                let (pending, due, waiting) = tokio::task::spawn_blocking(move || {
+                    if !crate::workflows::has_pending_work(&path) {
+                        return (false, Vec::new(), Vec::new());
+                    }
+                    let due = crate::workflows::claim_due_scheduled_workflows(&path, now_secs);
+                    let waiting: Vec<String> = crate::workflows::list_workflow_logs(&path)
+                        .into_iter()
+                        .filter(|e| matches!(e.status.as_str(), "waiting_child" | "waiting_approval" | "running"))
+                        .map(|e| e.id)
+                        .collect();
+                    (true, due, waiting)
+                })
+                .await
+                .unwrap_or((false, Vec::new(), Vec::new()));
+                if pending {
+                    any_pending = true;
+                }
                 for (wf, dedupe_key) in due {
                     let app_c = app.clone();
                     let ctx_c = ctx.clone();
@@ -5218,17 +5551,22 @@ pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
                         .await;
                     }));
                 }
-                let waiting: Vec<String> = crate::workflows::list_workflow_logs(&ctx.path)
-                    .into_iter()
-                    .filter(|e| matches!(e.status.as_str(), "waiting_child" | "waiting_approval" | "running"))
-                    .map(|e| e.id)
-                    .collect();
                 for exec_id in waiting {
                     let app_c = app.clone();
                     let ctx_c = ctx.clone();
                     tokio::spawn(super::SCOPED_PROJECT.scope(ctx_c, async move {
                         let _ = advance_workflow_execution(&app_c, &exec_id).await;
                     }));
+                }
+            }
+            drop(app);
+            if any_pending {
+                // Not woken by a save: resuming a workflow saves it, and the loop would never rest.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                    _ = crate::workflows::supervisor_notified() => {}
                 }
             }
         }

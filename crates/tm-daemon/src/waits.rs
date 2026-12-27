@@ -22,10 +22,23 @@ pub const INITIAL_POLL_SECS: u64 = 20;
 pub const MAX_POLL_SECS: u64 = 120;
 pub const UNREACHABLE_NOTIFY_SECS: u64 = 15 * 60;
 const LOOP_TICK_SECS: u64 = 5;
+const IDLE_TICK_SECS: u64 = 30;
 const MAX_OUTCOME_CHARS: usize = 260;
+
+type WaitsOpenMap = HashMap<PathBuf, (Option<FileStamp>, bool)>;
 
 static WAIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static WAITS_REV: AtomicU64 = AtomicU64::new(1);
+static WAITS_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+static WAITS_OPEN_CACHE: OnceLock<Mutex<WaitsOpenMap>> = OnceLock::new();
+
+fn waits_wake() -> &'static tokio::sync::Notify {
+    WAITS_WAKE.get_or_init(tokio::sync::Notify::new)
+}
+
+fn waits_open_cache() -> &'static Mutex<WaitsOpenMap> {
+    WAITS_OPEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -281,7 +294,38 @@ fn read_waits_locked(path: &Path) -> Vec<WaitEntry> {
 fn write_waits_locked(path: &Path, items: &[WaitEntry]) -> Result<()> {
     crate::log::write_private_json(path, &items)?;
     WAITS_REV.fetch_add(1, Ordering::Release);
+    let has_open = items.iter().any(WaitEntry::is_open);
+    let stamp = file_stamp(path);
+    waits_open_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (stamp, has_open));
+    waits_wake().notify_one();
     Ok(())
+}
+
+/// O(1) stat-cached check for whether `path` contains any open wait.
+/// Frequency × cardinality: wait-runner ticks × 1 waits file; avoids reading/parsing JSON when idle.
+pub(crate) fn has_open_waits_fast(path: &Path) -> bool {
+    let stamp = file_stamp(path);
+    let Some(st) = stamp else {
+        return false;
+    };
+    if let Some(&(cached_stamp, has_open)) = waits_open_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        && cached_stamp == Some(st)
+    {
+        return has_open;
+    }
+    let _g = wait_lock().lock().unwrap();
+    let has_open = read_waits_locked(path).iter().any(WaitEntry::is_open);
+    waits_open_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), (file_stamp(path), has_open));
+    has_open
 }
 
 fn sort_waits(items: &mut [WaitEntry]) {
@@ -898,39 +942,55 @@ fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
 }
 
 /// Spawn the single daemon wait loop.
-/// Frequency × cardinality: 12 ticks/min (every 5s) × at most MAX_WAITS (64) waits,
-/// deduplicated to at most 1 probe per unique due target. `coding_run` and `bot_job` read
-/// in-memory daemon state (O(1), zero external polling); `t3_thread` polls at most once per
-/// unique due thread on a 20s -> 120s easing schedule.
+/// Frequency × cardinality: 2 ticks/min (30 s, or immediate wake on write) when 0 waits are open;
+/// 12 ticks/min (5 s) × at most MAX_WAITS (64) waits when open waits exist, deduplicated to at most
+/// 1 probe per unique due target.
 pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+            _ = waits_wake().notified() => {}
+        }
         loop {
             let Some(app) = app.upgrade() else { return };
+            let mut has_open = false;
             if let Ok(path) = waits_path() {
-                let app_c = Arc::clone(&app);
-                let now_unix = unix_now();
-                let res = tokio::task::spawn_blocking(move || {
-                    tick_due_waits_at(&path, now_unix, |key| match key.kind.as_str() {
-                        "coding_run" => probe_coding_run(&app_c, &key.target_id),
-                        "bot_job" => probe_bot_job(&app_c, &key.target_id),
-                        "t3_thread" => {
-                            crate::t3_code::probe_thread(&key.target_id, key.environment_id.as_deref())
-                        }
-                        _ => ProbeResult::Unreachable {
-                            reason: format!("Unknown wait kind `{}`", key.kind),
-                        },
+                has_open = has_open_waits_fast(&path);
+                if has_open {
+                    let app_c = Arc::clone(&app);
+                    let now_unix = unix_now();
+                    let path_c = path.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        tick_due_waits_at(&path_c, now_unix, |key| match key.kind.as_str() {
+                            "coding_run" => probe_coding_run(&app_c, &key.target_id),
+                            "bot_job" => probe_bot_job(&app_c, &key.target_id),
+                            "t3_thread" => {
+                                crate::t3_code::probe_thread(&key.target_id, key.environment_id.as_deref())
+                            }
+                            _ => ProbeResult::Unreachable {
+                                reason: format!("Unknown wait kind `{}`", key.kind),
+                            },
+                        })
                     })
-                })
-                .await;
-                if let Ok(Ok(reports)) = res {
-                    for report in &reports {
-                        deliver_report(&app, report, now_unix);
+                    .await;
+                    if let Ok(Ok(reports)) = res {
+                        for report in &reports {
+                            deliver_report(&app, report, now_unix);
+                        }
                     }
+                    has_open = has_open_waits_fast(&path);
                 }
             }
             drop(app);
-            tokio::time::sleep(Duration::from_secs(LOOP_TICK_SECS)).await;
+            if has_open {
+                // Not woken by a save: each look saves the file, and the loop would never rest.
+                tokio::time::sleep(Duration::from_secs(LOOP_TICK_SECS)).await;
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(IDLE_TICK_SECS)) => {}
+                    _ = waits_wake().notified() => {}
+                }
+            }
         }
     });
 }
@@ -1242,6 +1302,36 @@ mod tests {
             let (etag3, _) = list_waits_cached_json();
             assert_ne!(etag1, etag3);
         });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn has_open_waits_fast_tracks_open_and_closed_waits() {
+        let path = temp_waits_file("open-fast");
+        let _ = std::fs::remove_file(&path);
+        assert!(!has_open_waits_fast(&path));
+
+        let w = register_wait_at(
+            &path,
+            NewWait {
+                bot_id: "bot-a".into(),
+                session_id: "sess-1".into(),
+                kind: "bot_job".into(),
+                target_id: "sess-1".into(),
+                environment_id: None,
+                title: "Check build".into(),
+                link: None,
+                deadline: None,
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+        assert!(has_open_waits_fast(&path));
+
+        with_test_waits_path(Some(path.clone()), || {
+            assert!(delete_or_cancel_wait(&w.id).unwrap());
+        });
+        assert!(!has_open_waits_fast(&path));
         let _ = std::fs::remove_file(&path);
     }
 }

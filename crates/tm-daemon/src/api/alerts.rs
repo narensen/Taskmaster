@@ -206,22 +206,28 @@ impl App {
     }
 
     fn watch_t3(self: &Arc<Self>) {
+        if self.push.is_none() {
+            return;
+        }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut previous = None;
             loop {
-                {
+                let has_targets = {
                     let Some(app) = weak.upgrade() else { return };
-                    // Four snapshots/minute × 50 threads, one lookup per thread.
-                    if !app.push.as_ref().is_some_and(|p| p.has_targets()) {
+                    // 4 snapshots/min × 50 threads when push targets exist; 1 check/min when idle.
+                    let active = app.push.as_ref().is_some_and(|p| p.has_targets());
+                    if !active {
                         previous = None;
                     } else if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(|| crate::t3_code::list_threads(None, None, 50, None)).await {
                         for note in completions(&mut previous, &snapshot) {
                             app.send_completion(note);
                         }
                     }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    active
+                };
+                let secs = if has_targets { 15 } else { 60 };
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
             }
         });
     }

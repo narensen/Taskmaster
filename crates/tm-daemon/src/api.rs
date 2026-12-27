@@ -600,33 +600,10 @@ impl Server {
                 },
             ));
         }
-        // H3: runs whose agents the last daemon handed to this one go on at once.
-        if app.holder.is_some() {
-            let app = app.clone();
-            tokio::spawn(async move { app.take_over_held().await });
-        }
-        settle::spawn_sweeper(Arc::downgrade(&app));
         let (tx, rx) = oneshot::channel();
         let router = router(app.clone());
         let _ = app.router.set(router.clone());
-        app.spawn_alerts();
-        crate::scheduler::spawn_runner(Arc::downgrade(&app));
-        ops::spawn_workflow_supervisor(Arc::downgrade(&app));
-        crate::supabase::SupabaseBridge::spawn(app.clone());
-        // Opened to LAN or Tailscale from Connect before: open it again.
-        if let Ok(settings) = crate::settings::Settings::load(&app.project()) {
-            let mode = settings
-                .connect
-                .mode
-                .as_deref()
-                .filter(|m| matches!(*m, "lan" | "tailscale" | "local"))
-                .or(if settings.connect.network { Some("lan") } else { None });
-            if let Some(mode) = mode.filter(|m| *m == "lan" || *m == "tailscale")
-                && let Err(err) = app.open_network_mode(mode).await
-            {
-                eprintln!("taskmaster: the {mode} network could not be opened: {err:#}");
-            }
-        }
+        // Start accepting HTTP requests immediately before spawning background loops or optional LAN bind.
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
@@ -634,6 +611,44 @@ impl Server {
                 })
                 .await;
         });
+        // H3: runs whose agents the last daemon handed to this one go on at once.
+        if app.holder.is_some() {
+            let app = app.clone();
+            tokio::spawn(async move { app.take_over_held().await });
+        }
+        settle::spawn_sweeper(Arc::downgrade(&app));
+        app.spawn_alerts();
+        crate::scheduler::spawn_runner(Arc::downgrade(&app));
+        ops::spawn_workflow_supervisor(Arc::downgrade(&app));
+        crate::supabase::SupabaseBridge::spawn(app.clone());
+        // Opened to LAN or Tailscale from Connect before: open it again in the background so
+        // loopback readiness never waits on network interface probing.
+        {
+            let app_net = Arc::clone(&app);
+            tokio::spawn(async move {
+                let project = app_net.project();
+                let mode = tokio::task::spawn_blocking(move || {
+                    crate::settings::Settings::load(&project).ok().and_then(|settings| {
+                        settings
+                            .connect
+                            .mode
+                            .as_deref()
+                            .filter(|m| matches!(*m, "lan" | "tailscale" | "local"))
+                            .or(if settings.connect.network { Some("lan") } else { None })
+                            .filter(|m| *m == "lan" || *m == "tailscale")
+                            .map(str::to_string)
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(mode) = mode
+                    && let Err(err) = app_net.open_network_mode(&mode).await
+                {
+                    eprintln!("taskmaster: the {mode} network could not be opened: {err:#}");
+                }
+            });
+        }
         let url = format!("http://{addr}/");
         crate::log::note(&format!("serving {url}"));
         Ok(Server { url, shutdown: Some(tx), task: Some(task), app })
@@ -1360,6 +1375,12 @@ pub(crate) fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|raw| raw == etag || raw.split(',').any(|part| part.trim() == etag))
+}
+
+/// The tag is the content itself. Counters start again with the daemon, and a browser that kept a
+/// reply from before a restart would then be told that nothing changed.
+pub(crate) fn content_etag(bytes: &[u8]) -> String {
+    format!("W/\"{}\"", crate::preview_codec::sha256_short(bytes))
 }
 
 pub(crate) fn json_bytes_reply(
@@ -2393,7 +2414,11 @@ pub(crate) struct RunsQuery {
     since: Option<u64>,
 }
 
-pub(crate) async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<RunsQuery>) -> Reply {
+pub(crate) async fn list_runs(
+    State(app): State<Arc<App>>,
+    Query(query): Query<RunsQuery>,
+    headers: HeaderMap,
+) -> Reply {
     let project = app.project();
     let records = app.records();
     let run_ids = records.run_ids()?;
@@ -2472,7 +2497,12 @@ pub(crate) async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<R
         ok(json!({ "runs": delta_runs, "seq": seq, "all_ids": all_ids, "delta": true }))
     } else {
         let runs: Vec<Value> = pairs.into_iter().map(|(_, _, v)| v).collect();
-        ok(json!({ "runs": runs, "seq": seq }))
+        let bytes = axum::body::Bytes::from(
+            serde_json::to_vec(&json!({ "runs": runs, "seq": seq }))
+                .unwrap_or_else(|_| b"{\"runs\":[],\"seq\":0}".to_vec()),
+        );
+        let etag = content_etag(&bytes);
+        json_bytes_reply(&headers, Some(&etag), bytes)
     }
 }
 
@@ -3016,15 +3046,16 @@ async fn run_stream(
                 feed.ready.push_back(SseEvent::default().event("idle").data(json!({ "phase": phase }).to_string()));
                 feed.over = true;
             } else {
-                // Wake ONLY when this run changes; a slow stat-gated tick covers writers in
-                // another process without reading files when nothing moved.
+                // Wake immediately on in-process `seq.changed()`; a 3 s stat-gated fallback covers
+                // writers in another process without reading files when nothing moved.
+                // Frequency × cardinality: open run streams × (1/3 Hz fallback + live events).
                 tokio::select! {
                     changed = feed.seq.changed() => {
                         if changed.is_err() {
                             feed.check_stat = true;
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {
                         feed.check_stat = true;
                     }
                 }
@@ -4220,6 +4251,18 @@ mod tests {
         assert!(!is_tailscale("100.63.0.1".parse().unwrap()));
         assert!(!is_tailscale("127.0.0.1".parse().unwrap()));
         assert!(!is_tailscale("10.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_reply_tag_follows_the_content_and_outlives_a_restart() {
+        let tag = content_etag(b"[1]");
+        assert_eq!(tag, content_etag(b"[1]"));
+        // Same length, different content.
+        assert_ne!(tag, content_etag(b"[2]"));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, tag.parse().unwrap());
+        assert!(etag_matches(&headers, &tag));
+        assert!(!etag_matches(&headers, &content_etag(b"[2]")));
     }
 
     #[tokio::test]

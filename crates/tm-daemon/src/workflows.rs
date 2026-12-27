@@ -14,6 +14,81 @@ use crate::secret::random_hex;
 use crate::secrets::SecretVault;
 
 static WORKFLOW_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static WORKFLOW_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime_nanos: u128,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(FileStamp {
+        len: meta.len(),
+        mtime_nanos,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+type PendingWorkflowCache =
+    std::collections::HashMap<PathBuf, (Option<FileStamp>, Option<FileStamp>, bool)>;
+
+static PENDING_CACHE: LazyLock<Mutex<PendingWorkflowCache>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Notify the workflow supervisor immediately when workflows or executions change.
+pub fn wake_supervisor() {
+    WORKFLOW_WAKE.notify_one();
+}
+
+/// Future resolved whenever workflows or executions are persisted.
+pub fn supervisor_notified() -> impl std::future::Future<Output = ()> {
+    WORKFLOW_WAKE.notified()
+}
+
+/// O(1) stat-cached check for whether `project` has any enabled scheduled workflow or active
+/// execution (`waiting_child`, `waiting_approval`, `running`).
+/// Frequency × cardinality: supervisor ticks × open projects; avoids reading/parsing JSON when idle.
+pub fn has_pending_work(project: &Path) -> bool {
+    let wf_stamp = file_stamp(&workflows_path(project));
+    let log_stamp = file_stamp(&workflow_runs_path(project));
+    if wf_stamp.is_none() && log_stamp.is_none() {
+        return false;
+    }
+    if let Some(&(cw, cl, pending)) = PENDING_CACHE.lock().unwrap().get(project)
+        && cw == wf_stamp
+        && cl == log_stamp
+    {
+        return pending;
+    }
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let has_sched = wf_stamp.is_some()
+        && read_workflows_unlocked(project)
+            .iter()
+            .any(|w| w.enabled && w.trigger == "schedule" && w.schedule_interval_secs.is_some_and(|s| s >= 1));
+    let has_active = log_stamp.is_some()
+        && read_logs_unlocked(project)
+            .iter()
+            .any(|e| matches!(e.status.as_str(), "waiting_child" | "waiting_approval" | "running"));
+    let pending = has_sched || has_active;
+    PENDING_CACHE
+        .lock()
+        .unwrap()
+        .insert(project.to_path_buf(), (wf_stamp, log_stamp, pending));
+    pending
+}
 
 pub const SUPPORTED_TRIGGERS: &[&str] = &["manual", "webhook", "run_done", "pr_opened", "schedule"];
 
@@ -245,6 +320,8 @@ fn save_workflows_unlocked(project: &Path, items: &[WorkflowDef]) -> anyhow::Res
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(items)?)?;
     std::fs::rename(&tmp, &path)?;
+    PENDING_CACHE.lock().unwrap().remove(project);
+    wake_supervisor();
     Ok(())
 }
 
@@ -271,6 +348,8 @@ fn write_logs_unlocked(project: &Path, logs: &[WorkflowExecutionLog]) -> anyhow:
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(logs)?)?;
     std::fs::rename(&tmp, &path)?;
+    PENDING_CACHE.lock().unwrap().remove(project);
+    wake_supervisor();
     Ok(())
 }
 
@@ -947,6 +1026,49 @@ mod tests {
         )
         .is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_pending_work_tracks_scheduled_and_manual_workflows() {
+        let dir = std::env::temp_dir().join(format!(
+            "tm-wf-pending-{}",
+            random_hex(4).unwrap_or_else(|_| "0000".into())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(!has_pending_work(&dir));
+        let manual = upsert_workflow(
+            &dir,
+            WorkflowDef {
+                name: "Manual".into(),
+                trigger: "manual".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!has_pending_work(&dir));
+
+        let sched = upsert_workflow(
+            &dir,
+            WorkflowDef {
+                id: manual.id,
+                name: "Scheduled".into(),
+                trigger: "schedule".into(),
+                enabled: true,
+                schedule_interval_secs: Some(60),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(has_pending_work(&dir));
+
+        let _ = delete_workflow(&dir, &sched.id).unwrap();
+        assert!(!has_pending_work(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

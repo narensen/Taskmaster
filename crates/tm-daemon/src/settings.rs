@@ -128,6 +128,8 @@ pub struct ConnectSettings {
     pub network: bool,
     /// `"lan"`, `"tailscale"`, or `"local"`. When absent, `network: true` means `"lan"`.
     pub mode: Option<String>,
+    /// Paired phones may reach this computer from anywhere. See `phone_link.rs`.
+    pub anywhere: bool,
 }
 
 /// Labs: features still being tried, each off by default.

@@ -18,6 +18,7 @@ import {
   SectionError,
   SectionLoading,
   SettingSubsection,
+  SettingSwitch,
   listOf,
 } from "./sectionShared";
 
@@ -27,6 +28,7 @@ const ROUTE_LABEL: Record<ConnectRoute["kind"], string> = {
   tailscale: "Tailscale",
   public: "Public web",
   network: "Network",
+  anywhere: "Any network",
 };
 
 const KIND_LABEL: Record<DeviceKind, string> = {
@@ -202,7 +204,7 @@ export function DevicesSection() {
   const [routeIndex, setRouteIndex] = useState(0);
   const [makingOffer, setMakingOffer] = useState(false);
   const [offerError, setOfferError] = useState<string | null>(null);
-  const [netBusy, setNetBusy] = useState<"local" | "lan" | "tailscale" | null>(null);
+  const [netBusy, setNetBusy] = useState<"local" | "lan" | "tailscale" | "anywhere" | null>(null);
   const [netError, setNetError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -253,8 +255,11 @@ export function DevicesSection() {
     try {
       const created = await api.createPairing({ label: label.trim(), kind });
       setOffer(created);
-      const nonLocalIdx = created.links.findIndex((l) => l.kind !== "this-computer");
-      setRouteIndex(kind === "phone" && nonLocalIdx >= 0 ? nonLocalIdx : 0);
+      // The phone app opens the road from any network by itself. A browser can only open a web address.
+      const own = created.links.findIndex((l) => l.kind === "anywhere");
+      const away = created.links.findIndex((l) => l.kind !== "this-computer" && l.kind !== "anywhere");
+      const web = created.links.findIndex((l) => l.kind !== "anywhere");
+      setRouteIndex(Math.max(0, kind === "phone" ? (own >= 0 ? own : away >= 0 ? away : web) : web));
     } catch {
       setOfferError("Couldn’t create a pairing link. Try again.");
     } finally {
@@ -282,6 +287,19 @@ export function DevicesSection() {
     }
   };
 
+  const switchAnywhere = async (on: boolean) => {
+    setNetBusy("anywhere");
+    setNetError(null);
+    try {
+      setConnectView(await api.setAnywhere(on));
+      setOffer(null);
+    } catch {
+      setNetError(on ? "Couldn’t open the connection for phones. Try again." : "Couldn’t turn it off. Try again.");
+    } finally {
+      setNetBusy(null);
+    }
+  };
+
   if (loading) {
     return <SectionLoading label="Loading devices…" />;
   }
@@ -294,6 +312,7 @@ export function DevicesSection() {
   const secsLeft = offer ? Math.max(0, Math.round((Date.parse(offer.expires_at) - nowMs) / 1000)) : 0;
   const expired = Boolean(offer) && secsLeft === 0;
   const netMode = connectView?.network_mode ?? (connectView?.only_this_computer ? "local" : "lan");
+  const anywhere = connectView?.anywhere;
   const canSwitchNetwork = Boolean(connectView) && netMode !== "all";
 
   return (
@@ -350,6 +369,37 @@ export function DevicesSection() {
                 )}
               </div>
             )}
+          </div>
+        )}
+
+        {anywhere?.available && (
+          <div className="tm-setting-row" data-testid="anywhere-row">
+            <div className="tm-setting-copy">
+              <div className="tm-setting-label">Reach this computer from anywhere</div>
+              <p className="tm-setting-desc">
+                The Taskmaster app on your phone connects straight to this computer, on the same Wi-Fi or far away.
+                When no straight way exists it goes through a relay of the iroh project, which can’t read it.
+                This computer has to be on and awake.
+              </p>
+              {anywhere.on && (
+                <p className="tm-setting-status" role="status">
+                  {anywhere.phones > 0
+                    ? `${anywhere.phones} ${anywhere.phones === 1 ? "phone" : "phones"} connected`
+                    : anywhere.far
+                      ? "Ready. Create a pairing link and scan it with the app."
+                      : "Ready on this network. No relay was found for far away yet."}
+                </p>
+              )}
+            </div>
+            <div className="tm-setting-actions">
+              <SettingSwitch
+                checked={anywhere.on}
+                disabled={netBusy !== null}
+                label="Reach this computer from anywhere"
+                onChange={(on) => void switchAnywhere(on)}
+                testId="anywhere-switch"
+              />
+            </div>
           </div>
         )}
 
@@ -461,9 +511,13 @@ export function DevicesSection() {
                     }`}
               </p>
 
+              {activeLink.kind === "anywhere" && (
+                <p className="tm-setting-status">Scan it with the Taskmaster app on your phone. A browser can’t open it.</p>
+              )}
+
               {activeLink.kind === "this-computer" && kind === "phone" && (
                 <p className="tm-setting-status is-warn">
-                  Only this computer can open this address. Turn on local network or Tailscale above, then create a new link for a phone.
+                  Only this computer can open this address. Turn on access from anywhere or your local network above, then create a new link for a phone.
                 </p>
               )}
             </div>

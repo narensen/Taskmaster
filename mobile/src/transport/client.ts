@@ -37,9 +37,11 @@ import {
   normalizeBaseUrl,
   probeDirectEndpoint,
   probeMachineTier,
+  probeRoad,
   signInSupabasePhone,
   supabaseAuthHeaders,
 } from "../store/machineLogic";
+import { isRoad, roadBase, roadWay, type RoadWay } from "./road";
 
 class DaemonError extends Error {
   status?: number;
@@ -118,7 +120,7 @@ function normalizeComputerStatus(
 
 /**
  * 3-tier smart auto-connect client for Taskmaster daemons:
- * - Tier 1 (Direct LAN / Tailscale): Sub-25ms direct HTTP + incremental SSE with `X-Taskmaster-Project`
+ * - Tier 1 (Direct): LAN, Tailscale or the phone's own road (`road.ts`), direct HTTP + incremental SSE with `X-Taskmaster-Project`
  * - Tier 2 (Supabase Realtime): Live Phoenix WebSocket updates when away from LAN/Tailscale
  * - Tier 3 (Supabase Durable Queue): `tm_commands` request/response queue with automatic project scoping
  */
@@ -245,9 +247,11 @@ export class TaskmasterClient {
 
   /** Exchange a one-time pairing code for a device bearer token (`POST /api/pair`). */
   async pairWithCode(code: string, label = "Taskmaster Mobile"): Promise<string> {
-    const base = this.directBase();
+    // The first request over the phone's own road also finds the way, so it gets a moment.
+    const own = this.machine.road && !this.machine.directUrl && !this.machine.tailscaleUrl ? await probeRoad(this.machine.road, 20000, this.fetchImpl) : null;
+    const base = own ? roadBase(own.endpoint) : this.directBase();
     if (!base) {
-      throw new Error("No direct LAN or Tailscale URL configured for pairing.");
+      throw new Error("The computer could not be reached. Check that it is on, then try again.");
     }
     const res = await this.fetchImpl(`${base}/api/pair`, {
       method: "POST",
@@ -262,7 +266,7 @@ export class TaskmasterClient {
       ...this.machine,
       token: data.token,
       tier: "direct",
-      activeEndpoint: base,
+      activeEndpoint: own?.endpoint ?? base,
       online: true,
     };
     return data.token;
@@ -270,6 +274,7 @@ export class TaskmasterClient {
 
   private directBase(): string | undefined {
     if (this.machine.tier === "direct" && this.machine.activeEndpoint) {
+      if (isRoad(this.machine.activeEndpoint)) return roadBase(this.machine.activeEndpoint);
       return normalizeBaseUrl(this.machine.activeEndpoint);
     }
     const raw = this.machine.directUrl || this.machine.tailscaleUrl;
@@ -421,26 +426,37 @@ export class TaskmasterClient {
   /** Looks whether the direct road is open again. Only when something is asked, and at most once in 20 s. */
   private findDirect() {
     const urls = [this.machine.directUrl, this.machine.tailscaleUrl].filter((u): u is string => Boolean(u?.trim()));
-    if (!this.machine.token || !urls.length || Date.now() < this.nextProbe) return;
+    if (!this.machine.token || !(urls.length || this.machine.road) || Date.now() < this.nextProbe) return;
     this.nextProbe = Date.now() + RETRY_DIRECT_MS;
-    for (const url of urls) {
-      void probeDirectEndpoint(url, 1800, this.fetchImpl).then((found) => {
-        if (found && this.machine.tier !== "direct") {
-          this.machine = { ...this.machine, tier: "direct", activeEndpoint: found.endpoint, latencyMs: found.latencyMs, online: true };
-        }
-      });
-    }
+    for (const url of urls) void probeDirectEndpoint(url, 1800, this.fetchImpl).then((found) => this.takeDirect(found));
+    if (this.machine.road) void probeRoad(this.machine.road, undefined, this.fetchImpl).then((found) => this.takeDirect(found));
+  }
+
+  private takeDirect(found: { endpoint: string; latencyMs: number } | null) {
+    if (!found || this.canDirect()) return;
+    this.machine = { ...this.machine, tier: "direct", activeEndpoint: found.endpoint, latencyMs: found.latencyMs, online: true };
+  }
+
+  private reaching: Promise<void> | null = null;
+
+  /** With no cloud beside it, the phone's own road is worth waiting for. All requests wait for the same look. */
+  private async reachRoad() {
+    if (!this.machine.road || !this.machine.token) return;
+    this.reaching ??= probeRoad(this.machine.road, undefined, this.fetchImpl)
+      .then((found) => this.takeDirect(found))
+      .finally(() => { this.reaching = null; });
+    await this.reaching;
   }
 
   /** The bots and their work, over the best road there is. `route` says which one that was. */
-  async workspace(): Promise<Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route: "direct" | "cloud" }> {
-    return this.withAutoFallback<Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route: "direct" | "cloud" }>(
+  async workspace(): Promise<Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route: "direct" | "cloud"; way?: RoadWay }> {
+    return this.withAutoFallback<Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route: "direct" | "cloud"; way?: RoadWay }>(
       async () => {
         const [bots, sessions] = await Promise.all([this.listBots(), this.listComputerSessions()]);
         // One of them went over the cloud, so the cloud must say how fresh all of it is.
         if (!this.canDirect()) throw new Error("The direct connection was lost.");
         const now = Date.now();
-        return { name: this.machine.name, project: "", online: true, current: true, sessions, bots, seen: now, synced: now, route: "direct" };
+        return { name: this.machine.name, project: "", online: true, current: true, sessions, bots, seen: now, synced: now, route: "direct", way: await roadWay(this.machine.activeEndpoint) };
       },
       async () => ({ ...(await this.cloudWorkspace()), route: "cloud" })
     );
@@ -451,6 +467,7 @@ export class TaskmasterClient {
     relayFn: () => Promise<T>,
     singleAttempt = false
   ): Promise<T> {
+    if (!this.canDirect() && !this.canSupabase()) await this.reachRoad();
     if (this.canDirect()) {
       try {
         return await directFn();
@@ -651,7 +668,7 @@ export class TaskmasterClient {
   }
 
   async getAgents(id: string, after?: number): Promise<{ next: number; entries: AgentEntry[] }> {
-    if (!this.canDirect()) throw new Error("Connect over LAN or Tailscale to read the transcript.");
+    if (!this.canDirect()) throw new Error("Connect directly to your computer to read the transcript.");
     const query = after === undefined ? "window=recent" : `after=${after}&stub=1`;
     return this.directJson(`/api/runs/${encodeURIComponent(id)}/agents?${query}`);
   }

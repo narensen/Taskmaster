@@ -281,6 +281,9 @@ pub struct ServerOptions {
     /// Where Supabase Cloud Relay settings live (`None` keeps relay off in tests;
     /// `tm-daemon serve` uses `~/.taskmaster/supabase.json`).
     pub supabase: Option<PathBuf>,
+    /// Where this computer keeps the key phones know it by. `None` cannot be reached that way;
+    /// `tm-daemon serve` uses `~/.taskmaster/phone_link.json`.
+    pub phone_link: Option<PathBuf>,
     /// Force offline mode for every run started by this server (`--offline` / `TASKMASTER_OFFLINE=1`).
     pub offline: bool,
     /// Enable automatic headless browser verification & web-entry checks (`Config::browser`).
@@ -308,6 +311,7 @@ impl ServerOptions {
             holder: None,
             push: None,
             supabase: None,
+            phone_link: None,
             offline: false,
             browser: true,
         }
@@ -341,6 +345,11 @@ impl Drop for Server {
         self.app.computer_team.graceful_shutdown();
         if let Some((_, task)) = self.app.network.lock().unwrap().take() {
             task.abort();
+        }
+        if let Some(link) = self.app.phone_link.lock().unwrap().take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move { link.close().await });
         }
         self.app.supabase.mark_offline_best_effort();
         self.app.jobs.stop_all();
@@ -452,6 +461,11 @@ pub(crate) struct App {
     router: std::sync::OnceLock<Router>,
     /// The listener on the local-network address, when Connect opened one.
     network: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
+    /// Where the phone road keeps its key, and the road itself while it is open.
+    phone_link_path: Option<PathBuf>,
+    phone_link: Mutex<Option<Arc<crate::phone_link::PhoneLink>>>,
+    /// One change to the phone road at a time.
+    phone_link_turn: tokio::sync::Mutex<()>,
     /// Force offline mode on runs started by this server.
     offline: bool,
     /// Automatic headless browser verification & web-entry checks.
@@ -585,6 +599,9 @@ impl Server {
             }),
             router: std::sync::OnceLock::new(),
             network: Mutex::new(None),
+            phone_link_path: options.phone_link,
+            phone_link: Mutex::new(None),
+            phone_link_turn: tokio::sync::Mutex::new(()),
             offline: options.offline,
             browser: options.browser,
             computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
@@ -647,6 +664,16 @@ impl Server {
                     && let Err(err) = app_net.open_network_mode(&mode).await
                 {
                     eprintln!("taskmaster: the {mode} network could not be opened: {err:#}");
+                }
+            });
+            let app = Arc::clone(&app);
+            tokio::spawn(async move {
+                let project = app.project();
+                let on = tokio::task::spawn_blocking(move || crate::settings::Settings::load(&project).is_ok_and(|s| s.connect.anywhere)).await;
+                if matches!(on, Ok(true))
+                    && let Err(err) = app.open_phone_link().await
+                {
+                    eprintln!("taskmaster: phones cannot reach this computer from elsewhere: {err:#}");
                 }
             });
         }
@@ -1041,6 +1068,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/models/catalog", get(ops::models_catalog))
         .route("/api/connect", get(connect::overview))
         .route("/api/connect/network", post(connect::set_network))
+        .route("/api/connect/anywhere", post(connect::set_anywhere))
         .route("/api/connect/supabase", get(connect::supabase_status).post(connect::supabase_configure))
         .route("/api/connect/supabase/migration", get(connect::supabase_migration))
         .route("/api/connect/supabase/disconnect", post(connect::supabase_disconnect))
@@ -1123,7 +1151,7 @@ fn router(app: Arc<App>) -> Router {
 fn required_scope(method: &Method, path: &str) -> &'static str {
     if matches!(path, "/api/voice/duplex" | "/api/voice/prepare") { return "runs:write"; }
     if path.starts_with("/api/connect/supabase") || matches!(path,
-        "/api/connect/network" | "/api/t3-code/connect" | "/api/t3-code/sync"
+        "/api/connect/network" | "/api/connect/anywhere" | "/api/t3-code/connect" | "/api/t3-code/sync"
         // The person's own folders are for their own app, not for a device that may only read runs.
         | "/api/computer/browse" | "/api/computer/browse/thumb" | "/api/computer/browse/json" | "/api/computer/files/pick") {
         return "admin";
@@ -4329,6 +4357,9 @@ mod tests {
             push: None,
             router: std::sync::OnceLock::new(),
             network: Mutex::new(None),
+            phone_link_path: None,
+            phone_link: Mutex::new(None),
+            phone_link_turn: tokio::sync::Mutex::new(()),
             offline: false,
             browser: false,
             computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
@@ -4379,7 +4410,7 @@ mod tests {
 
 #[test]
 fn managing_device_connections_requires_admin() {
-    for path in ["/api/connect/network", "/api/t3-code/connect", "/api/t3-code/sync", "/api/connect/supabase/pair"] {
+    for path in ["/api/connect/network", "/api/connect/anywhere", "/api/t3-code/connect", "/api/t3-code/sync", "/api/connect/supabase/pair"] {
         assert_eq!(required_scope(&Method::POST, path), "admin");
     }
     assert_eq!(required_scope(&Method::POST, "/api/t3-code/prompt"), "runs:write");

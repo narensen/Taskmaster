@@ -61,6 +61,15 @@ class TaskmasterLocalVoiceModule : Module() {
       }
     }
 
+    AsyncFunction("openRoad") { id: String, relay: String?, near: List<String> ->
+      PhoneRoads.of(requireNotNull(appContext.reactContext)).open(id, relay, near)
+    }
+    AsyncFunction("roadState") { id: String ->
+      PhoneRoads.state(id)?.let { (straight, ms) -> mapOf("straight" to straight, "ms" to ms.toDouble()) }
+    }
+    OnActivityEntersForeground { PhoneRoads.foreground() }
+    OnActivityEntersBackground { PhoneRoads.background() }
+
     AsyncFunction("takeLaunch") {
       val activity = appContext.currentActivity
       val intent = launch ?: activity?.intent

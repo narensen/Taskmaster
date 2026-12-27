@@ -4,6 +4,7 @@
 //! ```text
 //! GET  /api/connect               how this daemon can be reached: one route per address
 //! POST /api/connect/network       {mode?, open?} listen on LAN, Tailscale, or local only
+//! POST /api/connect/anywhere      {on} let paired phones reach this computer from any network
 //! POST /api/pairing               {label?, kind?, ttl_secs?} -> a one-time code and a link per route
 //! GET  /api/devices               paired devices, with the caller marked `current`
 //! POST /api/devices/{id}/rename   {label}
@@ -32,6 +33,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use super::{App, Reply, fail, ok};
+use crate::phone_link::PhoneLink;
 
 /// One way to reach this daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +246,87 @@ impl App {
     }
 }
 
+impl App {
+    /// Lets paired phones reach this computer from any network. Does nothing when it is on already.
+    pub(super) async fn open_phone_link(self: &Arc<Self>) -> anyhow::Result<Arc<PhoneLink>> {
+        let _turn = self.phone_link_turn.lock().await;
+        if let Some(link) = self.phone_link.lock().unwrap().clone() {
+            return Ok(link);
+        }
+        let path = self.phone_link_path.clone().context("this daemon keeps no key for phones")?;
+        let router = self.router.get().cloned().context("the server is not ready yet")?;
+        let (known, waiting) = (Arc::downgrade(self), Arc::downgrade(self));
+        let link = PhoneLink::open(
+            &path,
+            router,
+            Arc::new(move |headers, token| Some(known.upgrade()?.identify_any(headers, token)?.id)),
+            Arc::new(move |code| waiting.upgrade().is_some_and(|app| app.auth.offered(code))),
+            self.offline,
+        )
+        .await?;
+        let link = Arc::new(link);
+        *self.phone_link.lock().unwrap() = Some(link.clone());
+        crate::log::note("paired phones can reach this computer from anywhere");
+        Ok(link)
+    }
+
+    async fn close_phone_link(&self) {
+        let _turn = self.phone_link_turn.lock().await;
+        let link = self.phone_link.lock().unwrap().take();
+        if let Some(link) = link {
+            link.close().await;
+            crate::log::note("phones can no longer reach this computer from elsewhere");
+        }
+    }
+
+    fn anywhere_json(&self) -> Value {
+        let link = self.phone_link.lock().unwrap().clone();
+        json!({
+            "available": self.phone_link_path.is_some(),
+            "on": link.is_some(),
+            // Until a relay is found only a phone on the same network gets through.
+            "far": link.as_ref().is_some_and(|link| link.address().relay.is_some()),
+            "phones": link.as_ref().map_or(0, |link| link.phones()),
+            // A paired phone keeps this up to date, so it still finds the way after this computer moved.
+            "address": link.map(|link| link.address().json()),
+        })
+    }
+}
+
+/// `taskmaster://pair#…`: where this computer is, and the one-time code. The app opens it itself.
+fn anywhere_route(app: &App, address: &crate::phone_link::Address, code: &str) -> Value {
+    let status = app.supabase.status();
+    let near: Vec<String> = address.near.iter().map(ToString::to_string).collect();
+    let mut fields = url::form_urlencoded::Serializer::new(String::new());
+    fields.append_pair("link", &address.id);
+    if let Some(relay) = &address.relay {
+        fields.append_pair("relay", relay);
+    }
+    fields.append_pair("near", &near.join(",")).append_pair("code", code).append_pair("name", &status.machine_name);
+    // So a phone that already knows this computer through the cloud keeps one entry for it.
+    if status.configured {
+        fields.append_pair("machine", &status.machine_id);
+    }
+    json!({ "kind": "anywhere", "address": "any network", "url": format!("taskmaster://pair#{}", fields.finish()) })
+}
+
+#[derive(Deserialize)]
+pub struct AnywhereBody {
+    on: bool,
+}
+
+pub async fn set_anywhere(State(app): State<Arc<App>>, Json(body): Json<AnywhereBody>) -> Reply {
+    if body.on {
+        let link = app.open_phone_link().await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        link.settle().await;
+    } else {
+        app.close_phone_link().await;
+    }
+    super::desk::save_setting(&app.project(), "connect", json!({ "anywhere": body.on }))
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    overview(State(app)).await
+}
+
 fn route_json(route: &Route) -> Value {
     json!({ "kind": route.kind, "address": route.address, "url": route.url })
 }
@@ -292,6 +375,7 @@ pub async fn overview(State(app): State<Arc<App>>) -> Reply {
         "active_sessions": auth_status.active_sessions,
         "routes": routes.iter().map(route_json).collect::<Vec<_>>(),
         "tailscale": tailscale,
+        "anywhere": app.anywhere_json(),
         "mcp_url": format!("{base}mcp"),
         "project": app.project().display().to_string(),
         "kinds": crate::auth::DEVICE_KINDS,
@@ -369,10 +453,14 @@ pub async fn create_pairing(State(app): State<Arc<App>>, body: Option<Json<Pairi
             routes.insert(0, Route { kind: "public", address: trimmed.to_string(), url: url_with_slash });
         }
     }
-    let links: Vec<Value> = routes
+    let mut links: Vec<Value> = routes
         .iter()
         .map(|route| json!({ "kind": route.kind, "address": route.address, "url": format!("{}pair#code={}", route.url, offer.code) }))
         .collect();
+    let link = app.phone_link.lock().unwrap().clone();
+    if let Some(link) = link {
+        links.insert(0, anywhere_route(&app, &link.address(), &offer.code));
+    }
     crate::log::note(&format!("pairing link made for {}", if offer.label.is_empty() { "a device" } else { offer.label.as_str() }));
     ok(json!({ "code": offer.code, "label": offer.label, "kind": offer.kind, "expires_at": offer.expires_at, "links": links }))
 }
@@ -421,6 +509,9 @@ pub async fn rename_device(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Str
 pub async fn revoke_device(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     if !app.auth.revoke(&id)? {
         return Err(fail(StatusCode::NOT_FOUND, "no such device"));
+    }
+    if let Some(link) = app.phone_link.lock().unwrap().as_ref() {
+        link.cut(&id);
     }
     crate::log::note(&format!("device {id} revoked"));
     ok(json!({ "ok": true }))

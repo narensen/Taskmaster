@@ -14,7 +14,33 @@ android {
   }
 }
 
+// iroh's own package asks for a newer Kotlin library than Expo's compiler can read, for every module at once.
+// So its published source is compiled here, beside its published native library.
+configurations { irohSource; irohPackage }
+
+def irohKotlin = tasks.register("irohKotlin", Sync) {
+  from { configurations.irohSource.collect { zipTree(it) } }
+  include "computer/**/*.kt"
+  into layout.buildDirectory.dir("iroh/kotlin")
+}
+def irohNative = tasks.register("irohNative", Sync) {
+  from { configurations.irohPackage.collect { zipTree(it) } }
+  include "jni/**/*.so"
+  eachFile { path = path.replaceFirst("^jni/", "") }
+  includeEmptyDirs = false
+  into layout.buildDirectory.dir("iroh/native")
+}
+android.sourceSets.main {
+  java.srcDir(layout.buildDirectory.dir("iroh/kotlin"))
+  jniLibs.srcDir(layout.buildDirectory.dir("iroh/native"))
+}
+tasks.named("preBuild") { dependsOn irohKotlin, irohNative }
+
 dependencies {
+  irohSource "computer.iroh:iroh:2.0.0:sources@jar"
+  irohSource "computer.iroh:iroh-android:2.0.0:sources@jar"
+  irohPackage "computer.iroh:iroh-android:2.0.0@aar"
+  implementation "net.java.dev.jna:jna:5.17.0@aar"
   implementation "com.squareup.okhttp3:okhttp:4.9.2"
   implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1"
 }

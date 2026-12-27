@@ -80,6 +80,7 @@ pub mod meet;
 pub mod memory;
 pub mod merge_queue;
 pub mod mesh;
+pub mod phone_link;
 pub mod metrics;
 pub mod multi_repo;
 pub mod notify;

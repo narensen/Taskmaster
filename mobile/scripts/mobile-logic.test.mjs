@@ -26,7 +26,7 @@ if (typeof moduleApi.registerHooks === "function") {
 
 import { parseUnifiedDiff, classifyFlowLayer, detectRiskTag } from "../src/components/diffParser.ts";
 import { parseDesignMessage, formatDesignSteeringNote } from "../src/components/PreviewDesignBridge.ts";
-import {
+const {
   parsePairingUri,
   scanOffer,
   isTailscaleHost,
@@ -37,7 +37,8 @@ import {
   claimPhonePairing,
   ensureSupabaseSession,
   joinRoutes,
-} from "../src/store/machineLogic.ts";
+  learnRoad,
+} = await import("../src/store/machineLogic.ts");
 import { buildRepoSymbolIndex, groundVoiceTranscript } from "../src/voice/symbolGrounding.ts";
 import { classifySpokenTurn, formatVoiceStateLine, speakable, speechPieces, splitSpeechSentences as mobileSplitSpeechSentences } from "../src/voice/voiceRouting.ts";
 import {
@@ -1876,4 +1877,55 @@ test("a notification's address names its chat", () => {
   assert.deepEqual(chatOf("/?bot=scout"), { bot: "scout", session: undefined });
   assert.equal(chatOf("/runs/r1"), null);
   assert.equal(chatOf(undefined), null);
+});
+
+const roadId = "ab".repeat(32);
+const roadOf = { id: roadId, relay: "https://aps1-1.relay.n0.iroh.link.", near: ["192.168.1.6:44154", "[2001:db8::1]:45501"] };
+
+test("a pairing link for the phone's own road needs no address, and nothing odd in it is believed", async () => {
+  const { readRoad } = await import("../src/transport/road.ts");
+  const link = `taskmaster://pair#link=${roadId}&relay=${encodeURIComponent(roadOf.relay)}&near=${encodeURIComponent(roadOf.near.join(","))}&code=ABC&name=desk&machine=m1`;
+  const offer = scanOffer(link);
+  assert.deepEqual(offer.road, roadOf);
+  assert.equal(offer.code, "ABC");
+  assert.equal(offer.cloudId, "m1");
+  assert.equal(offer.directUrl, undefined);
+  assert.equal(readRoad("short", roadOf.relay, []), undefined);
+  assert.deepEqual(readRoad(roadId, "http://plain.example", ["evil.example:80", "10.0.0.1:1", 7]), { id: roadId, relay: undefined, near: ["10.0.0.1:1"] });
+});
+
+test("the phone's own road is taken when no near address answers, by its name and never by its port", async () => {
+  const { provideRoad } = await import("../src/transport/road.ts");
+  const { TaskmasterClient } = await import("../src/transport/client.ts");
+  const asked = [];
+  let port = 5001;
+  provideRoad(async () => `http://127.0.0.1:${port}`);
+  const net = async (url, init) => {
+    asked.push([String(url), init?.headers?.Authorization ?? init?.headers?.get?.("Authorization")]);
+    if (String(url).startsWith("http://192.168.")) throw new Error("another network");
+    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true, runs: [] }), text: async () => "{}" };
+  };
+  const machine = { id: "a", name: "a", role: "laptop", tier: "offline", online: false, token: "t", directUrl: "http://192.168.1.6:4773", road: roadOf };
+  const found = await probeMachineTier(machine, net);
+  assert.equal(found.tier, "direct");
+  assert.equal(found.activeEndpoint, "road:" + roadId);
+
+  // The app started again: the old port may belong to anything now, and gets nothing.
+  provideRoad(async () => `http://127.0.0.1:${port}`);
+  port = 5002;
+  asked.length = 0;
+  const client = new TaskmasterClient({ ...machine, ...found }, net);
+  await client.listRuns();
+  assert.ok(asked.length > 0 && asked.every(([url]) => !url.includes(":5001")));
+  assert.ok(asked.some(([url]) => url.startsWith("http://127.0.0.1:5002/api/runs")));
+  provideRoad(null);
+});
+
+test("a computer that was reached says where else it can be found, and that it stopped", async () => {
+  const answer = (body) => async () => ({ ok: true, json: async () => body });
+  const machine = { id: "a", name: "a", role: "laptop", tier: "direct", online: true, token: "t" };
+  assert.deepEqual(await learnRoad(machine, "http://192.168.1.6:4773", answer({ anywhere: { on: true, address: roadOf } })), roadOf);
+  assert.equal(await learnRoad(machine, "http://192.168.1.6:4773", answer({ anywhere: { on: false, address: null } })), null);
+  assert.equal(await learnRoad(machine, "http://192.168.1.6:4773", answer({})), undefined);
+  assert.equal(await learnRoad(machine, "https://cloud.example", async () => { throw new Error("gone"); }), undefined);
 });

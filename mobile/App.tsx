@@ -11,9 +11,10 @@ import { themeForScheme, type ThemePalette } from "./src/theme";
 import { Action, Notice, Pressable, Text, Typography, ui, useBack } from "./src/components/UI";
 import type { ComputerSessionSummary, MachineProfile } from "./src/types";
 import {
-  type LidCloseFailover, detectLidCloseFailover, ensureSupabaseSession, loadMachines, probeMachineTier, saveMachines,
+  type LidCloseFailover, detectLidCloseFailover, ensureSupabaseSession, learnRoad, loadMachines, probeMachineTier, saveMachines,
 } from "./src/store/machines";
 import { TaskmasterClient } from "./src/transport/client";
+import { provideRoad, roadWay } from "./src/transport/road";
 import {
   attachNotificationActionListener, notifyApprovalNeeded, registerActionableNotifications,
   syncRunProgressActivity,
@@ -35,6 +36,13 @@ import { messageOf, useResource } from "./src/useResource";
 import { getLocalVoiceNative } from "./modules/taskmaster-local-voice";
 
 const localVoice = getLocalVoiceNative();
+provideRoad(
+  localVoice?.openRoad ? async (road) => `http://127.0.0.1:${await localVoice.openRoad!(road.id, road.relay ?? null, road.near)}` : null,
+  async (id) => {
+    const now = await localVoice?.roadState?.(id);
+    return now ? (now.straight ? "straight" : "relay") : undefined;
+  },
+);
 const primaryDestinations = ["Bots", "Computer", "Inbox", "Devices"] as const;
 const codingDestinations = ["Home", "Runs", "Issues", "Files"] as const;
 type Destination = (typeof primaryDestinations)[number] | (typeof codingDestinations)[number];
@@ -128,7 +136,9 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
     const next = await Promise.all(machines.map(async (m) => {
       const prepared = await ensureSupabaseSession(m);
       const result = await probeMachineTier(prepared);
-      return { ...prepared, tier: result.tier, activeEndpoint: result.activeEndpoint, latencyMs: result.latencyMs,
+      // Reached, the computer says where else it can be found, so the phone finds it from the next network too.
+      const road = result.tier === "direct" ? await learnRoad(prepared, result.activeEndpoint) : undefined;
+      return { ...prepared, ...(road !== undefined && { road: road ?? undefined }), tier: result.tier, activeEndpoint: result.activeEndpoint, way: await roadWay(result.activeEndpoint), latencyMs: result.latencyMs,
         online: result.online, lastSeenAt: result.online ? new Date().toISOString() : prepared.lastSeenAt };
     }));
     if (probeId.current !== id) return;
@@ -157,11 +167,13 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
       onPaired={(p) => {
         const same = (m: MachineProfile) => p.id === m.id ||
           (!!p.supabaseMachineId && p.supabaseMachineId === m.supabaseMachineId && p.supabaseUrl === m.supabaseUrl) ||
+          (!!p.road && p.road.id === m.road?.id) || (!!p.cloudId && p.cloudId === m.supabaseMachineId) || (!!m.cloudId && m.cloudId === p.supabaseMachineId) ||
           (!!p.directUrl && p.directUrl === m.directUrl) || (!!p.tailscaleUrl && p.tailscaleUrl === m.tailscaleUrl);
         // Pairing one road again keeps the other one.
         const had = machines.find(same);
         const machine = { ...p,
-          ...(!p.token && had?.token && { token: had.token, directUrl: had.directUrl, tailscaleUrl: had.tailscaleUrl }),
+          ...(p.token && { directUrl: p.directUrl ?? had?.directUrl, tailscaleUrl: p.tailscaleUrl ?? had?.tailscaleUrl, road: p.road ?? had?.road }),
+          ...(!p.token && had?.token && { token: had.token, directUrl: had.directUrl, tailscaleUrl: had.tailscaleUrl, road: had.road, cloudId: had.cloudId }),
           ...(!p.supabaseMachineId && had?.supabaseMachineId && {
             supabaseUrl: had.supabaseUrl, supabaseAnonKey: had.supabaseAnonKey, supabaseMachineId: had.supabaseMachineId,
             supabasePhoneToken: had.supabasePhoneToken, supabaseRefreshToken: had.supabaseRefreshToken, supabaseTokenExpiresAt: had.supabaseTokenExpiresAt,

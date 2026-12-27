@@ -14,6 +14,7 @@ export function Connections({
   status,
   online,
   route,
+  way,
   alerts,
   persona,
   leave,
@@ -27,6 +28,8 @@ export function Connections({
   online: boolean;
   /** The road in use now. */
   route?: "direct" | "cloud";
+  /** Whether that road goes through a relay just now. */
+  way?: "straight" | "relay";
   alerts: () => void;
   persona: () => void;
   leave?: () => void;
@@ -82,7 +85,7 @@ export function Connections({
                 else select(p.id);
               })}
             >
-              <span>{p.name}<small>{p.id === profile.id && route ? (route === "direct" ? "Connected directly" : p.direct ? "Through the cloud, until it is near again" : "Through the cloud") : p.cloud && p.direct ? "Direct and cloud" : p.cloud ? "Through the cloud" : "Direct"}{p.id === profile.id && status !== "Live" ? " · " + status : ""}</small></span>
+              <span>{p.name}<small>{p.id === profile.id && route ? (route === "direct" ? (way === "relay" ? "Connected through a relay that can’t read it" : "Connected directly") : p.direct ? "Through the cloud, until it is near again" : "Through the cloud") : p.cloud && p.direct ? "Direct and cloud" : p.cloud ? "Through the cloud" : "Direct"}{p.id === profile.id && status !== "Live" ? " · " + status : ""}</small></span>
               {profile.id === p.id && <Check size={18} aria-hidden />}
             </button>
           ))}

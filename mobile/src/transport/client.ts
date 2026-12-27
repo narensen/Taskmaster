@@ -41,6 +41,7 @@ import {
   signInSupabasePhone,
   supabaseAuthHeaders,
 } from "../store/machineLogic";
+import type { AppOffer, PageOffer } from "../updateLogic";
 import { isRoad, roadBase, roadWay, type RoadWay } from "./road";
 
 class DaemonError extends Error {
@@ -279,6 +280,13 @@ export class TaskmasterClient {
     }
     const raw = this.machine.directUrl || this.machine.tailscaleUrl;
     return raw ? normalizeBaseUrl(raw) : undefined;
+  }
+
+  /** What the computer has on offer for this app, and where to fetch it. Only over a direct road: the cloud never carries an app. */
+  async appOffer(): Promise<{ base: string; token: string; page?: PageOffer; app?: AppOffer } | null> {
+    const base = this.directBase();
+    if (!this.canDirect() || !base) return null;
+    return { ...(await this.directJson<{ page?: PageOffer; app?: AppOffer }>("/api/phone/app")), base, token: this.machine.token! };
   }
 
   private canDirect(): boolean {

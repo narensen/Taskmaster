@@ -7,8 +7,8 @@ import { phoneSession, phoneSessions } from "../phoneSessions";
 import type { TaskmasterClient, StreamSubscription } from "../transport/client";
 import type { SessionOpenRequest } from "../handoff";
 import type { ThemePalette } from "../theme";
+import { pageWorks, usePage } from "../updates";
 
-const bundle: { html: string } = require("../../phone-shell.json");
 const origin = "https://taskmaster.invalid/";
 const isApp = (url: string) => url === origin || url === origin.slice(0, -1);
 const methods = new Set([
@@ -80,6 +80,7 @@ export function PhoneShell({
   shown?: boolean;
 }) {
   const ref = useRef<WebView>(null);
+  const page = usePage();
   /** The chat the page follows. Its stream is closed while nobody can see the page. */
   const sub = useRef<{ id: number; bot: string; working?: string; stream?: StreamSubscription } | null>(null);
   const desktop = useRef<{ id: number; stream: StreamSubscription } | null>(null);
@@ -188,10 +189,10 @@ export function PhoneShell({
   }).replaceAll("<", "\\u003c");
   const source = useMemo(
     () => ({
-      html: bundle.html.replace("__TM_HOST__", () => hosts),
+      html: page.html.replace("__TM_HOST__", () => hosts),
       baseUrl: origin,
     }),
-    [hosts],
+    [hosts, page],
   );
   function reply(id: number, value?: unknown, error?: string) {
     ref.current?.injectJavaScript(
@@ -253,6 +254,7 @@ export function PhoneShell({
     } else if (methods.has(name) && Number.isSafeInteger(id)) {
       try {
         if (name === "cloudWorkspace") {
+          pageWorks();
           const now = await api.workspace();
           onBots?.(now.bots, now.sessions);
           if (now.route === "cloud") reply(id, now);

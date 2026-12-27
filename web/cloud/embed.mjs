@@ -1,6 +1,6 @@
 // Build the same phone UI into a self-contained, network-independent app shell.
 import { build } from "vite";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 process.env.TM_EMBED = "1";
 const root = fileURLToPath(new URL(".", import.meta.url));
@@ -27,5 +27,6 @@ const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewp
 <style>${style}</style></head><body><div id="root"></div><script>window.tmHost=__TM_HOST__</script><script type="module">${script}</script></body></html>`;
 writeFileSync(
   new URL("../../mobile/phone-shell.json", import.meta.url),
-  JSON.stringify({ html }),
+  // `made` tells a newer page from an older one, and `needs` which apps can show it.
+  JSON.stringify({ made: Date.now(), needs: JSON.parse(readFileSync(new URL("../../mobile/shell-level.json", import.meta.url), "utf8")).level, html }),
 );

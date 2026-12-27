@@ -1929,3 +1929,47 @@ test("a computer that was reached says where else it can be found, and that it s
   assert.equal(await learnRoad(machine, "http://192.168.1.6:4773", answer({})), undefined);
   assert.equal(await learnRoad(machine, "https://cloud.example", async () => { throw new Error("gone"); }), undefined);
 });
+
+test("a fetched page is used only when it is whole, newer and made for this shell", async () => {
+  const { savedPage, startPage, wantsApp, wantsPage } = await import("../src/updateLogic.ts");
+  const raw = (over) => JSON.stringify({ made: 20, needs: 1, html: "<b>__TM_HOST__</b>", ...over });
+  const inside = { made: 10 };
+  assert.equal(savedPage(raw(), inside, 1).made, 20);
+  for (const bad of [null, "", "{", raw({ made: 10 }), raw({ needs: 2 }), raw({ html: "<b></b>" }), raw({ made: "20" })]) {
+    assert.equal(savedPage(bad, inside, 1), null);
+  }
+
+  // Started twice without coming up, it is not started or fetched again. A newer one is.
+  const first = startPage(null, 20);
+  const second = startPage(first, 20);
+  assert.equal(second.tries, 2);
+  assert.equal(startPage(second, 20), "bad");
+  const offer = { made: 20, needs: 1, sign: "x", size: 9 };
+  assert.equal(wantsPage(offer, 10, 1, second), false);
+  assert.equal(wantsPage({ ...offer, made: 30 }, 10, 1, second), true);
+  assert.equal(wantsPage(offer, 10, 1, null), true);
+  assert.equal(wantsPage(offer, 20, 1, null), false);
+  assert.equal(wantsPage({ ...offer, needs: 2 }, 10, 1, null), false);
+  assert.equal(wantsPage(undefined, 10, 1, null), false);
+  const good = { made: 20, tries: 0, good: 20 };
+  assert.equal(startPage(good, 20), good);
+
+  assert.equal(wantsApp({ code: 10, version: "2.12.0", size: 5 }, 9), true);
+  assert.equal(wantsApp({ code: 9, version: "2.11.0", size: 5 }, 9), false);
+  assert.equal(wantsApp({ code: 10, version: "2.12.0", size: 5 }, 9, "10/5"), false);
+  assert.equal(wantsApp({ code: 10, version: "2.12.0", size: 6 }, 9, "10/5"), true);
+});
+
+test("the app offer is asked only over a direct road", async () => {
+  const asked = [];
+  const fetchImpl = async (url, init) => {
+    asked.push([url, init.headers.Authorization]);
+    return new Response(JSON.stringify({ page: { made: 1, needs: 1, sign: "x", size: 1 } }));
+  };
+  const machine = { id: "m", name: "PC", token: "t", tier: "direct", activeEndpoint: "http://127.0.0.1:9", online: true };
+  const offer = await new TaskmasterClient(machine, fetchImpl).appOffer();
+  assert.deepEqual([offer.base, offer.token, offer.page.made], ["http://127.0.0.1:9", "t", 1]);
+  assert.deepEqual(asked, [["http://127.0.0.1:9/api/phone/app", "Bearer t"]]);
+  assert.equal(await new TaskmasterClient({ ...machine, tier: "relay" }, fetchImpl).appOffer(), null);
+  assert.equal(asked.length, 1);
+});

@@ -41,6 +41,16 @@ class TaskmasterLocalVoiceModule : Module() {
     return File(ctx.filesDir, "taskmaster-models")
   }
 
+  private fun apart(promise: Promise, work: () -> Any?) {
+    thread(start = true) {
+      try {
+        promise.resolve(work())
+      } catch (t: Throwable) {
+        promise.reject("UPDATE_ERR", t.message ?: "The update did not work", t)
+      }
+    }
+  }
+
   private fun hasSherpaClass(name: String): Boolean =
     try {
       Class.forName(name)
@@ -52,7 +62,7 @@ class TaskmasterLocalVoiceModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("TaskmasterLocalVoice")
 
-    Events("onVoiceLevel", "onInterimText", "onBargeIn", "onLiveVoice", "onLaunch")
+    Events("onVoiceLevel", "onInterimText", "onBargeIn", "onLiveVoice", "onLaunch", "onInstall")
 
     OnNewIntent {
       if (Launches.ours(it)) {
@@ -69,6 +79,23 @@ class TaskmasterLocalVoiceModule : Module() {
     }
     OnActivityEntersForeground { PhoneRoads.foreground() }
     OnActivityEntersBackground { PhoneRoads.background() }
+
+    AsyncFunction("appBuild") { Updates.build(requireNotNull(appContext.reactContext)) }
+    AsyncFunction("readPage") { Updates.readPage(requireNotNull(appContext.reactContext)) }
+    AsyncFunction("dropPage") { Updates.dropPage(requireNotNull(appContext.reactContext)) }
+    // Both can take minutes, so they get their own thread and leave the module's queue free.
+    AsyncFunction("fetchPage") { base: String, token: String, sign: String, promise: Promise ->
+      apart(promise) { Updates.fetchPage(requireNotNull(appContext.reactContext), base, token, sign) }
+    }
+    AsyncFunction("fetchApp") { base: String, token: String, size: Double, promise: Promise ->
+      apart(promise) { Updates.fetchApp(requireNotNull(appContext.reactContext), base, token, size.toLong()) }
+    }
+    AsyncFunction("waitingApp") { Updates.waiting(requireNotNull(appContext.reactContext)) }
+    AsyncFunction("installApp") { quietly: Boolean, promise: Promise ->
+      apart(promise) {
+        Updates.install(requireNotNull(appContext.reactContext), quietly) { sendEvent("onInstall", mapOf("problem" to it)) }
+      }
+    }
 
     AsyncFunction("takeLaunch") {
       val activity = appContext.currentActivity

@@ -65,6 +65,16 @@ cd mobile && npm run typecheck
 cd mobile && npm run test:logic
 ```
 
+## Updates from your own computer
+
+`scripts/android.sh` builds the Android app, signs it with a key it makes once in `~/.config/taskmaster-phone-key`, and offers it to the phones paired with this computer. Keep a copy of that folder: without the key, phones have to install the app by hand again, and whoever has it can update them. It never goes into the repository.
+
+- **Screens** (`web/cloud`). `scripts/install.sh` builds and signs them on every install. The phone fetches them over a direct road, checks them against the key that signed the app, and shows them the next time it is opened. A page that was started twice and never came up is dropped for the one inside the app.
+- **The app** (`App.tsx`, `src`, `modules`, permissions). Raise `version` and `versionCode` in `app.json` and run `scripts/android.sh`. Phones fetch it on Wi-Fi and show **Install**. After the first such update, Android 12 and newer can put the next ones in place while the app is in the background.
+- **When a page needs a newer app.** A page that calls something `PhoneShell.tsx` did not offer before must raise `level` in `shell-level.json`. Older apps then leave it alone until they are updated.
+
+A build for Google Play must leave out `REQUEST_INSTALL_PACKAGES` and `UPDATE_PACKAGES_WITHOUT_USER_ACTION`, and update through Play.
+
 ## Production updates and bot alerts
 
 The initial install requires a signed Android or iOS build. Expo Go is insufficient for testing remote notifications. Use the same Expo project for the builds and the release workflow.

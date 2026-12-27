@@ -73,7 +73,7 @@ All of it is also there in words, for screen readers and for anyone who turns th
   <img src=".github/readme/phone-inbox.webp" width="31%" alt="Phone: the inbox, where a bot asks before it runs a migration" />
 </p>
 
-The Android app has the same bots, chats, Talk and approvals. Share a link, text or a photo to a bot from any app.
+The Android app has the same bots, chats, Talk and approvals. Share a link, text or a photo to a bot from any app. Built with your own key, it gets its updates from your computer.
 
 Turn on **Settings → Devices → Reach this computer from anywhere** and scan the code once. The phone then finds your computer by its key, over an encrypted [iroh](https://iroh.computer) connection:
 

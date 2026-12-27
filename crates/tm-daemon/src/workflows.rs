@@ -42,9 +42,11 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
-static PENDING_CACHE: LazyLock<
-    Mutex<std::collections::HashMap<PathBuf, (Option<FileStamp>, Option<FileStamp>, bool)>>,
-> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+type PendingWorkflowCache =
+    std::collections::HashMap<PathBuf, (Option<FileStamp>, Option<FileStamp>, bool)>;
+
+static PENDING_CACHE: LazyLock<Mutex<PendingWorkflowCache>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// Notify the workflow supervisor immediately when workflows or executions change.
 pub fn wake_supervisor() {

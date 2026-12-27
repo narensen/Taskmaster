@@ -25,17 +25,18 @@ const LOOP_TICK_SECS: u64 = 5;
 const IDLE_TICK_SECS: u64 = 30;
 const MAX_OUTCOME_CHARS: usize = 260;
 
+type WaitsOpenMap = HashMap<PathBuf, (Option<FileStamp>, bool)>;
+
 static WAIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static WAITS_REV: AtomicU64 = AtomicU64::new(1);
 static WAITS_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
-static WAITS_OPEN_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<FileStamp>, bool)>>> =
-    OnceLock::new();
+static WAITS_OPEN_CACHE: OnceLock<Mutex<WaitsOpenMap>> = OnceLock::new();
 
 fn waits_wake() -> &'static tokio::sync::Notify {
     WAITS_WAKE.get_or_init(tokio::sync::Notify::new)
 }
 
-fn waits_open_cache() -> &'static Mutex<HashMap<PathBuf, (Option<FileStamp>, bool)>> {
+fn waits_open_cache() -> &'static Mutex<WaitsOpenMap> {
     WAITS_OPEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

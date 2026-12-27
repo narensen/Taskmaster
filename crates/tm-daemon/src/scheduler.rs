@@ -201,10 +201,10 @@ fn unix_local_clock(sys_unix: u64) -> Option<WallClock> {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let need_recheck = match guard.as_ref() {
-        Some(c) if c.key.tz_env == tz_env && c.checked_at.elapsed() < Duration::from_secs(30) => false,
-        _ => true,
-    };
+    let need_recheck = !matches!(
+        guard.as_ref(),
+        Some(c) if c.key.tz_env == tz_env && c.checked_at.elapsed() < Duration::from_secs(30)
+    );
     if need_recheck {
         let tz_key = TzKey {
             tz_env,

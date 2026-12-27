@@ -80,9 +80,20 @@ function inlineRegexAt(depth: number): RegExp {
   return re;
 }
 
+const INLINE_CACHE_MAX = 512;
+const inlineCache = new Map<string, ReactNode[]>();
+
 function renderInline(text: string, depth = 0): ReactNode[] {
   if (!text) return [];
   if (!INLINE_HINT_RE.test(text) && !text.includes("www.")) return [text];
+  if (depth === 0 && text.length <= 2048) {
+    const cached = inlineCache.get(text);
+    if (cached) {
+      inlineCache.delete(text);
+      inlineCache.set(text, cached);
+      return cached;
+    }
+  }
   const nodes: ReactNode[] = [];
   const pattern = inlineRegexAt(depth);
   let last = 0;
@@ -196,6 +207,13 @@ function renderInline(text: string, depth = 0): ReactNode[] {
   }
 
   if (last < text.length) nodes.push(text.slice(last));
+  if (depth === 0 && text.length <= 2048) {
+    if (inlineCache.size >= INLINE_CACHE_MAX) {
+      const oldest = inlineCache.keys().next().value;
+      if (oldest !== undefined) inlineCache.delete(oldest);
+    }
+    inlineCache.set(text, nodes);
+  }
   return nodes;
 }
 

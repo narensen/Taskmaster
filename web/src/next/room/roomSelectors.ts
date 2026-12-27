@@ -283,6 +283,7 @@ function sameMarks(a: readonly DayMark[], b: readonly DayMark[]): boolean {
 const dayLineCache = new Map<
   string,
   {
+    botSessions: ComputerSessionSummary[];
     settledKey: string;
     routines: ComputerRoutine[];
     dayBucket: number;
@@ -306,13 +307,17 @@ export function selectRoomDayLine(state: StoreState, botId: string): RoomDayLine
   const botRoutines = getBotRoutines(state.routines, botId);
   const nowMs = Date.now();
   const dayBucket = Math.floor(nowMs / 60_000);
-  const key = settledSessionsKey(botSessions);
   const cached = dayLineCache.get(botId);
+  if (cached && cached.botSessions === botSessions && cached.routines === botRoutines && cached.dayBucket === dayBucket) {
+    return cached.value;
+  }
+  const key = settledSessionsKey(botSessions);
   if (cached && cached.settledKey === key && cached.routines === botRoutines && cached.dayBucket === dayBucket) {
+    cached.botSessions = botSessions;
     return cached.value;
   }
   const value = selectDayLine(botSessions, botRoutines, nowMs);
-  dayLineCache.set(botId, { settledKey: key, routines: botRoutines, dayBucket, value });
+  dayLineCache.set(botId, { botSessions, settledKey: key, routines: botRoutines, dayBucket, value });
   return value;
 }
 

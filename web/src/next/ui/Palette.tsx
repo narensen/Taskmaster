@@ -5,7 +5,7 @@ import { isMac } from "../../desktop";
 import { store, useStore } from "../store/clientStore";
 import { formatPosted } from "../store/humanize";
 import { go } from "../store/router";
-import { DEFAULT_BOT_ID, selectNeeds } from "../store/selectors";
+import { DEFAULT_BOT_ID, selectNeedsCount } from "../store/selectors";
 import { getNextThemePref, setNextThemePref } from "../store/appearance";
 import { BotMark } from "./BotMark";
 
@@ -60,7 +60,7 @@ function PaletteDialog({
   onNewBot: () => void;
 }) {
   const bots = useStore((s) => s.bots);
-  const needsCount = useStore((s) => selectNeeds(s).length);
+  const needsCount = useStore(selectNeedsCount);
   const [query, setQuery] = useState("");
   const [picked, setPicked] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);

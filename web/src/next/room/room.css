@@ -130,7 +130,8 @@
   overflow-anchor: none; overscroll-behavior: contain;
 }
 .tm-room-scroll > .tm-room-column { margin-top: auto; }
-.tm-transcript { display: flex; flex-direction: column; gap: 28px; }
+.tm-transcript { display: block; }
+.tm-transcript > * + * { margin-top: 28px; }
 .tm-older-row { display: flex; justify-content: center; padding-bottom: 4px; }
 .tm-turn { display: flex; flex-direction: column; gap: 12px; animation: tm-turn-in var(--dur-fast) var(--ease-out); }
 /* Settled turns clip at their edge. The room at the sides keeps focus rings whole. */

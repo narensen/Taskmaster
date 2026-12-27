@@ -28,7 +28,44 @@ import { CheckedFoot } from "./CheckedFoot";
 import { restWhenFar } from "./farTurns";
 import { LiveWork, StreamingReply } from "./LiveWork";
 import { RoutineForm } from "./RoutineForm";
-import { sameTurnSlice, selectTurnSlice, useRoomStore } from "./roomSelectors";
+import { getSessionByIdMap, sameTurnSlice, selectTurnSlice, useRoomStore } from "./roomSelectors";
+
+/** Isolated peer header so non-peer turns never subscribe to the global bots list. */
+const PeerDivider = memo(function PeerDivider({
+  src,
+  createdAt,
+}: {
+  src: Pick<ComputerSession, "origin" | "title">;
+  createdAt?: number;
+}) {
+  const bots = useStore((s) => s.bots);
+  const peerInfo = useMemo(() => resolvePeerSession(src, bots), [src, bots]);
+  return (
+    <div className="tm-origin-divider" data-testid="peer-divider">
+      <span className="tm-origin-line" aria-hidden />
+      <span className="tm-origin-label">
+        {isPeerReply(src) ? "Reply from " : "Asked by "}
+        {peerInfo.peerBot ? (
+          <button
+            type="button"
+            className="tm-peer-link"
+            onClick={() => {
+              const target = peerInfo.peerBot!.id;
+              go(target === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(target)}`);
+            }}
+          >
+            {peerInfo.peerName}
+          </button>
+        ) : (
+          peerInfo.peerName
+        )}
+        {peerInfo.suffix}
+        {createdAt ? ` · ${formatClock(createdAt * 1000)}` : ""}
+      </span>
+      <span className="tm-origin-line" aria-hidden />
+    </div>
+  );
+});
 
 const EMPTY_CHECKS: { text: string; state: CheckState }[] = [];
 const EMPTY_NOTICES: SessionNotice[] = [];
@@ -64,7 +101,6 @@ export const TurnItem = memo(function TurnItem({
     useCallback((s) => selectTurnSlice(s, botId, sessionId), [botId, sessionId]),
     sameTurnSlice,
   );
-  const bots = useStore((s) => s.bots);
 
   const turn: ComputerSession | null = detail ?? null;
   const status = turn?.status ?? summary?.status ?? "done";
@@ -78,25 +114,21 @@ export const TurnItem = memo(function TurnItem({
     return list.length === 0 ? EMPTY_CHECKS : list;
   }, [isSettled, verification]);
 
-  const peerInfo = useMemo(() => {
-    const src = turn ?? summary;
-    if (!src || !isPeerSession(src)) return null;
-    return resolvePeerSession(src, bots);
-  }, [turn, summary, bots]);
-
   const turnRef = useRef<HTMLElement>(null);
   const there = Boolean(summary);
   useEffect(() => {
     if (isSettled && there && turnRef.current) return restWhenFar(turnRef.current);
   }, [isSettled, there]);
 
-  // Once per finished turn: at most four look-ups among the sessions already loaded.
-  const again = useMemo(() => (isSettled && summary ? askedFor(summary, store.getState().sessions) : null), [isSettled, summary]);
+  // Once per finished turn: at most four O(1) map look-ups among the sessions already loaded.
+  const again = useMemo(() => (isSettled && summary ? askedFor(summary, getSessionByIdMap(store.getState().sessions)) : null), [isSettled, summary]);
 
   if (!summary) return null;
 
-  const nonUser = isNonUserSession(turn ?? summary);
-  const botFirst = isBotFirst(turn ?? summary);
+  const src = turn ?? summary;
+  const peer = isPeerSession(src);
+  const nonUser = isNonUserSession(src);
+  const botFirst = isBotFirst(src);
   const notices = turn?.notices ?? summary.notices ?? EMPTY_NOTICES;
   const steers = turn?.job?.steers ?? EMPTY_STEERS;
   const asides = turn?.job?.asides ?? EMPTY_ASIDES;
@@ -177,30 +209,8 @@ export const TurnItem = memo(function TurnItem({
             </time>
           ) : null}
         </header>
-      ) : peerInfo ? (
-        <div className="tm-origin-divider" data-testid="peer-divider">
-          <span className="tm-origin-line" aria-hidden />
-          <span className="tm-origin-label">
-            {isPeerReply(turn ?? summary) ? "Reply from " : "Asked by "}
-            {peerInfo.peerBot ? (
-              <button
-                type="button"
-                className="tm-peer-link"
-                onClick={() => {
-                  const target = peerInfo.peerBot!.id;
-                  go(target === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(target)}`);
-                }}
-              >
-                {peerInfo.peerName}
-              </button>
-            ) : (
-              peerInfo.peerName
-            )}
-            {peerInfo.suffix}
-            {summary.created_at ? ` · ${formatClock(summary.created_at * 1000)}` : ""}
-          </span>
-          <span className="tm-origin-line" aria-hidden />
-        </div>
+      ) : peer ? (
+        <PeerDivider src={src} createdAt={summary.created_at} />
       ) : nonUser ? (
         <div className="tm-origin-divider" data-testid="scheduled-divider">
           <span className="tm-origin-line" aria-hidden />

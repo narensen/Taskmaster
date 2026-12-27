@@ -14,3 +14,17 @@ export function useSessionStream(sessionId: string): StreamSlice {
   const getSnapshot = useCallback(() => store.getStream(sessionId), [sessionId]);
   return useSyncExternalStore(subscribe, getSnapshot);
 }
+
+/** Subscribe only to streamed reply text so thought deltas never re-render the markdown body. */
+export function useSessionStreamText(sessionId: string): string {
+  const subscribe = useCallback((cb: () => void) => store.subscribeStream(sessionId, cb), [sessionId]);
+  const getSnapshot = useCallback(() => store.getStream(sessionId).text, [sessionId]);
+  return useSyncExternalStore(subscribe, getSnapshot);
+}
+
+/** Subscribe only to streamed thought text so reply text deltas never re-render the thought cloud. */
+export function useSessionStreamThought(sessionId: string): string {
+  const subscribe = useCallback((cb: () => void) => store.subscribeStream(sessionId, cb), [sessionId]);
+  const getSnapshot = useCallback(() => store.getStream(sessionId).thought, [sessionId]);
+  return useSyncExternalStore(subscribe, getSnapshot);
+}

@@ -1,6 +1,6 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Bot } from "../../api";
-import { normalizeBotId, selectBotRailStatus } from "../store/selectors";
+import { indexSessionsByBot, selectBotRailStatus } from "../store/selectors";
 import { useAppearance } from "../store/appearance";
 import { store, useStore } from "../store/clientStore";
 import { botPalette } from "../store/humanize";
@@ -26,15 +26,25 @@ const Pulse = memo(function Pulse({ id, world }: { id: string; world: World }) {
   useEffect(() => {
     world.setState(id, status.state);
     const { sessions, sessionDetails } = store.getState();
-    const mine = sessions.filter((s) => normalizeBotId(s.bot_id) === id && s.origin !== "checkin");
-    const statusOf = (s: (typeof mine)[number]) => sessionDetails[s.id]?.status ?? s.status;
+    const list = indexSessionsByBot(sessions).get(id) ?? [];
+    const statusOf = (s: (typeof list)[number]) => sessionDetails[s.id]?.status ?? s.status;
     if (status.state === "working") {
-      running.current = mine.findLast((s) => statusOf(s) === "running")?.id ?? null;
+      let found: string | null = null;
+      for (let i = list.length - 1; i >= 0; i--) {
+        const s = list[i]!;
+        if (s.origin !== "checkin" && statusOf(s) === "running") {
+          found = s.id;
+          break;
+        }
+      }
+      running.current = found;
       return;
     }
     // Paper flies only for a job that this page saw running and that is now done.
-    const last = mine.find((s) => s.id === running.current);
+    const prevId = running.current;
     running.current = null;
+    if (!prevId) return;
+    const last = list.find((s) => s.id === prevId && s.origin !== "checkin");
     if (last && statusOf(last) === "done") world.celebrate(id);
   }, [world, id, status.state]);
   return null;
@@ -54,9 +64,16 @@ const IslandLabel = memo(function IslandLabel({ bot, onPick, place }: { bot: Bot
 const Mull = memo(function Mull({ id, world }: { id: string; world: World }) {
   const spot = useRef<HTMLDivElement>(null);
   const word = useStore(useCallback((s) => {
-    const run = s.sessions.findLast((x) => normalizeBotId(x.bot_id) === id && (s.sessionDetails[x.id]?.status ?? x.status) === "running");
-    const step = run && s.sessionDetails[run.id]?.steps?.at(-1);
-    return step ? stepWord(humanizeStep(step.tool, step.summary)) : "";
+    const list = indexSessionsByBot(s.sessions).get(id);
+    if (!list) return "";
+    for (let i = list.length - 1; i >= 0; i--) {
+      const x = list[i]!;
+      if ((s.sessionDetails[x.id]?.status ?? x.status) === "running") {
+        const step = s.sessionDetails[x.id]?.steps?.at(-1);
+        return step ? stepWord(humanizeStep(step.tool, step.summary)) : "";
+      }
+    }
+    return "";
   }, [id]));
   const musing = useMusing(!word);
   useEffect(() => {
@@ -97,7 +114,33 @@ export const WorldStage = memo(function WorldStage({
   onPick?: (id: string) => void;
   onWorld?: (world: World | null) => void;
 }) {
-  const runs = useSyncExternalStore(subscribeWorld, worldRuns);
+  const storeReady = useStore((s) => s.ready);
+  const roomPainted = useStore(
+    useCallback(
+      (s) => {
+        if (!s.ready) return false;
+        const list = indexSessionsByBot(s.sessions).get(botId);
+        if (!list || list.length === 0) return true;
+        const latest = list[list.length - 1];
+        return Boolean(latest && s.sessionDetails[latest.id]);
+      },
+      [botId],
+    ),
+  );
+  const [stageReady, setStageReady] = useState(() => loaded !== null);
+  useEffect(() => {
+    if (stageReady || !storeReady) return;
+    // Let the initial room's first turns paint before WebGL2 + PMREM init runs (capped at 150 ms for slow remotes).
+    if (roomPainted) {
+      const raf = requestAnimationFrame(() => setStageReady(true));
+      return () => cancelAnimationFrame(raf);
+    }
+    const timer = window.setTimeout(() => setStageReady(true), 150);
+    return () => window.clearTimeout(timer);
+  }, [stageReady, storeReady, roomPainted]);
+
+  const getRuns = useCallback(() => (stageReady ? worldRuns() : false), [stageReady]);
+  const runs = useSyncExternalStore(subscribeWorld, getRuns);
   const { resolvedTheme, reducedMotion } = useAppearance();
   const bots = useStore((s) => s.bots);
   const host = useRef<HTMLDivElement>(null);
@@ -127,14 +170,18 @@ export const WorldStage = memo(function WorldStage({
     };
   }, [runs, onWorld]);
 
+  const worldBots = useMemo(
+    () =>
+      bots.map((b) => {
+        const p = botPalette(b);
+        return { id: b.id, shape: p.shape, body: p.body, accent: p.accent };
+      }),
+    [bots],
+  );
+
   // Order matters here: the bots and the light come before the camera.
   useEffect(() => world?.setStill(reducedMotion), [world, reducedMotion]);
-  useEffect(() => {
-    world?.setBots(bots.map((b) => {
-      const p = botPalette(b);
-      return { id: b.id, shape: p.shape, body: p.body, accent: p.accent };
-    }));
-  }, [world, bots]);
+  useEffect(() => world?.setBots(worldBots), [world, worldBots]);
   useEffect(() => world?.focus(botId), [world, botId]);
   useEffect(() => world?.setTheme(resolvedTheme), [world, resolvedTheme]);
   useEffect(() => world?.setMode(mode), [world, mode]);

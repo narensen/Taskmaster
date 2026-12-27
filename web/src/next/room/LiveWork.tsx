@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ComputerSession } from "../../api";
-import { useSessionStream } from "../store/clientStore";
+import { useSessionStreamText, useSessionStreamThought } from "../store/clientStore";
 import { formatElapsed, humanizeStep, streamedText, withoutSilentWord } from "../store/humanize";
 import { Cloud, ThoughtLine } from "./ThoughtCloud";
 import { NextMarkdown } from "../ui/NextMarkdown";
@@ -71,8 +71,8 @@ function estimateDurationSec(turn: ComputerSession): number | null {
 
 /** Isolated thought reader so streamed thoughts never re-render the rest of the transcript. */
 function LiveThought({ sessionId, fallback }: { sessionId: string; fallback?: string }) {
-  const stream = useSessionStream(sessionId);
-  const text = streamedText(stream.thought || fallback || "").trim();
+  const thought = useSessionStreamThought(sessionId);
+  const text = streamedText(thought || fallback || "").trim();
   if (!text) return null;
   return <p className="tm-work-thought">{text}</p>;
 }
@@ -85,8 +85,8 @@ export const StreamingReply = memo(function StreamingReply({
   sessionId: string;
   fallback?: string;
 }) {
-  const stream = useSessionStream(sessionId);
-  const text = streamedText(stream.text || fallback || "");
+  const streamText = useSessionStreamText(sessionId);
+  const text = streamedText(streamText || fallback || "");
   if (!text.trim()) return null;
   return (
     <div className="tm-reply is-streaming" data-testid="live-stream-reply">

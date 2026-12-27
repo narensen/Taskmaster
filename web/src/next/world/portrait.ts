@@ -1,6 +1,7 @@
-import { NeutralToneMapping, DirectionalLight, Group, HemisphereLight, PMREMGenerator, PerspectiveCamera, Scene, WebGLRenderer } from "three";
+import { Color, NeutralToneMapping, DirectionalLight, Group, HemisphereLight, PMREMGenerator, PerspectiveCamera, Scene, SRGBColorSpace, Vector4, WebGLRenderer, WebGLRenderTarget, type Texture } from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { BotShape } from "../store/types";
+import { getSharedStage } from "./busy";
 import { Character } from "./character";
 import { REEL_FRAMES, type PortraitPose, type ReelKind } from "./portraits";
 
@@ -30,21 +31,71 @@ async function press(strip: HTMLCanvasElement): Promise<Blob | null> {
   return new Promise((r) => strip.toBlob(r, "image/webp", 0.92));
 }
 
-/** Takes stills and short moves of the bots. Neither costs anything to show or scroll. */
+function makeTarget(w: number, h: number): WebGLRenderTarget {
+  const rt = new WebGLRenderTarget(w, h, {
+    samples: 4,
+    depthBuffer: true,
+    stencilBuffer: false,
+    colorSpace: SRGBColorSpace,
+  });
+  // Opt into Three.js tone mapping + sRGB shader output directly into RGBA8 (matches default framebuffer pixels).
+  (rt as unknown as { isXRRenderTarget: boolean }).isXRRenderTarget = true;
+  return rt;
+}
+
+/** Copy bottom-up WebGL RGBA pixels into a top-down 2D canvas. */
+function blitFlipped(buf: Uint8Array, w: number, h: number, dst: CanvasRenderingContext2D, dstX = 0) {
+  const img = dst.createImageData(w, h);
+  const out = img.data;
+  const rowBytes = w * 4;
+  for (let y = 0; y < h; y++) {
+    const srcOff = (h - 1 - y) * rowBytes;
+    out.set(buf.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+  }
+  dst.putImageData(img, dstX, 0);
+}
+
+/** Takes stills and short moves of the bots. Reuses the world's WebGL context & PMREM when active to avoid a 2nd GPU context. */
 export class Studio {
-  private readonly gl = new WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true });
+  private readonly gl: WebGLRenderer;
+  private readonly ownsGl: boolean;
   private readonly scene = new Scene();
   private readonly camera = new PerspectiveCamera(20, 1, 0.1, 30);
+  private readonly ownEnv: Texture | null;
+  private stillRT: WebGLRenderTarget | null = null;
+  private stillBuf: Uint8Array | null = null;
+  private stillCanvas: HTMLCanvasElement | null = null;
+  private stillCtx: CanvasRenderingContext2D | null = null;
+  private cellRT: WebGLRenderTarget | null = null;
+  private cellBuf: Uint8Array | null = null;
+  private verified = false;
+  private compiled = false;
+  private readonly savedViewport = new Vector4();
+  private readonly savedScissor = new Vector4();
+  private readonly savedClearColor = new Color();
 
   private readonly check = Object.assign(document.createElement("canvas"), { width: 28, height: 28 }).getContext("2d", { willReadFrequently: true })!;
 
   constructor() {
-    this.gl.setSize(PX, PX, false);
-    this.gl.toneMapping = NeutralToneMapping;
-    this.gl.toneMappingExposure = 1.05;
-    const pmrem = new PMREMGenerator(this.gl);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    const shared = getSharedStage();
+    if (shared && !shared.gl.getContext().isContextLost()) {
+      this.gl = shared.gl;
+      this.ownsGl = false;
+      this.ownEnv = null;
+      this.scene.environment = shared.env;
+      // The world context is already warmed and verified.
+      this.verified = true;
+    } else {
+      this.gl = new WebGLRenderer({ alpha: true, antialias: true, stencil: false, preserveDrawingBuffer: true });
+      this.ownsGl = true;
+      this.gl.setSize(PX, PX, false);
+      this.gl.toneMapping = NeutralToneMapping;
+      this.gl.toneMappingExposure = 1.05;
+      const pmrem = new PMREMGenerator(this.gl);
+      this.ownEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      pmrem.dispose();
+      this.scene.environment = this.ownEnv;
+    }
     this.scene.environmentIntensity = 0.6;
     const key = new DirectionalLight("#fff3e0", 2.6);
     key.position.set(-2.5, 4, 5);
@@ -53,26 +104,90 @@ export class Studio {
     this.camera.lookAt(0, 1.0, 0);
   }
 
+  private hasPixels(source: HTMLCanvasElement, sx = 0, sy = 0, sw = source.width, sh = source.height): boolean {
+    this.check.clearRect(0, 0, 28, 28);
+    this.check.drawImage(source, sx, sy, sw, sh, 0, 0, 28, 28);
+    const px = this.check.getImageData(0, 0, 28, 28).data;
+    let solid = 0;
+    for (let i = 3; i < px.length; i += 4) if (px[i]! > 128) solid++;
+    return solid > 28 * 28 * 0.14;
+  }
+
+  private withSharedTarget<T>(rt: WebGLRenderTarget, fn: () => T): T {
+    const gl = this.gl;
+    const prevTarget = gl.getRenderTarget();
+    const prevTone = gl.toneMapping;
+    const prevExp = gl.toneMappingExposure;
+    const prevAutoClear = gl.autoClear;
+    const prevScissorTest = gl.getScissorTest();
+    const prevClearAlpha = gl.getClearAlpha();
+    gl.getClearColor(this.savedClearColor);
+    gl.getViewport(this.savedViewport);
+    gl.getScissor(this.savedScissor);
+    gl.toneMapping = NeutralToneMapping;
+    gl.toneMappingExposure = 1.05;
+    gl.autoClear = true;
+    gl.setScissorTest(false);
+    gl.setRenderTarget(rt);
+    gl.setClearColor(0x000000, 0);
+    try {
+      return fn();
+    } finally {
+      gl.setClearColor(this.savedClearColor, prevClearAlpha);
+      gl.setRenderTarget(prevTarget);
+      gl.setViewport(this.savedViewport);
+      gl.setScissor(this.savedScissor);
+      gl.setScissorTest(prevScissorTest);
+      gl.autoClear = prevAutoClear;
+      gl.toneMapping = prevTone;
+      gl.toneMappingExposure = prevExp;
+    }
+  }
+
   async shoot(shape: BotShape, color: string, pose: PortraitPose): Promise<string | null> {
     const c = new Character(shape, color);
     c.setState(pose, 0);
     for (let i = 0; i < 40; i++) c.update(1, 0.05, -0.55, 0, 0);
     this.scene.add(c.root);
-    await this.gl.compileAsync(this.scene, this.camera);
     let still: string | null = null;
-    // A graphics driver that is still starting up can leave parts out. Such a still is taken again.
-    for (let go = 0; go < 4 && !still; go++) {
-      if (go) await new Promise((r) => setTimeout(r, 120));
-      this.gl.render(this.scene, this.camera);
-      this.check.clearRect(0, 0, 28, 28);
-      this.check.drawImage(this.gl.domElement, 0, 0, 28, 28);
-      const px = this.check.getImageData(0, 0, 28, 28).data;
-      let solid = 0;
-      for (let i = 3; i < px.length; i += 4) if (px[i]! > 128) solid++;
-      if (solid > 28 * 28 * 0.14) still = this.gl.domElement.toDataURL("image/png");
+    try {
+      if (!this.ownsGl) {
+        const rt = (this.stillRT ??= makeTarget(PX, PX));
+        const buf = (this.stillBuf ??= new Uint8Array(PX * PX * 4));
+        const canvas = (this.stillCanvas ??= Object.assign(document.createElement("canvas"), { width: PX, height: PX }));
+        const ctx = (this.stillCtx ??= canvas.getContext("2d")!);
+        if (!this.compiled) {
+          await this.gl.compileAsync(this.scene, this.camera);
+          this.compiled = true;
+        }
+        this.withSharedTarget(rt, () => {
+          this.gl.clear();
+          this.gl.render(this.scene, this.camera);
+          this.gl.readRenderTargetPixels(rt, 0, 0, PX, PX, buf);
+        });
+        blitFlipped(buf, PX, PX, ctx);
+        still = canvas.toDataURL("image/png");
+      } else {
+        await this.gl.compileAsync(this.scene, this.camera);
+        if (this.verified) {
+          this.gl.render(this.scene, this.camera);
+          still = this.gl.domElement.toDataURL("image/png");
+        } else {
+          // A graphics driver that is still starting up can leave parts out. Such a still is taken again.
+          for (let go = 0; go < 4 && !still; go++) {
+            if (go) await new Promise((r) => setTimeout(r, 120));
+            this.gl.render(this.scene, this.camera);
+            if (this.hasPixels(this.gl.domElement)) {
+              this.verified = true;
+              still = this.gl.domElement.toDataURL("image/png");
+            }
+          }
+        }
+      }
+    } finally {
+      this.scene.remove(c.root);
+      c.dispose();
     }
-    this.scene.remove(c.root);
-    c.dispose();
     return still;
   }
 
@@ -92,32 +207,132 @@ export class Studio {
     if (kind === "hello") c.hop(now + 0.04, 0.2);
     if (kind === "done") c.spin(now + 0.04, 0.4);
     this.scene.add(turned);
-    this.gl.setSize(CELL, CELL, false);
-    await this.gl.compileAsync(this.scene, wide);
-    const strip = Object.assign(document.createElement("canvas"), { width: CELL * REEL_FRAMES, height: CELL });
-    const pen = strip.getContext("2d")!;
-    for (let i = 0; i < REEL_FRAMES; i++) {
-      const at = i / REEL_FRAMES;
-      const looks = (kind === "hello" && at > 0.02 && at < 0.66) || (kind === "glance" && at > 0.12 && at < 0.55);
-      this.gl.render(this.scene, wide);
-      pen.drawImage(this.gl.domElement, i * CELL, 0);
-      for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
-      // A few pictures at a time, between the page's own frames.
-      if (i % 4 === 3) await new Promise((r) => setTimeout(r, 12));
+
+    const stripW = CELL * REEL_FRAMES;
+    try {
+      if (!this.ownsGl) {
+        if (!this.compiled) {
+          await this.gl.compileAsync(this.scene, wide);
+          this.compiled = true;
+        }
+        const strip = Object.assign(document.createElement("canvas"), { width: stripW, height: CELL });
+        const pen = strip.getContext("2d")!;
+        const singlePass = this.gl.capabilities.maxTextureSize >= stripW;
+        if (singlePass) {
+          const rt = makeTarget(stripW, CELL);
+          const buf = new Uint8Array(stripW * CELL * 4);
+          try {
+            // Render all 32 frames into one off-screen GPU target and read back once.
+            this.withSharedTarget(rt, () => {
+              this.gl.autoClear = false;
+              this.gl.setScissorTest(true);
+              this.gl.setViewport(0, 0, stripW, CELL);
+              this.gl.setScissor(0, 0, stripW, CELL);
+              this.gl.clear();
+              for (let i = 0; i < REEL_FRAMES; i++) {
+                const at = i / REEL_FRAMES;
+                const looks = (kind === "hello" && at > 0.02 && at < 0.66) || (kind === "glance" && at > 0.12 && at < 0.55);
+                const x = i * CELL;
+                this.gl.setViewport(x, 0, CELL, CELL);
+                this.gl.setScissor(x, 0, CELL, CELL);
+                this.gl.render(this.scene, wide);
+                for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
+              }
+              this.gl.readRenderTargetPixels(rt, 0, 0, stripW, CELL, buf);
+            });
+          } finally {
+            rt.dispose();
+          }
+          blitFlipped(buf, stripW, CELL, pen);
+        } else {
+          const rt = (this.cellRT ??= makeTarget(CELL, CELL));
+          const buf = (this.cellBuf ??= new Uint8Array(CELL * CELL * 4));
+          for (let i = 0; i < REEL_FRAMES; i++) {
+            const at = i / REEL_FRAMES;
+            const looks = (kind === "hello" && at > 0.02 && at < 0.66) || (kind === "glance" && at > 0.12 && at < 0.55);
+            this.withSharedTarget(rt, () => {
+              this.gl.clear();
+              this.gl.render(this.scene, wide);
+              this.gl.readRenderTargetPixels(rt, 0, 0, CELL, CELL, buf);
+            });
+            blitFlipped(buf, CELL, CELL, pen, i * CELL);
+            for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
+            if (i % 8 === 7) await new Promise((r) => setTimeout(r, 8));
+          }
+        }
+        const blob = await press(strip);
+        return blob && URL.createObjectURL(blob);
+      }
+
+      const singlePass = this.gl.capabilities.maxTextureSize >= stripW;
+      if (singlePass) {
+        // Render all 32 frames directly into one WebGL strip canvas so GPU->CPU transfer happens once instead of 32 times.
+        this.gl.setSize(stripW, CELL, false);
+        await this.gl.compileAsync(this.scene, wide);
+        this.gl.autoClear = false;
+        this.gl.setScissorTest(true);
+        this.gl.setViewport(0, 0, stripW, CELL);
+        this.gl.setScissor(0, 0, stripW, CELL);
+        this.gl.clear();
+        for (let i = 0; i < REEL_FRAMES; i++) {
+          const at = i / REEL_FRAMES;
+          const looks = (kind === "hello" && at > 0.02 && at < 0.66) || (kind === "glance" && at > 0.12 && at < 0.55);
+          const x = i * CELL;
+          this.gl.setViewport(x, 0, CELL, CELL);
+          this.gl.setScissor(x, 0, CELL, CELL);
+          this.gl.render(this.scene, wide);
+          for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
+          if (i % 8 === 7) await new Promise((r) => setTimeout(r, 8));
+        }
+        if (!this.verified) {
+          if (!this.hasPixels(this.gl.domElement, 0, 0, CELL, CELL)) return null;
+          this.verified = true;
+        }
+        const blob = await press(this.gl.domElement);
+        return blob && URL.createObjectURL(blob);
+      }
+
+      this.gl.setSize(CELL, CELL, false);
+      await this.gl.compileAsync(this.scene, wide);
+      const strip = Object.assign(document.createElement("canvas"), { width: stripW, height: CELL });
+      const pen = strip.getContext("2d")!;
+      for (let i = 0; i < REEL_FRAMES; i++) {
+        const at = i / REEL_FRAMES;
+        const looks = (kind === "hello" && at > 0.02 && at < 0.66) || (kind === "glance" && at > 0.12 && at < 0.55);
+        this.gl.render(this.scene, wide);
+        pen.drawImage(this.gl.domElement, i * CELL, 0);
+        for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
+        // A few pictures at a time, between the page's own frames.
+        if (i % 4 === 3) await new Promise((r) => setTimeout(r, 12));
+      }
+      if (!this.verified) {
+        if (!this.hasPixels(strip, 0, 0, CELL, CELL)) return null;
+        this.verified = true;
+      }
+      const blob = await press(strip);
+      return blob && URL.createObjectURL(blob);
+    } finally {
+      this.scene.remove(turned);
+      c.dispose();
+      if (this.ownsGl) {
+        this.gl.setScissorTest(false);
+        this.gl.autoClear = true;
+        this.gl.setSize(PX, PX, false);
+        this.gl.setViewport(0, 0, PX, PX);
+      }
     }
-    this.scene.remove(turned);
-    c.dispose();
-    this.gl.setSize(PX, PX, false);
-    const px = pen.getImageData(CELL * 0.35, CELL * 0.35, CELL * 0.3, CELL * 0.3).data;
-    let solid = 0;
-    for (let i = 3; i < px.length; i += 4) if (px[i]! > 128) solid++;
-    if (solid < px.length / 4 / 3) return null;
-    const blob = await press(strip);
-    return blob && URL.createObjectURL(blob);
   }
 
   close() {
-    this.gl.dispose();
-    this.gl.forceContextLoss();
+    this.stillRT?.dispose();
+    this.stillRT = null;
+    this.cellRT?.dispose();
+    this.cellRT = null;
+    this.scene.environment = null;
+    if (this.ownEnv) this.ownEnv.dispose();
+    if (this.ownsGl) {
+      this.gl.dispose();
+      this.gl.forceContextLoss();
+    }
   }
 }

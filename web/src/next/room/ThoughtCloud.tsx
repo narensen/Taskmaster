@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
-import { useSessionStream } from "../store/clientStore";
+import { useSessionStreamThought } from "../store/clientStore";
 import { streamedText } from "../store/humanize";
 import { MUSINGS, thoughtLine } from "../store/thoughtLine";
 import "./thought-cloud.css";
@@ -62,8 +62,8 @@ export function Cloud({ className = "", children }: { className?: string; childr
 
 /** What goes through the bot's head, in one line. Frequency x cardinality: stream flushes x one running turn, over the last 700 characters. */
 export const ThoughtLine = memo(function ThoughtLine({ sessionId, fallback, step }: { sessionId: string; fallback?: string; step: string }) {
-  const stream = useSessionStream(sessionId);
-  const line = useNewest(thoughtLine(streamedText(stream.thought || fallback || "")), step);
+  const rawThought = useSessionStreamThought(sessionId);
+  const line = useNewest(thoughtLine(streamedText(rawThought || fallback || "")), step);
   const musing = useMusing(!line);
   const text = line || `${musing}…`;
   return <span key={text} className="tm-work-current tm-cloud-line" data-testid="thought-line">{text}</span>;

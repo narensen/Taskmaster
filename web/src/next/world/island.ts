@@ -54,16 +54,27 @@ function paint(geo: BufferGeometry, color: Paint, sway: number | ((y: number) =>
   const g = geo;
   g.deleteAttribute("uv");
   // Corners are shared, which keeps an island at a fifth of the points. All parts need an index to be joined.
-  if (!g.index) g.setIndex(Array.from({ length: g.getAttribute("position").count }, (_, i) => i));
+  if (!g.index) {
+    const count = g.getAttribute("position").count;
+    const idx = count > 65535 ? new Uint32Array(count) : new Uint16Array(count);
+    for (let i = 0; i < count; i++) idx[i] = i;
+    g.setIndex(new BufferAttribute(idx, 1));
+  }
   const c = new Color();
   if (typeof color !== "function") c.set(color);
   const p = g.getAttribute("position");
-  const data = new Float32Array(p.count * 3);
-  const wind = new Float32Array(p.count);
-  for (let i = 0; i < p.count; i++) {
-    if (typeof color === "function") color(p.getX(i), p.getY(i), p.getZ(i), c);
-    c.toArray(data, i * 3);
-    wind[i] = typeof sway === "number" ? sway : sway(p.getY(i));
+  const count = p.count;
+  const data = new Float32Array(count * 3);
+  const wind = new Float32Array(count);
+  const dynamicColor = typeof color === "function";
+  const dynamicSway = typeof sway === "function";
+  for (let i = 0; i < count; i++) {
+    if (dynamicColor) color(p.getX(i), p.getY(i), p.getZ(i), c);
+    const j = i * 3;
+    data[j] = c.r;
+    data[j + 1] = c.g;
+    data[j + 2] = c.b;
+    wind[i] = dynamicSway ? sway(p.getY(i)) : sway;
   }
   g.setAttribute("color", new BufferAttribute(data, 3));
   g.setAttribute("sway", new BufferAttribute(wind, 1));
@@ -99,16 +110,26 @@ function slab({ r, y, tall, phase, wob, color, drip = 0, rings = 5, rough = 0, s
   }
   const p = geo.getAttribute("position") as BufferAttribute;
   const row = line.length;
-  for (let i = 0; i < p.count; i++) {
-    const [x, h, z] = [p.getX(i), p.getY(i), p.getZ(i)];
-    const at = i % row;
-    const a = Math.atan2(z, x);
-    let k = coast(a, phase, wob);
-    if (rough && at >= rim - 4) k += rough * (Math.sin(a * 9 + phase * 3 + h * 7) * 0.5 + Math.sin(a * 17 - h * 11) * 0.3);
-    p.setX(i, x * k);
-    p.setZ(i, z * k);
-    // The turf hangs over the soil in soft, uneven tongues.
-    if (drip && at >= rim && at < row - 1) p.setY(i, h - drip * (0.5 + 0.5 * Math.sin(a * 12 + phase + 1.4 * Math.sin(a * 5))) * (at === rim ? 0.6 : 1));
+  // LatheGeometry lays out vertices column-by-column; precompute each column's angle, coast scale, and drip factor once.
+  const cols = AROUND + 1;
+  for (let col = 0; col < cols; col++) {
+    const baseIdx = col * row;
+    const sampleIdx = baseIdx + 1;
+    const a = Math.atan2(p.getZ(sampleIdx), p.getX(sampleIdx));
+    const baseK = coast(a, phase, wob);
+    const dripFactor = drip ? drip * (0.5 + 0.5 * Math.sin(a * 12 + phase + 1.4 * Math.sin(a * 5))) : 0;
+    for (let at = 0; at < row; at++) {
+      const i = baseIdx + at;
+      const x = p.getX(i);
+      const h = p.getY(i);
+      const z = p.getZ(i);
+      let k = baseK;
+      if (rough && at >= rim - 4) k += rough * (Math.sin(a * 9 + phase * 3 + h * 7) * 0.5 + Math.sin(a * 17 - h * 11) * 0.3);
+      p.setX(i, x * k);
+      p.setZ(i, z * k);
+      // The turf hangs over the soil in soft, uneven tongues.
+      if (dripFactor && at >= rim && at < row - 1) p.setY(i, h - dripFactor * (at === rim ? 0.6 : 1));
+    }
   }
   geo.computeVertexNormals();
   closeSeam(geo, AROUND * row, 1, row);
@@ -261,6 +282,56 @@ function build(kind: Prop, r: () => number, accent: Color): BufferGeometry[] {
 /** Where the desk stands. Nothing grows there, or in front of the bot. */
 export const DESK = { x: 1.15, z: 0.3, yaw: -0.5 } as const;
 
+let cachedStaticDesk: BufferGeometry | null = null;
+let cachedAccentDesk: BufferGeometry | null = null;
+
+function staticDeskGeo(): BufferGeometry {
+  if (cachedStaticDesk) return cachedStaticDesk;
+  const wood = new Color("#cf9560");
+  const parts: BufferGeometry[] = [
+    paint(new RoundedBoxGeometry(1.04, 0.085, 0.64, 4, 0.04).translate(0, 0.62, 0), wood),
+    paint(new RoundedBoxGeometry(0.9, 0.07, 0.05, 2, 0.02).translate(0, 0.55, -0.24), "#b57c4b"),
+    ...[-0.43, 0.43].flatMap((x) => [-0.23, 0.23].map((z) => paint(new CylinderGeometry(0.04, 0.026, 0.6, 14).translate(x, 0.3, z), "#a86e45"))),
+    paint(new RoundedBoxGeometry(0.76, 0.52, 0.08, 5, 0.04).translate(0.02, 1.05, -0.1), "#fbf4e8"),
+    paint(new RoundedBoxGeometry(0.34, 0.26, 0.09, 4, 0.04).translate(0.02, 1.02, -0.15), "#e6d9c5"),
+    paint(new CylinderGeometry(0.04, 0.055, 0.16, 16).translate(0.02, 0.74, -0.12), "#e6d9c5"),
+    paint(new CylinderGeometry(0.14, 0.15, 0.022, 28).translate(0.02, 0.672, -0.1), "#efe4d2"),
+    paint(new RoundedBoxGeometry(0.46, 0.03, 0.17, 3, 0.014).translate(-0.02, 0.68, 0.17), "#f3e9d9"),
+    // Three rows of keys (except the bottom-right accent key).
+    ...[0, 1, 2].flatMap((k) =>
+      Array.from({ length: 9 }, (_, i) =>
+        i === 8 && k === 2 ? null : paint(new RoundedBoxGeometry(0.038, 0.016, 0.036, 1, 0.006).translate(-0.21 + i * 0.047, 0.7, 0.12 + k * 0.048), "#fffaf0"),
+      ).filter((g): g is BufferGeometry => g !== null),
+    ),
+  ];
+  for (const g of parts) g.rotateY(DESK.yaw).translate(DESK.x, 0, DESK.z);
+  cachedStaticDesk = mergeGeometries(parts, false)!;
+  for (const g of parts) g.dispose();
+  return cachedStaticDesk;
+}
+
+function accentDeskGeo(accent: Color): BufferGeometry {
+  if (!cachedAccentDesk) {
+    const parts: BufferGeometry[] = [
+      paint(new RoundedBoxGeometry(0.038, 0.016, 0.036, 1, 0.006).translate(-0.21 + 8 * 0.047, 0.7, 0.12 + 2 * 0.048), "#ffffff"),
+      paint(new LatheGeometry([[0, 0], [0.045, 0], [0.052, 0.012], [0.054, 0.11], [0.046, 0.112], [0.043, 0.03], [0, 0.026]].map(([x, y]) => new Vector2(x, y)), 24).translate(0.4, 0.665, 0.14), "#ffffff"),
+      paint(new TorusGeometry(0.03, 0.009, 8, 18).translate(0.462, 0.725, 0.14), "#ffffff"),
+    ];
+    for (const g of parts) g.rotateY(DESK.yaw).translate(DESK.x, 0, DESK.z);
+    cachedAccentDesk = mergeGeometries(parts, false)!;
+    for (const g of parts) g.dispose();
+  }
+  const copy = cachedAccentDesk.clone();
+  const col = copy.getAttribute("color") as BufferAttribute;
+  const arr = col.array as Float32Array;
+  for (let i = 0; i < arr.length; i += 3) {
+    arr[i] = accent.r;
+    arr[i + 1] = accent.g;
+    arr[i + 2] = accent.b;
+  }
+  return copy;
+}
+
 function clear(x: number, z: number, r: number) {
   if (Math.hypot(x + 0.35, z) < 1.05 + r) return false;
   if (Math.hypot(x - DESK.x, z - DESK.z) < 0.85 + r) return false;
@@ -299,40 +370,52 @@ export function buildIsland(shape: BotShape, accentHex: string, id: string): Bui
   }
 
   // The desk the bot works at.
-  const wood = new Color("#cf9560");
   const cos = Math.cos(DESK.yaw);
   const sin = Math.sin(DESK.yaw);
   const onDesk = (x: number, z: number): [number, number] => [DESK.x + x * cos + z * sin, DESK.z - x * sin + z * cos];
-  const desk: BufferGeometry[] = [
-    paint(new RoundedBoxGeometry(1.04, 0.085, 0.64, 4, 0.04).translate(0, 0.62, 0), wood),
-    paint(new RoundedBoxGeometry(0.9, 0.07, 0.05, 2, 0.02).translate(0, 0.55, -0.24), "#b57c4b"),
-    ...[-0.43, 0.43].flatMap((x) => [-0.23, 0.23].map((z) => paint(new CylinderGeometry(0.04, 0.026, 0.6, 14).translate(x, 0.3, z), "#a86e45"))),
-    paint(new RoundedBoxGeometry(0.76, 0.52, 0.08, 5, 0.04).translate(0.02, 1.05, -0.1), "#fbf4e8"),
-    paint(new RoundedBoxGeometry(0.34, 0.26, 0.09, 4, 0.04).translate(0.02, 1.02, -0.15), "#e6d9c5"),
-    paint(new CylinderGeometry(0.04, 0.055, 0.16, 16).translate(0.02, 0.74, -0.12), "#e6d9c5"),
-    paint(new CylinderGeometry(0.14, 0.15, 0.022, 28).translate(0.02, 0.672, -0.1), "#efe4d2"),
-    paint(new RoundedBoxGeometry(0.46, 0.03, 0.17, 3, 0.014).translate(-0.02, 0.68, 0.17), "#f3e9d9"),
-    // Three rows of keys.
-    ...[0, 1, 2].flatMap((k) => Array.from({ length: 9 }, (_, i) => paint(new RoundedBoxGeometry(0.038, 0.016, 0.036, 1, 0.006).translate(-0.21 + i * 0.047, 0.7, 0.12 + k * 0.048), i === 8 && k === 2 ? accent : "#fffaf0"))),
-    // A mug with a handle.
-    paint(new LatheGeometry([[0, 0], [0.045, 0], [0.052, 0.012], [0.054, 0.11], [0.046, 0.112], [0.043, 0.03], [0, 0.026]].map(([x, y]) => new Vector2(x, y)), 24).translate(0.4, 0.665, 0.14), accent),
-    paint(new TorusGeometry(0.03, 0.009, 8, 18).translate(0.462, 0.725, 0.14), accent),
-  ];
-  for (const g of desk) list.push(g.rotateY(DESK.yaw).translate(DESK.x, 0, DESK.z));
+  list.push(staticDeskGeo().clone(), accentDeskGeo(accent));
 
   // The ground is darker where something stands on it, and drifts a little in colour.
   const feet = [-0.43, 0.43].flatMap((x) => [-0.23, 0.23].map((z) => onDesk(x, z)));
+  const takenCheck = taken.map(([tx, tz, w]) => {
+    const rad = w * 1.5 + 0.05;
+    return [tx, tz, rad, rad * rad, w > 0.1 ? 0.75 : 0.32] as const;
+  });
   const base = tint(land.ground);
   const deepTone = base.clone().multiplyScalar(0.72).lerp(accent, 0.05);
   const pale = base.clone().lerp(new Color("#ffffff"), 0.16);
   const ground: Paint = (x, _y, z, out) => {
     let dark = 0;
-    for (const [tx, tz, w] of taken) {
-      const d = Math.hypot(x - tx, z - tz) / (w * 1.5 + 0.05);
-      if (d < 1) dark = Math.max(dark, (1 - d) ** 2 * (w > 0.1 ? 0.75 : 0.32));
+    for (let i = 0; i < takenCheck.length; i++) {
+      const [tx, tz, rad, rad2, strength] = takenCheck[i]!;
+      const dx = x - tx;
+      const dz = z - tz;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < rad2) {
+        const t = 1 - Math.sqrt(d2) / rad;
+        const v = t * t * strength;
+        if (v > dark) dark = v;
+      }
     }
-    for (const [fx, fz] of feet) dark = Math.max(dark, Math.max(0, 1 - Math.hypot(x - fx, z - fz) / 0.18) ** 2 * 0.6);
-    dark = Math.max(dark, Math.max(0, 1 - Math.hypot(x - DESK.x, z - DESK.z) / 0.8) ** 2 * 0.32);
+    for (let i = 0; i < feet.length; i++) {
+      const [fx, fz] = feet[i]!;
+      const dx = x - fx;
+      const dz = z - fz;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < 0.0324) {
+        const t = 1 - Math.sqrt(d2) / 0.18;
+        const v = t * t * 0.6;
+        if (v > dark) dark = v;
+      }
+    }
+    const ddx = x - DESK.x;
+    const ddz = z - DESK.z;
+    const dd2 = ddx * ddx + ddz * ddz;
+    if (dd2 < 0.64) {
+      const t = 1 - Math.sqrt(dd2) / 0.8;
+      const v = t * t * 0.32;
+      if (v > dark) dark = v;
+    }
     const drift = Math.sin(x * 1.9 + phase) * Math.sin(z * 2.3 - phase) + 0.5 * Math.sin(x * 4.1 - z * 3.3 + phase * 2);
     out.copy(base).lerp(pale, Math.max(0, drift) * 0.5).lerp(deepTone, Math.max(0, -drift) * 0.14).lerp(deepTone, dark);
   };

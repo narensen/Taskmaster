@@ -51,16 +51,17 @@ export const LivingMark = memo(function LivingMark({ bot, state, size = 34 }: { 
     if (!row || reducedMotion) return;
     const hello = (e: PointerEvent) => e.pointerType !== "touch" && setOnce((now) => (now === "done" ? now : "hello"));
     row.addEventListener("pointerenter", hello);
-    // Taken ahead of the first visit, once the page has settled.
-    const ahead = window.setTimeout(() => {
-      wantReel(shape, body, "hello");
-      wantReel(shape, body, "done");
-    }, 3500);
     return () => {
       row.removeEventListener("pointerenter", hello);
-      window.clearTimeout(ahead);
     };
-  }, [reducedMotion, shape, body]);
+  }, [reducedMotion]);
+
+  // Only warm the "done" reel for bots currently working, since only working bots can transition to done.
+  useEffect(() => {
+    if (state !== "working" || reducedMotion) return;
+    const ahead = window.setTimeout(() => wantReel(shape, body, "done"), 1200);
+    return () => window.clearTimeout(ahead);
+  }, [state, reducedMotion, shape, body]);
 
   useEffect(() => {
     const el = root.current;

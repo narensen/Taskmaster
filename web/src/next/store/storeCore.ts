@@ -940,13 +940,39 @@ export class StoreCore {
     }
   }
 
+  /** Trim expanded history window when leaving a room; details remain cached so scrolling up is instant. */
+  leaveRoom(botId: string) {
+    const id = normalizeBotId(botId);
+    if (this.activeRoomBotId === id) this.activeRoomBotId = null;
+    if ((this.state.loadedCountByBot[id] ?? PAGE_SIZE) > PAGE_SIZE) {
+      // Only RoomView reads loadedCountByBot[id] and it is unmounting; update state silently to avoid a synchronous unmount re-render.
+      this.state = {
+        ...this.state,
+        loadedCountByBot: { ...this.state.loadedCountByBot, [id]: PAGE_SIZE },
+      };
+    }
+  }
+
   async loadRoom(botId: string) {
     const id = normalizeBotId(botId);
-    if (this.activeRoomBotId !== id && this.state.ready) void this.refreshWaits();
+    const prevId = this.activeRoomBotId;
+    if (!this.state.ready) {
+      this.activeRoomBotId = id;
+      return;
+    }
+    if (prevId !== id) void this.refreshWaits();
     this.activeRoomBotId = id;
     const count = this.state.loadedCountByBot[id] ?? PAGE_SIZE;
-    if (this.state.loadedCountByBot[id] === undefined) {
-      this.setState((prev) => ({ ...prev, loadedCountByBot: { ...prev.loadedCountByBot, [id]: count } }));
+    const needsTrimPrev = prevId !== null && prevId !== id && (this.state.loadedCountByBot[prevId] ?? PAGE_SIZE) > PAGE_SIZE;
+    if (this.state.loadedCountByBot[id] === undefined || needsTrimPrev) {
+      this.setState((prev) => {
+        const nextCounts = { ...prev.loadedCountByBot };
+        if (nextCounts[id] === undefined) nextCounts[id] = count;
+        if (prevId && prevId !== id && (nextCounts[prevId] ?? PAGE_SIZE) > PAGE_SIZE) {
+          nextCounts[prevId] = PAGE_SIZE;
+        }
+        return { ...prev, loadedCountByBot: nextCounts };
+      });
     }
     void this.refreshBotWork(id);
     const list = indexSessionsByBot(this.state.sessions).get(id) ?? [];

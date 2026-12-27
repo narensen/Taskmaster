@@ -66,13 +66,25 @@ const CodeBlock = memo(function CodeBlock({ lang, code }: { lang: string; code: 
 });
 
 const INLINE_HINT_RE = /[*~`[:/]/;
+const INLINE_SOURCE =
+  "(!\\[([^\\]\\n]*)\\]\\(((?:https?:\\/\\/|data:image\\/)[^\\s)]+)\\)|\\*\\*([^*\\n]+?)\\*\\*|\\*([^*\\n]+?)\\*|~~([^~\\n]+?)~~|`([^`\\n]+?)`|\\[([^\\]\\n]+)\\]\\(([^\\s)]+)\\)|((?:https?:\\/\\/|file:\\/\\/\\/|www\\.)[^\\s<>()]+)|((?:~\\/|\\/(?:home|Users|tmp|var|opt|etc|mnt|media|srv|usr|Volumes)\\/)[^\\s<>()'\"`]+))";
+const INLINE_RE_POOL: RegExp[] = [];
 
-function renderInline(text: string): ReactNode[] {
+function inlineRegexAt(depth: number): RegExp {
+  let re = INLINE_RE_POOL[depth];
+  if (!re) {
+    re = new RegExp(INLINE_SOURCE, "g");
+    INLINE_RE_POOL[depth] = re;
+  }
+  re.lastIndex = 0;
+  return re;
+}
+
+function renderInline(text: string, depth = 0): ReactNode[] {
   if (!text) return [];
   if (!INLINE_HINT_RE.test(text) && !text.includes("www.")) return [text];
   const nodes: ReactNode[] = [];
-  const pattern =
-    /(!\[([^\]\n]*)\]\(((?:https?:\/\/|data:image\/)[^\s)]+)\)|\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|~~([^~\n]+?)~~|`([^`\n]+?)`|\[([^\]\n]+)\]\(([^\s)]+)\)|((?:https?:\/\/|file:\/\/\/|www\.)[^\s<>()]+)|((?:~\/|\/(?:home|Users|tmp|var|opt|etc|mnt|media|srv|Volumes)\/)[^\s<>()'"`]+))/g;
+  const pattern = inlineRegexAt(depth);
   let last = 0;
   let key = 0;
   let match: RegExpExecArray | null;
@@ -82,7 +94,7 @@ function renderInline(text: string): ReactNode[] {
     if (match[2] !== undefined && match[3] !== undefined) {
       nodes.push(<img key={key++} src={match[3]} alt={match[2] || "Image"} className="tm-md-img" loading="lazy" />);
     } else if (match[4] !== undefined) {
-      nodes.push(<strong key={key++}>{renderInline(match[4])}</strong>);
+      nodes.push(<strong key={key++}>{renderInline(match[4], depth + 1)}</strong>);
     } else if (match[5] !== undefined) {
       nodes.push(<em key={key++}>{match[5]}</em>);
     } else if (match[6] !== undefined) {

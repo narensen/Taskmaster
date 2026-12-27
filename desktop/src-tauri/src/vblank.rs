@@ -3,15 +3,36 @@
 //! WebKit calls this one: it asks the driver first and only keeps time itself when the driver will not.
 
 use std::ffi::{c_int, c_void};
+use std::num::NonZeroU64;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use gtk::glib::translate::ToGlibPtr;
 
 /// Thousandths of a hertz of the screen the window is on.
 static RATE: AtomicU32 = AtomicU32::new(60_000);
 /// Whether the main window is currently hidden in the background.
 static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Guard disabling GdkFrameTimings refresh-interval backfill if the runtime ABI ever differs.
+static TIMINGS_LAYOUT_OK: AtomicBool = AtomicBool::new(true);
 /// Slow fallback cadence (2 Hz) while hidden so WebKit does not wake 60-240 times/sec.
 const HIDDEN_RATE_MHZ: u32 = 2_000;
+
+/// Mirror of GTK 3.24's ABI-frozen `struct _GdkFrameTimings` (`gdk/gdkframetimings.c`).
+/// Every write is preceded by runtime verification against all five public C getters.
+#[repr(C)]
+struct GdkFrameTimingsLayout {
+    ref_count: u32,
+    _pad: u32,
+    frame_counter: i64,
+    cookie: u64,
+    frame_time: i64,
+    drawn_time: i64,
+    request_time: i64,
+    presentation_time: i64,
+    refresh_interval: i64,
+    predicted_presentation_time: i64,
+}
 
 pub fn set_rate(millihertz: i32) {
     if (24_000..=1_000_000).contains(&millihertz) {
@@ -21,6 +42,93 @@ pub fn set_rate(millihertz: i32) {
 
 pub fn set_hidden(hidden: bool) {
     HIDDEN.store(hidden, Ordering::Relaxed);
+}
+
+/// Enable zero-copy hardware DMA-BUF presentation on NVIDIA Wayland unless the user overrode it.
+/// Without this, WebKitGTK 2.52 falls back to Shared Memory (`wl_shm`) on NVIDIA and copies the
+/// entire framebuffer through the CPU every frame. Pairing with `GDK_GL=always` keeps the Wayland
+/// surface on EGL from frame 0 so GTK3 never mixes `wl_shm` commits with explicit syncobj state.
+pub fn should_enable_nvidia_wayland_dmabuf(
+    has_nvidia: bool,
+    wayland_display: Option<&str>,
+    gdk_backend: Option<&str>,
+    disable_dmabuf: Option<&str>,
+    force_dmabuf: Option<&str>,
+) -> bool {
+    if !has_nvidia {
+        return false;
+    }
+    if wayland_display.is_none_or(|v| v.trim().is_empty()) {
+        return false;
+    }
+    if gdk_backend.is_some_and(|b| b.split(',').next().is_some_and(|first| first.trim().eq_ignore_ascii_case("x11"))) {
+        return false;
+    }
+    if disable_dmabuf.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        return false;
+    }
+    force_dmabuf.is_none()
+}
+
+fn rate_to_interval_us(rate_mhz: u32, hidden: bool) -> Option<i64> {
+    if hidden || rate_mhz <= 60_000 {
+        return None;
+    }
+    Some(1_000_000_000i64 / i64::from(rate_mhz))
+}
+
+/// On Wayland with EGL (`GDK_GL=always` / `gdk_cairo_draw_from_gl`), GTK 3.24 commits via
+/// `eglSwapBuffers` without attaching a `wl_surface.frame` callback, leaving
+/// `GdkFrameTimings.refresh_interval == 0` so `GdkFrameClockIdle` caps presentation at 60 Hz
+/// (16667 us). Backfilling the monitor's true interval after paint unlocks native high-refresh
+/// pacing (e.g. 120-240 Hz). Frequency x cardinality: 1 window x painted frames, O(1).
+pub fn sync_frame_clock_interval(clock: &gtk::gdk::FrameClock) {
+    if !TIMINGS_LAYOUT_OK.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(interval_us) = rate_to_interval_us(
+        RATE.load(Ordering::Relaxed),
+        HIDDEN.load(Ordering::Relaxed),
+    ) else {
+        return;
+    };
+    let Some(timings) = clock.current_timings() else {
+        return;
+    };
+    if timings.refresh_interval().is_some() {
+        return;
+    }
+    let fc = timings.frame_counter();
+    let ft = timings.frame_time();
+    if fc <= 0 || ft <= 0 {
+        return;
+    }
+    let pt = timings.presentation_time().map_or(0, NonZeroU64::get) as i64;
+    let ppt = timings.predicted_presentation_time().map_or(0, NonZeroU64::get) as i64;
+
+    let raw_ptr: *mut gtk::gdk::ffi::GdkFrameTimings = timings.to_glib_none().0;
+    let ptr = raw_ptr.cast::<GdkFrameTimingsLayout>();
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` is valid for the lifetime of `timings` (ref-counted GdkFrameTimings), and we
+    // verify all five public getter fields match before writing `refresh_interval`.
+    unsafe {
+        let layout = &mut *ptr;
+        if layout.frame_counter != fc
+            || layout.frame_time != ft
+            || layout.presentation_time != pt
+            || layout.refresh_interval != 0
+            || layout.predicted_presentation_time != ppt
+        {
+            TIMINGS_LAYOUT_OK.store(false, Ordering::Relaxed);
+            return;
+        }
+        layout.refresh_interval = interval_us;
+    }
+    if timings.refresh_interval().map(NonZeroU64::get) != Some(interval_us as u64) {
+        TIMINGS_LAYOUT_OK.store(false, Ordering::Relaxed);
+    }
 }
 
 fn effective_rate(rate_mhz: u32, hidden: bool) -> u32 {
@@ -88,5 +196,24 @@ mod tests {
         assert_eq!(super::RATE.load(super::Ordering::Relaxed), 200_000);
         super::set_rate(0);
         assert_eq!(super::RATE.load(super::Ordering::Relaxed), 200_000);
+    }
+
+    #[test]
+    fn rate_to_interval_us_only_backfills_above_60hz_when_visible() {
+        assert_eq!(super::rate_to_interval_us(60_000, false), None);
+        assert_eq!(super::rate_to_interval_us(144_000, false), Some(6_944));
+        assert_eq!(super::rate_to_interval_us(200_000, false), Some(5_000));
+        assert_eq!(super::rate_to_interval_us(200_000, true), None);
+    }
+
+    #[test]
+    fn nvidia_wayland_dmabuf_respects_backend_and_user_overrides() {
+        assert!(super::should_enable_nvidia_wayland_dmabuf(true, Some("wayland-0"), None, None, None));
+        assert!(super::should_enable_nvidia_wayland_dmabuf(true, Some("wayland-0"), Some("wayland,x11"), None, None));
+        assert!(!super::should_enable_nvidia_wayland_dmabuf(false, Some("wayland-0"), None, None, None));
+        assert!(!super::should_enable_nvidia_wayland_dmabuf(true, None, None, None, None));
+        assert!(!super::should_enable_nvidia_wayland_dmabuf(true, Some("wayland-0"), Some("x11"), None, None));
+        assert!(!super::should_enable_nvidia_wayland_dmabuf(true, Some("wayland-0"), None, Some("1"), None));
+        assert!(!super::should_enable_nvidia_wayland_dmabuf(true, Some("wayland-0"), None, None, Some("0")));
     }
 }

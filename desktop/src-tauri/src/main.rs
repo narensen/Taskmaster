@@ -798,13 +798,18 @@ fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
             use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
             let inner = wv.inner();
             inner.set_zoom_level(1.0);
-            follow_screen_rate(&inner);
+            follow_screen_rate(&inner, is_main);
             inner.connect_zoom_level_notify(|view| {
                 if (view.zoom_level() - 1.0).abs() > 0.001 {
                     view.set_zoom_level(1.0);
                 }
             });
             if let Some(settings) = inner.settings() {
+                settings.set_hardware_acceleration_policy(
+                    webkit2gtk::HardwareAccelerationPolicy::Always,
+                );
+                settings.set_enable_webgl(true);
+                settings.set_enable_smooth_scrolling(true);
                 settings.set_enable_media_stream(true);
                 settings.set_enable_webaudio(true);
             }
@@ -876,38 +881,76 @@ fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
 
 /// Paces the pages at the rate of the screen the window is on, also after it moves to another one.
 #[cfg(target_os = "linux")]
-fn follow_screen_rate(view: &webkit2gtk::WebView) {
+fn follow_screen_rate(view: &webkit2gtk::WebView, is_main: bool) {
     use gtk::prelude::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
     use webkit2gtk::glib::object::ObjectExt;
 
-    let read = |w: &gtk::Widget| {
-        if let Some(win) = w.window()
-            && let Some(screen) = win.display().monitor_at_window(&win)
-        {
-            vblank::set_rate(screen.refresh_rate());
+    let attached_clock = Rc::new(Cell::new(0usize));
+    let read = {
+        let attached_clock = Rc::clone(&attached_clock);
+        move |w: &gtk::Widget| {
+            if let Some(win) = w.window() {
+                if let Some(screen) = win.display().monitor_at_window(&win) {
+                    vblank::set_rate(screen.refresh_rate());
+                }
+                if let Some(fc) = win.frame_clock() {
+                    let ptr = fc.as_ptr() as usize;
+                    if attached_clock.get() != ptr {
+                        attached_clock.set(ptr);
+                        fc.connect_after_paint(vblank::sync_frame_clock_interval);
+                    }
+                }
+            }
         }
     };
     let widget: &gtk::Widget = view.upcast_ref();
     read(widget);
-    widget.connect_realize(read);
-    widget.connect_screen_changed(move |w, _| read(w));
-    widget.connect_notify_local(Some("scale-factor"), move |w, _| read(w));
+    widget.connect_realize({
+        let read = read.clone();
+        move |w| read(w)
+    });
+    widget.connect_screen_changed({
+        let read = read.clone();
+        move |w, _| read(w)
+    });
+    widget.connect_notify_local(Some("scale-factor"), {
+        let read = read.clone();
+        move |w, _| read(w)
+    });
     if let Some(top) = widget.toplevel() {
-        top.connect_configure_event(move |w, _| {
-            read(w);
-            false
+        top.connect_configure_event({
+            let read = read.clone();
+            move |w, _| {
+                read(w);
+                false
+            }
         });
-        top.connect_window_state_event(move |w, _| {
-            read(w);
-            webkit2gtk::glib::Propagation::Proceed
+        top.connect_window_state_event({
+            let read = read.clone();
+            move |w, ev| {
+                read(w);
+                if is_main {
+                    let state = ev.new_window_state();
+                    let hidden = state.contains(gtk::gdk::WindowState::ICONIFIED)
+                        || state.contains(gtk::gdk::WindowState::WITHDRAWN);
+                    vblank::set_hidden(hidden);
+                }
+                webkit2gtk::glib::Propagation::Proceed
+            }
         });
-        top.connect_focus_in_event(move |w, _| {
-            read(w);
-            webkit2gtk::glib::Propagation::Proceed
+        top.connect_focus_in_event({
+            let read = read.clone();
+            move |w, _| {
+                read(w);
+                webkit2gtk::glib::Propagation::Proceed
+            }
         });
         let weak_top = top.downgrade();
         top.screen().inspect(|screen| {
             let w_ref = weak_top.clone();
+            let read = read.clone();
             screen.connect_monitors_changed(move |_| {
                 if let Some(w) = w_ref.upgrade() {
                     read(&w);
@@ -990,8 +1033,27 @@ fn main() {
         // Without them WebKit still paints on the graphics card, from its own thread. After a crash the
         // app paints on the processor instead: slower, but it does not touch that library.
         #[cfg(target_os = "linux")]
-        if std::path::Path::new("/proc/driver/nvidia/version").exists() && std::env::var_os("WEBKIT_SKIA_GPU_PAINTING_THREADS").is_none() {
-            std::env::set_var("WEBKIT_SKIA_GPU_PAINTING_THREADS", "0");
+        {
+            let has_nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
+            if has_nvidia && std::env::var_os("WEBKIT_SKIA_GPU_PAINTING_THREADS").is_none() {
+                std::env::set_var("WEBKIT_SKIA_GPU_PAINTING_THREADS", "0");
+            }
+            let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+            let gdk_backend = std::env::var("GDK_BACKEND").ok();
+            let disable_dmabuf = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok();
+            let force_dmabuf = std::env::var("WEBKIT_FORCE_DMABUF_RENDERER").ok();
+            if vblank::should_enable_nvidia_wayland_dmabuf(
+                has_nvidia,
+                wayland_display.as_deref(),
+                gdk_backend.as_deref(),
+                disable_dmabuf.as_deref(),
+                force_dmabuf.as_deref(),
+            ) {
+                std::env::set_var("WEBKIT_FORCE_DMABUF_RENDERER", "1");
+                if std::env::var_os("GDK_GL").is_none() {
+                    std::env::set_var("GDK_GL", "always");
+                }
+            }
         }
     }
 

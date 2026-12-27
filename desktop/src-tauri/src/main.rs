@@ -1085,7 +1085,7 @@ fn main() {
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(880.0, 600.0)
                 .visible(!start_hidden)
-                .background_color(tauri::window::Color(7, 7, 9, 255))
+                .background_color(tauri::window::Color(21, 10, 25, 255))
                 .zoom_hotkeys_enabled(false)
                 .initialization_script(&script);
             // The app draws its own title bar on the same surface as everything else. macOS

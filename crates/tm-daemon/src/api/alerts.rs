@@ -177,9 +177,12 @@ pub(super) struct NotesQuery {
 }
 
 /// `GET /api/phone/notes`: held open until something happens.
-pub(super) async fn phone_notes(Query(q): Query<NotesQuery>) -> Reply {
-    let (last, notes) = crate::phone_notes::feed().after(q.after, std::time::Duration::from_secs(q.wait)).await;
-    ok(json!({ "last": last, "notes": notes }))
+pub(super) async fn phone_notes(State(app): State<Arc<App>>, Query(q): Query<NotesQuery>) -> Reply {
+    let feed = crate::phone_notes::feed();
+    let (last, notes) = feed.after(q.after, std::time::Duration::from_secs(q.wait)).await;
+    // Work goes on, so a phone does well to hold the line. Otherwise it saves its battery and asks now and then.
+    let busy = feed.coding.load(std::sync::atomic::Ordering::Relaxed) || app.computer_team.list().iter().any(|s| s.status == "running");
+    ok(json!({ "last": last, "notes": notes, "busy": busy }))
 }
 
 /// Everything but a bot's own job, which goes to the feed with its real words.
@@ -249,7 +252,10 @@ impl App {
                     let active = crate::phone_notes::feed().followed() || app.push.as_ref().is_some_and(|p| p.has_targets());
                     if !active {
                         previous = None;
+                        crate::phone_notes::feed().coding.store(false, std::sync::atomic::Ordering::Relaxed);
                     } else if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(|| crate::t3_code::list_threads(None, None, 50, None)).await {
+                        let coding = snapshot["threads"].as_array().is_some_and(|t| t.iter().any(|r| r["status"] == "running"));
+                        crate::phone_notes::feed().coding.store(coding, std::sync::atomic::Ordering::Relaxed);
                         for note in completions(&mut previous, &snapshot) {
                             app.send_completion(note);
                         }

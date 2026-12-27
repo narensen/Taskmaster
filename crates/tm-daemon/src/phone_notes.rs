@@ -1,7 +1,7 @@
 //! What a paired phone should notify about. The phone asks this computer and holds the line open, so
 //! nothing goes through a push service and the words can be the real ones.
 //!
-//! `GET /api/phone/notes?after=<id>&wait=<secs>` returns `{last, notes}`. `after=0` only says where
+//! `GET /api/phone/notes?after=<id>&wait=<secs>` returns `{last, notes, busy}`. `after=0` only says where
 //! "now" is. Ids are times in milliseconds, so they still grow after a restart.
 
 use std::collections::VecDeque;
@@ -37,6 +37,8 @@ pub struct Feed {
     notes: Mutex<VecDeque<PhoneNote>>,
     last: watch::Sender<u64>,
     asked: Mutex<Option<std::time::Instant>>,
+    /// A coding thread is at work.
+    pub coding: std::sync::atomic::AtomicBool,
 }
 
 fn now_ms() -> u64 {
@@ -45,7 +47,7 @@ fn now_ms() -> u64 {
 
 impl Default for Feed {
     fn default() -> Self {
-        Self { notes: Mutex::default(), last: watch::channel(now_ms()).0, asked: Mutex::default() }
+        Self { notes: Mutex::default(), last: watch::channel(now_ms()).0, asked: Mutex::default(), coding: Default::default() }
     }
 }
 

@@ -5177,12 +5177,19 @@ pub(crate) async fn fire_event_workflows(
 }
 
 /// Spawn the daemon's durable workflow recovery & continuation supervisor.
+/// Frequency × cardinality: 1 tick / 30 s (or immediate wake on workflow mutation) when idle,
+/// 1 tick / 2 s while any project has enabled scheduled workflows or active executions × open projects.
 pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
     tokio::spawn(async move {
-        // Initial crash recovery pass on startup.
+        // Initial crash recovery pass on startup (off the async worker thread).
         if let Some(app) = weak.upgrade() {
             for ctx in app.all_ctxs() {
-                let resumable = crate::workflows::recover_interrupted_on_startup(&ctx.path);
+                let path = ctx.path.clone();
+                let resumable = tokio::task::spawn_blocking(move || {
+                    crate::workflows::recover_interrupted_on_startup(&path)
+                })
+                .await
+                .unwrap_or_default();
                 for exec_id in resumable {
                     let app_c = app.clone();
                     let ctx_c = ctx.clone();
@@ -5192,18 +5199,35 @@ pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
                 }
             }
         }
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
-            interval.tick().await;
             let Some(app) = weak.upgrade() else {
                 break;
             };
+            let ctxs = app.all_ctxs();
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            for ctx in app.all_ctxs() {
-                let due = crate::workflows::claim_due_scheduled_workflows(&ctx.path, now_secs);
+            let mut any_pending = false;
+            for ctx in ctxs {
+                let path = ctx.path.clone();
+                let (pending, due, waiting) = tokio::task::spawn_blocking(move || {
+                    if !crate::workflows::has_pending_work(&path) {
+                        return (false, Vec::new(), Vec::new());
+                    }
+                    let due = crate::workflows::claim_due_scheduled_workflows(&path, now_secs);
+                    let waiting: Vec<String> = crate::workflows::list_workflow_logs(&path)
+                        .into_iter()
+                        .filter(|e| matches!(e.status.as_str(), "waiting_child" | "waiting_approval" | "running"))
+                        .map(|e| e.id)
+                        .collect();
+                    (true, due, waiting)
+                })
+                .await
+                .unwrap_or((false, Vec::new(), Vec::new()));
+                if pending {
+                    any_pending = true;
+                }
                 for (wf, dedupe_key) in due {
                     let app_c = app.clone();
                     let ctx_c = ctx.clone();
@@ -5218,11 +5242,6 @@ pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
                         .await;
                     }));
                 }
-                let waiting: Vec<String> = crate::workflows::list_workflow_logs(&ctx.path)
-                    .into_iter()
-                    .filter(|e| matches!(e.status.as_str(), "waiting_child" | "waiting_approval" | "running"))
-                    .map(|e| e.id)
-                    .collect();
                 for exec_id in waiting {
                     let app_c = app.clone();
                     let ctx_c = ctx.clone();
@@ -5230,6 +5249,12 @@ pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
                         let _ = advance_workflow_execution(&app_c, &exec_id).await;
                     }));
                 }
+            }
+            drop(app);
+            let wait_secs = if any_pending { 2 } else { 30 };
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(wait_secs)) => {}
+                _ = crate::workflows::supervisor_notified() => {}
             }
         }
     });

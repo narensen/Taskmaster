@@ -689,11 +689,22 @@ impl SupabaseBridge {
         tokio::spawn(async move {
             loop {
                 let Some(app) = weak.upgrade() else { return };
+                // Frequency × cardinality: 0 ticks/min while Supabase relay is disabled (sleeps
+                // until `wake_sync()` is called on config change); otherwise 1 cycle / ACTIVE or IDLE poll.
+                let enabled = app.supabase.in_memory_config.lock().unwrap().enabled;
+                if !enabled {
+                    let supabase = Arc::clone(&app.supabase);
+                    drop(app);
+                    supabase.wake.notified().await;
+                    continue;
+                }
                 let active = app.supabase.sync_cycle(&app).await;
                 let secs = if active { ACTIVE_POLL_SECS } else { IDLE_POLL_SECS };
+                let supabase = Arc::clone(&app.supabase);
+                drop(app);
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
-                    _ = app.supabase.wake.notified() => {}
+                    _ = supabase.wake.notified() => {}
                 }
             }
         });

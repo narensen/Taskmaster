@@ -2,9 +2,10 @@
 
 User-facing surfaces of Taskmaster: assistant bots, Inbox, watches, connectors, voice, devices, themes, install options and the full CLI. The engineering overview is in the [README](../README.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
-<p align="center">
-  <img src="../.github/readme/hero.gif" width="100%" alt="Animated banner: orbital rings circle the Taskmaster emblem while a typed line cycles through chat, voice, feed watches, draft review and coding runs" />
-</p>
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="../.github/readme/islands-light.webp" />
+  <img src="../.github/readme/islands-dark.webp" width="100%" alt="Six bots, each on its own floating island" />
+</picture>
 
 ## Local-first by default
 
@@ -50,14 +51,7 @@ Bots are provider-independent for conversation. They keep the same personality, 
 
 ## Bots
 
-<table>
-  <tr>
-    <td width="74%"><img src="../.github/readme/bots-desktop.png" alt="The Bots directory on desktop: the Taskmaster assistant featured above Archivist, Operator, and Scout in Obsidian dark theme" /></td>
-    <td width="26%"><img src="../.github/readme/bots-phone.png" alt="The Bots directory at phone width with bottom navigation for Bots, Routines, Inbox, Devices, and Search" /></td>
-  </tr>
-</table>
-
-<p align="center"><sub>The Bots directory on desktop and at phone width, in Obsidian dark theme.</sub></p>
+Each bot lives on its own 3D island, with its conversation on a sheet beside it. The desk, the lanterns and the sky show only what is true: what it is doing, today's jobs and the time. See [the README](../README.md#meet-the-bots).
 
 - **A default assistant.** The built-in Taskmaster bot always exists and cannot be deleted. Other bots are optional, and each bot has its own chat, greeting, editable welcome prompts, instructions, skills, and avatar.
 - **Describe a new bot.** Write what it should watch, which tools it uses, and how it should help, or set it up manually. Bot names are unique, and bots stay linked by a stable ID when you rename them.
@@ -69,22 +63,9 @@ Bots are provider-independent for conversation. They keep the same personality, 
 
 ---
 
-## Themes
+## Look
 
-Three themes — **Dark**, **Light**, and **White Gold** — plus a dark-mode surface choice. Dark uses near-black **Obsidian** surfaces, white ink, and red accents; **Soft Slate** swaps Obsidian for a softer charcoal. White Gold is warm white traced with fine metallic gold seams.
-
-<table>
-  <tr>
-    <td width="50%"><img src="../.github/readme/chat-obsidian.png" alt="The bot chat welcome screen in Dark theme with Obsidian surfaces, white ink, and red accents" /></td>
-    <td width="50%"><img src="../.github/readme/chat-white-gold.png" alt="The bot chat welcome screen in White Gold theme with warm white surfaces and fine gold seams" /></td>
-  </tr>
-  <tr>
-    <td align="center"><strong>Dark · Obsidian</strong> · <sub>near-black surfaces, white ink, red accents</sub></td>
-    <td align="center"><strong>White Gold</strong> · <sub>warm white surfaces traced with fine metallic gold seams</sub></td>
-  </tr>
-</table>
-
-Pick a theme from the top bar or under **Settings → Appearance**; the choice persists per browser.
+**Settings → Appearance** has light and dark, or follows your computer. The air and the paper take the colour of the bot you are with. The 3D world can be turned off there, and the flat drawings of the bots take its place.
 
 ---
 
@@ -149,14 +130,7 @@ Voice is opt-in. Talk to a bot from the web app, the desktop app, the floating *
 
 **Devices** pairs phones, manages the Chrome extension and Cloud Relay, and connects T3 Code or outside agents.
 
-<table>
-  <tr>
-    <td width="74%"><img src="../.github/readme/devices-desktop.png" alt="Devices on desktop: pairing a phone, the Chrome extension, and Cloud Relay over Supabase" /></td>
-    <td width="26%"><img src="../.github/readme/devices-phone.png" alt="Devices at phone width" /></td>
-  </tr>
-</table>
-
-- **Pair a phone** with a one-time link or QR code from Devices. It works once and expires in 10 minutes. The phone connects directly over local Wi-Fi or Tailscale, or through the Supabase Cloud Relay when you are away.
+- **Pair a phone** with a one-time link or QR code from Devices. It works once and expires in 10 minutes. With **Reach this computer from anywhere** on, the phone app finds the computer by its key over [iroh](https://iroh.computer), straight or through a relay that cannot read it. It also connects over local Wi-Fi or Tailscale, or through your own Supabase project.
 - **T3 Code bridge.** Connect T3 over MCP from Devices with one-click sign-in and automatic verification. From the paired phone's Inbox, **Connect T3 Code** carries the sign-in request and one-time approval back to your computer; the verifier and MCP token stay on the PC.
 - **Chrome extension bridge.** Bots can inspect and act in your signed-in Chrome tabs, with approval gates for sensitive actions such as checkout, send, delete, and publish, a blocked-domains list, and a **Pause bot control** switch. See [extension/README.md](../extension/README.md).
 - **Dexter controls.** Optionally install, start, and stop the local Dexter desktop model from the web app or the phone, including through the relay.

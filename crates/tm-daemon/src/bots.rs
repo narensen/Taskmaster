@@ -420,11 +420,11 @@ impl Bot {
             self.capabilities.join(", ")
         };
         let mut block = format!(
-            "\n\nACTIVE BOT IDENTITY:\n- Name: {}\n- Role: {}\n- Enabled Capabilities: [{}]",
+            "\n\nBOT IDENTITY: {} — {} | Capabilities: [{}]",
             self.name, self.tagline, caps
         );
         if !self.instructions.trim().is_empty() {
-            block.push_str(&format!("\n- Bot Persona & Custom Instructions:\n{}", self.instructions.trim()));
+            block.push_str(&format!("\nInstructions:\n{}", self.instructions.trim()));
         }
         block
     }

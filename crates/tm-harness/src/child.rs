@@ -23,11 +23,15 @@ pub enum AgentIo {
 impl AgentIo {
     /// The next line the agent printed; `None` once its output is closed. Safe to cancel.
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
-        match self {
+        let res = match self {
             AgentIo::Local { lines, .. } => lines.next_line().await,
             #[cfg(unix)]
             AgentIo::Held(held) => held.next_line().await,
+        };
+        if matches!(res, Ok(Some(_))) {
+            crate::note_first_byte();
         }
+        res
     }
 
     /// Write one line to the agent's input.
@@ -86,6 +90,7 @@ pub async fn start(cmd: &mut Command, stdin: bool, hold: Option<&HoldSpec>) -> i
     if let Some(spec) = hold {
         match spec.holder.spawn(&spec.key, cmd, stdin, spec.meta.clone()).await {
             Ok(held) => {
+                crate::note_engine_spawned();
                 let proc = AgentProc::Held { holder: spec.holder.clone(), key: spec.key.clone() };
                 return Ok((proc, AgentIo::Held(held)));
             }
@@ -96,6 +101,7 @@ pub async fn start(cmd: &mut Command, stdin: bool, hold: Option<&HoldSpec>) -> i
     let _ = hold;
     cmd.stdin(if stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::null());
     let (mut child, group) = crate::spawn_grouped(cmd)?;
+    crate::note_engine_spawned();
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("the agent's output was not captured"))?;
     let input = child.stdin.take();
     if stdin && input.is_none() {

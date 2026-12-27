@@ -967,8 +967,12 @@ impl OpenRouterSession {
                 let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
                 let api_key = self.api_key.clone();
                 let ev = events.clone();
+                let turn_timing = crate::current_turn_timing();
 
                 let turn = tokio::task::spawn_blocking(move || -> anyhow::Result<StreamTurn> {
+                    if let Some(ref t) = turn_timing {
+                        t.note_spawned();
+                    }
                     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(180)).build();
                     #[allow(clippy::result_large_err)]
                     let send_req = |payload: &Value| {
@@ -1041,6 +1045,9 @@ impl OpenRouterSession {
                     let reader = BufReader::new(resp.into_reader());
                     for line in reader.lines() {
                         let line = line.context("OpenRouter stream interrupted")?;
+                        if let Some(ref t) = turn_timing {
+                            t.note_first_byte();
+                        }
                         if let Some(data) = line.strip_prefix("data:")
                             && apply_sse_chunk(data, &mut turn, &mut pending, &ev)?
                         {

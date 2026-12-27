@@ -961,6 +961,115 @@ pub(crate) fn clip_result(text: &str) -> String {
     format!("{}…", &text[..end])
 }
 
+/// Lock-free per-turn latency checkpoints (ms since the turn message was received).
+/// O(1) per turn, always local, holds no message text, names, or paths.
+#[derive(Debug)]
+pub struct TurnTiming {
+    received_at: std::time::Instant,
+    prompt_built_ms: std::sync::atomic::AtomicU64,
+    spawned_ms: std::sync::atomic::AtomicU64,
+    first_byte_ms: std::sync::atomic::AtomicU64,
+    first_word_ms: std::sync::atomic::AtomicU64,
+    done_ms: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnTimingSnapshot {
+    pub prompt_built_ms: Option<u64>,
+    pub spawned_ms: Option<u64>,
+    pub first_byte_ms: Option<u64>,
+    pub first_word_ms: Option<u64>,
+    pub done_ms: Option<u64>,
+}
+
+impl TurnTiming {
+    const UNSET: u64 = u64::MAX;
+
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            received_at: std::time::Instant::now(),
+            prompt_built_ms: std::sync::atomic::AtomicU64::new(Self::UNSET),
+            spawned_ms: std::sync::atomic::AtomicU64::new(Self::UNSET),
+            first_byte_ms: std::sync::atomic::AtomicU64::new(Self::UNSET),
+            first_word_ms: std::sync::atomic::AtomicU64::new(Self::UNSET),
+            done_ms: std::sync::atomic::AtomicU64::new(Self::UNSET),
+        })
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.received_at.elapsed().as_millis().min(u64::MAX as u128 - 1) as u64
+    }
+
+    fn record_once(&self, slot: &std::sync::atomic::AtomicU64) {
+        use std::sync::atomic::Ordering;
+        if slot.load(Ordering::Relaxed) == Self::UNSET {
+            let ms = self.elapsed_ms();
+            let _ = slot.compare_exchange(Self::UNSET, ms, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    pub fn note_prompt_built(&self) {
+        self.record_once(&self.prompt_built_ms);
+    }
+
+    pub fn note_spawned(&self) {
+        self.record_once(&self.spawned_ms);
+    }
+
+    pub fn note_first_byte(&self) {
+        self.record_once(&self.first_byte_ms);
+    }
+
+    pub fn note_first_word(&self) {
+        self.record_once(&self.first_word_ms);
+    }
+
+    pub fn note_done(&self) {
+        use std::sync::atomic::Ordering;
+        self.done_ms.store(self.elapsed_ms(), Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> TurnTimingSnapshot {
+        use std::sync::atomic::Ordering;
+        let get = |a: &std::sync::atomic::AtomicU64| {
+            let v = a.load(Ordering::Relaxed);
+            (v != Self::UNSET).then_some(v)
+        };
+        TurnTimingSnapshot {
+            prompt_built_ms: get(&self.prompt_built_ms),
+            spawned_ms: get(&self.spawned_ms),
+            first_byte_ms: get(&self.first_byte_ms),
+            first_word_ms: get(&self.first_word_ms),
+            done_ms: get(&self.done_ms),
+        }
+    }
+}
+
+tokio::task_local! {
+    static ACTIVE_TURN_TIMING: Arc<TurnTiming>;
+}
+
+/// Run `fut` with `timing` attached so harness spawn and first-byte reads record into it.
+pub async fn with_turn_timing<F: std::future::Future>(timing: Arc<TurnTiming>, fut: F) -> F::Output {
+    ACTIVE_TURN_TIMING.scope(timing, fut).await
+}
+
+pub fn current_turn_timing() -> Option<Arc<TurnTiming>> {
+    ACTIVE_TURN_TIMING.try_with(Arc::clone).ok()
+}
+
+pub fn note_engine_spawned() {
+    if let Some(t) = current_turn_timing() {
+        t.note_spawned();
+    }
+}
+
+pub fn note_first_byte() {
+    if let Some(t) = current_turn_timing() {
+        t.note_first_byte();
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RunSummary {
     pub ok: bool,

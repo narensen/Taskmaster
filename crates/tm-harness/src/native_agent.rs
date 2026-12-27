@@ -1605,8 +1605,23 @@ pub(crate) fn choose_ollama_num_ctx(
     }
 }
 
+const OLLAMA_INFO_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type OllamaInfoCache = std::sync::Mutex<HashMap<(String, String), (std::time::Instant, OllamaModelInfo)>>;
+
+fn ollama_model_info_cache() -> &'static OllamaInfoCache {
+    static CACHE: std::sync::OnceLock<OllamaInfoCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 fn query_ollama_model_info(base_url: &str, model: &str) -> OllamaModelInfo {
     let root = ollama_root_url(base_url);
+    let key = (root.clone(), model.to_string());
+    if let Some((at, info)) = ollama_model_info_cache().lock().unwrap().get(&key)
+        && at.elapsed() < OLLAMA_INFO_CACHE_TTL
+    {
+        return info.clone();
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(500))
         .timeout(Duration::from_secs(2))
@@ -1639,6 +1654,12 @@ fn query_ollama_model_info(base_url: &str, model: &str) -> OllamaModelInfo {
             .get("general.parameter_count")
             .and_then(Value::as_u64)
             .filter(|&n| n > 0);
+    }
+    if info.context_length.is_some() || info.supports_tools.is_some() || info.supports_vision.is_some() {
+        ollama_model_info_cache()
+            .lock()
+            .unwrap()
+            .insert(key, (std::time::Instant::now(), info.clone()));
     }
     info
 }
@@ -1742,8 +1763,12 @@ fn estimate_value_tokens(val: &Value) -> u64 {
     }
 }
 
+fn estimate_message_tokens(msg: &Value) -> u64 {
+    8 + estimate_value_tokens(msg)
+}
+
 fn estimate_messages_tokens(messages: &[Value]) -> u64 {
-    messages.iter().map(|m| 8 + estimate_value_tokens(m)).sum()
+    messages.iter().map(estimate_message_tokens).sum()
 }
 
 /// Fit `messages` into `max_ctx_tokens` (minus `reserve_tokens` for tools + generation).
@@ -1751,6 +1776,9 @@ fn estimate_messages_tokens(messages: &[Value]) -> u64 {
 /// results if needed. NEVER drops the system/opening brief, the latest real user request (ignoring
 /// synthetic screenshot/no-vision notes), or the current active tool-calling round.
 /// Returns a plain error if the brief + latest request + current round still cannot fit.
+///
+/// Multiplicative path: runs every tool round x messages. Tracks token sum incrementally so
+/// trimming and dropping are O(N) instead of O(N^2).
 pub(crate) fn fit_messages_to_context(
     messages: &[Value],
     max_ctx_tokens: u64,
@@ -1759,7 +1787,8 @@ pub(crate) fn fit_messages_to_context(
 ) -> Result<Vec<Value>> {
     let budget = max_ctx_tokens.saturating_sub(reserve_tokens);
     let mut out = messages.to_vec();
-    if estimate_messages_tokens(&out) <= budget {
+    let mut total_tokens = estimate_messages_tokens(&out);
+    if total_tokens <= budget {
         return Ok(out);
     }
 
@@ -1785,30 +1814,30 @@ pub(crate) fn fit_messages_to_context(
     // Pass 1: trim ONLY older tool results (before the current round).
     let latest_user = find_latest_real_user(&out);
     let current_round_start = find_current_round_start(&out, latest_user);
-    for idx in 0..current_round_start {
-        if estimate_messages_tokens(&out) <= budget {
+    for msg in out.iter_mut().take(current_round_start) {
+        if total_tokens <= budget {
             return Ok(out);
         }
-        if out[idx].get("role").and_then(Value::as_str) == Some("tool") {
-            let current_len = out[idx]["content"].as_str().map(str::len).unwrap_or(0);
+        if msg.get("role").and_then(Value::as_str) == Some("tool") {
+            let current_len = msg["content"].as_str().map(str::len).unwrap_or(0);
             if current_len > 80 {
-                out[idx]["content"] = json!("[Earlier tool result trimmed to fit local context]");
+                let before = estimate_message_tokens(msg);
+                msg["content"] = json!("[Earlier tool result trimmed to fit local context]");
+                let after = estimate_message_tokens(msg);
+                total_tokens = total_tokens.saturating_sub(before).saturating_add(after);
             }
         }
     }
-    if estimate_messages_tokens(&out) <= budget {
+    if total_tokens <= budget {
         return Ok(out);
     }
 
     // Pass 2: drop oldest unprotected turns BEFORE the current round (keeping opening brief,
     // system messages, latest real user request, and the entire current round).
+    let mut cur_latest_user = find_latest_real_user(&out);
+    let mut cur_round_start = find_current_round_start(&out, cur_latest_user);
     let mut i = 0;
-    while i < out.len() && estimate_messages_tokens(&out) > budget {
-        let cur_latest_user = find_latest_real_user(&out);
-        let cur_round_start = find_current_round_start(&out, cur_latest_user);
-        if i >= cur_round_start {
-            break;
-        }
+    while i < cur_round_start && total_tokens > budget {
         let protected = i == 0
             || out[i].get("role").and_then(Value::as_str) == Some("system")
             || cur_latest_user == Some(i);
@@ -1817,41 +1846,53 @@ pub(crate) fn fit_messages_to_context(
             continue;
         }
         let role = out[i].get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "assistant" {
+        let removed_count = if role == "assistant" {
             let mut end = i + 1;
             while end < cur_round_start && out[end].get("role").and_then(Value::as_str) == Some("tool") {
                 end += 1;
             }
+            for m in &out[i..end] {
+                total_tokens = total_tokens.saturating_sub(estimate_message_tokens(m));
+            }
             out.drain(i..end);
+            end - i
         } else {
+            total_tokens = total_tokens.saturating_sub(estimate_message_tokens(&out[i]));
             out.remove(i);
+            1
+        };
+        cur_round_start = cur_round_start.saturating_sub(removed_count);
+        if let Some(lu) = cur_latest_user
+            && lu > i
+        {
+            cur_latest_user = Some(lu.saturating_sub(removed_count));
         }
     }
-    if estimate_messages_tokens(&out) <= budget {
+    if total_tokens <= budget {
         return Ok(out);
     }
 
     // Pass 3: if still over budget, shorten (never blank or drop) very long tool results
     // in the current round so the model still sees what just happened.
-    let cur_latest_user = find_latest_real_user(&out);
-    let cur_round_start = find_current_round_start(&out, cur_latest_user);
-    for idx in cur_round_start..out.len() {
-        if estimate_messages_tokens(&out) <= budget {
+    for msg in out.iter_mut().skip(cur_round_start) {
+        if total_tokens <= budget {
             return Ok(out);
         }
-        if out[idx].get("role").and_then(Value::as_str) == Some("tool")
-            && let Some(text) = out[idx]["content"].as_str()
+        if msg.get("role").and_then(Value::as_str) == Some("tool")
+            && let Some(text) = msg["content"].as_str()
             && text.len() > 600
         {
+            let before = estimate_message_tokens(msg);
             let head: String = text.chars().take(500).collect();
-            out[idx]["content"] = json!(format!("{head}\n...[tool output shortened to fit local context]"));
+            msg["content"] = json!(format!("{head}\n...[tool output shortened to fit local context]"));
+            let after = estimate_message_tokens(msg);
+            total_tokens = total_tokens.saturating_sub(before).saturating_add(after);
         }
     }
 
-    let final_est = estimate_messages_tokens(&out);
-    if final_est > budget {
+    if total_tokens > budget {
         bail!(
-            "This prompt is too large for `{model_name}`'s local context (~{final_est} tokens + {reserve_tokens} reserved, limit {max_ctx_tokens}). Start a shorter conversation or switch to a larger model."
+            "This prompt is too large for `{model_name}`'s local context (~{total_tokens} tokens + {reserve_tokens} reserved, limit {max_ctx_tokens}). Start a shorter conversation or switch to a larger model."
         );
     }
     Ok(out)
@@ -2031,12 +2072,16 @@ fn read_ollama_ndjson_stream<R: BufRead>(
     reader: R,
     provider_name: &str,
     events: &mpsc::Sender<HarnessEvent>,
+    timing: Option<&crate::TurnTiming>,
 ) -> Result<StreamTurn> {
     let mut turn = StreamTurn::default();
     let mut call_seq = 0usize;
     let mut saw_done = false;
     for line_res in reader.lines() {
         let line = line_res.with_context(|| format!("{provider_name} stream read interrupted"))?;
+        if let Some(t) = timing {
+            t.note_first_byte();
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2053,6 +2098,7 @@ fn read_ollama_ndjson_stream<R: BufRead>(
     Ok(turn)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_one_round_blocking(
     profile: &NativeProviderProfile,
     api_key: Option<&str>,
@@ -2061,7 +2107,11 @@ fn stream_one_round_blocking(
     tools: &[Value],
     num_ctx: Option<u64>,
     events: &mpsc::Sender<HarnessEvent>,
+    timing: Option<&crate::TurnTiming>,
 ) -> Result<StreamTurn> {
+    if let Some(t) = timing {
+        t.note_spawned();
+    }
     if profile.kind == NativeProviderKind::OpenAiCompat && is_ollama_profile(profile) {
         // Use an idle read timeout (not a hard total-turn timeout) so a 32k prompt on a laptop GPU
         // can finish prefill + streaming without cutting off mid-answer.
@@ -2092,7 +2142,7 @@ fn stream_one_round_blocking(
             req = req.set(k, v);
         }
         let resp = req.send_json(&body).map_err(|e| format_ureq_error(&profile.name, e))?;
-        return read_ollama_ndjson_stream(BufReader::new(resp.into_reader()), &profile.name, events);
+        return read_ollama_ndjson_stream(BufReader::new(resp.into_reader()), &profile.name, events, timing);
     }
 
     let agent = ureq::AgentBuilder::new()
@@ -2127,6 +2177,9 @@ fn stream_one_round_blocking(
             let mut pending: BTreeMap<usize, PendingCall> = BTreeMap::new();
             let reader = BufReader::new(resp.into_reader());
             for line in reader.lines().map_while(Result::ok) {
+                if let Some(t) = timing {
+                    t.note_first_byte();
+                }
                 let trimmed = line.trim();
                 let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
                     continue;
@@ -2214,6 +2267,9 @@ fn stream_one_round_blocking(
             let mut current_event = String::new();
             let reader = BufReader::new(resp.into_reader());
             for line in reader.lines().map_while(Result::ok) {
+                if let Some(t) = timing {
+                    t.note_first_byte();
+                }
                 let trimmed = line.trim();
                 if let Some(ev) = trimmed.strip_prefix("event:") {
                     current_event = ev.trim().to_string();
@@ -2252,6 +2308,9 @@ fn stream_one_round_blocking(
             let mut call_seq = 0usize;
             let reader = BufReader::new(resp.into_reader());
             for line in reader.lines().map_while(Result::ok) {
+                if let Some(t) = timing {
+                    t.note_first_byte();
+                }
                 let trimmed = line.trim();
                 let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
                     continue;
@@ -2375,10 +2434,10 @@ impl NativeSession {
                         })
                         .await;
                 }
-                (kept, used)
+                (Arc::new(kept), used)
             } else {
                 let used = estimate_value_tokens(&Value::Array(raw_tools.clone()));
-                (raw_tools, used)
+                (Arc::new(raw_tools), used)
             };
 
             for _round in 0..MAX_ROUNDS {
@@ -2394,11 +2453,13 @@ impl NativeSession {
                 } else {
                     self.messages.clone()
                 };
-                let tools = active_tools.clone();
+                // Multiplicative path: tool rounds x 48 JSON schemas. Share via Arc instead of deep-cloning every round.
+                let tools = Arc::clone(&active_tools);
                 let ev_tx = events.clone();
+                let turn_timing = crate::current_turn_timing();
 
                 let turn = tokio::task::spawn_blocking(move || {
-                    stream_one_round_blocking(&profile, key.as_deref(), &model, &msgs, &tools, num_ctx, &ev_tx)
+                    stream_one_round_blocking(&profile, key.as_deref(), &model, &msgs, &tools, num_ctx, &ev_tx, turn_timing.as_deref())
                 })
                 .await
                 .context("native agent HTTP thread panicked")??;
@@ -2595,10 +2656,27 @@ impl Harness for NativeAgent {
             .unwrap_or_else(|| self.profile.default_model.clone());
         let code_mode = task.code_mode && !task.read_only && task.dictionary.is_some();
 
-        let (mcp_schemas, mcp_names) = match &task.dictionary {
-            Some(dict) => crate::openrouter::discover_mcp_tools_pub(dict).await,
-            None => (Vec::new(), Vec::new()),
+        let mcp_fut = async {
+            match &task.dictionary {
+                Some(dict) => crate::openrouter::discover_mcp_tools_pub(dict).await,
+                None => (Vec::new(), Vec::new()),
+            }
         };
+        let ollama_info_fut = async {
+            if is_ollama_profile(&self.profile) {
+                let base = self.profile.base_url.clone();
+                let m = model.clone();
+                let info = tokio::task::spawn_blocking(move || query_ollama_model_info(&base, &m))
+                    .await
+                    .unwrap_or_default();
+                let ctx = choose_ollama_num_ctx(info.context_length, info.param_count, total_system_ram_bytes());
+                (Some(ctx), info.supports_vision, info.supports_tools)
+            } else {
+                (None, None, None)
+            }
+        };
+        let ((mcp_schemas, mcp_names), (num_ctx, supports_vision, supports_tools)) =
+            tokio::join!(mcp_fut, ollama_info_fut);
         let mut tools = native_tool_schemas(task.read_only, code_mode);
         let mut seen_tools: std::collections::HashSet<String> = tools
             .iter()
@@ -2623,18 +2701,6 @@ impl Harness for NativeAgent {
         let _ = events
             .send(HarnessEvent::ModelSelected { requested: task.model.clone(), used: model.clone() })
             .await;
-
-        let (num_ctx, supports_vision, supports_tools) = if is_ollama_profile(&self.profile) {
-            let base = self.profile.base_url.clone();
-            let m = model.clone();
-            let info = tokio::task::spawn_blocking(move || query_ollama_model_info(&base, &m))
-                .await
-                .unwrap_or_default();
-            let ctx = choose_ollama_num_ctx(info.context_length, info.param_count, total_system_ram_bytes());
-            (Some(ctx), info.supports_vision, info.supports_tools)
-        } else {
-            (None, None, None)
-        };
 
         let mut session = NativeSession {
             session_id,
@@ -3153,7 +3219,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(16);
         // Truncated stream (partial text, no done:true) must fail.
         let truncated = "{\"model\":\"qwen3.5:4b\",\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\n";
-        let err = read_ollama_ndjson_stream(std::io::Cursor::new(truncated), "Ollama", &tx)
+        let err = read_ollama_ndjson_stream(std::io::Cursor::new(truncated), "Ollama", &tx, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("done"), "missing done chunk must error: {err}");
@@ -3173,16 +3239,72 @@ mod tests {
                 Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "idle read timeout"))
             }
         }
-        let err2 = read_ollama_ndjson_stream(BufReader::new(FailAfterFirst { sent: false }), "Ollama", &tx)
+        let err2 = read_ollama_ndjson_stream(BufReader::new(FailAfterFirst { sent: false }), "Ollama", &tx, None)
             .unwrap_err()
             .to_string();
         assert!(err2.contains("interrupted"), "read error must propagate: {err2}");
 
         // Complete stream with done:true succeeds.
         let ok_stream = "{\"message\":{\"content\":\"hello\"},\"done\":false}\n{\"done\":true,\"prompt_eval_count\":10,\"eval_count\":2}\n";
-        let turn = read_ollama_ndjson_stream(std::io::Cursor::new(ok_stream), "Ollama", &tx).unwrap();
+        let turn = read_ollama_ndjson_stream(std::io::Cursor::new(ok_stream), "Ollama", &tx, None).unwrap();
         assert_eq!(turn.text, "hello");
         assert_eq!(turn.usage.input, 10);
         assert_eq!(turn.usage.output, 2);
+    }
+
+    #[test]
+    fn ollama_model_info_cache_avoids_repeat_probes() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut s = stream;
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = r#"{"capabilities":["completion","tools"],"model_info":{"qwen.context_length":32768}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}/v1");
+        let first = query_ollama_model_info(&base, "cache-test-model");
+        let second = query_ollama_model_info(&base, "cache-test-model");
+        assert_eq!(first.context_length, Some(32768));
+        assert_eq!(second.context_length, Some(32768));
+        assert_eq!(first.supports_tools, Some(true));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "second probe should hit cache");
+    }
+
+    #[test]
+    fn fit_messages_to_context_trims_incrementally_in_linear_time() {
+        let mut msgs = vec![json!({ "role": "system", "content": "opening brief" })];
+        for i in 0..120 {
+            msgs.push(json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{ "id": format!("c{i}"), "type": "function", "function": { "name": "t", "arguments": "{}" } }]
+            }));
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{i}"),
+                "content": "x".repeat(600)
+            }));
+        }
+        msgs.push(json!({ "role": "user", "content": "latest user request" }));
+        let fitted = fit_messages_to_context(&msgs, 2000, 500, "test-model").unwrap();
+        assert!(estimate_messages_tokens(&fitted) <= 1500);
+        assert_eq!(fitted.first().unwrap()["content"], "opening brief");
+        assert_eq!(fitted.last().unwrap()["content"], "latest user request");
     }
 }

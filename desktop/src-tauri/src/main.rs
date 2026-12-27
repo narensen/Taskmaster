@@ -17,6 +17,7 @@ mod single_instance;
 mod supervisor;
 #[cfg(target_os = "linux")]
 mod vblank;
+mod webview_recovery;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,10 +73,15 @@ struct AppState {
     quitting: Arc<AtomicBool>,
     pending_reconnect: AtomicBool,
     instance_listener: Mutex<Option<single_instance::ListenerHandle>>,
+    webview_recovery: Mutex<webview_recovery::WebviewRecovery>,
+    intentional_webview_restart: AtomicBool,
 }
 
 impl Default for AppState {
     fn default() -> Self {
+        let initial_cpu = std::env::var("WEBKIT_SKIA_ENABLE_CPU_RENDERING")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Self {
             daemon: Mutex::new(None),
             daemon_health: Mutex::new(DaemonHealth::default()),
@@ -90,8 +96,19 @@ impl Default for AppState {
             quitting: Arc::new(AtomicBool::new(false)),
             pending_reconnect: AtomicBool::new(false),
             instance_listener: Mutex::new(None),
+            webview_recovery: Mutex::new(webview_recovery::WebviewRecovery::from_initial_env(
+                initial_cpu,
+            )),
+            intentional_webview_restart: AtomicBool::new(false),
         }
     }
+}
+
+#[derive(Serialize)]
+struct DrawingModeInfo {
+    mode: &'static str,
+    is_slow: bool,
+    crashes_in_window: usize,
 }
 
 #[derive(Serialize)]
@@ -179,8 +196,95 @@ fn reconnect_webview(win: &tauri::WebviewWindow, url: &str, token: &str) {
     let _ = win.eval(js);
 }
 
+fn log_webview_event(line: &str) {
+    let path = settings::webview_log_path();
+    let _ = webview_recovery::append_log_line(&path, line, webview_recovery::MAX_WEBVIEW_LOG_BYTES);
+}
+
+#[cfg(target_os = "linux")]
+fn apply_drawing_mode_env(mode: webview_recovery::DrawingMode) {
+    let _ = webkit2gtk::glib::setenv(
+        "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
+        mode.cpu_env_value(),
+        true,
+    );
+}
+
+fn check_stable_gpu_return(app: &tauri::AppHandle, restart_if_hidden: bool) {
+    let state = app.state::<AppState>();
+    let returned = {
+        let mut rec = state.webview_recovery.lock().unwrap();
+        rec.maybe_return_to_gpu(Instant::now())
+    };
+    if !returned {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    apply_drawing_mode_env(webview_recovery::DrawingMode::Gpu);
+    let line = webview_recovery::format_mode_log(
+        webview_recovery::unix_now_secs(),
+        "mode_change",
+        webview_recovery::DrawingMode::Gpu,
+        "stable_period",
+    );
+    log_webview_event(&line);
+    if restart_if_hidden {
+        restart_main_webview_inner(app, false);
+    }
+}
+
+fn restart_main_webview_inner(app: &tauri::AppHandle, record_user_restart: bool) {
+    let state = app.state::<AppState>();
+    {
+        let mut rec = state.webview_recovery.lock().unwrap();
+        rec.reset_to_gpu();
+    }
+    #[cfg(target_os = "linux")]
+    apply_drawing_mode_env(webview_recovery::DrawingMode::Gpu);
+    if record_user_restart {
+        let line = webview_recovery::format_mode_log(
+            webview_recovery::unix_now_secs(),
+            "restart",
+            webview_recovery::DrawingMode::Gpu,
+            "user",
+        );
+        log_webview_event(&line);
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(win) = handle.get_webview_window("main") else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            handle
+                .state::<AppState>()
+                .intentional_webview_restart
+                .store(true, Ordering::Release);
+            let terminated = win
+                .with_webview(|wv| {
+                    use webkit2gtk::WebViewExt;
+                    wv.inner().terminate_web_process();
+                })
+                .is_ok();
+            if !terminated {
+                handle
+                    .state::<AppState>()
+                    .intentional_webview_restart
+                    .store(false, Ordering::Release);
+                let _ = win.eval("window.location.reload();");
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = win.eval("window.location.reload();");
+        }
+    });
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     set_vblank_hidden(false);
+    check_stable_gpu_return(app, false);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -199,6 +303,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 fn hide_main_window(app: &tauri::AppHandle, win: &tauri::Window) {
     let _ = win.hide();
     set_vblank_hidden(true);
+    check_stable_gpu_return(app, true);
 
     let state = app.state::<AppState>();
     let should_notify = {
@@ -389,6 +494,25 @@ fn get_background_state(state: tauri::State<'_, AppState>) -> BackgroundState {
 }
 
 #[tauri::command]
+fn get_drawing_mode(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> DrawingModeInfo {
+    check_stable_gpu_return(&app, false);
+    let mut rec = state.webview_recovery.lock().unwrap();
+    let mode = rec.mode();
+    let crashes_in_window = rec.crashes_in_window(Instant::now());
+    DrawingModeInfo {
+        mode: mode.as_str(),
+        is_slow: mode.is_slow(),
+        crashes_in_window,
+    }
+}
+
+#[tauri::command]
+fn restart_webview(app: tauri::AppHandle) -> Result<(), String> {
+    restart_main_webview_inner(&app, true);
+    Ok(())
+}
+
+#[tauri::command]
 fn set_keep_working_on_close(
     enabled: bool,
     state: tauri::State<'_, AppState>,
@@ -576,7 +700,7 @@ fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
     let win = build_orb(true)
         .or_else(|_| build_orb(false))
         .map_err(|e| e.to_string())?;
-    lock_webview_zoom(&win);
+    lock_webview_zoom(app, &win);
     let _ = win.show();
     let _ = win.set_focus();
     Ok(true)
@@ -584,10 +708,11 @@ fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
 
 /// Lock native WebView magnification and zoom level across Linux WebKitGTK and macOS WKWebView,
 /// and enable microphone permission requests on Linux WebKitGTK so Voice Mode works in-app.
-fn lock_webview_zoom(win: &tauri::WebviewWindow) {
+fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
     #[cfg(target_os = "linux")]
     {
-        let _ = win.with_webview(|wv| {
+        let app_handle = app.clone();
+        let _ = win.with_webview(move |wv| {
             use webkit2gtk::glib::object::ObjectExt;
             use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
             let inner = wv.inner();
@@ -602,14 +727,43 @@ fn lock_webview_zoom(win: &tauri::WebviewWindow) {
                 settings.set_enable_media_stream(true);
                 settings.set_enable_webaudio(true);
             }
-            // A dead web process leaves an empty window. Load the page again, but not in a loop.
-            let last = std::cell::Cell::new(None::<std::time::Instant>);
+            // A dead web process leaves an empty window. Reload on the graphics card after a
+            // first crash, switch to CPU drawing only after repeated crashes in a short window,
+            // and stop reloading if crashes continue to avoid looping.
             inner.connect_web_process_terminated(move |view, why| {
-                eprintln!("the web view stopped ({why:?})");
-                // The next web process inherits this.
-                let _ = webkit2gtk::glib::setenv("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1", true);
-                let now = std::time::Instant::now();
-                if last.replace(Some(now)).is_none_or(|t| now.duration_since(t).as_secs() > 5) {
+                let state = app_handle.state::<AppState>();
+                if state
+                    .intentional_webview_restart
+                    .swap(false, Ordering::AcqRel)
+                {
+                    apply_drawing_mode_env(webview_recovery::DrawingMode::Gpu);
+                    view.reload();
+                    return;
+                }
+                let now = Instant::now();
+                let (action, mode, crashes) = {
+                    let mut rec = state.webview_recovery.lock().unwrap();
+                    let action = rec.on_crash(now);
+                    let mode = rec.mode();
+                    let crashes = rec.crashes_in_window(now);
+                    (action, mode, crashes)
+                };
+                apply_drawing_mode_env(mode);
+                let reason = format!("{why:?}");
+                eprintln!(
+                    "the web view stopped ({reason}); mode={} action={}",
+                    mode.as_str(),
+                    action.as_str()
+                );
+                let line = webview_recovery::format_crash_log(
+                    webview_recovery::unix_now_secs(),
+                    &reason,
+                    mode,
+                    action,
+                    crashes,
+                );
+                log_webview_event(&line);
+                if matches!(action, webview_recovery::RecoveryAction::Reload(_)) {
                     view.reload();
                 }
             });
@@ -624,6 +778,7 @@ fn lock_webview_zoom(win: &tauri::WebviewWindow) {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = app;
         let _ = win.with_webview(|wv| {
             // SAFETY: `wv.inner()` is the window's `WKWebView` pointer on macOS.
             unsafe {
@@ -633,13 +788,17 @@ fn lock_webview_zoom(win: &tauri::WebviewWindow) {
         });
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let _ = win;
+    {
+        let _ = (app, win);
+    }
 }
 
 /// Paces the pages at the rate of the screen the window is on, also after it moves to another one.
 #[cfg(target_os = "linux")]
 fn follow_screen_rate(view: &webkit2gtk::WebView) {
     use gtk::prelude::*;
+    use webkit2gtk::glib::object::ObjectExt;
+
     let read = |w: &gtk::Widget| {
         if let Some(win) = w.window()
             && let Some(screen) = win.display().monitor_at_window(&win)
@@ -650,12 +809,43 @@ fn follow_screen_rate(view: &webkit2gtk::WebView) {
     let widget: &gtk::Widget = view.upcast_ref();
     read(widget);
     widget.connect_realize(read);
+    widget.connect_screen_changed(move |w, _| read(w));
+    widget.connect_notify_local(Some("scale-factor"), move |w, _| read(w));
     if let Some(top) = widget.toplevel() {
         top.connect_configure_event(move |w, _| {
             read(w);
             false
         });
+        top.connect_window_state_event(move |w, _| {
+            read(w);
+            webkit2gtk::glib::Propagation::Proceed
+        });
+        top.connect_focus_in_event(move |w, _| {
+            read(w);
+            webkit2gtk::glib::Propagation::Proceed
+        });
+        let weak_top = top.downgrade();
+        top.screen().inspect(|screen| {
+            let w_ref = weak_top.clone();
+            screen.connect_monitors_changed(move |_| {
+                if let Some(w) = w_ref.upgrade() {
+                    read(&w);
+                }
+            });
+        });
     }
+    // On Wayland, dragging a window between monitors with the same scale factor may not emit
+    // configure-event. A 2 s timer on 1 window (skipped while hidden) keeps the rate in sync.
+    let weak = widget.downgrade();
+    webkit2gtk::glib::timeout_add_seconds_local(2, move || {
+        let Some(w) = weak.upgrade() else {
+            return webkit2gtk::glib::ControlFlow::Break;
+        };
+        if w.is_visible() {
+            read(&w);
+        }
+        webkit2gtk::glib::ControlFlow::Continue
+    });
 }
 
 fn open_route_in_main(app: &tauri::AppHandle, route: &str) -> Result<(), String> {
@@ -744,6 +934,8 @@ fn main() {
             install_update,
             app_version,
             get_background_state,
+            get_drawing_mode,
+            restart_webview,
             set_keep_working_on_close,
             set_start_on_login,
             restart_daemon,
@@ -813,7 +1005,7 @@ fn main() {
             #[cfg(not(target_os = "macos"))]
             let window = window.decorations(false);
             let built = window.build()?;
-            lock_webview_zoom(&built);
+            lock_webview_zoom(app.handle(), &built);
             if start_hidden {
                 set_vblank_hidden(true);
             }
@@ -848,13 +1040,12 @@ fn main() {
 
             spawn_daemon_supervisor(app.handle().clone());
 
-            if let (Ok(show_item), Ok(comp_item), Ok(orb_item), Ok(quit_item)) = (
-                MenuItemBuilder::with_id("show", "Show Main Window").build(app),
-                MenuItemBuilder::with_id("computer", "Open Computer (/computer)").build(app),
+            if let (Ok(show_item), Ok(orb_item), Ok(quit_item)) = (
+                MenuItemBuilder::with_id("show", "Show Taskmaster").build(app),
                 MenuItemBuilder::with_id("orb", "Toggle Floating Bot Orb").build(app),
                 MenuItemBuilder::with_id("quit", "Quit Taskmaster").build(app),
             ) && let Ok(menu) = MenuBuilder::new(app)
-                .items(&[&show_item, &comp_item, &orb_item, &quit_item])
+                .items(&[&show_item, &orb_item, &quit_item])
                 .build()
             {
                 let mut tray = TrayIconBuilder::new()
@@ -862,10 +1053,7 @@ fn main() {
                     .tooltip("Taskmaster")
                     .on_menu_event(|app, ev| match ev.id().as_ref() {
                         "show" => {
-                            let _ = open_route_in_main(app, "/");
-                        }
-                        "computer" => {
-                            let _ = open_route_in_main(app, "/computer");
+                            show_main_window(app);
                         }
                         "orb" => {
                             let _ = toggle_orb_inner(app);
@@ -883,7 +1071,7 @@ fn main() {
                             ..
                         } = ev
                         {
-                            let _ = open_route_in_main(tray.app_handle(), "/");
+                            show_main_window(tray.app_handle());
                         }
                     });
                 if let Some(icon) = app.default_window_icon().cloned() {

@@ -21,6 +21,7 @@ import {
 import { BotMark } from "./ui/BotMark";
 import { CrashGuard } from "./ui/CrashGuard";
 import { Palette } from "./ui/Palette";
+import { skyFor } from "./world/sky";
 import "./shell.css";
 
 /** Shared 1 s clock active only while at least one working bot is shown in the rail. */
@@ -77,7 +78,7 @@ const RailBotRow = memo(function RailBotRow({
       onClick={() => onOpen(bot.id)}
       data-testid={`rail-bot-${bot.id}`}
     >
-      <BotMark bot={bot} state={status.state} size={24} />
+      <BotMark bot={bot} state={status.state} size={34} />
       <span className="tm-rail-bot-copy">
         <span className="tm-rail-bot-name">{bot.name}</span>
         <span className="tm-rail-bot-state tm-tabular">
@@ -231,6 +232,25 @@ const Rail = memo(function Rail({
   );
 });
 
+/** The air behind everything. Two layers and one fade, so only the compositor works. */
+const SkyLayers = memo(function SkyLayers({ top, low }: { top: string; low: string }) {
+  const [layers, setLayers] = useState([{ id: 0, top, low }]);
+  const newest = layers[layers.length - 1]!;
+  if (newest.top !== top || newest.low !== low) setLayers([newest, { id: newest.id + 1, top, low }]);
+  return (
+    <div className="tm-sky" aria-hidden>
+      {layers.map((l, i) => (
+        <div
+          key={l.id}
+          className={i > 0 ? "is-new" : ""}
+          style={{ background: `linear-gradient(${l.top}, ${l.low} 78%)` }}
+          onAnimationEnd={() => setLayers((all) => all.filter((x) => x.id >= l.id))}
+        />
+      ))}
+    </div>
+  );
+});
+
 export function Shell() {
   const appearance = useAppearance();
   const loc = useNextLocation();
@@ -311,6 +331,12 @@ export function Shell() {
 
   const activeBotId = loc.view === "room" ? (loc.botId || defaultBotId || DEFAULT_BOT_ID) : null;
 
+  // Pages without a bot keep the air of the last room.
+  const lastRoom = useRef(DEFAULT_BOT_ID);
+  if (activeBotId) lastRoom.current = activeBotId;
+  const airBot = useStore((s) => s.bots.find((b) => b.id === lastRoom.current) ?? null);
+  const sky = skyFor(botPalette(airBot).accent, appearance.resolvedTheme);
+
   const openPalette = useCallback(() => setPaletteOpen(true), []);
   const closePalette = useCallback(() => setPaletteOpen(false), []);
   const pickFromRail = useCallback(() => setMobileListOpen(false), []);
@@ -323,8 +349,10 @@ export function Shell() {
   return (
     <div
       className={`tm-shell ${mobileListOpen ? "is-mobile-list" : ""}`}
+      style={{ "--sky-top": sky.top, "--sky-low": sky.low, "--paper": sky.paper } as React.CSSProperties}
       data-testid="next-shell"
     >
+      <SkyLayers top={sky.top} low={sky.low} />
       <Rail
         activeBotId={activeBotId}
         activeView={loc.view}

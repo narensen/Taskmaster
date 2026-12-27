@@ -1,0 +1,40 @@
+/* The bot's place: a 3D island on open air, with its day as a ruler underneath. */
+
+.tm-world { position: relative; flex: 1; min-height: 0; min-width: 0; }
+.tm-world-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; opacity: 0; cursor: grab; touch-action: pan-y; }
+.tm-world-canvas:active { cursor: grabbing; }
+.tm-world-canvas.is-warm { opacity: 1; transition: opacity 450ms var(--ease-out); }
+/* The air has no edges: the picture goes on behind the list, the sheet and the day line. */
+.tm-world-pane .tm-world-canvas { left: calc(-1 * var(--rail-w)); top: -10px; width: calc(100% + var(--rail-w) + 28px); height: calc(100% + 90px); }
+.tm-world-pane .tm-dayline { position: relative; }
+.tm-world-flat { position: absolute; inset: 0; display: grid; place-items: center; }
+
+.tm-world-pane {
+  position: relative; grid-column: 1; grid-row: 1; min-width: 0; min-height: 0; height: 100%;
+  display: flex; flex-direction: column; padding-bottom: 4px;
+}
+.tm-world-far { position: absolute; top: 14px; left: 14px; z-index: 2; background: var(--paper); border-color: transparent; }
+.tm-world-far:hover:not(:disabled) { background: var(--surface); }
+
+/* With the bot itself on the island, the clock on its day is a small puck. */
+.tm-world-pane.is-live .tm-day-now { margin-left: -8px; top: 34px; width: 16px; height: 16px; border-radius: 50%; background: var(--paper); border: 4px solid var(--bot-accent-ink); }
+.tm-world-pane.is-live .tm-day-now .tm-bot-mark { display: none; }
+
+.tm-room-layout.is-overview .tm-dayline { visibility: hidden; }
+
+/* Every island at once. The conversation steps aside and stays where it was. */
+.tm-island-labels { position: absolute; inset: 0; pointer-events: none; }
+.tm-island-label {
+  position: absolute; left: 0; top: 0; max-width: 168px; padding: 6px 12px; pointer-events: auto;
+  display: flex; flex-direction: column; align-items: center; border: 0; border-radius: var(--radius-sm);
+  background: var(--paper); color: var(--ink); cursor: pointer; will-change: transform;
+}
+.tm-island-label:hover { background: var(--surface); }
+.tm-island-name { max-width: 100%; font-family: var(--font-display); font-size: 15px; font-weight: 600; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tm-island-state { max-width: 100%; font-size: var(--text-xs); line-height: 1.3; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 768px) {
+  .tm-world-pane .tm-world-canvas { left: 0; top: 0; width: 100%; height: calc(100% + 96px); }
+  .tm-world-far span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .tm-world-far { width: 44px; height: 44px; padding: 0; }
+}

@@ -39,7 +39,7 @@
     await sleep(900);
     const wave = $(".tm-talk path[vector-effect]"), from = wave?.getAttribute("d");
     await scene("talk", 2500);
-    if (wave?.getAttribute("d") === from) report({ error: "the talk line did not move" });
+    if (!$(".tm-talk .tm-world-canvas.is-warm") && wave?.getAttribute("d") === from) report({ error: "the talk line did not move" });
   };
   try {
     report({ first_paint_ms: Math.round(performance.getEntriesByType("paint").find((p) => p.name === "first-contentful-paint")?.startTime ?? 0) });
@@ -47,6 +47,15 @@
     report({ ready_ms: Math.round(performance.now()) });
     await sleep(1200);
     await scene("idle", 3000);
+    // The camera flies to another island every 1.1 s.
+    if ($(".tm-world-canvas.is-warm")) {
+      const stops = document.querySelectorAll(".tm-rail-bot");
+      let stop = 0, leave = 0;
+      await scene("fly", 5500, (t) => { if (t >= leave) { leave += 1100; stops[++stop % 5].click(); } });
+      stops[0].click();
+      await sleep(1200);
+      await scene("rest", 2500);
+    }
     const box = $(".tm-room-scroll");
     // Read back through older turns, so the transcript is a long one.
     for (let i = 0; i < 4; i++) { $(".tm-older-row button")?.click(); await sleep(500); }

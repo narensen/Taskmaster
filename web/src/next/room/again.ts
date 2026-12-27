@@ -15,14 +15,14 @@ export function isBareAnswer(task: string): boolean {
  * The words that asked for this work, so it can be asked for again. A turn that only says "yes do
  * it" is looked up through the turns it answers. Null for talk, unfinished work and what no person asked.
  */
-export function askedFor(turn: Turn, all: Turn[]): string | null {
+export function askedFor(turn: Turn, all: Turn[] | ReadonlyMap<string, Turn>): string | null {
   if (turn.status !== "done" || turn.step_count < 1 || (turn.origin && turn.origin !== "user")) return null;
   let at: Turn | undefined = turn;
   for (let hops = 0; at && hops < 4; hops++) {
     if (at.origin && at.origin !== "user") return null;
     if (!isBareAnswer(at.task)) return at.parent_session_id && CORRECTS.test(at.task.trim()) ? null : at.task.trim();
     const parent: string | null | undefined = at.parent_session_id;
-    at = parent ? all.find((s) => s.id === parent) : undefined;
+    at = parent ? (all instanceof Map ? all.get(parent) : (all as Turn[]).find((s) => s.id === parent)) : undefined;
   }
   return null;
 }

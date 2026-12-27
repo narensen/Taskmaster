@@ -245,6 +245,10 @@ export class VoiceController {
   private bargeInMuteGain: GainNode | null = null;
 
   private micStream: MediaStream | null = null;
+  /** Reused per (micCtx, stream) so WebKitGTK/GStreamer does not leak capture pipelines across listen/barge-in cycles. */
+  private micSourceCtx: AudioContext | null = null;
+  private micSourceStream: MediaStream | null = null;
+  private micSourceNode: MediaStreamAudioSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private workletSource: MediaStreamAudioSourceNode | null = null;
   private workletSilenceGain: GainNode | null = null;
@@ -311,10 +315,39 @@ export class VoiceController {
     return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
   }
 
+  private clearMicSource(onlyFor?: MediaStream | null) {
+    if (onlyFor && this.micSourceStream !== onlyFor) return;
+    if (this.micSourceNode) {
+      try {
+        this.micSourceNode.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.micSourceNode = null;
+    }
+    this.micSourceCtx = null;
+    this.micSourceStream = null;
+  }
+
+  private getMicSource(ctx: AudioContext, stream: MediaStream): MediaStreamAudioSourceNode {
+    if (this.micSourceNode && this.micSourceStream === stream && this.micSourceCtx === ctx) {
+      return this.micSourceNode;
+    }
+    this.clearMicSource();
+    const src = ctx.createMediaStreamSource(stream);
+    this.micSourceCtx = ctx;
+    this.micSourceStream = stream;
+    this.micSourceNode = src;
+    return src;
+  }
+
   private letGo(stream: MediaStream | null) {
     if (!stream) return;
     if (this.conversation && !this.heldMic) this.heldMic = stream;
-    else if (stream !== this.heldMic) stream.getTracks().forEach((t) => t.stop());
+    else if (stream !== this.heldMic) {
+      this.clearMicSource(stream);
+      stream.getTracks().forEach((t) => t.stop());
+    }
   }
 
   private duck() {
@@ -354,6 +387,7 @@ export class VoiceController {
     if (!ctx || ctx.state === "closed") {
       ctx = new Ctor(kind === "play" ? { latencyHint: "playback" } : undefined);
       if (kind === "mic") {
+        this.clearMicSource();
         this.micCtx = ctx;
         this.workletLoaded = false;
         this.workletLoadPromise = null;
@@ -474,7 +508,7 @@ export class VoiceController {
         if (seq !== this.playbackSeq || this.phase !== "speaking" || this.bargeInStream !== stream) {
           return;
         }
-        const src = ctx.createMediaStreamSource(stream);
+        const src = this.getMicSource(ctx, stream);
         const node = new AudioWorkletNode(ctx, "tm-pcm16-capture");
         const mute = ctx.createGain();
         mute.gain.value = 0;
@@ -529,10 +563,11 @@ export class VoiceController {
         return;
       }
 
-      const src = ctx.createMediaStreamSource(stream);
+      const src = this.getMicSource(ctx, stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       src.connect(analyser);
+      this.bargeInWorkletSource = src;
       const bins = new Uint8Array(analyser.fftSize);
       const loop = () => {
         if (seq !== this.playbackSeq || this.phase !== "speaking") {
@@ -957,7 +992,7 @@ export class VoiceController {
       if (ctx && (await this.ensureWorkletModule(ctx))) {
         try {
           if (this.phase === "listening" && this.micStream === stream) {
-            const src = ctx.createMediaStreamSource(stream);
+            const src = this.getMicSource(ctx, stream);
             const node = new AudioWorkletNode(ctx, "tm-pcm16-capture");
             const mute = ctx.createGain();
             mute.gain.value = 0;
@@ -985,10 +1020,11 @@ export class VoiceController {
 
       if (!attachedWorklet) {
         if (ctx) {
-          const src = ctx.createMediaStreamSource(stream);
+          const src = this.getMicSource(ctx, stream);
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 256;
           src.connect(analyser);
+          this.workletSource = src;
           this.startAnalyserMeter(analyser, (rms) => {
             if (!this.continuousVad && !this.autoStopOnSilence) return;
             const now = performance.now();
@@ -1343,6 +1379,7 @@ export class VoiceController {
     this.conversation = false;
     this.stopSpeaking();
     void this.abortListening();
+    this.clearMicSource();
     this.heldMic?.getTracks().forEach((t) => t.stop());
     this.heldMic = null;
     if (this.audioCtx && this.audioCtx.state !== "closed") {

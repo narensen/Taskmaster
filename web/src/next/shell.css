@@ -46,6 +46,7 @@
   background: transparent;
   padding: 12px 10px max(12px, env(safe-area-inset-bottom));
   gap: 8px;
+  contain: layout style;
 }
 
 .tm-rail-head {

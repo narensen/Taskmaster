@@ -270,8 +270,13 @@ export function RoomView({
     return () => onWindowStateChange(null);
   }, [windowOpen, activeSessionId, botId, onWindowStateChange]);
 
+  const botIdRef = useRef(botId);
+  botIdRef.current = botId;
+  useEffect(() => () => {
+    store.leaveRoom(botIdRef.current);
+  }, []);
+
   useEffect(() => {
-    void store.loadRoom(botId);
     setOpenPage(null);
     setTalking(false);
   }, [botId]);
@@ -283,7 +288,7 @@ export function RoomView({
   }, [talkAsked, onTalkTaken]);
 
   useEffect(() => {
-    if (turnList.totalCount > 0) void store.loadRoom(botId);
+    void store.loadRoom(botId);
   }, [botId, turnList.totalCount]);
 
   useEffect(() => {

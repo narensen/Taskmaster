@@ -8,6 +8,15 @@ import {
 
 export { buildRepoSymbolIndex, groundVoiceTranscript, type RepoSymbolIndex };
 
+const BEST = Audio.RecordingOptionsPresets.HIGH_QUALITY!;
+/** Speech needs one channel at 16 kHz. A quarter of the usual size, so it leaves the phone sooner. */
+const SPEECH: Audio.RecordingOptions = {
+  ...BEST,
+  isMeteringEnabled: false,
+  android: { ...BEST.android, sampleRate: 16000, numberOfChannels: 1, bitRate: 32000 },
+  ios: { ...BEST.ios, sampleRate: 16000, numberOfChannels: 1, bitRate: 32000 },
+};
+
 export interface ActiveVoiceRecording {
   stopAndTranscribe: (
     client: TaskmasterClient,
@@ -29,9 +38,7 @@ export async function startPushToTalk(): Promise<ActiveVoiceRecording> {
     allowsRecordingIOS: true,
     playsInSilentModeIOS: true,
   });
-  const { recording } = await Audio.Recording.createAsync(
-    Audio.RecordingOptionsPresets.HIGH_QUALITY
-  );
+  const { recording } = await Audio.Recording.createAsync(SPEECH);
 
   return {
     stopAndTranscribe: async (client, index) => {

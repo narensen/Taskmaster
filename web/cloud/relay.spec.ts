@@ -136,6 +136,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
         clicks++;
         return json([{ id: "click" }]);
       }
+      if (kind === "voice.speak") return json([{ id: "no-voice" }]);
       if (kind === "dexter.status") return json([{ id: "dexter" }]);
       if (kind === "computer.screen") {
         expect(payload_json.source).toBe("desktop");
@@ -162,6 +163,8 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
     }
     if (path === "tm_commands" && req.url().includes("id=eq.click"))
       return json([{ status: "done", result_json: { ok: true } }]);
+    if (path === "tm_commands" && req.url().includes("id=eq.no-voice"))
+      return json([{ status: "failed", error: "This computer has no voice installed." }]);
     if (path === "tm_commands" && req.url().includes("id=eq.dexter"))
       return json([{ status: "done", result_json: { dexter: { installed: true, running: false } } }]);
     if (path === "tm_commands" && req.url().includes("id=eq.frame-")) {
@@ -212,8 +215,9 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   // The directory reuses the main app's bots screen: main assistant first, then bots.
   await expect(page.getByRole("button", { name: "Chat with Taskmaster" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Chat with Scout" })).toContainText("Waiting for you");
-  // Feed final speech transcripts through the real review and relay client.
+  // Without a microphone of its own the page uses the browser's speech. Feed final transcripts through the real review and relay client.
   await page.evaluate(() => {
+    Object.defineProperty(navigator, "mediaDevices", { value: { getUserMedia: async () => { throw new DOMException("No microphone", "NotFoundError"); } } });
     const turns = ["Ask Scout to review the README", "confirm"];
     Object.defineProperty(window, "SpeechRecognition", {value:class {
       onresult?: (event:unknown)=>void;

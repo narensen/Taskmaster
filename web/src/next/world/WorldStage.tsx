@@ -6,6 +6,7 @@ import { store, useStore } from "../store/clientStore";
 import { botPalette } from "../store/humanize";
 import type { BotMoodState, DayMark } from "../store/types";
 import { BotMark } from "../ui/BotMark";
+import { botMenuFrom, openBotMenu } from "../ui/botMenuAt";
 import type { Label, World, WorldMode } from "./engine";
 import { subscribeWorld, worldFailed, worldRuns } from "./support";
 import "./world.css";
@@ -36,7 +37,7 @@ const Pulse = memo(function Pulse({ id, world }: { id: string; world: World }) {
 const IslandLabel = memo(function IslandLabel({ bot, onPick, place }: { bot: Bot; onPick: (id: string) => void; place: (id: string, el: HTMLElement | null) => void }) {
   const status = useStore(useCallback((s) => selectBotRailStatus(s, bot.id), [bot.id]));
   return (
-    <button type="button" className="tm-island-label" ref={useCallback((el: HTMLElement | null) => place(bot.id, el), [place, bot.id])} onClick={() => onPick(bot.id)}>
+    <button type="button" className="tm-island-label" ref={useCallback((el: HTMLElement | null) => place(bot.id, el), [place, bot.id])} onClick={() => onPick(bot.id)} onContextMenu={(e) => botMenuFrom(bot.id, e)}>
       <span className="tm-island-name">{bot.name}</span>
       <span className="tm-island-state">{status.runningStartedAt !== null ? "Working" : status.line}</span>
     </button>
@@ -105,7 +106,7 @@ export const WorldStage = memo(function WorldStage({
     if (mode !== "talk") world?.setMarks(marks, onMark ?? (() => undefined));
   }, [world, marks, onMark, mode]);
   useEffect(() => {
-    if (mode !== "talk") world?.setPick(onPick ?? null);
+    if (mode !== "talk") world?.setPick(onPick ?? null, onPick ? openBotMenu : null);
   }, [world, onPick, mode]);
   useEffect(() => {
     if (!world || !mood) return;

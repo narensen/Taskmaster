@@ -38,9 +38,11 @@ import {
   ensureSupabaseSession,
 } from "../src/store/machineLogic.ts";
 import { buildRepoSymbolIndex, groundVoiceTranscript } from "../src/voice/symbolGrounding.ts";
-import { classifySpokenTurn, formatVoiceStateLine, splitSpeechSentences as mobileSplitSpeechSentences } from "../src/voice/voiceRouting.ts";
+import { classifySpokenTurn, formatVoiceStateLine, speakable, speechPieces, splitSpeechSentences as mobileSplitSpeechSentences } from "../src/voice/voiceRouting.ts";
 import {
   classifySpokenTurn as webClassifySpokenTurn,
+  speakable as webSpeakable,
+  speechPieces as webSpeechPieces,
   splitSpeechSentences,
 } from "../../web/src/voiceRouting.ts";
 import {
@@ -1728,4 +1730,15 @@ test("shared handoff rules scope options, secrets, blocked return and fresh fram
   assert.deepEqual(sessionConversation(choosing), { bot: "tester", session: "s1" });
   assert.deepEqual(sessionConversation({ id: "s2" }), { bot: "taskmaster-pa", session: "s2" });
   assert.deepEqual(sessionOpenRequest(choosing, 7), { bot: "tester", session: "s1", nonce: 7 });
+});
+
+test("the phone reads aloud exactly as the computer does", () => {
+  for (const text of [
+    "## Done ✅\n\n- **Fixed** the `login_page` bug\n- See [the docs](https://x.y/z)\n\n| a | b |\n|---|---|\n",
+    "I found three flights to Chennai for next Friday, and the cheapest one leaves at six in the morning. It costs 90 euros.",
+    "Short.",
+  ]) {
+    assert.equal(speakable(text), webSpeakable(text));
+    assert.deepEqual(speechPieces(speakable(text)), webSpeechPieces(webSpeakable(text)));
+  }
 });

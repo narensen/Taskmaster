@@ -19,7 +19,7 @@ Bots are provider-independent for conversation. They keep the same personality, 
 | **Heavy work escalates** | Coding, attachments, tools, live data, T3 Code, and workspace tasks route to your selected provider or T3 MCP instead of the local model. |
 | **You choose the fallback** | **Settings → Computer → Computer & Routines → Bot conversations** offers **Local chat only**, **Local first, allow provider fallback**, or **Always use provider**. With local-only on, a missing model fails plainly and never silently calls a provider. |
 
-> The PC running the model stays awake and connected; the phone is the chat surface. Audio stays on the device and only text moves between them.
+> The PC running the model stays awake and connected; the phone is the chat surface. What you say on the phone goes to your paired computer to be written down.
 
 ---
 
@@ -138,9 +138,9 @@ Pick a theme from the top bar or under **Settings → Appearance**; the choice p
 
 Voice is opt-in. Talk to a bot from the web app, the desktop app, the floating **Orb**, or the phone.
 
-- **Local speech.** A resident local speech worker uses `faster-whisper` for speech-to-text and Kokoro for text-to-speech, with browser and cloud speech as fallbacks.
+- **Local speech.** A resident local speech worker listens with Cohere Transcribe 2 Nano and speaks with Kokoro. `faster-whisper` takes over when Nano is not installed or cannot run, then browser and cloud speech.
 - **Wake word.** An optional local wake word works across Orb, the composers, bot chat, and mobile.
-- **Text between devices.** Only text moves between phone and laptop. Audio stays on the device.
+- **Phone and computer.** A phone sends what you say to your paired computer to be written down, and plays the bot's voice from it. Away from home the recording travels through your own Supabase project and is cleared there once it has been read. If the computer cannot listen, the phone uses its own speech recognition and only text is sent.
 
 ---
 

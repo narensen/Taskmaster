@@ -1,7 +1,7 @@
 import { Audio } from "expo-av";
 import type { TaskmasterClient } from "../transport/client";
 import { getLocalVoiceNative, type LocalVoiceNativeStatus } from "../../modules/taskmaster-local-voice";
-import { splitSpeechSentences } from "./voiceRouting";
+import { speakable, speechPieces } from "./voiceRouting";
 
 export interface MobileSpeechCapabilities {
   onDeviceStt: boolean;
@@ -74,17 +74,25 @@ export async function stopMobileSpeech(): Promise<void> {
   }
 }
 
-/**
- * Speak text on phone: splits long replies into sentences and pipelines the next sentence fetch
- * so first audio plays faster via direct Wi-Fi or Supabase `voice.speak`, stopping cleanly on barge-in.
- */
+type Spoken = Awaited<ReturnType<TaskmasterClient["synthesizeSpeech"]>>;
+type Piece = { res: Spoken; sound: Audio.Sound | null };
+
+/** Fetches one piece and loads it, so it can start the moment the piece before it ends. */
+async function prepare(client: TaskmasterClient, text: string, opts?: { voice?: string; botId?: string }): Promise<Piece> {
+  const res = await client.synthesizeSpeech(text, opts);
+  if (!res.wavBase64) return { res, sound: null };
+  const { sound } = await Audio.Sound.createAsync({ uri: `data:audio/wav;base64,${res.wavBase64}` }, { shouldPlay: false });
+  return { res, sound };
+}
+
+/** Speaks on the phone piece by piece. The next piece is made and loaded while one plays. */
 export async function speakOnMobile(
   client: TaskmasterClient,
   text: string,
   opts?: { voice?: string; botId?: string }
 ): Promise<{ cloudFallback: boolean }> {
-  const sentences = splitSpeechSentences(text);
-  if (sentences.length === 0) return { cloudFallback: false };
+  const pieces = speechPieces(speakable(text));
+  if (pieces.length === 0) return { cloudFallback: false };
   await stopMobileSpeech();
   const gen = playbackGeneration;
 
@@ -93,38 +101,46 @@ export async function speakOnMobile(
     playsInSilentModeIOS: true,
   });
 
+  const drop = (piece: Promise<Piece> | null) => void piece?.then((p) => p.sound?.unloadAsync()).catch(() => {});
   let usedCloud = false;
-  let pending = client.synthesizeSpeech(sentences[0]!, opts);
-  for (let i = 0; i < sentences.length; i++) {
-    if (gen !== playbackGeneration) break;
-    const res = await pending;
-    if (gen !== playbackGeneration) break;
-    const nextPending =
-      i + 1 < sentences.length ? client.synthesizeSpeech(sentences[i + 1]!, opts) : null;
-    if (res.cloudFallback) usedCloud = true;
-    if (!res.wavBase64) {
-      if (nextPending) pending = nextPending;
-      continue;
-    }
-    const uri = `data:audio/wav;base64,${res.wavBase64}`;
-    const { sound } = await Audio.Sound.createAsync({ uri }, { shouldPlay: true });
+  let pending: Promise<Piece> | null = prepare(client, pieces[0]!, opts);
+  for (let i = 0; pending; i++) {
+    const { res, sound }: Piece = await pending;
     if (gen !== playbackGeneration) {
-      void sound.unloadAsync().catch(() => {});
+      void sound?.unloadAsync().catch(() => {});
       break;
     }
-    activePlaybackSound = sound;
-    await new Promise<void>((resolve) => {
-      activePlaybackResolve = resolve;
-      sound.setOnPlaybackStatusUpdate((status) => {
-        if ("didJustFinish" in status && status.didJustFinish) {
-          if (activePlaybackSound === sound) activePlaybackSound = null;
-          if (activePlaybackResolve === resolve) activePlaybackResolve = null;
+    const next: Promise<Piece> | null = i + 1 < pieces.length ? prepare(client, pieces[i + 1]!, opts) : null;
+    // Its failure is dealt with when its turn comes, not as a stray error now.
+    next?.catch(() => {});
+    if (res.cloudFallback) usedCloud = true;
+    if (sound) {
+      activePlaybackSound = sound;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          activePlaybackResolve = resolve;
+          sound.setOnPlaybackStatusUpdate((status) => {
+            if ("didJustFinish" in status && status.didJustFinish) resolve();
+            else if ("error" in status && status.error) reject(new Error(status.error));
+          });
+          sound.playAsync().catch(reject);
+        });
+      } catch (err) {
+        drop(next);
+        throw err;
+      } finally {
+        activePlaybackResolve = null;
+        if (activePlaybackSound === sound) {
+          activePlaybackSound = null;
           void sound.unloadAsync().catch(() => {});
-          resolve();
         }
-      });
-    });
-    if (nextPending) pending = nextPending;
+      }
+    }
+    if (gen !== playbackGeneration) {
+      drop(next);
+      break;
+    }
+    pending = next;
   }
   return { cloudFallback: usedCloud };
 }

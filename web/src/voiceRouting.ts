@@ -280,6 +280,51 @@ export function splitSpeechSentences(text: string): string[] {
   return out;
 }
 
+/** The first words matter most: a long first sentence is spoken up to a natural pause while the rest is being made. */
+const FIRST_PIECE = 70;
+export function speechPieces(text: string): string[] {
+  const all = splitSpeechSentences(text);
+  const first = all[0];
+  if (!first || first.length <= FIRST_PIECE) return all;
+  let cut = -1;
+  for (const m of first.matchAll(/[,;:](?=\s)|\s(?=(?:and|but|so|because|which|while|then)\s)/g)) {
+    const at = m.index + (m[0].trim() ? 1 : 0);
+    if (at > FIRST_PIECE + 10) break;
+    // A pause after a word or two sounds broken, and so does a scrap left over at the end.
+    if (at >= 18 && first.length - at >= 14) cut = at;
+  }
+  return cut < 0 ? all : [first.slice(0, cut).trim(), first.slice(cut).trim(), ...all.slice(1)];
+}
+
+/** Written text as somebody would say it: no markup, addresses, tables or pictures, and a pause after each line. */
+export function speakable(raw: string): string {
+  const said = raw
+    .replace(/```[\s\S]*?(?:```|$)/g, "\n")
+    .replace(/^\s*\|.*\|\s*$/gm, "")
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/https?:\/\/(?:www\.)?([^\s/)]+)\S*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(?:[\w.@-]+\/){2,}([\w.-]+)/g, "$1")
+    .replace(/^\s{0,3}(?:#{1,6}|>|[-*+•]|\d+[.)])\s+/gm, "")
+    .replace(/\s*(?:→|=>|->)\s*/g, " to ")
+    .replace(/\s+[—–]\s+/g, ", ")
+    .replace(/(\*{1,3}|~~)(\S[^*~\n]*?)\1/g, "$2")
+    .replace(/_+/g, " ")
+    // Written out, because not every phone knows the short names for these.
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{2300}-\u{23FF}]|\u{FE0F}|\u{200D}|\u{20E3}/gu, "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => /[^\s.,;:!?'"()|*#>=+-]/.test(l))
+    .map((l) => (/[.!?:;,]["”’)]?$/.test(l) ? l : `${l}.`))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (said.length <= 1800) return said;
+  const cut = said.slice(0, 1800);
+  return cut.slice(0, Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("? "), cut.lastIndexOf("! "), 900) + 1).trim();
+}
+
 /** Monochrome plain-text voice state line shown on job cards and overlays (no pills). */
 export function formatVoiceStateLine(
   phase: "idle" | "listening" | "processing" | "speaking",

@@ -1,9 +1,10 @@
-import { memo, useEffect, useRef, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import { MoreHorizontal, X } from "lucide-react";
 import { api, type Bot, type BotPage } from "../../api";
-import { store } from "../store/clientStore";
+import { store, useStore } from "../store/clientStore";
 import { botPalette, resolveBotShape } from "../store/humanize";
 import { go } from "../store/router";
+import { onBotMenu, type MenuAt } from "../ui/botMenuAt";
 import type { BotShape } from "../store/types";
 import { BotMark } from "../ui/BotMark";
 import { CHARACTERS } from "../ui/characters";
@@ -13,24 +14,145 @@ const SWATCHES = ["#E65A24", "#2563EB", "#159957", "#7C4DFF", "#D62E49", "#C9960
 
 type SubPanel = null | "rename" | "look" | "job" | "pages" | "signin" | "clear" | "delete";
 
-export const BotMenu = memo(function BotMenu({
+const NO_PAGES: BotPage[] = [];
+
+/** Closes on Escape and on a press outside, and moves through the items with the arrow keys. */
+function useMenuKeys(box: RefObject<HTMLElement | null>, open: boolean, listed: () => boolean, close: (byKey: boolean) => void) {
+  const now = useRef({ listed, close });
+  now.current = { listed, close };
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (e: PointerEvent) => {
+      if (!box.current?.contains(e.target as Node)) now.current.close(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        now.current.close(true);
+        return;
+      }
+      if (!now.current.listed() || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+      const items = Array.from(box.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
+      if (items.length === 0) return;
+      e.preventDefault();
+      const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+      const next = e.key === "ArrowDown" ? (cur + 1) % items.length : cur <= 0 ? items.length - 1 : cur - 1;
+      items[next]?.focus();
+    };
+    window.addEventListener("pointerdown", onPointer, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onPointer, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [box, open]);
+}
+
+/** The three dots in a bot's room. */
+export const BotMenu = memo(function BotMenu({ bot, pages, onOpenPage }: { bot: Bot; pages: BotPage[]; onOpenPage: (page: BotPage) => void }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panel = useRef<SubPanel>(null);
+
+  // Never leave a bot's menu open after switching to another room.
+  useEffect(() => setOpen(false), [bot.id]);
+  useMenuKeys(wrapRef, open, () => panel.current === null, (byKey) => {
+    setOpen(false);
+    if (byKey) requestAnimationFrame(() => triggerRef.current?.focus());
+  });
+
+  return (
+    <div className="tm-menu-wrap" ref={wrapRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="tm-icon-btn"
+        aria-label={`Options for ${bot.name}`}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        onClick={() => setOpen((v) => !v)}
+        data-testid="room-menu-btn"
+      >
+        <MoreHorizontal size={17} strokeWidth={1.7} aria-hidden />
+      </button>
+      {open && <BotMenuBody bot={bot} pages={pages} onOpenPage={onOpenPage} panelRef={panel} close={() => setOpen(false)} />}
+    </div>
+  );
+});
+
+const EDGE = 10;
+
+/** The same menu where a bot was right-clicked: in the list, on its island or on its name. */
+export const BotMenuHost = memo(function BotMenuHost() {
+  const [at, setAt] = useState<MenuAt | null>(null);
+  const bot = useStore(useCallback((s) => (at ? s.bots.find((b) => b.id === at.id) ?? null : null), [at]));
+  const box = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const panel = useRef<SubPanel>(null);
+  useEffect(() => onBotMenu((next) => {
+    opener.current = document.activeElement as HTMLElement | null;
+    setAt(next);
+  }), []);
+  const open = Boolean(at && bot);
+  useMenuKeys(box, open, () => panel.current === null, (byKey) => {
+    setAt(null);
+    if (byKey) opener.current?.focus();
+  });
+
+  // Each part of the menu has its own height, and all of them have to fit in the window.
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el || !at || !open) return;
+    if (!el.matches(":popover-open")) el.showPopover();
+    const fit = () => {
+      el.style.left = `${Math.max(EDGE, Math.min(at.x, window.innerWidth - el.offsetWidth - EDGE))}px`;
+      el.style.top = `${Math.max(EDGE, Math.min(at.y, window.innerHeight - el.offsetHeight - EDGE))}px`;
+    };
+    fit();
+    el.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    const size = new ResizeObserver(fit);
+    size.observe(el);
+    const away = () => setAt(null);
+    window.addEventListener("resize", away);
+    return () => {
+      size.disconnect();
+      window.removeEventListener("resize", away);
+    };
+  }, [at, open]);
+
+  if (!at || !bot) return null;
+  return (
+    <div ref={box} popover="manual" className="tm-menu-at" onContextMenu={(e) => e.preventDefault()} data-testid="bot-menu-at">
+      <div className="tm-menu-who">
+        <BotMark bot={bot} size={26} />
+        <span>{bot.name}</span>
+      </div>
+      <BotMenuBody key={`${at.id}|${at.x}|${at.y}`} bot={bot} pages={NO_PAGES} onOpenPage={() => undefined} panelRef={panel} close={() => setAt(null)} />
+    </div>
+  );
+});
+
+function BotMenuBody({
   bot,
   pages,
   onOpenPage,
+  panelRef,
+  close,
 }: {
   bot: Bot;
   pages: BotPage[];
   onOpenPage: (page: BotPage) => void;
+  panelRef: RefObject<SubPanel>;
+  close: () => void;
 }) {
-  const [open, setOpen] = useState(false);
   const [panel, setPanel] = useState<SubPanel>(null);
+  panelRef.current = panel;
   const [name, setName] = useState(bot.name);
   const [job, setJob] = useState(bot.instructions || bot.tagline || "");
   const [shape, setShape] = useState<BotShape>(() => resolveBotShape(bot));
   const [color, setColor] = useState(() => botPalette(bot).accent);
   const [saving, setSaving] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setName(bot.name);
@@ -38,52 +160,6 @@ export const BotMenu = memo(function BotMenu({
     setShape(resolveBotShape(bot));
     setColor(botPalette(bot).accent);
   }, [bot]);
-
-  // Never leave a bot's menu open after switching to another room.
-  useEffect(() => {
-    setOpen(false);
-    setPanel(null);
-  }, [bot.id]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointer = (e: PointerEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-        setPanel(null);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setOpen(false);
-        setPanel(null);
-        requestAnimationFrame(() => triggerRef.current?.focus());
-        return;
-      }
-      if (panel === null && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-        const items = Array.from(wrapRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
-        if (items.length === 0) return;
-        e.preventDefault();
-        const cur = items.indexOf(document.activeElement as HTMLButtonElement);
-        const next = e.key === "ArrowDown"
-          ? (cur + 1 + items.length) % items.length
-          : (cur <= 0 ? items.length - 1 : cur - 1);
-        items[next]?.focus();
-      }
-    };
-    window.addEventListener("pointerdown", onPointer);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("pointerdown", onPointer);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [open, panel]);
-
-  const close = () => {
-    setOpen(false);
-    setPanel(null);
-  };
 
   const saveRename = async (e: FormEvent) => {
     e.preventDefault();
@@ -145,30 +221,12 @@ export const BotMenu = memo(function BotMenu({
       setSaving(false);
       if (ok) {
         close();
-        go("/");
+        if (window.location.pathname === `/bot/${encodeURIComponent(bot.id)}`) go("/");
       }
     }
   };
 
   return (
-    <div className="tm-menu-wrap" ref={wrapRef}>
-      <button
-        ref={triggerRef}
-        type="button"
-        className="tm-icon-btn"
-        aria-label={`Options for ${bot.name}`}
-        aria-expanded={open}
-        aria-haspopup="menu"
-        onClick={() => {
-          setOpen((v) => !v);
-          setPanel(null);
-        }}
-        data-testid="room-menu-btn"
-      >
-        <MoreHorizontal size={17} strokeWidth={1.7} aria-hidden />
-      </button>
-
-      {open && (
         <div className="tm-menu" role={panel ? "dialog" : "menu"} aria-label={`${bot.name} menu`}>
           {panel === null && (
             <>
@@ -395,7 +453,5 @@ export const BotMenu = memo(function BotMenu({
             </div>
           )}
         </div>
-      )}
-    </div>
   );
-});
+}

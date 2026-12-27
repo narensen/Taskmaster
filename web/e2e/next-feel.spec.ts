@@ -170,3 +170,43 @@ test("files are chosen in the app's own window and attached", async ({ openFixtu
   await expect(win).toHaveCount(0);
   await expect(page.getByTestId("composer-input")).toBeFocused();
 });
+
+test("words appear while they are still being said, and quiet is never sent", async ({ openFixture, page }) => {
+  await page.route("**/api/voice/status", (r) => r.fulfill({ json: { voice: { ready: true, stt_engine: "cohere-transcribe", engine: "cohere-transcribe", models: [], models_dir: "", ffmpeg: true, install: { state: "ready" } } } }));
+  await page.route("**/api/voice/warm", (r) => r.fulfill({ json: { model: null } }));
+  const pieces: number[] = [];
+  await page.route("**/api/computer/voice/transcribe", (r) => {
+    pieces.push((r.request().postDataJSON().audio_base64.length * 0.75 - 44) / 32000);
+    return r.fulfill({ json: { ok: true, text: `Heard ${pieces.length} times`, engine: "cohere-transcribe", cloud_fallback: false, stt_ms: 30, fallback: null } });
+  });
+  await page.addInitScript(() => {
+    // Two seconds of quiet, then four of something with the pitch and the swell of a voice.
+    navigator.mediaDevices.getUserMedia = async () => {
+      const ctx = new AudioContext();
+      const buf = ctx.createBuffer(1, ctx.sampleRate * 6, ctx.sampleRate);
+      const wave = buf.getChannelData(0);
+      let phase = 0;
+      for (let i = ctx.sampleRate * 2; i < wave.length; i++) {
+        const t = i / ctx.sampleRate;
+        phase += (2 * Math.PI * (135 + 35 * Math.sin(t * 7))) / ctx.sampleRate;
+        for (let h = 1; h < 14; h++) wave[i]! += (Math.sin(phase * h) * 0.22 * (0.35 + 0.65 * Math.abs(Math.sin(t * 13)))) / h;
+      }
+      const node = ctx.createBufferSource();
+      node.buffer = buf;
+      const out = ctx.createMediaStreamDestination();
+      node.connect(out);
+      node.start();
+      (window as unknown as { __began: number }).__began = performance.now();
+      return out.stream;
+    };
+  });
+  await openFixture("/");
+  await page.getByTestId("talk-btn").click();
+  await expect(page.locator(".tm-talk-heard")).toHaveText(/Heard \d+ times/, { timeout: 8000 });
+  // It is still being said: it goes on until six seconds.
+  expect(await page.evaluate(() => performance.now() - (window as unknown as { __began: number }).__began)).toBeLessThan(5500);
+  await expect(page.getByTestId("talk-view")).toHaveAttribute("data-mood", "listening");
+  await expect.poll(() => pieces.length).toBeGreaterThan(2);
+  expect(pieces[0]!).toBeLessThan(2);
+  expect(Math.max(...pieces)).toBeGreaterThan(pieces[0]!);
+});

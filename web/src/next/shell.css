@@ -10,6 +10,17 @@
   background: var(--sky-low);
 }
 
+/* A press and a drag on these means a click or a turn. Text to read stays free to choose. */
+.tm-shell :is(.tm-rail, .tm-world-pane, .tm-room-head, .tm-page-head, .tm-settings-nav-pane, .tm-menu, .tm-menu-at) {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tm-shell :is(.tm-rail, .tm-world-pane, .tm-settings-nav-pane, .tm-menu, .tm-menu-at) :is(input, textarea) {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.tm-shell :is(.tm-rail, .tm-world-pane) :is(img, svg, canvas, a) { -webkit-user-drag: none; }
+
 /* The air. A new colour fades in over the last one. */
 .tm-sky,
 .tm-sky > div { position: absolute; inset: 0; }

@@ -3923,7 +3923,7 @@ pub(crate) struct VoiceTranscribeBody {
 }
 
 /// `POST /api/computer/voice/transcribe` — transcribe recorded mic audio via local resident speech worker
-/// (`faster-whisper` / `whisper.cpp`) first, falling back to cloud only when permitted, then grounding
+/// (Cohere Transcribe 2 Nano, `faster-whisper` or `whisper.cpp`) first, falling back to cloud only when permitted, then grounding
 /// transcripts against repository file paths.
 pub(crate) async fn computer_voice_transcribe(
     State(app): State<Arc<App>>,
@@ -3987,7 +3987,7 @@ pub(crate) async fn computer_voice_transcribe(
         "vad_ms": meta.vad_ms,
         "stt_ms": meta.stt_ms,
         "cloud_fallback": meta.cloud_fallback,
-        "fallback": if has_text { Value::Null } else { json!("browser") },
+        "fallback": if has_text || meta.engine.is_some() { Value::Null } else { json!("browser") },
     }))
 }
 
@@ -4669,7 +4669,7 @@ pub(super) async fn voice_warm() -> Reply {
     ok(json!({ "model": model }))
 }
 
-/// `POST /api/voice/install` — install faster-whisper + kokoro-onnx into ~/.taskmaster/voice-venv in the background.
+/// `POST /api/voice/install` — install Cohere Transcribe 2 Nano, faster-whisper and kokoro-onnx into ~/.taskmaster/voice-venv in the background.
 pub(super) async fn voice_install() -> Reply {
     let install = crate::voice::start_local_install();
     ok(json!({ "install": install }))

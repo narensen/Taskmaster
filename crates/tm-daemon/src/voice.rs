@@ -1,5 +1,5 @@
 //! Local voice pipeline for Taskmaster:
-//! - Resident Python speech worker (`faster-whisper` int8 GPU/CPU + Silero/energy VAD + `kokoro-82m` TTS)
+//! - Resident Python speech worker (Cohere Transcribe 2 Nano, else `faster-whisper` int8, on GPU/CPU + Silero/energy VAD + `kokoro-82m` TTS)
 //! - CLI / library offline fallbacks (`whisper-cli`, `whisper-cpp`, `faster-whisper`, `whisper`, `espeak-ng`)
 //! - Fast `<10ms` repository symbol grounding (`ground_transcript`)
 //! - Shared spoken-turn classifier (`classify_spoken_turn`) with barge-in, stop confirmation, no-secrets-by-voice, and voice-send guards
@@ -16,6 +16,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Cohere Transcribe 2 Nano (Apache-2.0), at one fixed revision, checked before it is used.
+const NANO_FILE: &str = "cohere-transcribe-2.0-nano-Q8_0.gguf";
+const NANO_URL: &str = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf";
+const NANO_SHA256: &str = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89";
+const NANO_PACKAGE: &str = "transcribe-cpp==0.6.0";
 const ENGINES: [&str; 4] = ["whisper-cli", "whisper-cpp", "faster-whisper", "whisper"];
 const SPEECH_SERVICE_PY: &str = include_str!("speech_service.py");
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -85,6 +90,8 @@ pub struct VoiceStatus {
     pub resident_running: bool,
     pub stt_engine: Option<String>,
     pub stt_model: Option<String>,
+    /// Offline speech works, but with the older engine. Installing again brings the better one.
+    pub stt_upgrade: bool,
     pub tts_engine: Option<String>,
     pub tts_model: Option<String>,
     pub vad_engine: Option<String>,
@@ -152,7 +159,7 @@ pub fn start_local_install() -> VoiceInstallStatus {
             return guard.clone();
         }
         guard.state = "installing".to_string();
-        guard.message = Some("Creating ~/.taskmaster/voice-venv and installing faster-whisper + kokoro-onnx…".to_string());
+        guard.message = Some("Setting up ~/.taskmaster/voice-venv…".to_string());
     }
     std::thread::spawn(|| {
         let Some(home) = crate::settings::home_dir() else {
@@ -200,7 +207,7 @@ pub fn start_local_install() -> VoiceInstallStatus {
 
         set_install_status(
             "installing",
-            Some("Installing faster-whisper, kokoro-onnx, soundfile, numpy…".to_string()),
+            Some("Installing the speech packages…".to_string()),
         );
         let pip_out = if has_uv {
             Command::new("uv")
@@ -263,11 +270,20 @@ pub fn start_local_install() -> VoiceInstallStatus {
                             .status();
                     }
                 }
+                // Without Nano, Whisper listens instead, so a failure here is told but does not undo the rest.
+                let nano = install_nano(has_uv, &venv_python);
                 reset_voice_workers();
+                if nano.is_ok() {
+                    set_install_status("installing", Some("Preparing speech recognition for this computer…".to_string()));
+                    let _ = speech_worker_call(&json!({ "cmd": "warmup", "role": "stt" }));
+                }
                 let _ = probe_resident_cached();
                 set_install_status(
                     "ready",
-                    Some("Local voice installed in ~/.taskmaster/voice-venv".to_string()),
+                    Some(match nano {
+                        Ok(()) => "Offline voice is installed on this computer.".to_string(),
+                        Err(why) => format!("Offline voice is installed, with the older speech recognition: {why}"),
+                    }),
                 );
             }
             Ok(o) => {
@@ -287,6 +303,55 @@ pub fn start_local_install() -> VoiceInstallStatus {
         }
     });
     install_status()
+}
+
+fn nano_dir() -> Option<PathBuf> {
+    models_dir().parent().map(|p| p.join("nano"))
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The runtime and the 528 MB of weights. A broken download continues where it stopped, and the file only
+/// gets its real name once its checksum is right.
+fn install_nano(has_uv: bool, python: &Path) -> Result<(), String> {
+    set_install_status("installing", Some("Installing Cohere Transcribe 2 Nano…".to_string()));
+    let out = if has_uv {
+        Command::new("uv").args(["pip", "install", "--python"]).arg(python).arg(NANO_PACKAGE).output()
+    } else {
+        Command::new(python).args(["-m", "pip", "install", "--no-input", NANO_PACKAGE]).output()
+    }
+    .map_err(|e| format!("pip failed to start: {e}"))?;
+    if !out.status.success() {
+        return Err("its runtime has no build for this computer".to_string());
+    }
+    let dir = nano_dir().ok_or("no folder for models")?;
+    let file = dir.join(NANO_FILE);
+    if file.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    set_install_status("installing", Some("Downloading speech recognition (528 MB)…".to_string()));
+    let part = dir.join(format!("{NANO_FILE}.part"));
+    let got = Command::new("curl")
+        .args(["-fsSL", "--retry", "3", "-C", "-", "-o"])
+        .arg(&part)
+        .arg(NANO_URL)
+        .status()
+        .is_ok_and(|s| s.success());
+    let whole = sha256_file(&part).is_ok_and(|h| h == NANO_SHA256);
+    if !whole {
+        // A part that ended early can go on later. A finished one with the wrong contents cannot.
+        if got {
+            let _ = std::fs::remove_file(&part);
+        }
+        return Err("the download did not finish. Check the connection and the free disk space, then try again".to_string());
+    }
+    std::fs::rename(&part, &file).map_err(|e| e.to_string())
 }
 
 fn worker_slot(is_tts: bool) -> &'static Mutex<Option<WorkerProc>> {
@@ -478,6 +543,7 @@ pub fn status() -> VoiceStatus {
     let tts_model = probe.tts_model.clone();
 
     let self_models = matches!(stt_engine.as_deref(), Some("faster-whisper" | "whisper"));
+    let stt_upgrade = probe.stt_engine.as_deref() == Some("faster-whisper") && std::env::var_os("TM_VOICE_STT_MODEL").is_none();
     let ready = stt_engine.is_some() && (stt_model.is_some() || self_models);
     if !cfg!(test) && (probe.stt_engine.is_some() || probe.tts_engine.is_some()) {
         warm_resident_background();
@@ -499,6 +565,7 @@ pub fn status() -> VoiceStatus {
         resident_running: is_resident_running(),
         stt_engine,
         stt_model,
+        stt_upgrade,
         tts_engine,
         tts_model,
         vad_engine: probe.vad_engine,
@@ -584,22 +651,20 @@ pub fn transcribe_local_with_opts(
         let text = clean_transcript(resp["text"].as_str().unwrap_or_default());
         let engine = resp["engine"]
             .as_str()
-            .unwrap_or("faster-whisper")
+            .unwrap_or("local")
             .to_string();
         let model = resp["model"].as_str().map(str::to_string);
         let vad_ms = resp["vad_ms"].as_f64().unwrap_or(0.0);
         let stt_ms = resp["stt_ms"].as_f64().unwrap_or(0.0);
         let _ = std::fs::remove_dir_all(&dir);
-        if !text.is_empty() {
-            return Some(LocalSttResult {
-                text,
-                engine,
-                model,
-                vad_ms,
-                stt_ms,
-            });
-        }
-        return None;
+        // Nothing said is an answer too. Without it the silence would go to a cloud service.
+        return Some(LocalSttResult {
+            text,
+            engine,
+            model,
+            vad_ms,
+            stt_ms,
+        });
     }
 
     let Some(engine) = cli_engine.or_else(find_engine) else {
@@ -648,7 +713,7 @@ pub fn transcribe_local_with_opts(
 
 /// Transcribe with a local engine. `None` when no engine or model is installed, or it printed nothing.
 pub fn transcribe_local(bytes: &[u8], filename: &str) -> Option<String> {
-    transcribe_local_with_meta(bytes, filename).map(|r| r.text)
+    transcribe_local_with_meta(bytes, filename).map(|r| r.text).filter(|t| !t.is_empty())
 }
 
 /// Synthesize speech locally via the resident Kokoro worker when available.
@@ -1529,6 +1594,42 @@ mod tests {
         .expect("vad endpoint");
         assert_eq!(vad["ok"], true);
         assert_eq!(vad["speech"], false);
+    }
+
+    #[test]
+    fn nano_listens_only_when_its_runtime_and_its_weights_are_both_here() {
+        if !crate::computer_use::has_bin("python3") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tm-voice-nano-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = |pin: Option<&str>| {
+            let mut cmd = Command::new("python3");
+            cmd.args(["-u", "-c", SPEECH_SERVICE_PY])
+                .env("XDG_DATA_HOME", &dir)
+                .env("PYTHONPATH", &dir)
+                .env_remove("TM_VOICE_STT_MODEL")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            if let Some(model) = pin {
+                cmd.env("TM_VOICE_STT_MODEL", model);
+            }
+            let mut child = cmd.spawn().unwrap();
+            writeln!(child.stdin.take().unwrap(), r#"{{"cmd":"status"}}"#).unwrap();
+            let out = child.wait_with_output().unwrap();
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["stt_engine"].clone()
+        };
+        std::fs::write(dir.join("transcribe_cpp.py"), "").unwrap();
+        assert_ne!(engine(None), "cohere-transcribe");
+        let weights = dir.join("taskmaster/models/nano");
+        std::fs::create_dir_all(&weights).unwrap();
+        std::fs::write(weights.join(NANO_FILE), "").unwrap();
+        assert_eq!(engine(None), "cohere-transcribe");
+        // A Whisper model named by hand is still used.
+        assert_ne!(engine(Some("small.en")), "cohere-transcribe");
+        assert!(SPEECH_SERVICE_PY.contains(NANO_FILE));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

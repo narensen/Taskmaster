@@ -879,7 +879,7 @@ fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
     }
 }
 
-/// Paces the pages at the rate of the screen the window is on, also after it moves to another one.
+/// Paces each window independently at the rate of the monitor it is on, also after dragging between monitors.
 #[cfg(target_os = "linux")]
 fn follow_screen_rate(view: &webkit2gtk::WebView, is_main: bool) {
     use gtk::prelude::*;
@@ -888,18 +888,36 @@ fn follow_screen_rate(view: &webkit2gtk::WebView, is_main: bool) {
     use webkit2gtk::glib::object::ObjectExt;
 
     let attached_clock = Rc::new(Cell::new(0usize));
+    let window_rate = Rc::new(Cell::new(60_000u32));
+    let window_hidden = Rc::new(Cell::new(false));
     let read = {
         let attached_clock = Rc::clone(&attached_clock);
+        let window_rate = Rc::clone(&window_rate);
+        let window_hidden = Rc::clone(&window_hidden);
         move |w: &gtk::Widget| {
+            let visible = w.is_visible() && !window_hidden.get();
+            vblank::set_visible_for(is_main, visible);
             if let Some(win) = w.window() {
                 if let Some(screen) = win.display().monitor_at_window(&win) {
-                    vblank::set_rate(screen.refresh_rate());
+                    let hz = screen.refresh_rate();
+                    if (24_000..=1_000_000).contains(&hz) {
+                        window_rate.set(hz as u32);
+                        vblank::set_rate_for(is_main, hz);
+                    }
                 }
                 if let Some(fc) = win.frame_clock() {
                     let ptr = fc.as_ptr() as usize;
                     if attached_clock.get() != ptr {
                         attached_clock.set(ptr);
-                        fc.connect_after_paint(vblank::sync_frame_clock_interval);
+                        let rate_cell = Rc::clone(&window_rate);
+                        let hidden_cell = Rc::clone(&window_hidden);
+                        fc.connect_after_paint(move |clock| {
+                            vblank::sync_frame_clock_interval_for(
+                                clock,
+                                rate_cell.get(),
+                                hidden_cell.get(),
+                            );
+                        });
                     }
                 }
             }
@@ -920,6 +938,21 @@ fn follow_screen_rate(view: &webkit2gtk::WebView, is_main: bool) {
         move |w, _| read(w)
     });
     if let Some(top) = widget.toplevel() {
+        top.connect_hide({
+            let window_hidden = Rc::clone(&window_hidden);
+            move |_| {
+                window_hidden.set(true);
+                vblank::set_visible_for(is_main, false);
+            }
+        });
+        top.connect_show({
+            let read = read.clone();
+            let window_hidden = Rc::clone(&window_hidden);
+            move |w| {
+                window_hidden.set(false);
+                read(w);
+            }
+        });
         top.connect_configure_event({
             let read = read.clone();
             move |w, _| {
@@ -929,14 +962,13 @@ fn follow_screen_rate(view: &webkit2gtk::WebView, is_main: bool) {
         });
         top.connect_window_state_event({
             let read = read.clone();
+            let window_hidden = Rc::clone(&window_hidden);
             move |w, ev| {
+                let state = ev.new_window_state();
+                let hidden = state.contains(gtk::gdk::WindowState::ICONIFIED)
+                    || state.contains(gtk::gdk::WindowState::WITHDRAWN);
+                window_hidden.set(hidden);
                 read(w);
-                if is_main {
-                    let state = ev.new_window_state();
-                    let hidden = state.contains(gtk::gdk::WindowState::ICONIFIED)
-                        || state.contains(gtk::gdk::WindowState::WITHDRAWN);
-                    vblank::set_hidden(hidden);
-                }
                 webkit2gtk::glib::Propagation::Proceed
             }
         });

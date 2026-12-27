@@ -449,10 +449,38 @@ fn find_chars(text: &[char], word: &[char]) -> Option<usize> {
     text.windows(word.len()).position(|w| w == word)
 }
 
+fn find_ascii_ci(text: &[u8], word: &[u8]) -> Option<usize> {
+    if word.is_empty() {
+        return Some(0);
+    }
+    text.windows(word.len()).position(|w| w.eq_ignore_ascii_case(word))
+}
+
+/// Zero-allocation ASCII fast path for case-insensitive multi-word matching, with exact Unicode fallback.
+fn matches_words(text: &str, words: &[Vec<char>], ascii_words: Option<&[Vec<u8>]>) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if let Some(aw) = ascii_words
+        && text.is_ascii()
+    {
+        let bytes = text.as_bytes();
+        return aw.iter().all(|w| find_ascii_ci(bytes, w).is_some());
+    }
+    let low = fold(text);
+    words.iter().all(|w| find_chars(&low, w).is_some())
+}
+
 /// A line of the text around the first place the word is in.
-fn snippet_at(text: &str, word: &[char]) -> String {
+fn snippet_at(text: &str, word: &[char], ascii_word: Option<&[u8]>) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let at = find_chars(&fold(text), word).unwrap_or(0);
+    let at = if let Some(aw) = ascii_word
+        && text.is_ascii()
+    {
+        find_ascii_ci(text.as_bytes(), aw).unwrap_or(0)
+    } else {
+        find_chars(&fold(text), word).unwrap_or(0)
+    };
     let mut from = at.saturating_sub(36);
     while from > 0 && from < at && !chars[from - 1].is_whitespace() {
         from += 1;
@@ -1849,23 +1877,63 @@ impl ComputerTeamManager {
         self.sessions.lock().unwrap().values().cloned().collect()
     }
 
+    fn enrich_session_view(
+        s: &mut ComputerSession,
+        seen: u64,
+        cached_capture: &mut Option<Option<ScreenSnapshot>>,
+    ) {
+        s.job.status_line = compute_status_line(s);
+        // The screen is shared by every job. Only attach what was seen during this one.
+        if seen >= s.created_at && s.finished_at.is_none_or(|end| seen <= end + 2) {
+            let snap = cached_capture.get_or_insert_with(|| {
+                crate::computer_use::last_capture().map(|(b64, info)| {
+                    let mime = if b64.starts_with("/9j/") { "image/jpeg" } else { "image/png" };
+                    ScreenSnapshot { mime: mime.into(), data: b64, info }
+                })
+            });
+            if let Some(shot) = snap {
+                s.latest_screen = Some(shot.clone());
+            }
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<ComputerSession> {
         let mut s = self.sessions.lock().unwrap().get(id).cloned()?;
-        s.job.status_line = compute_status_line(&s);
-        // The screen is shared by every job. Only attach what was seen during this one.
         let seen = crate::computer_use::last_capture_at();
-        if seen >= s.created_at
-            && s.finished_at.is_none_or(|end| seen <= end + 2)
-            && let Some((b64, info)) = crate::computer_use::last_capture()
-        {
-            let mime = if b64.starts_with("/9j/") { "image/jpeg" } else { "image/png" };
-            s.latest_screen = Some(ScreenSnapshot {
-                mime: mime.into(),
-                data: b64,
-                info,
-            });
-        }
+        let mut cached_capture = None;
+        Self::enrich_session_view(&mut s, seen, &mut cached_capture);
         Some(s)
+    }
+
+    /// Fetch up to 64 full sessions in one lock acquisition so opening a room or loading earlier turns
+    /// avoids an N+1 HTTP waterfall and repeated mutex contention.
+    pub fn get_many(&self, ids: &[String]) -> Vec<ComputerSession> {
+        let mut seen_ids = std::collections::HashSet::with_capacity(ids.len().min(64));
+        let mut out = Vec::with_capacity(ids.len().min(64));
+        {
+            let sessions = self.sessions.lock().unwrap();
+            for raw in ids {
+                if out.len() >= 64 {
+                    break;
+                }
+                let id = raw.trim();
+                if id.is_empty() || !seen_ids.insert(id) {
+                    continue;
+                }
+                if let Some(s) = sessions.get(id) {
+                    out.push(s.clone());
+                }
+            }
+        }
+        if out.is_empty() {
+            return out;
+        }
+        let seen = crate::computer_use::last_capture_at();
+        let mut cached_capture = None;
+        for s in &mut out {
+            Self::enrich_session_view(s, seen, &mut cached_capture);
+        }
+        out
     }
 
     /// A session shaped for the cloud relay: status, handoff, reply and job
@@ -3233,6 +3301,19 @@ impl ComputerTeamManager {
         if words.is_empty() {
             return Vec::new();
         }
+        let ascii_words_buf: Option<Vec<Vec<u8>>> = if query.is_ascii() {
+            Some(
+                query
+                    .split_whitespace()
+                    .take(8)
+                    .map(|w| w.as_bytes().to_vec())
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let ascii_words = ascii_words_buf.as_deref();
+        let first_ascii = ascii_words.and_then(|w| w.first().map(Vec::as_slice));
         let order = self.order.lock().unwrap().clone();
         let sessions = self.sessions.lock().unwrap();
         let mut hits: Vec<SaidHit> = order
@@ -3245,11 +3326,14 @@ impl ComputerTeamManager {
                     .into_iter()
                     .chain(s.job.asides.iter().flat_map(|a| [("you", a.question.as_str()), ("bot", a.answer.as_str())]))
                     .chain(s.job.said.iter().map(|m| ("bot", m.text.as_str())))
-                    .find(|(_, text)| {
-                        let low = fold(text);
-                        words.iter().all(|w| find_chars(&low, w).is_some())
-                    })?;
-                Some(SaidHit { session_id: s.id.clone(), bot_id: s.bot_id.clone(), at: s.created_at, by, snippet: snippet_at(text, &words[0]) })
+                    .find(|(_, text)| matches_words(text, &words, ascii_words))?;
+                Some(SaidHit {
+                    session_id: s.id.clone(),
+                    bot_id: s.bot_id.clone(),
+                    at: s.created_at,
+                    by,
+                    snippet: snippet_at(text, &words[0], first_ascii),
+                })
             })
             .collect();
         hits.sort_by_key(|h| std::cmp::Reverse(h.at));
@@ -11083,6 +11167,42 @@ for line in sys.stdin:
         assert_eq!(reloaded.get(&s1.id).unwrap().final_reply, "Updated reply");
         assert_eq!(reloaded.get(&s2.id).unwrap().final_reply, "Second reply");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_many_batches_in_order_deduplicates_and_search_matches_ascii_and_unicode() {
+        let mgr = ComputerTeamManager::new_ephemeral();
+        let s1 = mgr.post_bot_message(
+            Some("taskmaster-pa"),
+            Origin::user(),
+            "Deploy Pipeline Ready".into(),
+            100,
+        );
+        let s2 = mgr.post_bot_message(
+            Some("taskmaster-pa"),
+            Origin::user(),
+            "Café résumé review".into(),
+            200,
+        );
+
+        let batch = mgr.get_many(&[
+            s2.id.clone(),
+            "missing-id".into(),
+            s1.id.clone(),
+            s2.id.clone(),
+            " ".into(),
+        ]);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].id, s2.id);
+        assert_eq!(batch[1].id, s1.id);
+
+        let ascii_hits = mgr.search_said("deploy ready", 10);
+        assert_eq!(ascii_hits.len(), 1);
+        assert_eq!(ascii_hits[0].session_id, s1.id);
+
+        let unicode_hits = mgr.search_said("café RÉSUMÉ", 10);
+        assert_eq!(unicode_hits.len(), 1);
+        assert_eq!(unicode_hits[0].session_id, s2.id);
     }
 
     #[tokio::test]

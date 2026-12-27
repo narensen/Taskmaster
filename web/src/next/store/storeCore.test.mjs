@@ -67,6 +67,9 @@ beforeEach(async () => {
     waitsRequests: 0,
     deletedWaits: [],
     sentTasks: [],
+    batchRequests: 0,
+    detailRequests: 0,
+    supportBatch: false,
     offline: false,
     hold: null,
     failDetails: false,
@@ -108,6 +111,12 @@ beforeEach(async () => {
       server.full[created.id] = created;
       server.sessions.push({ ...created, agent_count: 0, step_count: 0 });
       json = created;
+    } else if (p === "/api/computer/sessions/batch" && method === "POST") {
+      server.batchRequests += 1;
+      if (!server.supportBatch) return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const ids = Array.isArray(body.ids) ? body.ids : [];
+      json = { sessions: ids.map((id) => server.full[id]).filter(Boolean) };
     } else if (p === "/api/computer/sessions") json = { sessions: server.sessions };
     else if (p === "/api/inbox/bots") json = { bots: [], cards: server.inbox, open_count: 0, watch_runs: [] };
     else if (p === "/api/computer/routines") json = { routines: server.routines };
@@ -133,6 +142,7 @@ beforeEach(async () => {
       json = { card: done };
     } else if (p.endsWith("/pages")) json = { pages: [] };
     else if (detail) {
+      server.detailRequests += 1;
       if (server.failDetails) throw new TypeError("network");
       if (!server.full[detail[1]]) return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
       json = server.full[detail[1]];
@@ -462,4 +472,25 @@ test("humanize helpers strip markdown/URLs, resolve peer bots, and format wait l
     waitRoomText({ kind: "t3_thread", title: "Fix login", status: "waiting" }),
     "Watching T3 Code: Fix login",
   );
+});
+
+test("loadRoom fetches multiple missing turns in one batch call and falls back cleanly on 404", async () => {
+  server.supportBatch = true;
+  for (let i = 1; i <= 5; i++) {
+    put(`b${i}`, "a", { status: "done", created_at: 1000 + i, final_reply: `Batch reply ${i}` });
+  }
+  await open("a");
+  assert.equal(server.batchRequests, 1);
+  assert.equal(server.detailRequests, 0);
+  assert.equal(store.getState().sessionDetails.b5?.final_reply, "Batch reply 5");
+
+  // Older daemon without /batch: 404 falls back to single GETs and stops retrying /batch.
+  server.supportBatch = false;
+  put("old1", "b", { status: "done", created_at: 2001, final_reply: "Single 1" });
+  put("old2", "b", { status: "done", created_at: 2002, final_reply: "Single 2" });
+  await store.refreshLight();
+  await store.loadRoom("b");
+  assert.equal(server.batchRequests, 2);
+  assert.equal(server.detailRequests, 2);
+  assert.equal(store.getState().sessionDetails.old2?.final_reply, "Single 2");
 });

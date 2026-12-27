@@ -9,10 +9,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use gtk::glib::translate::ToGlibPtr;
 
-/// Thousandths of a hertz of the screen the window is on.
-static RATE: AtomicU32 = AtomicU32::new(60_000);
-/// Whether the main window is currently hidden in the background.
-static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Thousandths of a hertz of the screen each window is on.
+/// Main and orb are tracked separately so a secondary window on a slower monitor (e.g. 144 Hz)
+/// can never overwrite the main window's faster refresh rate (e.g. 200 Hz).
+static MAIN_RATE: AtomicU32 = AtomicU32::new(60_000);
+static ORB_RATE: AtomicU32 = AtomicU32::new(0);
+/// Whether each window is currently hidden/withdrawn.
+static MAIN_HIDDEN: AtomicBool = AtomicBool::new(false);
+static ORB_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// Guard disabling GdkFrameTimings refresh-interval backfill if the runtime ABI ever differs.
 static TIMINGS_LAYOUT_OK: AtomicBool = AtomicBool::new(true);
 /// Slow fallback cadence (2 Hz) while hidden so WebKit does not wake 60-240 times/sec.
@@ -34,14 +38,23 @@ struct GdkFrameTimingsLayout {
     predicted_presentation_time: i64,
 }
 
-pub fn set_rate(millihertz: i32) {
+pub fn set_rate_for(is_main: bool, millihertz: i32) {
     if (24_000..=1_000_000).contains(&millihertz) {
-        RATE.store(millihertz as u32, Ordering::Relaxed);
+        let slot = if is_main { &MAIN_RATE } else { &ORB_RATE };
+        slot.store(millihertz as u32, Ordering::Relaxed);
+    }
+}
+
+pub fn set_visible_for(is_main: bool, visible: bool) {
+    if is_main {
+        MAIN_HIDDEN.store(!visible, Ordering::Relaxed);
+    } else {
+        ORB_VISIBLE.store(visible, Ordering::Relaxed);
     }
 }
 
 pub fn set_hidden(hidden: bool) {
-    HIDDEN.store(hidden, Ordering::Relaxed);
+    set_visible_for(true, !hidden);
 }
 
 /// Enable zero-copy hardware DMA-BUF presentation on NVIDIA Wayland unless the user overrode it.
@@ -80,16 +93,14 @@ fn rate_to_interval_us(rate_mhz: u32, hidden: bool) -> Option<i64> {
 /// On Wayland with EGL (`GDK_GL=always` / `gdk_cairo_draw_from_gl`), GTK 3.24 commits via
 /// `eglSwapBuffers` without attaching a `wl_surface.frame` callback, leaving
 /// `GdkFrameTimings.refresh_interval == 0` so `GdkFrameClockIdle` caps presentation at 60 Hz
-/// (16667 us). Backfilling the monitor's true interval after paint unlocks native high-refresh
-/// pacing (e.g. 120-240 Hz). Frequency x cardinality: 1 window x painted frames, O(1).
-pub fn sync_frame_clock_interval(clock: &gtk::gdk::FrameClock) {
+/// (16667 us). Backfilling the window's own monitor interval after paint unlocks native
+/// high-refresh pacing (e.g. 120-240 Hz) independently per monitor.
+/// Frequency x cardinality: 1 window x painted frames, O(1).
+pub fn sync_frame_clock_interval_for(clock: &gtk::gdk::FrameClock, rate_mhz: u32, hidden: bool) {
     if !TIMINGS_LAYOUT_OK.load(Ordering::Relaxed) {
         return;
     }
-    let Some(interval_us) = rate_to_interval_us(
-        RATE.load(Ordering::Relaxed),
-        HIDDEN.load(Ordering::Relaxed),
-    ) else {
+    let Some(interval_us) = rate_to_interval_us(rate_mhz, hidden) else {
         return;
     };
     let Some(timings) = clock.current_timings() else {
@@ -131,8 +142,14 @@ pub fn sync_frame_clock_interval(clock: &gtk::gdk::FrameClock) {
     }
 }
 
-fn effective_rate(rate_mhz: u32, hidden: bool) -> u32 {
-    if hidden { HIDDEN_RATE_MHZ } else { rate_mhz }
+fn effective_vblank_rate(main_rate: u32, main_hidden: bool, orb_rate: u32, orb_visible: bool) -> u32 {
+    let orb = if orb_visible && orb_rate > 0 { Some(orb_rate) } else { None };
+    match (main_hidden, orb) {
+        (false, Some(o)) => main_rate.max(o),
+        (false, None) => main_rate,
+        (true, Some(o)) => o,
+        (true, None) => HIDDEN_RATE_MHZ,
+    }
 }
 
 fn next_tick(now_ns: i64, millihertz: u32) -> i64 {
@@ -160,7 +177,12 @@ pub unsafe extern "C" fn drmWaitVBlank(fd: c_int, request: *mut c_void) -> c_int
     unsafe {
         let mut at: libc::timespec = std::mem::zeroed();
         libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at);
-        let rate = effective_rate(RATE.load(Ordering::Relaxed), HIDDEN.load(Ordering::Relaxed));
+        let rate = effective_vblank_rate(
+            MAIN_RATE.load(Ordering::Relaxed),
+            MAIN_HIDDEN.load(Ordering::Relaxed),
+            ORB_RATE.load(Ordering::Relaxed),
+            ORB_VISIBLE.load(Ordering::Relaxed),
+        );
         let tick = next_tick(at.tv_sec * 1_000_000_000 + at.tv_nsec, rate);
         at.tv_sec = tick / 1_000_000_000;
         at.tv_nsec = tick % 1_000_000_000;
@@ -183,19 +205,24 @@ mod tests {
     }
 
     #[test]
-    fn hidden_window_uses_slow_cadence() {
-        assert_eq!(super::effective_rate(144_000, false), 144_000);
-        assert_eq!(super::effective_rate(144_000, true), super::HIDDEN_RATE_MHZ);
+    fn hidden_window_uses_slow_cadence_and_orb_cannot_clobber_main() {
+        assert_eq!(super::effective_vblank_rate(200_000, false, 0, false), 200_000);
+        assert_eq!(super::effective_vblank_rate(200_000, false, 144_420, true), 200_000);
+        assert_eq!(super::effective_vblank_rate(144_420, false, 200_000, true), 200_000);
+        assert_eq!(super::effective_vblank_rate(200_000, true, 144_420, true), 144_420);
+        assert_eq!(super::effective_vblank_rate(200_000, true, 144_420, false), super::HIDDEN_RATE_MHZ);
     }
 
     #[test]
-    fn set_rate_tracks_monitor_changes_and_ignores_invalid() {
-        super::set_rate(144_000);
-        assert_eq!(super::RATE.load(super::Ordering::Relaxed), 144_000);
-        super::set_rate(200_000);
-        assert_eq!(super::RATE.load(super::Ordering::Relaxed), 200_000);
-        super::set_rate(0);
-        assert_eq!(super::RATE.load(super::Ordering::Relaxed), 200_000);
+    fn set_rate_for_isolates_main_and_orb_and_ignores_invalid() {
+        super::set_rate_for(true, 200_000);
+        super::set_rate_for(false, 144_420);
+        assert_eq!(super::MAIN_RATE.load(super::Ordering::Relaxed), 200_000);
+        assert_eq!(super::ORB_RATE.load(super::Ordering::Relaxed), 144_420);
+        super::set_rate_for(true, 0);
+        super::set_rate_for(false, -1);
+        assert_eq!(super::MAIN_RATE.load(super::Ordering::Relaxed), 200_000);
+        assert_eq!(super::ORB_RATE.load(super::Ordering::Relaxed), 144_420);
     }
 
     #[test]

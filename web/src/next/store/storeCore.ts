@@ -285,6 +285,7 @@ export class StoreCore {
   private onOffline: (() => void) | null = null;
   private activeRoomBotId: string | null = null;
   private started = false;
+  private batchSessionsSupported = true;
   /** Runs that looked and found nothing. Only the full session says so, and the list keeps sending them. */
   private silent = new Set<string>();
 
@@ -1042,7 +1043,60 @@ export class StoreCore {
   private async fetchRawSessions(sessionIds: string[]): Promise<ComputerSession[]> {
     if (sessionIds.length === 0) return [];
     const unique = sessionIds.length === 1 ? sessionIds : Array.from(new Set(sessionIds));
-    const settled = await Promise.all(unique.map((id) => this.fetchRawSession(id)));
+    if (unique.length === 1 || !this.batchSessionsSupported || typeof api.getComputerSessionsBatch !== "function") {
+      const settled = await Promise.all(unique.map((id) => this.fetchRawSession(id)));
+      const out: ComputerSession[] = [];
+      for (const item of settled) if (item) out.push(item);
+      return out;
+    }
+
+    const waiters: Promise<ComputerSession | null>[] = [];
+    const toBatch: string[] = [];
+    for (const id of unique) {
+      const inflight = this.inflightSessionFetch.get(id);
+      if (inflight) waiters.push(inflight);
+      else toBatch.push(id);
+    }
+
+    if (toBatch.length === 1) {
+      waiters.push(this.fetchRawSession(toBatch[0]!));
+    } else if (toBatch.length > 1) {
+      // One POST /api/computer/sessions/batch per room load or "Load earlier" instead of 16 HTTP GETs.
+      for (let offset = 0; offset < toBatch.length; offset += 64) {
+        const chunk = toBatch.slice(offset, offset + 64);
+        const batchReq = api
+          .getComputerSessionsBatch(chunk)
+          .then((res) => {
+            if (!res || !Array.isArray(res.sessions)) {
+              this.batchSessionsSupported = false;
+              return null;
+            }
+            const byId = new Map<string, ComputerSession>();
+            for (const item of res.sessions) byId.set(item.id, item);
+            return byId;
+          })
+          .catch((err) => {
+            if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
+              this.batchSessionsSupported = false;
+            }
+            return null;
+          });
+
+        for (const id of chunk) {
+          const perId = batchReq
+            .then((map) => (map ? (map.get(id) ?? null) : api.getComputerSession(id).catch(() => null)))
+            .finally(() => {
+              if (this.inflightSessionFetch.get(id) === perId) {
+                this.inflightSessionFetch.delete(id);
+              }
+            });
+          this.inflightSessionFetch.set(id, perId);
+          waiters.push(perId);
+        }
+      }
+    }
+
+    const settled = await Promise.all(waiters);
     const out: ComputerSession[] = [];
     for (const item of settled) if (item) out.push(item);
     return out;

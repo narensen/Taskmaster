@@ -1441,6 +1441,21 @@ pub(crate) async fn start_computer_session(
     ok(json!(session))
 }
 
+#[derive(Deserialize)]
+pub(super) struct BatchComputerSessionsBody {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+/// `POST /api/computer/sessions/batch` — fetch up to 64 full sessions in one HTTP round trip.
+pub(super) async fn batch_computer_sessions(
+    State(app): State<Arc<App>>,
+    Json(body): Json<BatchComputerSessionsBody>,
+) -> Reply {
+    let sessions = app.computer_team.get_many(&body.ids);
+    ok(json!({ "sessions": sessions }))
+}
+
 pub(super) async fn get_computer_session(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,

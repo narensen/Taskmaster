@@ -670,6 +670,14 @@ pub(crate) async fn fast_local_ollama_chat(
 }
 
 static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type SettingsCacheEntry = (PathBuf, Option<(u64, std::time::SystemTime)>, ComputerSettings);
+static SETTINGS_CACHE: std::sync::Mutex<Option<SettingsCacheEntry>> = std::sync::Mutex::new(None);
+
+fn file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((meta.len(), modified))
+}
 
 pub fn load_computer_settings() -> ComputerSettings {
     let Some(path) = computer_settings_path() else {
@@ -680,11 +688,20 @@ pub fn load_computer_settings() -> ComputerSettings {
 
 pub fn load_computer_settings_at(path: &std::path::Path) -> ComputerSettings {
     let _g = SETTINGS_LOCK.lock().unwrap();
-    std::fs::read_to_string(path)
+    let stamp = file_stamp(path);
+    if let Some((ref cached_path, cached_stamp, ref cached_cfg)) = *SETTINGS_CACHE.lock().unwrap()
+        && cached_path == path
+        && cached_stamp == stamp
+    {
+        return cached_cfg.clone();
+    }
+    let cfg = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<ComputerSettings>(&s).ok())
         .map(ComputerSettings::sanitize)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    *SETTINGS_CACHE.lock().unwrap() = Some((path.to_path_buf(), stamp, cfg.clone()));
+    cfg
 }
 
 pub fn save_computer_settings(cfg: ComputerSettings) -> Result<ComputerSettings> {
@@ -696,7 +713,28 @@ pub fn save_computer_settings_at(path: &std::path::Path, cfg: ComputerSettings) 
     let clean = cfg.sanitize();
     let _g = SETTINGS_LOCK.lock().unwrap();
     crate::log::write_private_json(path, &clean)?;
+    let stamp = file_stamp(path);
+    *SETTINGS_CACHE.lock().unwrap() = Some((path.to_path_buf(), stamp, clean.clone()));
     Ok(clean)
+}
+
+/// Whether a turn needs live desktop / Chrome CDP / Dexter / playbook probes before spawning.
+/// Plain questions ("what is 2+2") skip all pre-spawn GUI/browser probes; if the bot later
+/// invokes a desktop or browser tool, `call_on_computer` starts the virtual computer lazily.
+pub(crate) fn task_needs_live_desktop_probe(task: &str, has_attachments: bool) -> bool {
+    crate::bot_cards::triage_needs_background_job(task, has_attachments)
+}
+
+fn dexter_available_cached() -> bool {
+    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    if let Some((at, val)) = *CACHE.lock().unwrap()
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return val;
+    }
+    let val = crate::dexter::is_installed() || crate::dexter::is_server_running();
+    *CACHE.lock().unwrap() = Some((Instant::now(), val));
+    val
 }
 
 fn history_file_path() -> Option<PathBuf> {
@@ -1420,6 +1458,18 @@ impl ComputerTeamManager {
         crate::redact::redact_json(&mut value);
         if let Err(err) = crate::log::write_private_json(path, &value) {
             crate::log::note(&format!("computer: could not save the conversation history: {err:#}"));
+        }
+    }
+
+    fn persist_history_background(self: &Arc<Self>) {
+        if self.history_path.is_none() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let mgr = Arc::clone(self);
+            rt.spawn_blocking(move || mgr.persist_history());
+        } else {
+            self.persist_history();
         }
     }
 
@@ -3214,8 +3264,9 @@ impl ComputerTeamManager {
         // One bot, one chat. Callers that omit a parent continue this bot's latest turn
         // instead of opening another conversation beside it.
         let parent_session_id = parent_session_id.or_else(|| self.latest_session_id_for_bot(&bot.id));
+        let settings = load_computer_settings();
         let local = chain_depth == 0 && attachment_ids.is_empty()
-            && local_conversation(&task, &bot, &load_computer_settings());
+            && local_conversation(&task, &bot, &settings);
         if !local && tm_harness::harness(&harness_id).is_err() {
             anyhow::bail!("unknown provider `{harness_id}`");
         }
@@ -3265,7 +3316,6 @@ impl ComputerTeamManager {
         job_state.recovery.project_path = Some(project.display().to_string());
         // Asked for in this very message, or already decided. Anything a bot or a routine wrote is
         // not the person asking for their own screen.
-        let settings = load_computer_settings();
         let said = if origin.kind == "user" { task.as_str() } else { "" };
         let desktop_on = bot.has_capability("computer") && crate::computer_use::computer_bot_desktop_enabled(&project);
         let target = turn_target(&bot, desktop_on, origin.desktop.as_deref(), &settings.default_mode, said);
@@ -3333,18 +3383,16 @@ impl ComputerTeamManager {
             trim_history(&mut order, &mut sessions, &bot.id);
         }
         self.bump_list_rev();
-        self.persist_history();
-        let history_ctx = if open_t3 { String::new() } else {
-            self.build_history_context(&bot.id, parent_session_id.as_deref(), &id)
-        };
+        self.persist_history_background();
         let ask_local = !local && !needs_job && !open_t3 && chain_depth == 0 && attachments.is_empty() && session.origin == default_origin() && {
             // Only the engine's own last turn can leave a question or work behind. The local model's
             // small talk may end in a question of its own.
             let last = parent_session_id.as_deref().and_then(|pid| self.get(pid)).filter(|s| !answered_locally(s));
             let after_work = last.as_ref().is_some_and(|s| !s.steps.is_empty() || s.status != "done");
             let said = last.map(|s| s.final_reply).unwrap_or_default();
-            maybe_talk(&task, &said, after_work, &bot, &load_computer_settings())
+            maybe_talk(&task, &said, after_work, &bot, &settings)
         };
+        let fast_chat_model = settings.fast_chat_model.clone();
         let mgr = Arc::clone(self);
         let run_id = id.clone();
         let is_virtual = target.is_virtual();
@@ -3369,12 +3417,13 @@ impl ComputerTeamManager {
             crate::virtual_desktop::with_target(target, async move {
             let local = local || (ask_local && {
                 let said = task.clone();
-                tokio::task::spawn_blocking(move || local_says_talk_blocking(&said, &load_computer_settings().fast_chat_model)).await.unwrap_or(false)
+                let fcm = fast_chat_model.clone();
+                tokio::task::spawn_blocking(move || local_says_talk_blocking(&said, &fcm)).await.unwrap_or(false)
             });
             let outcome = if open_t3 {
                 mgr.open_t3_workspace(&run_id, bot.has_capability("code")).await
             } else {
-                mgr.drive_to_end(&run_id, bot, task, history_ctx, attachments, harness_id, model, project, live, records, chain_depth, local, String::new(), Vec::new()).await
+                mgr.drive_to_end(&run_id, bot, task, String::new(), attachments, harness_id, model, project, live, records, chain_depth, local, String::new(), Vec::new()).await
             };
             if let Err(err) = outcome {
                 let msg = format!("{err:#}");
@@ -3554,6 +3603,12 @@ impl ComputerTeamManager {
         let settings = Settings::load(&project).unwrap_or_default();
         let comp_cfg = load_computer_settings();
         if local {
+            let history_ctx = if history_ctx.is_empty() {
+                let prev = self.get(session_id).and_then(|s| s.parent_session_id);
+                self.build_history_context(&bot.id, prev.as_deref(), session_id)
+            } else {
+                history_ctx.clone()
+            };
             let bot_bio = if bot.instructions.trim().is_empty() {
                 format!("You are {}, Taskmaster's personal assistant.", bot.name)
             } else {
@@ -3635,11 +3690,106 @@ impl ComputerTeamManager {
         // The work folder stays the same for a bot, so its provider can find the conversation again.
         let scratch = bot_threads::work_dir(self.history_path.as_deref().and_then(|p| p.parent()), &bot.id, session_id);
         let _ = std::fs::create_dir_all(&scratch);
-        // The agent from the last message may still be running, connected to its tool server.
-        let (mut live_agent, desk) = match self.threads.take_warm(&bot.id, harness.id()) {
-            Some(warm) => (Some(warm.session), warm.desk),
-            None => (None, Arc::new(bot_threads::Desk::open(session_id).await?)),
+        let comp_settings = comp_cfg;
+        let computer_desktop_enabled =
+            bot.has_capability("computer") && crate::computer_use::computer_bot_desktop_enabled(&project);
+        let terminal_enabled =
+            !t3_turn && comp_settings.allow_terminal && (computer_desktop_enabled || bot.has_capability("code"));
+        let wants_live_probe = task_needs_live_desktop_probe(&task, !attachments.is_empty());
+        let check_cdp = wants_live_probe
+            && (computer_desktop_enabled || bot.has_capability("browser") || bot.has_capability("meet"));
+        let has_virtual = crate::virtual_desktop::active_virtual_display().is_some();
+
+        // Run Desk::open (SQLite + TCP bind) concurrently with off-thread context probes
+        // (clock, single CDP check when needed, Dexter check, skills, playbooks).
+        let warm_opt = self.threads.take_warm(&bot.id, harness.id());
+        let desk_fut = async {
+            match warm_opt {
+                Some(warm) => Ok((Some(warm.session), warm.desk)),
+                None => bot_threads::Desk::open(session_id).await.map(|d| (None, Arc::new(d))),
+            }
         };
+        let probe_project = project.clone();
+        let probe_scratch = scratch.clone();
+        let probe_task = task.clone();
+        let probe_bot_skills = bot.skills.clone();
+        let probe_fut = crate::virtual_desktop::spawn_blocking(move || {
+            let clock = crate::scheduler::local_clock_now();
+            let mut parts = vec![
+                format!("Current local time: {}", crate::scheduler::format_local_clock(&clock)),
+                crate::computer_platform::laptop_reach_summary().to_string(),
+            ];
+            let mut cdp_up = false;
+            if check_cdp {
+                if !has_virtual
+                    && computer_desktop_enabled
+                    && let Some(win_summary) = crate::wayland_input::active_window_summary()
+                    && !win_summary.trim().is_empty()
+                {
+                    parts.push(win_summary);
+                }
+                let port = crate::virtual_desktop::virtual_cdp_port();
+                cdp_up = crate::browser_cdp::is_cdp_reachable(port);
+                if cdp_up
+                    && let Ok(tabs) = crate::browser_cdp::list_page_targets(port)
+                    && !tabs.is_empty()
+                {
+                    let preview: Vec<String> = tabs
+                        .iter()
+                        .take(5)
+                        .map(|t| {
+                            let title: String = t.title.chars().take(48).collect();
+                            let url: String = t.url.chars().take(80).collect();
+                            format!("\"{title}\" ({url})")
+                        })
+                        .collect();
+                    parts.push(format!("Open Chrome CDP tabs ({}): {}", tabs.len(), preview.join("; ")));
+                }
+            }
+            let live_desktop_ctx = format!("\n\nRUNTIME CONTEXT:\n{}", parts.join("\n"));
+            let dexter_available = if wants_live_probe && computer_desktop_enabled {
+                dexter_available_cached()
+            } else {
+                false
+            };
+            let playbook_block = if wants_live_probe {
+                crate::computer_logs::format_relevant_playbooks(&probe_task, &live_desktop_ctx)
+            } else {
+                String::new()
+            };
+            // Resolve and deliver pinned Bot skills + `$skill` + auto-matched skills into scratch.
+            let mut active_skill_names: Vec<String> = probe_bot_skills;
+            for s in crate::skills::asked_for(&probe_task) {
+                if !active_skill_names.contains(&s) {
+                    active_skill_names.push(s);
+                }
+            }
+            if wants_live_probe {
+                for s in crate::skills::auto_match_prompt(&probe_project, &probe_task) {
+                    if !active_skill_names.contains(&s) {
+                        active_skill_names.push(s);
+                    }
+                }
+            }
+            let delivered_skills = if active_skill_names.is_empty() {
+                Vec::new()
+            } else {
+                let skill_store = crate::skills::Store::new(crate::skills::default_root(), Arc::new(crate::skills::Web));
+                skill_store.deliver(&active_skill_names, &probe_scratch)
+            };
+            let mut skills_catalog = crate::skills::prompt_catalog(&probe_project);
+            if !delivered_skills.is_empty() {
+                skills_catalog.push_str("\n\nDELIVERED BOT SKILLS (copied into `.taskmaster/skills/` — read their `SKILL.md` cleanly if applicable):\n");
+                for (sname, sdesc) in &delivered_skills {
+                    skills_catalog.push_str(&format!("- `{sname}`: {sdesc} (`{}/.taskmaster/skills/{sname}/SKILL.md`)\n", probe_scratch.display()));
+                }
+            }
+            (live_desktop_ctx, cdp_up, dexter_available, playbook_block, skills_catalog)
+        });
+        let (desk_res, probe_res) = tokio::join!(desk_fut, probe_fut);
+        let (mut live_agent, desk) = desk_res?;
+        let (live_desktop_ctx, cdp_up, dexter_available, playbook_block, skills_catalog) =
+            probe_res.unwrap_or_else(|_| (String::new(), false, false, String::new(), String::new()));
         let (mcp, mcp_url) = (&desk.mcp, desk.url.clone());
         let (main_token, worker_token) = (desk.main_token.clone(), desk.worker_token.clone());
         let main_grant = Grant {
@@ -3668,13 +3818,6 @@ impl ComputerTeamManager {
             live.clone(),
             records.clone(),
         );
-        let comp_settings = load_computer_settings();
-        // A computer bot drives the desktop until the person saves computer_use: false.
-        // Coding runs still require the opt-in flag. An unset settings file must not pause the bot.
-        let computer_desktop_enabled =
-            bot.has_capability("computer") && crate::computer_use::computer_bot_desktop_enabled(&project);
-        let terminal_enabled =
-            !t3_turn && comp_settings.allow_terminal && (computer_desktop_enabled || bot.has_capability("code"));
         let computer_tools = ComputerTools::new(computer_desktop_enabled, live.clone());
         let browser_confirmer: crate::chrome_extension::BrowserActionConfirmer = {
             let mgr_b = Arc::clone(self);
@@ -3871,32 +4014,6 @@ impl ComputerTeamManager {
             chain_depth,
         });
 
-        // Resolve and deliver pinned Bot skills + `$skill` + auto-matched skills into scratch.
-        let mut active_skill_names: Vec<String> = bot.skills.clone();
-        for s in crate::skills::asked_for(&task) {
-            if !active_skill_names.contains(&s) {
-                active_skill_names.push(s);
-            }
-        }
-        for s in crate::skills::auto_match_prompt(&project, &task) {
-            if !active_skill_names.contains(&s) {
-                active_skill_names.push(s);
-            }
-        }
-        let skill_store = crate::skills::Store::new(crate::skills::default_root(), Arc::new(crate::skills::Web));
-        let delivered_skills = if active_skill_names.is_empty() {
-            Vec::new()
-        } else {
-            skill_store.deliver(&active_skill_names, &scratch)
-        };
-        let mut skills_catalog = crate::skills::prompt_catalog(&project);
-        if !delivered_skills.is_empty() {
-            skills_catalog.push_str("\n\nDELIVERED BOT SKILLS (copied into `.taskmaster/skills/` — read their `SKILL.md` cleanly if applicable):\n");
-            for (sname, sdesc) in &delivered_skills {
-                skills_catalog.push_str(&format!("- `{sname}`: {sdesc} (`{}/.taskmaster/skills/{sname}/SKILL.md`)\n", scratch.display()));
-            }
-        }
-
         let schedule_tools = crate::scheduler::ScheduleTools::for_computer(
             Arc::clone(self),
             project.clone(),
@@ -3974,56 +4091,6 @@ impl ComputerTeamManager {
             .collect();
         mcp.extend(steer_aware);
 
-        let wants_desktop_ctx = computer_desktop_enabled
-            || ((bot.has_capability("browser") || bot.has_capability("meet"))
-                && crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port()));
-        let live_desktop_ctx = crate::virtual_desktop::spawn_blocking(move || -> String {
-            let mut parts = Vec::new();
-            let clock = crate::scheduler::local_clock_now();
-            parts.push(format!("Current local time: {}", crate::scheduler::format_local_clock(&clock)));
-            parts.push(crate::computer_platform::laptop_reach_summary().to_string());
-            if wants_desktop_ctx
-                && crate::virtual_desktop::active_virtual_display().is_none()
-                && let Some(win_summary) = crate::wayland_input::active_window_summary()
-                && !win_summary.trim().is_empty()
-            {
-                parts.push(win_summary);
-            }
-            if wants_desktop_ctx
-                && crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port())
-                && let Ok(tabs) = crate::browser_cdp::list_page_targets(crate::virtual_desktop::virtual_cdp_port())
-                && !tabs.is_empty()
-            {
-                let preview: Vec<String> = tabs
-                    .iter()
-                    .take(5)
-                    .map(|t| {
-                        let title: String = t.title.chars().take(48).collect();
-                        let url: String = t.url.chars().take(80).collect();
-                        format!("\"{title}\" ({url})")
-                    })
-                    .collect();
-                parts.push(format!("Open Chrome CDP tabs ({}): {}", tabs.len(), preview.join("; ")));
-            }
-            if parts.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\n\nRUNTIME CONTEXT:\n{}",
-                    parts.join("\n")
-                )
-            }
-        })
-        .await
-        .unwrap_or_default();
-
-        let history_block = if history_ctx.trim().is_empty() {
-            String::new()
-        } else {
-            format!("\n\n{history_ctx}")
-        };
-        let has_virtual = crate::virtual_desktop::active_virtual_display().is_some();
-        let cdp_up = crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::virtual_cdp_port());
         let ext_status = crate::chrome_extension::ChromeExtensionHub::global().status();
         let ext_ready = ext_status.connected && ext_status.enabled && !ext_status.paused;
         let has_browser_tools = (bot.has_capability("browser") || bot.has_capability("meet") || bot.has_capability("computer"))
@@ -4086,7 +4153,6 @@ impl ComputerTeamManager {
             }
             lines.join("\n")
         };
-        let playbook_block = crate::computer_logs::format_relevant_playbooks(&task, &live_desktop_ctx);
         let pptx_theme_rule = if comp_settings.default_pptx_theme.is_empty() {
             "When building a `.pptx` without an uploaded template, pick one clean, cohesive palette matching the topic automatically (e.g. Midnight, Editorial, or Minimal) without interrupting the user to ask for a theme unless they explicitly asked to choose.".to_string()
         } else {
@@ -4200,7 +4266,6 @@ impl ComputerTeamManager {
         } else {
             "Use connector_tools to discover granted services and their tools. Use connector_call to read or prepare an action. A draft requires the user's review in Inbox. Never claim it was sent.\n"
         };
-        let dexter_available = crate::dexter::is_installed() || crate::dexter::is_server_running();
         let t3_code_doc = if t3_enabled {
             "             - **T3 Code Coding Workspace (`t3_code_threads`, `t3_code_read`, `t3_code_prompt`, `t3_code_status`, `t3_code_environments`):**\n\
                • For T3 Code use only the built-in MCP tools, even when Computer is off. Call the requested tool directly. Use `t3_code_status` only for connection checks. Never use shell scripts, read credentials, or open a website to access T3. If authorization fails, direct the user to Devices → T3 Code MCP.\n\
@@ -4265,17 +4330,6 @@ impl ComputerTeamManager {
              - HAND OFF, DON'T GUESS: At a sign-in page, an account chooser with more than one account, 2FA, a CAPTCHA or a payment step, call `request_human_intervention` once with category 'login' (or 'captcha'/'payment') and one clear ask, then wait. Never look through browser profile folders or cookies to work out which account to use.\n\
              - STEERS: A tool result may end with `USER STEER`. Follow it from your next step without restarting the task.";
         let calibration_block = crate::bot_cards::CALIBRATION_PROMPT_BLOCK;
-        let brief = format!(
-            "{bot_header}\
-             Available tools:\n\
-             {awareness_tool_doc}{terminal_tool_doc}{docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{canvas_secret_doc}{custom_mcp_doc}{desktop_gui_doc}\n\
-             Cross-harness & response rules:\n\
-             1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
-             2. CLEAN REASONING TRAILS & ZERO TOOL LEAKS: Leave brief, plain-English hints in your reasoning about what you are checking or searching (e.g. 'Checking public web results for Campus Fund founders…', '2 profiles were not indexed — checking LinkedIn…'). NEVER expose internal tool names (`computer_act`, `search_web`, `browser_dom`, `doc_create_pptx`, `handoff_to_bot`, `read_file`) raw coordinates, or internal ids (`rt-…`, `comp-…`, `doc_id`) in your reply. Output ONLY a crisp, helpful final answer to the user.\n\
-             3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{calibration_block}{job_rules}{history_block}\n\n\
-             GOAL CHECK: Complete every part of the request. Before finishing an action, inspect the resulting state (screen, page, saved artifact, receipt or tool result). Compare it with the original goal. A click, draft, plan or screenshot alone is not proof. Finish missing work within the granted permissions. Never repeat an uncertain send, purchase, deletion or submission. If blocked or unable to verify, call `request_human_intervention` with the exact missing input or step. Stop as soon as the result in front of you answers the request: do not look again to confirm what you already read.\n\nUser request:\n{task}"
-        );
-
         // What the opening brief was built from. When none of it changed, a resumed session already
         // knows its tools and rules and only needs what is new.
         let setup = {
@@ -4291,11 +4345,32 @@ impl ComputerTeamManager {
         if resume.is_none() {
             live_agent = None;
         }
+        let needs_history = resume.is_none()
+            || !lease.thread().is_some_and(|t| Some(&t.last_turn) == previous_turn.as_ref());
+        let history_block = if !needs_history {
+            String::new()
+        } else {
+            let ctx = if history_ctx.trim().is_empty() {
+                self.build_history_context(&bot.id, previous_turn.as_deref(), session_id)
+            } else {
+                history_ctx.clone()
+            };
+            if ctx.trim().is_empty() { String::new() } else { format!("\n\n{ctx}") }
+        };
         let missed = if lease.thread().is_some_and(|t| Some(&t.last_turn) == previous_turn.as_ref()) { "" } else { history_block.as_str() };
+        let brief = format!(
+            "{bot_header}\
+             Available tools:\n\
+             {awareness_tool_doc}{terminal_tool_doc}{docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{canvas_secret_doc}{custom_mcp_doc}{desktop_gui_doc}\n\
+             Cross-harness & response rules:\n\
+             1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
+             2. CLEAN REASONING TRAILS & ZERO TOOL LEAKS: Leave brief, plain-English hints in your reasoning about what you are checking or searching (e.g. 'Checking public web results for Campus Fund founders…', '2 profiles were not indexed — checking LinkedIn…'). NEVER expose internal tool names (`computer_act`, `search_web`, `browser_dom`, `doc_create_pptx`, `handoff_to_bot`, `read_file`) raw coordinates, or internal ids (`rt-…`, `comp-…`, `doc_id`) in your reply. Output ONLY a crisp, helpful final answer to the user.\n\
+             3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{calibration_block}{job_rules}{history_block}\n\n\
+             GOAL CHECK: Complete every part of the request. Before finishing an action, inspect the resulting state (screen, page, saved artifact, receipt or tool result). Compare it with the original goal. A click, draft, plan or screenshot alone is not proof. Finish missing work within the granted permissions. Never repeat an uncertain send, purchase, deletion or submission. If blocked or unable to verify, call `request_human_intervention` with the exact missing input or step. Stop as soon as the result in front of you answers the request: do not look again to confirm what you already read.\n\nUser request:\n{task}{handover}"
+        );
         let next_message = format!(
             "The rules and tools you were given at the start still apply.{awareness_block}{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{missed}{handover}\n\nUser request:\n{task}"
         );
-        let brief = format!("{brief}{handover}");
         let timing_resumed = resume.is_some();
         let timing_warm = live_agent.is_some();
         let timing_prompt_bytes = if timing_resumed { next_message.len() } else { brief.len() };
@@ -4443,7 +4518,7 @@ impl ComputerTeamManager {
             }
         };
 
-        let quota_cfg = crate::settings::Settings::load(&project).map(|s| s.quota).unwrap_or_default();
+        let quota_cfg = settings.quota.clone();
         let mut quota_attempt = self
             .get(session_id)
             .map_or(0u32, |s| s.job.recovery.quota_attempt);
@@ -10030,6 +10105,31 @@ for line in sys.stdin:
         }
         assert!(!line.contains("none"), "all recorded checkpoints should be numbers: {line}");
         assert!(!line.contains('/'), "timing log must not contain paths: {line}");
+    }
+
+    #[test]
+    fn plain_question_skips_desktop_and_cdp_probes() {
+        assert!(!task_needs_live_desktop_probe("what is 2+2", false));
+        assert!(!task_needs_live_desktop_probe("hello there", false));
+        assert!(!task_needs_live_desktop_probe("Explain TCP vs UDP briefly", false));
+        assert!(task_needs_live_desktop_probe("open https://example.com in chrome", false));
+        assert!(task_needs_live_desktop_probe("click the submit button", false));
+        assert!(task_needs_live_desktop_probe("what is 2+2", true));
+    }
+
+    #[test]
+    fn computer_settings_cache_returns_updated_values_on_save() {
+        let dir = std::env::temp_dir().join(format!("tm-cfg-cache-{}", crate::secret::random_hex(4).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("computer.json");
+        let mut cfg = ComputerSettings::default();
+        cfg.timeout_secs = 420;
+        save_computer_settings_at(&path, cfg.clone()).unwrap();
+        assert_eq!(load_computer_settings_at(&path).timeout_secs, 420);
+        cfg.timeout_secs = 510;
+        save_computer_settings_at(&path, cfg).unwrap();
+        assert_eq!(load_computer_settings_at(&path).timeout_secs, 510);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

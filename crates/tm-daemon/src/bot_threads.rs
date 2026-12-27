@@ -59,11 +59,17 @@ pub struct Desk {
 impl Desk {
     pub async fn open(id: &str) -> anyhow::Result<Self> {
         let dir = std::env::temp_dir().join(format!("tm-computer-{id}"));
-        let (dict, commons) = (dir.join("dict"), dir.join("commons"));
-        std::fs::create_dir_all(&dict)?;
-        std::fs::create_dir_all(&commons)?;
-        let mcp = McpState::with_commons(LocalStore::open(&dict)?, LocalStore::open(&commons)?);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.context("cannot bind the bot's tool server")?;
+        let dir_for_open = dir.clone();
+        let open_stores = tokio::task::spawn_blocking(move || -> anyhow::Result<Arc<McpState>> {
+            let (dict, commons) = (dir_for_open.join("dict"), dir_for_open.join("commons"));
+            std::fs::create_dir_all(&dict)?;
+            std::fs::create_dir_all(&commons)?;
+            Ok(McpState::with_commons(LocalStore::open(&dict)?, LocalStore::open(&commons)?))
+        });
+        let bind_fut = tokio::net::TcpListener::bind("127.0.0.1:0");
+        let (stores_res, listener_res) = tokio::join!(open_stores, bind_fut);
+        let mcp = stores_res.context("tool server store task panicked")??;
+        let listener = listener_res.context("cannot bind the bot's tool server")?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let served = mcp.clone();
         let server = tokio::spawn(async move {

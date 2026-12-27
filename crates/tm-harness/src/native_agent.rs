@@ -1605,8 +1605,22 @@ pub(crate) fn choose_ollama_num_ctx(
     }
 }
 
+const OLLAMA_INFO_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn ollama_model_info_cache() -> &'static std::sync::Mutex<HashMap<(String, String), (std::time::Instant, OllamaModelInfo)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, String), (std::time::Instant, OllamaModelInfo)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 fn query_ollama_model_info(base_url: &str, model: &str) -> OllamaModelInfo {
     let root = ollama_root_url(base_url);
+    let key = (root.clone(), model.to_string());
+    if let Some((at, info)) = ollama_model_info_cache().lock().unwrap().get(&key)
+        && at.elapsed() < OLLAMA_INFO_CACHE_TTL
+    {
+        return info.clone();
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(500))
         .timeout(Duration::from_secs(2))
@@ -1639,6 +1653,12 @@ fn query_ollama_model_info(base_url: &str, model: &str) -> OllamaModelInfo {
             .get("general.parameter_count")
             .and_then(Value::as_u64)
             .filter(|&n| n > 0);
+    }
+    if info.context_length.is_some() || info.supports_tools.is_some() || info.supports_vision.is_some() {
+        ollama_model_info_cache()
+            .lock()
+            .unwrap()
+            .insert(key, (std::time::Instant::now(), info.clone()));
     }
     info
 }
@@ -2613,10 +2633,27 @@ impl Harness for NativeAgent {
             .unwrap_or_else(|| self.profile.default_model.clone());
         let code_mode = task.code_mode && !task.read_only && task.dictionary.is_some();
 
-        let (mcp_schemas, mcp_names) = match &task.dictionary {
-            Some(dict) => crate::openrouter::discover_mcp_tools_pub(dict).await,
-            None => (Vec::new(), Vec::new()),
+        let mcp_fut = async {
+            match &task.dictionary {
+                Some(dict) => crate::openrouter::discover_mcp_tools_pub(dict).await,
+                None => (Vec::new(), Vec::new()),
+            }
         };
+        let ollama_info_fut = async {
+            if is_ollama_profile(&self.profile) {
+                let base = self.profile.base_url.clone();
+                let m = model.clone();
+                let info = tokio::task::spawn_blocking(move || query_ollama_model_info(&base, &m))
+                    .await
+                    .unwrap_or_default();
+                let ctx = choose_ollama_num_ctx(info.context_length, info.param_count, total_system_ram_bytes());
+                (Some(ctx), info.supports_vision, info.supports_tools)
+            } else {
+                (None, None, None)
+            }
+        };
+        let ((mcp_schemas, mcp_names), (num_ctx, supports_vision, supports_tools)) =
+            tokio::join!(mcp_fut, ollama_info_fut);
         let mut tools = native_tool_schemas(task.read_only, code_mode);
         let mut seen_tools: std::collections::HashSet<String> = tools
             .iter()
@@ -2641,18 +2678,6 @@ impl Harness for NativeAgent {
         let _ = events
             .send(HarnessEvent::ModelSelected { requested: task.model.clone(), used: model.clone() })
             .await;
-
-        let (num_ctx, supports_vision, supports_tools) = if is_ollama_profile(&self.profile) {
-            let base = self.profile.base_url.clone();
-            let m = model.clone();
-            let info = tokio::task::spawn_blocking(move || query_ollama_model_info(&base, &m))
-                .await
-                .unwrap_or_default();
-            let ctx = choose_ollama_num_ctx(info.context_length, info.param_count, total_system_ram_bytes());
-            (Some(ctx), info.supports_vision, info.supports_tools)
-        } else {
-            (None, None, None)
-        };
 
         let mut session = NativeSession {
             session_id,
@@ -3202,5 +3227,39 @@ mod tests {
         assert_eq!(turn.text, "hello");
         assert_eq!(turn.usage.input, 10);
         assert_eq!(turn.usage.output, 2);
+    }
+
+    #[test]
+    fn ollama_model_info_cache_avoids_repeat_probes() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut s = stream;
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = r#"{"capabilities":["completion","tools"],"model_info":{"qwen.context_length":32768}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}/v1");
+        let first = query_ollama_model_info(&base, "cache-test-model");
+        let second = query_ollama_model_info(&base, "cache-test-model");
+        assert_eq!(first.context_length, Some(32768));
+        assert_eq!(second.context_length, Some(32768));
+        assert_eq!(first.supports_tools, Some(true));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "second probe should hit cache");
     }
 }

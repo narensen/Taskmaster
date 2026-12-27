@@ -54,3 +54,18 @@ test("without a graphics card the bot is a drawing and no 3D code is fetched", a
   await expect(page.locator(".tm-world-canvas")).toHaveCount(0);
   expect(js.filter((p) => /three|engine-|portrait-/.test(p))).toEqual([]);
 });
+
+test("a bot in the list greets the pointer, and keeps still for someone who asked for that", async ({ openFixture, page }) => {
+  await openFixture("/");
+  const row = page.locator(".tm-rail-bot").first();
+  const mark = row.locator(".tm-living");
+  await row.hover();
+  await expect(mark).toHaveAttribute("data-move", "hello");
+  await page.mouse.move(900, 600);
+  await expect(mark).not.toHaveAttribute("data-move", "hello", { timeout: 5000 });
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await row.hover();
+  await page.waitForTimeout(300);
+  await expect(mark).not.toHaveAttribute("data-move", /.+/);
+});

@@ -1,3 +1,4 @@
+import { liftBoot } from "./boot";
 import { isNextRoute } from "./next/routes";
 
 const TOKEN_KEY = "taskmaster.token";
@@ -26,7 +27,8 @@ const load = isNextRoute(window.location.pathname)
   ? import("./next/entry").then(({ mountNext }) => mountNext(root))
   : import("./legacyEntry").then(({ mountLegacy }) => mountLegacy(root));
 
-void load.catch((err: unknown) => {
+void load.then(liftBoot, (err: unknown) => {
+  document.getElementById("tm-boot")?.remove();
   const detail = err instanceof Error ? err.message : String(err);
   root.innerHTML = "";
   const box = document.createElement("div");

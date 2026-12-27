@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Bell, CalendarClock, Code2, Plus, Search, Settings, X } from "lucide-react";
+import { Bell, CalendarClock, Plus, Search, Settings, X } from "lucide-react";
 import type { Bot } from "../api";
 import { typing } from "../keys";
 import { MOD } from "../desktop";
@@ -19,7 +19,7 @@ import {
   selectBotRailStatus,
   selectNeedsCount,
 } from "./store/selectors";
-import { BotMark } from "./ui/BotMark";
+import { LivingMark } from "./ui/LivingMark";
 import { botMenuFrom } from "./ui/botMenuAt";
 import { CrashGuard } from "./ui/CrashGuard";
 import { Palette } from "./ui/Palette";
@@ -109,7 +109,7 @@ const RailBotRow = memo(function RailBotRow({
       onContextMenu={(e) => botMenuFrom(bot.id, e)}
       data-testid={`rail-bot-${bot.id}`}
     >
-      <BotMark bot={bot} state={status.state} size={34} />
+      <LivingMark bot={bot} state={status.state} />
       <span className="tm-rail-bot-copy">
         <span className="tm-rail-bot-name">{bot.name}</span>
         <span className="tm-rail-bot-state tm-tabular">
@@ -245,10 +245,6 @@ const Rail = memo(function Rail({
       </nav>
 
       <div className="tm-rail-foot">
-        <a href="/runs" className="tm-rail-link" data-testid="rail-studio">
-          <Code2 size={15} strokeWidth={1.7} aria-hidden />
-          <span className="tm-rail-link-label">Studio</span>
-        </a>
         <button
           type="button"
           className={`tm-rail-link ${activeView === "settings" ? "is-current" : ""}`}

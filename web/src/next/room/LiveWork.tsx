@@ -3,6 +3,7 @@ import { ChevronRight } from "lucide-react";
 import type { ComputerSession } from "../../api";
 import { useSessionStream } from "../store/clientStore";
 import { formatElapsed, humanizeStep, streamedText, withoutSilentWord } from "../store/humanize";
+import { Cloud, ThoughtLine } from "./ThoughtCloud";
 import { NextMarkdown } from "../ui/NextMarkdown";
 
 /** 1 tick/sec per active turn while visible (typically 0-1); updates only its own text node. */
@@ -103,33 +104,33 @@ export const LiveWork = memo(function LiveWork({ turn }: { turn: ComputerSession
   const hasRealThought = Boolean(thought);
 
   if (isRunning) {
-    const current = steps[steps.length - 1] ?? "Working on it";
-    const finishedSteps = steps.slice(0, -1);
-    const hasHistory = finishedSteps.length > 0 || hasRealThought;
+    const hasHistory = steps.length > 0 || hasRealThought;
 
     return (
       <div className="tm-work is-live" data-testid="live-work">
         <div className="tm-work-row">
-          <button
-            type="button"
-            className="tm-work-toggle"
-            aria-expanded={open}
-            disabled={!hasHistory}
-            onClick={() => setOpen((v) => !v)}
-          >
-            {hasHistory && <ChevronRight size={14} className={`tm-chev ${open ? "is-open" : ""}`} aria-hidden />}
-            <span className="tm-work-current">{current}</span>
-          </button>
-          <span className="tm-work-time">
-            <ElapsedClock key={turn.created_at} startUnix={turn.created_at} />
-          </span>
+          <Cloud>
+            <button
+              type="button"
+              className="tm-work-toggle"
+              aria-expanded={open}
+              disabled={!hasHistory}
+              onClick={() => setOpen((v) => !v)}
+            >
+              {hasHistory && <ChevronRight size={14} className={`tm-chev ${open ? "is-open" : ""}`} aria-hidden />}
+              <ThoughtLine sessionId={turn.id} fallback={turn.stream_thought} step={steps[steps.length - 1] ?? ""} />
+            </button>
+            <span className="tm-work-time">
+              <ElapsedClock key={turn.created_at} startUnix={turn.created_at} />
+            </span>
+          </Cloud>
         </div>
         {open && (
           <div className="tm-work-details">
             <LiveThought sessionId={turn.id} fallback={turn.stream_thought} />
-            {finishedSteps.length > 0 && (
+            {steps.length > 0 && (
               <ol className="tm-work-steps">
-                {finishedSteps.map((step, idx) => (
+                {steps.map((step, idx) => (
                   <li key={`${idx}-${step}`}>{step}</li>
                 ))}
               </ol>

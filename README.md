@@ -99,7 +99,7 @@ Building from source, desktop installers and the phone app are in [docs/SURFACES
 
 ## Coding runs
 
-For code, Taskmaster plans first, then builds with agents from several providers in parallel, each in its own git worktree behind an OS sandbox. Shared contracts are committed before any worker starts, edits outside a worker's own files are dropped at merge, and a crashed run is rebuilt from its event log. Find it under **Studio** or on the command line.
+For code, Taskmaster plans first, then builds with agents from several providers in parallel, each in its own git worktree behind an OS sandbox. Shared contracts are committed before any worker starts, edits outside a worker's own files are dropped at merge, and a crashed run is rebuilt from its event log. Open it with Ctrl+K, **Studio**, or from the command line.
 
 - **Plans:** contracts and acceptance tests are committed before workers start. A plan may split into 2–16 units (`MAX_UNITS = 16`); concurrency is set by `--parallel` (default 4).
 - **Repairs:** a failing unit gets two repairs per tier (worker, mid, master) before it fails. Review runs for at most two rounds, and the verifier is a different harness from the reviewer.

@@ -232,8 +232,8 @@ export class Character {
     this.hopSize = size;
   }
 
-  spin(now: number) {
-    this.hop(now, 0.62);
+  spin(now: number, size = 0.62) {
+    this.hop(now, size);
     this.turns = 1;
   }
 

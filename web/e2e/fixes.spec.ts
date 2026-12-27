@@ -214,10 +214,9 @@ test("Launch renders monochrome pre-hydrate loader immediately without blank scr
   const nav = page.goto(`${daemon.url}/runs`, { waitUntil: "commit" });
   const loader = page.getByTestId("launch-loader");
   await expect(loader).toBeVisible();
-  await expect(loader).toContainText("TASKMASTER");
-  await expect(loader).toContainText("Starting workspace…");
+  await expect(loader).toContainText("Waking your bots…");
   const bg = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
-  expect(bg).toBe("rgb(0, 0, 0)");
+  expect(bg).toBe("rgb(21, 10, 25)");
 
   await page.emulateMedia({ reducedMotion: "reduce" });
   const infiniteCount = await page.evaluate(() =>
@@ -228,6 +227,7 @@ test("Launch renders monochrome pre-hydrate loader immediately without blank scr
   releaseAssets();
   await nav;
   await expect(page.locator(".home-composer .composer-input")).toBeVisible();
+  await expect(loader).toHaveCount(0);
 });
 
 test("Lazy route transition shows styled route loader while chunk loads", async ({ open, page }) => {

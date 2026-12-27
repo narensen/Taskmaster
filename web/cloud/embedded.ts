@@ -55,9 +55,9 @@ window.tmReceive = ({ id, value, error }) => pending.get(id)?.(value, error);
 export function native(action: string, ...args: unknown[]) {
   window.ReactNativeWebView?.postMessage(JSON.stringify({ action, args }));
 }
-function rpc(action: string, ...args: unknown[]) {
+export function rpc<T = unknown>(action: string, ...args: unknown[]) {
   const id = ++serial;
-  return new Promise((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(Error("Computer timed out."));
@@ -66,7 +66,7 @@ function rpc(action: string, ...args: unknown[]) {
       clearTimeout(timer);
       pending.delete(id);
       if (error) reject(Error(error));
-      else resolve(value);
+      else resolve(value as T);
     });
     window.ReactNativeWebView?.postMessage(
       JSON.stringify({ action, args, id }),

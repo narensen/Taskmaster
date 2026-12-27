@@ -162,6 +162,14 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .cloud-error-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .ph-between, .ph-between > div { display: flex; flex-direction: column; gap: 10px; }
 .ph-aside { color: var(--ink); }
+.ph-said { align-self: flex-start; max-width: 88%; padding: 9px 14px; border-radius: 20px 20px 20px 6px; background: var(--softer); box-shadow: inset 0 0 0 1px var(--rule); }
+.ph-said time { display: block; margin-top: 2px; font-size: 12.5px; color: var(--muted); }
+.ph-goal { display: flex; gap: 8px; font-size: 14.5px; color: var(--ink-secondary); }
+.ph-goal > svg { flex: none; margin-top: 3px; }
+.ph-goal[data-met] > svg { color: var(--bot-accent-ink); }
+.ph-decided { font-size: 14.5px; color: var(--muted); }
+.ph-decided summary { display: flex; align-items: center; min-height: 44px; }
+.ph-decided ul { display: flex; flex-direction: column; gap: 6px; padding-left: 18px !important; list-style: disc; }
 .ph-dots { display: flex; align-items: center; gap: 5px; height: 24px; }
 .ph-dots i { width: 7px; height: 7px; border-radius: 50%; background: var(--bot-accent-ink); animation: ph-breathe 1.1s ease-in-out infinite; }
 .ph-dots i:nth-child(2) { animation-delay: 140ms; }
@@ -180,7 +188,12 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .cloud-composer { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 4px; margin: 0 12px calc(12px + env(safe-area-inset-bottom)); padding: 5px; border-radius: 28px; background: var(--softer); box-shadow: inset 0 0 0 1px var(--rule); }
 .cloud-composer:focus-within { box-shadow: inset 0 0 0 1.5px var(--bot-accent-ink); }
 .cloud-composer textarea { flex: 1; min-width: 0; max-height: 148px; padding: 10px 6px 10px 14px; border: 0; outline: 0; resize: none; background: none; line-height: 1.5; field-sizing: content; }
-.ph-attach + textarea { padding-left: 2px; }
+.ph-moon { color: var(--muted); }
+.ph-moon > svg { transition: transform 320ms cubic-bezier(0.34, 1.4, 0.64, 1); }
+.ph-moon[aria-pressed="true"] { background: var(--bot-btn-bg) !important; color: var(--bot-btn-ink) !important; }
+.ph-moon[aria-pressed="true"] > svg { transform: rotate(-22deg) scale(1.1); fill: currentColor; }
+.ph-afk { flex: none; padding: 4px var(--edge) 10px; font-size: 14px; line-height: 1.4; color: var(--ink-secondary); text-wrap: balance; animation: ph-rise 220ms var(--ease-out); }
+:is(.ph-attach, .ph-moon) + textarea { padding-left: 2px; }
 .ph-attach { position: relative; color: var(--muted); overflow: hidden; }
 .ph-attach input { position: absolute; inset: 0; opacity: 0; font-size: 0; }
 .ph-files { flex: 1 0 100%; display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 4px 0; font-size: 14px; }
@@ -251,6 +264,7 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .ph-item small { display: block; font-size: 14px; font-weight: 400; color: var(--muted); }
 .ph-fields { display: grid; gap: 10px; padding: 10px var(--edge) 12px; }
 .ph-fields label { display: grid; grid-template-columns: 84px minmax(0, 1fr); align-items: center; }
+.ph-note { padding: 8px var(--edge) 4px; font-size: 14px; line-height: 1.45; color: var(--muted); }
 .ph-fields small { color: var(--muted); font-size: 14px; }
 .cloud :is(select, input[type="time"]) { width: 100%; height: 48px; padding: 0 14px; border: 0; border-radius: 16px; background: var(--softer); color: var(--ink); box-shadow: inset 0 0 0 1px var(--rule); }
 .cloud select option { background: var(--paper); }

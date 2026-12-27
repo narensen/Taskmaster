@@ -3,6 +3,7 @@ import { AudioLines, Bell, Check, ChevronDown, FolderClock, LogOut, MessageCircl
 import { host, native } from "./embedded";
 import { profiles, select } from "./session";
 import type { MachineProfile } from "../../mobile/src/types";
+import { Notices } from "./Notices";
 import { Sheet } from "./Sheet";
 
 export function Connections({
@@ -35,6 +36,7 @@ export function Connections({
   leave?: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [notices, setNotices] = useState(false);
   const [projects, showProjects] = useState(false);
   const key = "tm.voice.warm." + profile.id;
   const [fast, setFast] = useState(() => {
@@ -72,6 +74,7 @@ export function Connections({
         {state !== "live" && <small>{status}</small>}
         <ChevronDown size={15} aria-hidden />
       </button>
+      {notices && <Notices computer={name} older={alerts} close={() => setNotices(false)} />}
       {open && (
         <Sheet title="Connections" close={() => setOpen(false)}>
           {list.map((p) => (
@@ -90,7 +93,7 @@ export function Connections({
             </button>
           ))}
           <button type="button" className="ph-item" onClick={away(() => (host ? native("pair") : location.assign("/?pair=1")))}><Plus size={18} aria-hidden /><span>Pair another computer</span></button>
-          <button type="button" className="ph-item" disabled={!online} onClick={away(alerts)}><Bell size={18} aria-hidden /><span>Bot notifications</span></button>
+          <button type="button" className="ph-item" disabled={!online && !host} onClick={away(host ? () => setNotices(true) : alerts)}><Bell size={18} aria-hidden /><span>Notifications<small>When a bot needs you or is done</small></span></button>
           {host && <button type="button" className="ph-item" onClick={away(() => native("assistant"))}><MessageCircle size={18} aria-hidden /><span>Type to Assistant<small>Alarms, reminders and your day</small></span></button>}
           <button type="button" className="ph-item" disabled={!online} onClick={away(persona)}><AudioLines size={18} aria-hidden /><span>Call PersonaPlex<small>Conversation only</small></span></button>
           <button

@@ -1,9 +1,10 @@
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Activity, CalendarClock, Check, Copy, Lightbulb, Repeat2, Square } from "lucide-react";
+import { Activity, CalendarClock, Check, Copy, Flag, Lightbulb, Repeat2, Square } from "lucide-react";
 import type { BotAside, BotMessageRow, ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { handoffView } from "../../mobile/src/handoff";
 import { NextMarkdown } from "../src/next/ui/NextMarkdown";
+import { withoutYou } from "../src/next/room/away";
 import { formatPosted } from "../src/next/store/humanize";
 import { Handoff } from "./Handoff";
 import { touch } from "./feel";
@@ -65,21 +66,24 @@ function useWhole(client: TaskmasterClient, s: ComputerSessionSummary, nudge: nu
 
 export interface Said { session: string; text: string; say?: string; at: number }
 
+const clock = (ts: number) => new Date(ts * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+
 /** What was said while the work went on, in the order it was said. */
 function Between({ s, said }: { s: ComputerSessionSummary; said: Said[] }) {
-  const lines = [
-    ...(s.job?.asides ?? []).map((a) => ({ at: a.ts, you: a.question, bot: a.answer as string | undefined })),
+  const lines: { at: number; you?: string; bot?: string }[] = [
+    ...(s.job?.said ?? []).map((m) => ({ at: m.ts, bot: m.text })),
+    ...(s.job?.asides ?? []).map((a) => ({ at: a.ts, you: a.question, bot: a.answer })),
     ...(s.job?.steers ?? []).map((n) => ({ at: n.ts, you: n.text, bot: n.state === "later" ? "Next, right after this." : n.state === "next" ? "Taken up in the next turn." : undefined })),
   ].sort((a, b) => a.at - b.at);
   // Shown from the phone's own memory until the computer's copy has it.
-  const mine = said.filter((x) => x.session === s.id && !lines.some((l) => l.you.trim() === x.text));
+  const mine = said.filter((x) => x.session === s.id && !lines.some((l) => l.you?.trim() === x.text));
   if (!lines.length && !mine.length) return null;
   return (
     <div className="ph-between">
       {lines.map((l, i) => (
         <div key={l.at + "-" + i}>
-          <p className="cloud-msg-user is-small">{l.you}</p>
-          {l.bot && <p className="ph-aside">{l.bot}</p>}
+          {l.you && <p className="cloud-msg-user is-small">{l.you}</p>}
+          {l.bot && (l.you ? <p className="ph-aside">{l.bot}</p> : <div className="ph-said"><NextMarkdown text={l.bot} /><time>{clock(l.at)}</time></div>)}
         </div>
       ))}
       {mine.map((x) => (
@@ -137,6 +141,8 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
   const view = handoffView(s);
   const reply = s.final_reply?.trim() ? s.final_reply : !s.final_reply && s.status === "done" ? row?.text : undefined;
   const fresh = answer && !s.job?.asides?.some((a) => a.ts === answer.ts) ? answer : undefined;
+  const goal = s.status === "running" ? undefined : s.job?.goal;
+  const decided = s.status === "running" ? [] : withoutYou(steps);
   const learned = (s.job?.learned ?? []).filter((l) => !forgot.includes(l.id));
   return (
     <article className="cloud-turn" data-status={s.status}>
@@ -180,6 +186,18 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
         {view && <Handoff s={s} act={act} client={client} disabled={disabled} />}
         {reply && <div className="cloud-reply"><NextMarkdown text={reply} /></div>}
         {s.error && <p className="cloud-error" role="alert">{s.error}</p>}
+        {goal && (
+          <p className="ph-goal" data-met={goal.met || undefined}>
+            {goal.met ? <Check size={16} aria-hidden /> : <Flag size={15} aria-hidden />}
+            <span>{goal.met ? "It says the goal is reached." : `It says the goal is not reached${goal.note ? `: ${goal.note}` : "."}`}</span>
+          </p>
+        )}
+        {decided.length > 0 && (
+          <details className="ph-decided">
+            <summary>Went on without asking you {decided.length === 1 ? "once" : `${decided.length} times`}</summary>
+            <ul>{decided.map((text, i) => <li key={i + text}>{text}</li>)}</ul>
+          </details>
+        )}
         {learned.map((l) => (
           <p key={l.id} className="ph-learned">
             <Lightbulb size={15} aria-hidden />

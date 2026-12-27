@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowLeft, ArrowUp, AudioLines, Ellipsis, Monitor, Paperclip, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, AudioLines, Ellipsis, Monitor, Moon, Paperclip, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BotProvider, ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
@@ -60,6 +60,23 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
   const [harness, setHarness] = useState("");
   const [model, setModel] = useState("");
   const [autoWatch, setAutoWatch] = useState(false);
+
+  // Shown at once. The computer's own copy takes over when it says the same.
+  const [afkNow, setAfkNow] = useState<boolean>();
+  const afk = afkNow ?? Boolean(bot.afk);
+  useEffect(() => { if (afkNow === Boolean(bot.afk)) setAfkNow(undefined); }, [afkNow, bot.afk]);
+  async function switchAfk() {
+    const on = !afk;
+    setAfkNow(on);
+    setSendError("");
+    touch(on ? "good" : "tick");
+    try {
+      await client.setAfk(bot.id, on);
+    } catch (e) {
+      setAfkNow(!on);
+      setSendError(newer(e) ? "Update Taskmaster on your computer to use AFK Mode." : "Couldn’t change AFK Mode. Try again.");
+    }
+  }
 
   const last = thread[thread.length - 1];
   const lastHandoff = handoffView(last);
@@ -280,7 +297,10 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
           </div>
         </div>
         {away && <button type="button" className="ph-round ph-end" aria-label="Newest message" onClick={() => toEnd(true)}><ArrowDown size={19} /></button>}
-        <form className="cloud-composer" onSubmit={(e) => { e.preventDefault(); void send(); }}>
+        {afk && !blocked && (
+          <p className="ph-afk" role="status">{running ? bot.name + " goes on until it’s done." : "Give " + bot.name + " a goal and leave."} It only asks about payments and secrets.</p>
+        )}
+        <form className="cloud-composer" data-afk={afk || undefined} onSubmit={(e) => { e.preventDefault(); void send(); }}>
           {(files.length > 0 || loadingFile) && (
             <div className="ph-files">
               {files.map((f) => (
@@ -289,6 +309,7 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
               {loadingFile && <span role="status">Sending the file…</span>}
             </div>
           )}
+          <button type="button" className="ph-round ph-moon" aria-label="AFK Mode" aria-pressed={afk} disabled={!online || opening} onClick={() => void switchAfk()}><Moon size={19} aria-hidden /></button>
           {canFile && (
             <label className="ph-round ph-attach" aria-label="Add a photo or file">
               <Paperclip size={19} aria-hidden />
@@ -298,7 +319,7 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
           <textarea
             rows={1}
             aria-label={opening ? "Opening conversation" : running ? "Guidance" : "Task"}
-            placeholder={blocked ? (secret ? "Enter secrets on your computer" : "Waiting for handoff details…") : opening ? "Opening conversation…" : running ? "Talk to " + bot.name + " while it works" : "Ask " + bot.name}
+            placeholder={blocked ? (secret ? "Enter secrets on your computer" : "Waiting for handoff details…") : opening ? "Opening conversation…" : running ? "Talk to " + bot.name + " while it works" : afk ? "What should be done?" : "Ask " + bot.name}
             value={draft}
             disabled={opening || blocked}
             onChange={(e) => { setDraft(e.target.value); setSendError(""); }}

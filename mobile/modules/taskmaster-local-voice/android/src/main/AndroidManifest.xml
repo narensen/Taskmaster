@@ -5,12 +5,23 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
   <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <!-- The app takes its updates from the person's own computer. A build for the Play Store has to leave these two out. -->
   <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
   <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
   <application android:networkSecurityConfig="@xml/taskmaster_network">
     <service android:name="com.taskmaster.localvoice.VoiceService" android:exported="false" android:foregroundServiceType="microphone|mediaPlayback" />
+    <service android:name="com.taskmaster.localvoice.NoticeService" android:exported="false" android:foregroundServiceType="remoteMessaging" />
+    <receiver android:name="com.taskmaster.localvoice.NoticeReceiver" android:exported="false">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+      </intent-filter>
+    </receiver>
   </application>
   <queries>
     <intent><action android:name="android.speech.RecognitionService" /></intent>

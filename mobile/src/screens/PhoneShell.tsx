@@ -8,6 +8,7 @@ import type { TaskmasterClient, StreamSubscription } from "../transport/client";
 import type { SessionOpenRequest } from "../handoff";
 import type { ThemePalette } from "../theme";
 import { pageWorks, usePage } from "../updates";
+import { askBattery, changeNotices, noticeState } from "../notices";
 
 const origin = "https://taskmaster.invalid/";
 const isApp = (url: string) => url === origin || url === origin.slice(0, -1);
@@ -40,7 +41,10 @@ const methods = new Set([
   "createRoutine",
   "toggleRoutine",
   "sendFile",
+  "setAfk",
 ]);
+/** Settings of the phone itself, which the page shows. */
+const phoneItself: Record<string, (arg: unknown) => Promise<unknown>> = { noticeState, changeNotices, askBattery };
 const touches: Record<string, () => Promise<void>> = {
   tick: () => Haptics.selectionAsync(),
   sent: () => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light),
@@ -250,6 +254,12 @@ export function PhoneShell({
       if (current && current.id === args[0]) {
         current.stream?.close();
         sub.current = null;
+      }
+    } else if (Object.hasOwn(phoneItself, name) && Number.isSafeInteger(id)) {
+      try {
+        reply(id, await phoneItself[name]!(args[0]));
+      } catch (e) {
+        reply(id, undefined, e instanceof Error ? e.message : "Request failed.");
       }
     } else if (methods.has(name) && Number.isSafeInteger(id)) {
       try {

@@ -287,3 +287,74 @@ test("the islands stop drawing while the app is in the background", async ({ pag
   await drawsMore();
   expect(p.errors).toEqual([]);
 });
+
+test("AFK Mode is switched in the chat, and what the bot did alone can be read there", async ({ page }) => {
+  let refuse = "";
+  const at = now();
+  const job = {
+    milestones: [{ seq: 1, ts: at - 30, text: "Went on while you were away: Post it now? Yes.", kind: "step" }],
+    asides: [{ ts: at - 40, question: "Where are you?", answer: "Halfway." }], steers: [],
+    said: [{ ts: at - 50, text: "Found all three papers." }, { ts: at - 20, text: "Posting it **now**." }],
+    goal: { met: false, note: "The third post was refused" },
+  };
+  const p = await phone(page, [turn("one", { final_reply: "Two are posted.", job })], {
+    setAfk: () => { if (refuse) throw Error(refuse); return null; },
+  });
+  await p.open();
+  await expect(page.locator(".ph-between")).toHaveText(/Found all three papers.*Where are you\?Halfway\..*Posting it now/s);
+  await expect(page.getByText("It says the goal is not reached: The third post was refused")).toBeVisible();
+  await page.getByText("Went on without asking you once").click();
+  await expect(page.getByText("Post it now? Yes.")).toBeVisible();
+
+  const moon = page.getByRole("button", { name: "AFK Mode" });
+  await expect(moon).toHaveAttribute("aria-pressed", "false");
+  await moon.click();
+  await expect(moon).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByText("It only asks about payments and secrets.")).toBeVisible();
+  await expect(page.getByPlaceholder("What should be done?")).toBeVisible();
+  refuse = "unknown remote command";
+  await moon.click();
+  await expect(page.getByText("Update Taskmaster on your computer to use AFK Mode.")).toBeVisible();
+  await expect(moon).toHaveAttribute("aria-pressed", "true");
+  expect(p.of("setAfk")).toEqual([["tester", true], ["tester", false]]);
+  expect(p.errors).toEqual([]);
+});
+
+test("notifications are set on the phone, and a refusal is said", async ({ page }) => {
+  let state: Row | null = { on: false, said: true, allowed: false, battery: false, reach: true };
+  let refuse = true;
+  const p = await phone(page, [turn("one")], {
+    noticeState: () => state,
+    changeNotices: (next: Row) => {
+      if (refuse) throw Error("Allow notifications for Taskmaster in your phone’s settings.");
+      return (state = { ...state, allowed: true, ...next });
+    },
+  });
+  const show = async () => {
+    await page.getByRole("button", { name: /^Connections/ }).click();
+    await page.getByRole("button", { name: /^Notifications/ }).click();
+  };
+  await show();
+  const on = page.getByRole("switch", { name: /Tell me about my bots/ });
+  const said = page.getByRole("switch", { name: /Progress messages too/ });
+  await expect(on).toHaveAttribute("aria-checked", "false");
+  await expect(said).toBeDisabled();
+  await on.click();
+  await expect(page.getByRole("alert")).toContainText("Allow notifications");
+  await expect(on).toHaveAttribute("aria-checked", "false");
+  refuse = false;
+  await on.click();
+  await expect(on).toHaveAttribute("aria-checked", "true");
+  await expect(said).toHaveAttribute("aria-checked", "true");
+  await said.click();
+  await expect(said).toHaveAttribute("aria-checked", "false");
+  await page.getByRole("button", { name: /Let them come on time/ }).click();
+  expect(p.of("changeNotices")).toEqual([[{ on: true }], [{ on: true }], [{ said: false }]]);
+  expect(p.of("askBattery")).toHaveLength(1);
+  // An iPhone has no such service and keeps the older way.
+  await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+  state = null;
+  await show();
+  await expect.poll(() => p.of("alerts").length).toBe(1);
+  expect(p.errors).toEqual([]);
+});

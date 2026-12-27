@@ -19,7 +19,7 @@ export interface Part {
   turn?: number;
   /** Lies on whatever was added before it. */
   on?: boolean;
-  moves?: "top" | "side";
+  moves?: "top" | "side" | "lids";
 }
 
 export interface Solid {
@@ -85,7 +85,7 @@ export const SOLIDS: Record<BotShape, Solid> = {
       { tone: "shade", d: "M24 5.5c7 0 12 4.6 12 11.2 0 6-5 9.3-12 9.3s-12-3.3-12-9.3c0-6.6 5-11.2 12-11.2Z", turn: 0.9 },
       { tone: "body", d: "M24 21c8.6 0 14.5 4.7 14.5 12S32.6 46 24 46 9.5 40.3 9.5 33 15.4 21 24 21Z", turn: 0.9 },
       { tone: "shade", line: { d: "M24 23v21.5", w: 1.6 }, dots: [[16.8, 31, 2.3], [31.2, 31, 2.3], [18.4, 38.6, 1.7], [29.6, 38.6, 1.7]], puff: 0.4, on: true },
-      { tone: "cream", dots: [[18.8, 14.8, 3.9, 4.3], [29.2, 14.8, 3.9, 4.3]], puff: 0.5, on: true },
+      { tone: "cream", dots: [[18.8, 14.8, 3.9, 4.3], [29.2, 14.8, 3.9, 4.3]], puff: 0.5, on: true, moves: "lids" },
     ],
   },
   rex: {

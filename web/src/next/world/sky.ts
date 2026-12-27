@@ -56,7 +56,7 @@ export function skyFor(accent: string, theme: "light" | "dark"): Sky {
   const sky =
     theme === "light"
       ? { top: fromLch(0.875, 0.062 * k, h), low: fromLch(0.945, 0.034 * k, h), paper: fromLch(0.988, 0.006 * k, h) }
-      : { top: night(0.17, 0.034 * k, h), low: night(0.32, 0.062 * k, h), paper: fromLch(0.205, 0.012 * k, h) };
+      : { top: night(0.17, 0.034 * k, h), low: night(0.312, 0.06 * k, h), paper: fromLch(0.205, 0.012 * k, h) };
   cache.set(key, sky);
   return sky;
 }

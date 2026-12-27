@@ -3,10 +3,11 @@ import {
   Mesh, MeshStandardMaterial, PCFShadowMap, PMREMGenerator, PerspectiveCamera, PlaneGeometry, Raycaster, Scene, SphereGeometry, SRGBColorSpace,
   CustomBlending, ShaderMaterial, SrcAlphaFactor, Vector2, Vector3, WebGLRenderer, ZeroFactor, type Texture,
 } from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { BotMoodState, BotShape, DayMark } from "../store/types";
 import { Confetti, Lamp, breeze, clock, contact, motes, screenPattern, stars } from "./air";
-import { Character } from "./character";
+import { Character, prepare } from "./character";
 import { DESK, ISLAND_R, buildIsland, type Built } from "./island";
 import { skyFor } from "./sky";
 
@@ -29,8 +30,8 @@ interface Place {
   grow: number;
 }
 
-/** Breathing and drifting run at 60 frames a second. Flights, drags and hops use every frame. */
-const AMBIENT_MS = 16;
+/** Breathing and drifting run at about 50 frames a second. Flights, drags and hops use every frame. */
+const AMBIENT_MS = 24;
 const CALM_AFTER_MS = 45_000;
 const FOV = 30;
 const FLIGHT_S = 1.15;
@@ -39,9 +40,8 @@ const STAND = new Vector3(-0.35, 0, 0.1);
 
 const line = (points: [number, number][], round: number) => new LatheGeometry(points.map(([x, y]) => new Vector2(x, y)), round);
 /** A lantern: foot, post and cap in one piece, and the glass between them. */
-const postGeo = line([[0, 0], [0.062, 0], [0.062, 0.014], [0.03, 0.03], [0.017, 0.05], [0.017, 0.2], [0.05, 0.222], [0.05, 0.236], [0, 0.238]], 20);
-const capGeo = line([[0.066, 0.374], [0.07, 0.382], [0.045, 0.41], [0.014, 0.424], [0.016, 0.442], [0, 0.45]], 20);
-const lampGeo = line([[0, 0.232], [0.042, 0.236], [0.064, 0.27], [0.068, 0.31], [0.06, 0.35], [0.044, 0.378], [0, 0.382]], 24);
+const postGeo = mergeGeometries([line([[0, 0], [0.062, 0], [0.062, 0.014], [0.03, 0.03], [0.017, 0.05], [0.017, 0.2], [0.05, 0.222], [0.05, 0.236], [0, 0.238]], 16), line([[0.066, 0.374], [0.07, 0.382], [0.045, 0.41], [0.014, 0.424], [0.016, 0.442], [0, 0.45]], 16)])!;
+const lampGeo = line([[0, 0.232], [0.042, 0.236], [0.064, 0.27], [0.068, 0.31], [0.06, 0.35], [0.044, 0.378], [0, 0.382]], 18);
 const screenGeo = new PlaneGeometry(0.66, 0.42);
 const puffGeo = new SphereGeometry(1, 32, 22);
 
@@ -176,14 +176,10 @@ class World {
     this.decoy.renderOrder = -100;
     this.veil.renderOrder = 100;
     this.veil.frustumCulled = false;
+    const puffs = [[0, 0, 0.62], [0.68, -0.08, 0.45], [-0.66, -0.1, 0.42], [0.24, 0.24, 0.46], [-0.26, 0.2, 0.36], [1.12, -0.16, 0.26], [-1.06, -0.17, 0.24]] as const;
+    const cloudGeo = mergeGeometries(puffs.map(([x, y, s]) => puffGeo.clone().scale(s, s * 0.8, s * 0.7).translate(x, y, x * 0.12)))!;
     for (let i = 0; i < 7; i++) {
-      const cloud = new Group();
-      for (const [x, y, s] of [[0, 0, 0.62], [0.68, -0.08, 0.45], [-0.66, -0.1, 0.42], [0.24, 0.24, 0.46], [-0.26, 0.2, 0.36], [1.12, -0.16, 0.26], [-1.06, -0.17, 0.24]] as const) {
-        const puff = new Mesh(puffGeo, this.cloudMat);
-        puff.position.set(x, y, x * 0.12);
-        puff.scale.set(s, s * 0.8, s * 0.7);
-        cloud.add(puff);
-      }
+      const cloud = new Mesh(cloudGeo, this.cloudMat);
       cloud.userData = { a: i * 0.93 + 0.4, d: 7.5 + (i % 3) * 2.4, y: -1.9 + ((i * 1.37) % 4.6), s: 0.55 + (i % 3) * 0.22 };
       this.clouds.add(cloud);
     }
@@ -242,6 +238,10 @@ class World {
   }
 
   setBots(bots: WorldBot[]) {
+    for (const b of bots) {
+      const was = this.bots.find((o) => o.id === b.id);
+      if (was?.shape !== b.shape || was.accent !== b.accent) this.ready.delete(b.id);
+    }
     this.bots = bots;
     for (const [id, place] of this.places) {
       const now = bots.find((b) => b.id === id);
@@ -319,16 +319,25 @@ class World {
 
   private buildMore() {
     if (this.building || !this.bots.some((b) => !this.places.has(b.id))) return;
-    // One island at a time, between frames, so opening the app never waits for the others.
+    // One piece at a time, between frames, so opening the app never waits for the others: the land, then the bot, then both.
     this.building = window.setTimeout(() => {
       this.building = 0;
       const next = this.bots.find((b) => !this.places.has(b.id));
       if (!next) return;
-      if (this.flight >= 1 && this.host) this.ensure(next.id);
+      if (this.flight >= 1 && this.host) {
+        const step = this.ready.get(next.id);
+        if (!step) this.ready.set(next.id, { built: buildIsland(next.shape, next.accent, next.id), solid: false });
+        else if (!step.solid) {
+          prepare(next.shape);
+          step.solid = true;
+        } else this.ensure(next.id);
+      }
       this.wake();
       this.buildMore();
-    }, 140);
+    }, 50);
   }
+
+  private readonly ready = new Map<string, { built: Built; solid: boolean }>();
 
   private ensure(id: string) {
     if (this.places.has(id)) return;
@@ -338,7 +347,8 @@ class World {
     const at = slot(i);
     const group = new Group();
     group.position.copy(at);
-    const built = buildIsland(bot.shape, bot.accent, bot.id);
+    const built = this.ready.get(id)?.built ?? buildIsland(bot.shape, bot.accent, bot.id);
+    this.ready.delete(id);
     const land = new Mesh(built.land, this.ground);
     const drift = new Mesh(built.drift, this.ground);
     // The same shadow setting as the land: two settings on one material make it change program on every draw.
@@ -416,10 +426,9 @@ class World {
       const color = mark.status === "failed" ? "#e2473f" : lit ? place.bot.accent : "#fff8ec";
       const glass = new Mesh(lampGeo, new MeshStandardMaterial({ color, emissive: color, emissiveIntensity: lit ? (this.theme === "dark" ? 1.3 : 0.6) : 0.05, roughness: 0.2 }));
       const post = new Mesh(postGeo, this.postMat);
-      const cap = new Mesh(capGeo, this.postMat);
-      post.castShadow = glass.castShadow = true;
+      post.castShadow = true;
       const lamp = new Group();
-      lamp.add(glass, post, cap);
+      lamp.add(glass, post);
       if (lit && this.theme === "dark") {
         const pool = contact(color, 0.5);
         pool.scale.setScalar(0.34);

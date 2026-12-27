@@ -13,7 +13,7 @@ const SCALE = 2 / 48;
 const GRAVITY = 15;
 
 interface Blueprint {
-  parts: { geometry: BufferGeometry; tone: Tone; moves?: "top" | "side" }[];
+  parts: { geometry: BufferGeometry; tone: Tone; moves?: "top" | "side" | "lids" }[];
   eyeZ: number;
   mouthZ: number;
 }
@@ -56,6 +56,9 @@ function blueprint(shape: BotShape): Blueprint {
   return made;
 }
 
+/** Works out the solid shape of a bot ahead of time. Each shape is worked out once. */
+export const prepare = (shape: BotShape) => void blueprint(shape);
+
 const ball = new SphereGeometry(1, 28, 20);
 const pill = new CapsuleGeometry(0.5, 0.9, 10, 24);
 const hoop = new TorusGeometry(22, 1.7, 16, 96);
@@ -69,6 +72,8 @@ export class Character {
   private readonly sides = new Group();
   private readonly eyes = new Group();
   private readonly lids: Mesh[] = [];
+  /** Eyeballs that belong to the drawing. They close with the lids. */
+  private readonly whites = new Group();
   private readonly mouth: Mesh;
   private smile: Mesh | null = null;
   private readonly materials: MeshStandardMaterial[] = [];
@@ -117,8 +122,8 @@ export class Character {
       if (t === "shade") c.lerp(new Color("#2a1a24"), 0.4);
       if (t === "light") c.lerp(new Color("#fff6e4"), 0.72);
       if (t === "screen") c.set("#17151d");
-      if (t === "cream") c.set("#fffaf0");
       if (t === "blush") c.lerp(new Color("#ff7f8e"), 0.55).lerp(new Color("#ffffff"), 0.12);
+      if (t === "cream") c.set("#fffaf0");
       if (t === "smile") c.set(dim ? "#fff6e8" : "#17130f");
       const shiny = t === "screen";
       // A little of its own colour from within keeps the shaded side clean, never grey.
@@ -134,6 +139,7 @@ export class Character {
     };
     pivot(this.tops, solid.top);
     pivot(this.sides, solid.side);
+    pivot(this.whites, [24, eyes.y]);
     for (const part of plan.parts) {
       if (!tones.has(part.tone)) tones.set(part.tone, tone(part.tone));
       const mesh = new Mesh(part.geometry, tones.get(part.tone));
@@ -141,7 +147,7 @@ export class Character {
       mesh.castShadow = !thin;
       mesh.receiveShadow = !thin;
       if (part.tone === "smile") this.smile = mesh;
-      const home = part.moves === "top" ? this.tops : part.moves === "side" ? this.sides : this.pose;
+      const home = part.moves === "top" ? this.tops : part.moves === "side" ? this.sides : part.moves === "lids" ? this.whites : this.pose;
       if (home !== this.pose) mesh.position.copy(home.position).negate();
       home.add(mesh);
     }
@@ -175,7 +181,7 @@ export class Character {
         }
       }
       // On a dark body the eyes need whites to be seen at all.
-      if (dim) {
+      if (dim && shape !== "hex") {
         const back = new Mesh(pill, white);
         back.scale.set(1.62, 1.3, 0.8);
         back.position.z = -0.24;
@@ -326,6 +332,8 @@ export class Character {
     const wantOpen = out ? 0.1 : blink ? 0.06 : work ? 0.84 : s === "waiting" || s === "listening" ? 1.14 : 1;
     const open = Math.max(0.06, this.open.step(wantOpen, blink ? dt * 1.8 : dt));
     for (const lid of this.lids) lid.scale.y = this.eyeHeight * open;
+    this.whites.scale.y = Math.min(1.04, 0.05 + open * 0.95);
+    this.whites.visible = open > 0.16;
     // The eyes get there before the head does.
     const read = work ? ((now * 0.9) % 1) * 1.5 - 0.75 : 0;
     this.eyes.position.x = this.eyeX + this.gazeX.step(out ? 0 : work ? read : lx * 1.15, dt);
@@ -338,7 +346,8 @@ export class Character {
 
     this.busy =
       this.y > 0 || this.crouch >= 0 || this.hopDue !== Infinity || blink ||
-      Math.abs(this.tall.v) > 0.12 || Math.abs(this.yaw.v) > 0.12 || Math.abs(this.turn.v) > 0.12 || Math.abs(this.topX.v) > 0.3 || Math.abs(this.gazeX.v) > 1.2;
+      // Typing is small and steady, so the calm rate is enough for it.
+      (!work && Math.abs(this.tall.v) > 0.2) || Math.abs(this.yaw.v) > 0.12 || Math.abs(this.turn.v) > 0.12 || Math.abs(this.topX.v) > 0.5 || (!work && Math.abs(this.gazeX.v) > 1.2);
   }
 
   dispose() {

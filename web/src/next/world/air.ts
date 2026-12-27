@@ -169,22 +169,20 @@ export class Confetti {
     const looks = [new Color(accent), new Color(accent).lerp(new Color("#ffffff"), 0.55), new Color("#ffd257"), new Color("#fffaf0")];
     for (let i = 0; i < Confetti.N; i++) {
       const a = Math.random() * 6.28;
-      const out = 0.5 + Math.random() * 1.5;
+      const out = 0.8 + Math.random() * 2.8;
       this.speed[i] = new Vector3(Math.cos(a) * out, 3 + Math.random() * 2.2, Math.sin(a) * out);
       this.spin[i] = new Vector3(Math.random() * 9 - 4, Math.random() * 7, Math.random() * 9 - 4);
       this.mesh.setColorAt(i, looks[i % looks.length]!);
     }
     this.mesh.instanceColor!.needsUpdate = true;
-    this.mesh.visible = true;
   }
 
   /** True while scraps are in the air. */
   step(now: number): boolean {
     const t = now - this.at;
-    if (t > 2.2 || t < 0) {
-      this.mesh.visible = false;
-      return false;
-    }
+    this.mesh.visible = t >= 0 && t <= 2.2;
+    // Thrown, but still waiting for the bot to leave the ground.
+    if (!this.mesh.visible) return t < 0;
     const m = new Matrix4();
     const q = new Quaternion();
     const p = new Vector3();

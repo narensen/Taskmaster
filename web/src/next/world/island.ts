@@ -1,8 +1,8 @@
 import {
-  CapsuleGeometry, Color, ConeGeometry, CylinderGeometry, IcosahedronGeometry, LatheGeometry, OctahedronGeometry, SphereGeometry, TorusGeometry, Vector2,
+  CapsuleGeometry, Color, ConeGeometry, CylinderGeometry, LatheGeometry, OctahedronGeometry, SphereGeometry, TorusGeometry, Vector2,
   BufferAttribute, type BufferGeometry,
 } from "three";
-import { mergeGeometries, mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import type { BotShape } from "../store/types";
 
@@ -50,8 +50,10 @@ type Paint = string | Color | ((x: number, y: number, z: number, out: Color) => 
 
 /** `sway` is how far a point moves in the wind. Below zero it is water. */
 function paint(geo: BufferGeometry, color: Paint, sway: number | ((y: number) => number) = 0): BufferGeometry {
-  const g = geo.index ? geo.toNonIndexed() : geo;
+  const g = geo;
   g.deleteAttribute("uv");
+  // Corners are shared, which keeps an island at a fifth of the points. All parts need an index to be joined.
+  if (!g.index) g.setIndex(Array.from({ length: g.getAttribute("position").count }, (_, i) => i));
   const c = new Color();
   if (typeof color !== "function") c.set(color);
   const p = g.getAttribute("position");
@@ -108,16 +110,21 @@ function slab({ r, y, tall, phase, wob, color, drip = 0, rings = 5, rough = 0, s
     if (drip && at >= rim && at < row - 1) p.setY(i, h - drip * (0.5 + 0.5 * Math.sin(a * 12 + phase + 1.4 * Math.sin(a * 5))) * (at === rim ? 0.6 : 1));
   }
   geo.computeVertexNormals();
-  // The seam of the lathe has two copies of each point. Give both the same normal.
-  const nn = geo.getAttribute("normal") as BufferAttribute;
-  for (let i = 0; i < row; i++) {
-    const j = AROUND * row + i;
-    const v = [nn.getX(i) + nn.getX(j), nn.getY(i) + nn.getY(j), nn.getZ(i) + nn.getZ(j)] as const;
-    const l = Math.hypot(...v) || 1;
-    nn.setXYZ(i, v[0] / l, v[1] / l, v[2] / l);
-    nn.setXYZ(j, v[0] / l, v[1] / l, v[2] / l);
-  }
+  closeSeam(geo, AROUND * row, 1, row);
   return paint(geo, color, sway);
+}
+
+/** Where a round shape closes, each point exists twice. Both get the same normal, or a line shows. */
+function closeSeam(geo: BufferGeometry, apart: number, step: number, count: number) {
+  const n = geo.getAttribute("normal") as BufferAttribute;
+  for (let k = 0; k < count; k++) {
+    const i = k * step;
+    const j = i + apart;
+    const [x, y, z] = [n.getX(i) + n.getX(j), n.getY(i) + n.getY(j), n.getZ(i) + n.getZ(j)];
+    const l = Math.hypot(x, y, z) || 1;
+    n.setXYZ(i, x / l, y / l, z / l);
+    n.setXYZ(j, x / l, y / l, z / l);
+  }
 }
 
 /** Anything that grows bends more the higher it is. */
@@ -131,16 +138,16 @@ function skirt(w: number, t: number) {
 
 /** A stone with soft, uneven faces. */
 function boulder(s: number, f: number) {
-  const g = new IcosahedronGeometry(s, 4);
+  const g = new SphereGeometry(s, 22, 15);
   const p = g.getAttribute("position") as BufferAttribute;
   for (let i = 0; i < p.count; i++) {
     const [x, y, z] = [p.getX(i) / s, p.getY(i) / s, p.getZ(i) / s];
     const k = 1 + 0.13 * Math.sin(x * 3.1 + f) + 0.1 * Math.sin(y * 4.3 + f * 2) + 0.1 * Math.sin(z * 3.7 - f) + 0.03 * Math.sin(x * 9 - y * 8 + f);
     p.setXYZ(i, p.getX(i) * k * 1.25, p.getY(i) * k * 0.82, p.getZ(i) * k);
   }
-  const smooth = mergeVertices(g.deleteAttribute("uv").deleteAttribute("normal"));
-  smooth.computeVertexNormals();
-  return smooth;
+  g.computeVertexNormals();
+  closeSeam(g, 22, 23, 16);
+  return g;
 }
 
 function build(kind: Prop, r: () => number, accent: Color): BufferGeometry[] {

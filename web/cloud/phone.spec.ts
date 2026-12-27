@@ -13,7 +13,7 @@ const bots = [
 async function phone(page: Page, sessions: Row[], answer: Record<string, (...args: never[]) => unknown> = {}) {
   const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
   const calls: { action: string; args: unknown[] }[] = [];
-  const state = { sessions };
+  const state: { sessions: Row[]; online: boolean; down: boolean } = { sessions, online: true, down: false };
   await page.setViewportSize({ width: 390, height: 800 });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.exposeFunction("fromPhone", async (raw: string) => {
@@ -23,7 +23,8 @@ async function phone(page: Page, sessions: Row[], answer: Record<string, (...arg
     let value: unknown = null;
     let error: string | undefined;
     try {
-      value = action === "cloudWorkspace" ? { name: "Laptop", online: true, current: true, synced: Date.now(), seen: Date.now(), bots, sessions: state.sessions }
+      if (state.down) throw Error("Network request failed");
+      value = action === "cloudWorkspace" ? { name: "Laptop", route: "direct", online: state.online, current: state.online, synced: Date.now(), seen: Date.now(), bots, sessions: state.sessions }
         : answer[action] ? answer[action](...(args as never[])) : null;
     } catch (e) {
       error = (e as Error).message;
@@ -43,7 +44,9 @@ async function phone(page: Page, sessions: Row[], answer: Record<string, (...arg
   await page.goto("https://taskmaster.invalid/");
   await expect(page.getByRole("button", { name: /^Chat with Scout/ })).toBeVisible();
   const of = (action: string) => calls.filter((c) => c.action === action).map((c) => c.args);
-  return { of, state, errors, open: () => page.getByRole("button", { name: /^Chat with Scout/ }).click() };
+  /** Asks the computer again, as coming back to the app does. */
+  const again = () => page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+  return { of, state, errors, again, open: () => page.getByRole("button", { name: /^Chat with Scout/ }).click() };
 }
 const turn = (id: string, extra: Row = {}): Row => ({ id, bot_id: "tester", bot_name: "Scout", task: "Read the news from three papers", status: "done", created_at: now() - 60, step_count: 4, origin: "user", ...extra });
 
@@ -167,5 +170,95 @@ test("the desktop's pictures are let go of as new ones come", async ({ page }) =
   await expect.poll(held).toBeLessThanOrEqual(2);
   await page.getByText("Close screen").click();
   await expect.poll(held).toBe(0);
+  expect(p.errors).toEqual([]);
+});
+
+test("words written while the computer is away go out once when it is back", async ({ page }) => {
+  const p = await phone(page, [turn("one", { final_reply: "Done.", job: { milestones: [] } })], {
+    startComputerSession: (req: Row) => turn("two", { task: req.task, status: "running", created_at: now(), job: { milestones: [] } }),
+  });
+  p.state.online = false;
+  await p.again();
+  await expect(page.getByText(/Laptop is offline/)).toBeVisible();
+  await p.open();
+  const box = page.getByLabel("Task", { exact: true });
+  await box.fill("Book the table");
+  await page.getByLabel("Send when your computer is back").click();
+  await box.fill("For four people");
+  await page.getByLabel("Send when your computer is back").click();
+  await expect(page.locator(".ph-queued")).toHaveCount(1);
+  expect(p.of("startComputerSession")).toEqual([]);
+  // They outlast the app being closed.
+  await page.reload();
+  await expect(page.getByText("Goes out when your computer is back")).toBeVisible();
+  p.state.online = true;
+  await p.again();
+  await expect.poll(() => p.of("startComputerSession").length).toBe(1);
+  expect(p.of("startComputerSession")[0]![0]).toMatchObject({ task: "Book the table\n\nFor four people", bot_id: "tester", parent_session_id: "one" });
+  await expect(page.getByText("Goes out when your computer is back")).toHaveCount(0);
+  await p.again();
+  await page.waitForTimeout(300);
+  expect(p.of("startComputerSession").length).toBe(1);
+  expect(p.errors).toEqual([]);
+});
+
+test("the last chats can be read with no connection, and one lost answer is not called a failure", async ({ page }) => {
+  const p = await phone(page, [turn("one", { final_reply: "The train leaves at nine.", job: { milestones: [] } })]);
+  p.state.down = true;
+  await p.again();
+  await expect(page.getByText("Reconnecting…")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  p.state.down = false;
+  await expect(page.getByText("Reconnecting…")).toHaveCount(0, { timeout: 4000 });
+  await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+  p.state.down = true;
+  await page.reload();
+  await p.open();
+  await expect(page.getByText("The train leaves at nine.")).toBeVisible();
+  await expect(page.getByRole("alert")).toBeVisible({ timeout: 6000 });
+  await expect(page.getByText("The train leaves at nine.")).toBeVisible();
+});
+
+test("an answer nobody has seen is marked, said once, and opens on a tap", async ({ page }) => {
+  const work = turn("one", { status: "running", job: { milestones: [] } });
+  const p = await phone(page, [work]);
+  const row = page.locator(".ph-row", { hasText: "Scout" });
+  await expect(row).not.toHaveAttribute("data-new");
+  p.state.sessions = [turn("one", { final_reply: "All read.", job: { milestones: [] } })];
+  await p.again();
+  await expect(row).toHaveAttribute("data-new");
+  await page.getByRole("status").filter({ hasText: "Scout is done" }).click();
+  await expect(page.getByText("All read.")).toBeVisible();
+  await page.getByLabel("All bots").click();
+  await expect(row).not.toHaveAttribute("data-new");
+  expect(p.errors).toEqual([]);
+});
+
+test("something shared from another app goes to the bot that is chosen", async ({ page }) => {
+  const p = await phone(page, [], { startComputerSession: (req: Row) => turn("two", { task: req.task, status: "running", created_at: now() }) });
+  await page.evaluate(() => window.tmShare?.({ text: "https://example.com/flat", files: [{ id: "doc-1", name: "flat.jpg" }] }));
+  const sheet = page.getByRole("dialog", { name: "Send to" });
+  await expect(sheet).toContainText("flat.jpg");
+  await sheet.getByRole("button", { name: /Scout/ }).click();
+  await expect(sheet).toHaveCount(0);
+  await expect(page.getByLabel("Task", { exact: true })).toHaveValue("https://example.com/flat");
+  await page.getByLabel("Send task").click();
+  await expect.poll(() => p.of("startComputerSession").length).toBe(1);
+  expect(p.of("startComputerSession")[0]![0]).toMatchObject({ bot_id: "tester", task: "https://example.com/flat", attachments: ["doc-1"] });
+  expect(p.errors).toEqual([]);
+});
+
+test("a notification opens the bot's latest chat, and running words come from the turn itself", async ({ page }) => {
+  const p = await phone(page, [turn("new", { status: "running", created_at: now(), job: { milestones: [] } }), turn("old", { task: "An older thing to do", final_reply: "Old.", job: { milestones: [] } })]);
+  await page.evaluate(() => window.tmOpenSession?.({ bot: "tester" }));
+  await expect(page.getByRole("region", { name: "Chat with Scout" })).toBeVisible();
+  await expect.poll(() => p.of("subscribe").at(-1)?.[2]).toBe("new");
+  const id = p.of("subscribe").at(-1)![1] as number;
+  const say = (text: string) => page.evaluate(([id, text]) => window.tmReceive?.({ id: id as number, value: { bot_id: "tester", session_id: "new", role: "assistant", message_key: "new:reply", via: "local-stream", text } }), [id, text] as const);
+  await say("Reading the first");
+  await expect(page.locator(".cloud-reply")).toContainText("Reading the first");
+  await say("");
+  await expect(page.locator(".cloud-reply")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Check progress" })).toBeVisible();
   expect(p.errors).toEqual([]);
 });

@@ -60,6 +60,15 @@ export function threadOf(sessions: ComputerSessionSummary[], id: string) {
   return sessions.filter((s) => root(s) === want).sort((a, b) => a.created_at - b.created_at);
 }
 
+/** Stands for the latest conversation of a bot, whichever that is by the time it can be shown. */
+export const LATEST = "*";
+
+/** The conversation to open for a bot: what needs the person or runs now, else what was last talked about. */
+export function latestId(sessions: ComputerSessionSummary[], bot: string) {
+  const mine = sessions.filter((s) => botOf(s) === bot);
+  return (mine.find((s) => waiting(s) || s.status === "running") ?? mine[0])?.id ?? "";
+}
+
 /** For the edge of a row: "now", "4m", "3h", then a short date. */
 export function shortAgo(ms: number, now = Date.now()) {
   const s = Math.max(0, Math.round((now - ms) / 1000));

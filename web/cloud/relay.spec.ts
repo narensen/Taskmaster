@@ -348,7 +348,11 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   }).toPass({ timeout: 8000 });
   await page.getByRole("button", { name: "Chat with Scout" }).click();
   await page.getByLabel("Task", { exact: true }).fill("Wait until online");
-  await expect(page.getByLabel("Send task")).toBeDisabled();
+  // It waits for the computer: nothing is sent, and it can be taken back.
+  await page.getByLabel("Send when your computer is back").click();
+  await expect(page.locator(".ph-queued")).toContainText("Wait until online");
+  await page.getByRole("button", { name: "Remove" }).click();
+  await expect(page.locator(".ph-queued")).toHaveCount(0);
   expect(posts).toBe(1);
   revoked = true;
   await expect(async () => {
@@ -461,7 +465,7 @@ test("embedded phone uses shared portraits, handles two routes and keeps project
   await page.getByRole("button",{name:"Connections · Laptop"}).click();
   await page.getByRole("switch", {name:/PersonaPlex fast start/}).click();
   await expect.poll(() => actions.filter(a => a === "prepareVoice:").length).toBe(1);
-  await page.getByRole("button",{name:/Direct HTTPS/}).click();
+  await page.getByRole("button",{name:/^Laptop ?Direct$/}).click();
   await expect.poll(() => actions.includes("switch:direct")).toBeTruthy();
   expect(errors).toEqual([]);
 });

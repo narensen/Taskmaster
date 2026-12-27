@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { AudioLines, ChevronRight, Plus, Search, X } from "lucide-react";
 import type { ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
@@ -18,9 +18,12 @@ export function latestOf(sessions: ComputerSessionSummary[]) {
   return map;
 }
 
-export function Home({ bots, sessions, front, dark, loading, pick, open, talk, create }: {
+export function Home({ bots, latest, unread, queued, front, dark, loading, pick, open, talk, create }: {
   bots: Portrait[];
-  sessions: ComputerSessionSummary[];
+  latest: Map<string, ComputerSessionSummary>;
+  /** Bots with an answer nobody has looked at yet, and bots with words waiting for the computer. */
+  unread: Set<string>;
+  queued: Set<string>;
   front: string;
   dark: boolean;
   loading: boolean;
@@ -30,7 +33,6 @@ export function Home({ bots, sessions, front, dark, loading, pick, open, talk, c
   create: () => void;
 }) {
   const [query, setQuery] = useState<string | null>(null);
-  const latest = useMemo(() => latestOf(sessions), [sessions]);
   const bot = bots.find((b) => b.id === front);
   const needle = query?.trim().toLowerCase();
   const shown = needle ? bots.filter((b) => b.name.toLowerCase().includes(needle)) : bots;
@@ -71,13 +73,13 @@ export function Home({ bots, sessions, front, dark, loading, pick, open, talk, c
             const mood = moodOf(s);
             return (
               <li key={b.id} data-front={b.id === front || undefined}>
-                <button type="button" className="ph-row" data-mood={mood} onClick={() => open(b.id)} aria-label={"Chat with " + b.name + (s ? ". " + lineOf(s) : "")}>
+                <button type="button" className="ph-row" data-mood={mood} data-new={unread.has(b.id) || undefined} onClick={() => open(b.id)} aria-label={"Chat with " + b.name + (s ? ". " + lineOf(s) : "") + (unread.has(b.id) ? ". New answer" : "")}>
                   <Face bot={b} size={46} state={mood} travels />
                   <span className="ph-row-copy">
                     <strong>{b.name}</strong>
-                    <small>{lineOf(s) || b.tagline || b.description || "Nothing asked yet"}</small>
+                    <small>{queued.has(b.id) ? "Goes out when your computer is back" : lineOf(s) || b.tagline || b.description || "Nothing asked yet"}</small>
                   </span>
-                  {s && (mood === "waiting" ? <b className="ph-asks">Asks you</b> : mood === "working" ? <i className="ph-busy" aria-hidden /> : <time>{shortAgo(s.created_at * 1000)}</time>)}
+                  {s && (mood === "waiting" ? <b className="ph-asks">Asks you</b> : mood === "working" ? <i className="ph-busy" aria-hidden /> : <time>{unread.has(b.id) && <i aria-hidden />}{shortAgo((s.finished_at ?? s.created_at) * 1000)}</time>)}
                 </button>
               </li>
             );

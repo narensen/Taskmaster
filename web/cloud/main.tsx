@@ -4,20 +4,23 @@ import { Bot, ChevronRight, Clock3, History as HistoryIcon, Inbox as InboxIcon }
 import type { ApprovalItem, ComputerSessionSummary, MachineProfile, MobileRoutineSummary, RunSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { BotMark } from "../src/next/ui/BotMark";
+import { shortName } from "../src/next/room/again";
 import { skyFor } from "../src/next/world/sky";
 import { Chat } from "./Chat";
 import { Connections } from "./Connections";
-import { embeddedClient, host, native } from "./embedded";
-import { lookOf, type Portrait } from "./Face";
+import { embeddedClient, host, native, type Gift } from "./embedded";
+import { Face, lookOf, type Portrait } from "./Face";
 import { morph, touch } from "./feel";
-import { Home, NewBot } from "./Home";
+import { Home, NewBot, latestOf } from "./Home";
 import { useBack } from "./layers";
 import { History, Inbox, Routines } from "./Lists";
-import { MAIN_BOT, ago, botOf, isChat, threadOf, waiting } from "./model";
+import { keep, keepChats, lastChats, recall, useEnded, useQueue, useUnread } from "./kept";
+import { LATEST, MAIN_BOT, ago, botOf, isChat, latestId, threadOf, waiting } from "./model";
 import { PersonaCall } from "./Persona";
 import { togglePush } from "./push";
 import { clientFor, forget, parseLink, restore } from "./session";
 import { readLogin, startLogin } from "./t3";
+import { Sheet } from "./Sheet";
 import { TaskVoice } from "./TaskVoice";
 import { useT3 } from "./useT3";
 import "../src/next/styles/tokens.css";
@@ -26,7 +29,7 @@ import "./style.css";
 
 const tabs = { Bots: Bot, Inbox: InboxIcon, History: HistoryIcon, Routines: Clock3 };
 type Tab = keyof typeof tabs;
-type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>>;
+type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route?: "direct" | "cloud"; /** From the last visit. The computer has not answered yet. */ old?: boolean };
 const message = (e: unknown) => (e instanceof Error ? e.message : "Connection failed.");
 
 /** Follow the phone's light or dark setting. */
@@ -141,17 +144,13 @@ function Pair({ initial }: { initial: string }) {
 /** Names and looks of the bots from last time, so the first screen is there before the computer answers. No words are kept. */
 const KNOWN = "tm.phone.bots.";
 function knownBots(id: string): Portrait[] {
-  try {
-    const list = JSON.parse(localStorage.getItem(KNOWN + id) ?? "[]");
-    return Array.isArray(list) ? list : [];
-  } catch {
-    return [];
-  }
+  const list = recall<Portrait[]>(KNOWN + id);
+  return Array.isArray(list) ? list : [];
 }
 
 function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }) {
   const [client] = useState(() => host ? embeddedClient() : clientFor(profile));
-  const bootOpen = host?.open && typeof host.open.bot === "string" && host.open.bot ? host.open : undefined;
+  const bootOpen = host?.open && typeof host.open.bot === "string" && host.open.bot ? host.open : fromNotice;
   const [tab, setTab] = useState<Tab>(() => bootOpen ? "Bots" : callback ? "Inbox" : "Bots");
 
   const [loginMessage, setLoginMessage] = useState(callback?.error || "");
@@ -178,24 +177,33 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
       setSigningIn(false);
     }
   }
-  const [snap, setSnap] = useState<Snapshot>();
+  const [known] = useState(() => knownBots(profile.id));
+  const [snap, setSnap] = useState<Snapshot | undefined>(() => {
+    const last = lastChats(profile.id);
+    return last && known.length ? { name: last.name, project: "", online: false, current: false, seen: last.seen, synced: last.seen, bots: known as Snapshot["bots"], sessions: last.sessions, old: true } : undefined;
+  });
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [routines, setRoutines] = useState<MobileRoutineSummary[]>();
-  // Chat: the open bot and which conversation. null = its latest, "" = a new one.
+  // Chat: the open bot and which conversation. "" = a new one.
   const [chat, setChat] = useState<{ bot: string; focus: string } | undefined>(() =>
-    bootOpen ? { bot: bootOpen.bot, focus: typeof bootOpen.session === "string" ? bootOpen.session : "" } : undefined
+    bootOpen ? { bot: bootOpen.bot, focus: bootOpen.session || LATEST } : undefined
   );
   const [started, setStarted] = useState<ComputerSessionSummary[]>([]);
   const [error, setError] = useState("");
+  /** One answer that did not come. The next try mends most of them, so nothing is said yet. */
+  const [shaky, setShaky] = useState(false);
   const [revoked, setRevoked] = useState(false);
   const [notice, setNotice] = useState("");
   const [noticeError, setNoticeError] = useState(false);
+  /** Where a tap on the notice goes. */
+  const [noticeLink, setNoticeLink] = useState<{ text: string; bot: string; session: string }>();
+  const noticeOpens = notice && noticeLink?.text === notice ? noticeLink : undefined;
   useEffect(() => {
-    if (!notice || noticeError) return;
-    const timer = window.setTimeout(() => setNotice(""), 3000);
+    if (!notice || (noticeError && !noticeOpens)) return;
+    const timer = window.setTimeout(() => setNotice(""), noticeOpens ? 6000 : 3000);
     return () => window.clearTimeout(timer);
-  }, [notice, noticeError]);
+  }, [notice, noticeError, noticeOpens]);
   const [busy, setBusy] = useState(false);
   const [revision, refresh] = useState(0);
   const [, tick] = useState(0);
@@ -215,7 +223,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
       // One visible page × at most two requests per poll: 5 s while a bot is
       // working or waiting, 12 s idle, backing off to 30 s on failures.
       const base = fastPoll.current ? 5000 : 12000;
-      const delay = failures ? Math.min(30000, base * 2 ** Math.min(failures, 2)) : base;
+      const delay = failures === 1 ? 2000 : failures ? Math.min(30000, base * 2 ** Math.min(failures, 2)) : base;
       timer = setTimeout(() => void load(), delay);
     }
 
@@ -254,13 +262,16 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
           else if (tab === "Routines") setRoutines(list.value as MobileRoutineSummary[]);
         }
         setError("");
+        setShaky(false);
         setRevoked(false);
         failures = 0;
       } catch (e) {
         failures = Math.min(failures + 1, 4);
         if (!live) return;
         const text = message(e);
-        setError(text);
+        setShaky(true);
+        // Once is a hiccup, as when a phone changes from Wi-Fi to mobile. It asks again in two seconds.
+        if (failures > 1 || /revoked|pair/i.test(text)) setError(text);
         if (/revoked/i.test(text)) {
           setRevoked(true);
           setSnap(undefined);
@@ -362,17 +373,26 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
     });
   }, [snap]);
 
-  const [known] = useState(() => knownBots(profile.id));
   // History owns retired bots. Never repopulate the list from old sessions.
   const bots = useMemo(() => (revoked ? [] : ((snap?.bots as Portrait[] | undefined) ?? known)), [snap?.bots, known, revoked]);
   useEffect(() => {
-    try {
-      if (revoked) localStorage.removeItem(KNOWN + profile.id);
-      else if (snap?.bots) localStorage.setItem(KNOWN + profile.id, JSON.stringify(snap.bots.map(({ id, name, tagline, avatar, model_3d, colors }) => ({ id, name, tagline, avatar, model_3d, colors }))));
-    } catch {
-      // Only the first moment of the next visit is slower.
-    }
+    if (revoked) keep(KNOWN + profile.id, undefined);
+    else if (snap?.bots) keep(KNOWN + profile.id, snap.bots.map(({ id, name, tagline, avatar, model_3d, colors }) => ({ id, name, tagline, avatar, model_3d, colors })));
   }, [snap?.bots, profile.id, revoked]);
+  // The last chats, to read while the computer is away. Written when they change, at most every 5 s.
+  const latestSnap = useRef(snap);
+  latestSnap.current = snap;
+  useEffect(() => {
+    if (revoked) { keepChats(profile.id, undefined); return; }
+    if (!host || !snap || snap.old) return;
+    const write = () => {
+      const now = latestSnap.current;
+      if (now && !now.old) keepChats(profile.id, { name: now.name, seen: now.seen ?? Date.now(), sessions: now.sessions.filter(isChat) });
+    };
+    const timer = setTimeout(write, 5000);
+    window.addEventListener("pagehide", write);
+    return () => { clearTimeout(timer); window.removeEventListener("pagehide", write); };
+  }, [snap?.sessions, snap?.old, profile.id, revoked]);
   const portrait = useCallback(
     (id: string): Portrait =>
       bots.find((b) => b.id === id) ?? { id, name: sessions.find((s) => botOf(s) === id)?.bot_name || (id === MAIN_BOT ? "Taskmaster" : "Bot") },
@@ -395,8 +415,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
   list.current = sessions;
   /** With no session given: what needs the person or runs now, else what was last talked about. */
   const openBot = useCallback((bot: string, session?: string) => {
-    const mine = list.current.filter((s) => botOf(s) === bot);
-    const focus = session ?? (mine.find((s) => waiting(s) || s.status === "running") ?? mine[0])?.id ?? "";
+    const focus = session ?? latestId(list.current, bot);
     touch("tick");
     morph(bot, () => {
       setTab("Bots");
@@ -412,6 +431,9 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
   const [voice, setVoice] = useState(false);
   const [calling, setCalling] = useState(false);
   const [creating, setCreating] = useState(false);
+  /** Shared from another app: first a bot is chosen, then it is in that bot's composer. */
+  const [gift, setGift] = useState<Gift & { bot?: string }>();
+  const took = useCallback(() => setGift(undefined), []);
   const talk = useCallback(() => {
     touch("tick");
     if (host) native("voice", front);
@@ -424,30 +446,57 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
     const open = (request: { bot?: unknown; session?: unknown } | null | undefined) => {
       if (!request || typeof request.bot !== "string" || !request.bot.trim()) return;
       setTab("Bots");
-      setChat({ bot: request.bot, focus: typeof request.session === "string" ? request.session : "" });
+      setChat({ bot: request.bot, focus: (typeof request.session === "string" && request.session) || LATEST });
       setNotice("");
     };
     window.tmOpenSession = open;
+    window.tmShare = (next) => setGift(next);
     return () => {
+      delete window.tmShare;
       if (window.tmOpenSession === open) delete window.tmOpenSession;
     };
   }, []);
 
-  const thread = useMemo(() => (chat?.focus ? threadOf(sessions, chat.focus) : []), [sessions, chat?.focus]);
-  const opening = Boolean(chat?.focus && !thread.length);
+  const focus = chat?.focus === LATEST ? latestId(sessions, chat.bot) : chat?.focus;
+  const thread = useMemo(() => (focus ? threadOf(sessions, focus) : []), [sessions, focus]);
+  const opening = Boolean(focus && !thread.length) || (chat?.focus === LATEST && !snap);
+
+  const looking = chat && tab === "Bots" ? chat.bot : undefined;
+  const latest = useMemo(() => latestOf(sessions), [sessions]);
+  const unread = useUnread(profile.id, latest, looking, Boolean(snap && !snap.old));
+  useEnded(sessions, looking, (s) => {
+    setNoticeError(s.status === "failed");
+    const text = portrait(botOf(s)).name + (s.status === "done" ? " is done: " : " couldn’t finish: ") + shortName(s.title || s.task);
+    setNotice(text);
+    setNoticeLink({ text, bot: botOf(s), session: s.id });
+    touch(s.status === "done" ? "good" : "bad");
+  });
+  const waitingWords = useQueue(profile.id, online, async (q) => {
+    const id = latestId(list.current, q.bot);
+    const last = list.current.find((s) => s.id === id);
+    if (last?.status === "running") { await client.talkComputerSession(last.id, q.text); return; }
+    const s = await client.startComputerSession({ task: q.text, bot_id: q.bot, parent_session_id: last && !q.fresh && !waiting(last) ? last.id : undefined }, { singleAttempt: true });
+    if (s?.id) setStarted((l) => [{ ...s, task: s.task || q.text, bot_id: q.bot, status: s.status || "running", created_at: s.created_at || Date.now() / 1000 }, ...l]);
+    // The chat that is open goes along to where its words went.
+    if (s?.id) setChat((now) => (now?.bot === q.bot ? { bot: q.bot, focus: s.id } : now));
+    refresh((n) => n + 1);
+  });
+  const queuedBots = useMemo(() => new Set(waitingWords.list.map((q) => q.bot)), [waitingWords.list]);
 
   const name = snap?.name || profile.name;
   let status = "Connecting…";
   if (revoked) status = "Access revoked";
   else if (error) status = "Disconnected";
+  else if (shaky) status = "Reconnecting…";
+  else if (snap?.old) status = "Connecting…";
   else if (snap && !snap.online) status = "Offline";
   else if (snap && !snap.current) status = "Synced " + ago(snap.synced);
   else if (snap) status = "Live";
 
   let banner = "";
-  if (snap && !error) {
+  if (snap && !snap.old && !error) {
     if (!snap.online)
-      banner = name + " is offline. Showing what it last sent " + ago(snap.seen) + ". Wake it to send tasks.";
+      banner = name + " is offline. Showing what it last sent " + ago(snap.seen) + ". What you write now goes out when it is back.";
     else if (!snap.current)
       banner =
         name + " is online, but its bots haven’t synced since " + ago(snap.synced) +
@@ -455,7 +504,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
   }
 
   const inChat = Boolean(chat) && tab === "Bots";
-  const state = revoked || error ? "error" : snap?.online ? (snap.current ? "live" : "stale") : "off";
+  const state = revoked || error ? "error" : shaky ? "stale" : snap?.online ? (snap.current ? "live" : "stale") : "off";
   const signIn = signingIn ? "Verifying access on your computer…"
     : verified ? "T3 Code connected and tools verified."
     : (loginMessage && !loginMessage.includes("tools verified") ? loginMessage : "") || (!online ? "Bring your computer online to connect." : t3Label);
@@ -465,7 +514,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
         {!inChat && (
           <header className="cloud-top">
             <Connections
-              client={client} profile={profile} name={name} project={snap?.project} state={state} status={status} online={online}
+              client={client} profile={profile} name={name} project={snap?.project} state={state} status={status} online={online} route={snap?.route}
               alerts={() => (host ? native("alerts") : void togglePush(client).then(setNotice, (e) => setNotice(message(e))))}
               persona={() => (host?.nativeVoice || host?.hosts.find((h) => h.id === host?.active)?.direct ? native("persona") : setCalling(true))}
               leave={host ? undefined : () => {
@@ -481,7 +530,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
           </div>
         )}
         {banner && !inChat && <p className="cloud-banner">{banner}</p>}
-        {notice && <button type="button" className="cloud-toast" role="status" data-tone={noticeError ? "error" : undefined} onClick={() => setNotice("")}>{notice}</button>}
+        {notice && <button type="button" className="cloud-toast" role="status" data-tone={noticeError ? "error" : undefined} onClick={() => { setNotice(""); if (noticeOpens) openBot(noticeOpens.bot, noticeOpens.session); }}>{notice}</button>}
 
         {tab === "Bots" && (chat ? (
           <Chat
@@ -492,6 +541,13 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
             act={act}
             online={online}
             busy={busy}
+            direct={snap?.route === "direct"}
+            queued={waitingWords.list.filter((q) => q.bot === chat.bot)}
+            queue={(text) => waitingWords.add(chat.bot, text, !focus)}
+            unqueue={waitingWords.drop}
+            resend={waitingWords.again}
+            gift={gift?.bot === chat.bot ? gift : undefined}
+            took={took}
             back={closeChat}
             fresh={() => setChat({ bot: chat.bot, focus: "" })}
             opening={opening}
@@ -503,7 +559,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
             }}
           />
         ) : !revoked && (
-          <Home bots={bots} sessions={sessions} front={front} dark={dark} loading={!snap} pick={pick} open={openBot} talk={talk} create={() => setCreating(true)} />
+          <Home bots={bots} latest={latest} unread={unread} queued={queuedBots} front={front} dark={dark} loading={!snap} pick={pick} open={openBot} talk={talk} create={() => setCreating(true)} />
         ))}
 
         {tab !== "Bots" && (
@@ -549,6 +605,17 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
         )}
         {voice && <TaskVoice client={client} bot={portrait(front)} busyWith={sessions.find((s) => botOf(s) === front && s.status === "running")} close={() => setVoice(false)} />}
         {calling && <PersonaCall client={client} end={(reason) => { setCalling(false); if (reason) { setNoticeError(true); setNotice(reason); } }} />}
+        {gift && !gift.bot && (
+          <Sheet title="Send to" close={took}>
+            {(gift.text || gift.files.length > 0) && <p className="ph-gift">{[...gift.files.map((f) => f.name), gift.text].filter(Boolean).join("\n")}</p>}
+            {gift.problem && <p className="cloud-banner" role="alert">{gift.problem}</p>}
+            {bots.map((b) => (
+              <button type="button" key={b.id} className="ph-item" onClick={() => { setGift({ ...gift, bot: b.id }); openBot(b.id); }}>
+                <Face bot={b} size={40} /><span>{b.name}<small>{b.tagline || b.description}</small></span>
+              </button>
+            ))}
+          </Sheet>
+        )}
         {creating && <NewBot client={client} online={online} close={() => setCreating(false)} created={(id) => { setCreating(false); refresh((n) => n + 1); openBot(id, ""); }} />}
       </main>
     </Air>
@@ -561,6 +628,17 @@ function App({ start }: { start: string }) {
   return <Air bot={null} dark={dark}><Pair initial={start} /></Air>;
 }
 
+/** The chat a notification was about, when a tap on it opened this page. */
+function linked(): { bot: string; session?: string } | undefined {
+  try {
+    const open = JSON.parse(decodeURIComponent(location.hash.replace(/^#open=/, "")));
+    return typeof open?.bot === "string" ? open : undefined;
+  } catch {
+    return undefined;
+  }
+}
+const fromNotice = location.hash.startsWith("#open=") ? linked() : undefined;
+navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data?.open) window.tmOpenSession?.(e.data.open); });
 let initial = location.hash.startsWith("#pair=") ? location.href : "";
 if (location.hash) history.replaceState(null, "", location.pathname);
 const active = host?.hosts.find(h => h.id === host?.active);

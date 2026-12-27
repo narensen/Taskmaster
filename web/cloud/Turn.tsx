@@ -132,7 +132,7 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
   }
   const row = useSyncExternalStore((notify) => replies.subscribe(turn.id, notify), () => replies.read(turn.id));
   const steps = s.job?.milestones ?? [];
-  const preview = s.status === "running" && !s.final_reply ? row : undefined;
+  const preview = s.status === "running" && !s.final_reply && row?.text.trim() ? row : undefined;
   const live = s.status === "running" && (!preview || preview.via === "local-stream");
   const view = handoffView(s);
   const reply = s.final_reply?.trim() ? s.final_reply : !s.final_reply && s.status === "done" ? row?.text : undefined;
@@ -144,12 +144,12 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
       <div className="cloud-msg-bot">
         <Between s={s} said={said} />
         {preview && <div className="cloud-reply" aria-busy={live}><NextMarkdown text={preview.text} /></div>}
-        {preview && live && (
+        {preview && live && !steps.length && (
           <button type="button" className="cloud-ghost cloud-stop-reply" disabled={disabled} onClick={() => void act(() => client.cancelComputerSession(s.id), "Stop requested")}>
             <Square size={13} aria-hidden /> Stop reply
           </button>
         )}
-        {live && !preview && (
+        {live && (!preview || steps.length > 0) && (
           <div className="cloud-job">
             <strong className="cloud-job-head">{s.job?.status_line || s.status_line || "Working…"}</strong>
             {steps.length > 0 && <ol>{steps.slice(-4).map((m) => <li key={m.seq}>{m.text}</li>)}</ol>}

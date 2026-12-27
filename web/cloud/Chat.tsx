@@ -4,10 +4,11 @@ import type { BotProvider, ComputerSessionSummary } from "../../mobile/src/types
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { handoffView } from "../../mobile/src/handoff";
 import { askedFor } from "../src/next/room/again";
-import { host, native } from "./embedded";
+import { host, native, type Gift } from "./embedded";
 import { Face, moodOf, type Portrait } from "./Face";
 import { touch } from "./feel";
 import { lineOf, statusWord, type Act } from "./model";
+import type { Queued } from "./kept";
 import { packed } from "./photo";
 import { Plan } from "./Plan";
 import { DesktopWatch } from "./Screen";
@@ -19,13 +20,23 @@ const SHOWN = 8;
 const newer = (e: unknown) => /unknown remote command|\(404\)|not found/i.test(e instanceof Error ? e.message : "");
 const over = (e: unknown) => /isn.t running/i.test(e instanceof Error ? e.message : "");
 
-export function Chat({ bot, thread, client, act, online, busy, back, fresh, started, talk, say, opening = false }: {
+export function Chat({ bot, thread, client, act, online, busy, direct, back, fresh, started, talk, say, queued, queue, unqueue, resend, gift, took, opening = false }: {
   bot: Portrait;
   thread: ComputerSessionSummary[];
   client: TaskmasterClient;
   act: Act;
   online: boolean;
   busy: boolean;
+  /** The phone has the direct road now, so files can go. */
+  direct: boolean;
+  /** What was asked of this bot while the computer was away. */
+  queued: Queued[];
+  queue: (text: string) => void;
+  unqueue: (id: string) => void;
+  resend: (id: string) => void;
+  /** Shared from another app, for the composer. */
+  gift?: Gift;
+  took: () => void;
   back: () => void;
   fresh: () => void;
   started: (s: ComputerSessionSummary) => void;
@@ -34,10 +45,6 @@ export function Chat({ bot, thread, client, act, online, busy, back, fresh, star
   opening?: boolean;
 }) {
   const replies = useMemo(replyStore, [bot.id, client]);
-  useEffect(() => {
-    const sub = client.subscribeBotMessages(bot.id, { onMessage: replies.receive });
-    return () => sub.close();
-  }, [bot.id, client, replies]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState("");
   const [said, setSaid] = useState<Said[]>([]);
@@ -57,6 +64,19 @@ export function Chat({ bot, thread, client, act, online, busy, back, fresh, star
   const last = thread[thread.length - 1];
   const lastHandoff = handoffView(last);
   const running = last?.status === "running";
+  // The turn that runs is named, so its words can come straight from the computer.
+  const working = running ? last?.id : undefined;
+  useEffect(() => {
+    const sub = client.subscribeBotMessages(bot.id, { onMessage: replies.receive }, working);
+    return () => sub.close();
+  }, [bot.id, client, replies, working, direct]);
+  useEffect(() => {
+    if (!gift) return;
+    setDraft((now) => [now, gift.text].filter(Boolean).join("\n\n"));
+    setFiles((now) => [...now, ...gift.files]);
+    if (gift.problem) setSendError(gift.problem);
+    took();
+  }, [gift, took]);
   const secret = last?.status === "needs_human" && last.handoff?.category === "secret";
   const handoff = lastHandoff && !lastHandoff.secret ? lastHandoff : undefined;
   useEffect(() => { if (secret) closeWatch(); }, [secret, closeWatch]);
@@ -65,7 +85,7 @@ export function Chat({ bot, thread, client, act, online, busy, back, fresh, star
   }, [autoWatch, handoff?.scope, online]);
   const disabled = !online || busy || opening;
   const blocked = secret || (last?.status === "needs_human" && !lastHandoff);
-  const canFile = Boolean(host?.hosts.find((h) => h.id === host?.active)?.direct) && !running;
+  const canFile = Boolean(host) && direct && !running;
 
   // The newest words stay in view while the reader is at the end. One observer on one open chat.
   const scroller = useRef<HTMLDivElement>(null);
@@ -87,7 +107,7 @@ export function Chat({ bot, thread, client, act, online, busy, back, fresh, star
   useEffect(() => {
     atEnd.current = true;
     toEnd();
-  }, [tail, sending, said.length]);
+  }, [tail, sending, said.length, queued.length]);
 
   const asked = useMemo(
     () => (last && !running ? askedFor({ ...last, bot_id: last.bot_id ?? bot.id, origin: last.origin ?? "user", step_count: last.step_count ?? 1 }, thread as Parameters<typeof askedFor>[1]) : null),
@@ -145,7 +165,18 @@ export function Chat({ bot, thread, client, act, online, busy, back, fresh, star
 
   async function send() {
     const text = draft.trim() || (files.length ? "Have a look at this." : "");
-    if (!text || disabled || blocked || sending || loadingFile) return;
+    if (!text || blocked || opening || sending || loadingFile) return;
+    if (files.length && (running || !online)) {
+      setSendError(running ? "Files go with a new request. Send them when " + bot.name + " is done." : "Files need your computer. Your words can go now and wait for it.");
+      return;
+    }
+    if (!online) {
+      queue(text);
+      setDraft("");
+      touch("sent");
+      return;
+    }
+    if (disabled) return;
     setSendError("");
     setDraft("");
     const mine = files;
@@ -222,7 +253,7 @@ export function Chat({ bot, thread, client, act, online, busy, back, fresh, star
                   plan={s === last && asked ? () => setPlanning(true) : undefined}
                 />
               ))
-            ) : !sending && (
+            ) : !sending && !queued.length && (
               <div className="cloud-hero">
                 <Face bot={bot} size={132} />
                 <h3>What should {bot.name} do?</h3>
@@ -235,6 +266,16 @@ export function Chat({ bot, thread, client, act, online, busy, back, fresh, star
                 <p className="ph-aside ph-dots" aria-label="Sending"><i /><i /><i /></p>
               </article>
             )}
+            {queued.map((q) => (
+              <article key={q.id} className="cloud-turn ph-queued">
+                <p className="cloud-msg-user">{q.text}</p>
+                <small>
+                  {q.state === "unsure" ? "Not sure that arrived" : q.state === "going" ? "Sending…" : "Goes out when your computer is back"}
+                  {q.state === "unsure" && <button type="button" className="ph-quiet" onClick={() => resend(q.id)}>Send again</button>}
+                  {q.state !== "going" && <button type="button" className="ph-quiet" onClick={() => unqueue(q.id)}>Remove</button>}
+                </small>
+              </article>
+            ))}
             {sendError && <p className="cloud-banner cloud-chat-error" role="alert">{sendError}</p>}
           </div>
         </div>
@@ -269,7 +310,7 @@ export function Chat({ bot, thread, client, act, online, busy, back, fresh, star
             }}
           />
           {ready || !online ? (
-            <button type="submit" className="cloud-send" disabled={disabled || blocked || !ready || loadingFile || Boolean(sending)} aria-label={running ? "Send guidance" : "Send task"}><ArrowUp size={20} /></button>
+            <button type="submit" className="cloud-send" disabled={(online && disabled) || opening || blocked || !ready || loadingFile || Boolean(sending)} aria-label={!online ? "Send when your computer is back" : running ? "Send guidance" : "Send task"}><ArrowUp size={20} /></button>
           ) : (
             <button type="button" className="cloud-send is-talk" aria-label={"Talk to " + bot.name} disabled={disabled || blocked} onClick={talk}><AudioLines size={20} /></button>
           )}

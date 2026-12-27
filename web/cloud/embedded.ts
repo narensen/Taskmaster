@@ -9,9 +9,12 @@ export interface Host {
 }
 export interface OpenSessionRequest {
   bot: string;
-  session: string;
+  /** Left out for the bot's latest conversation. */
+  session?: string;
   nonce?: number;
 }
+/** Words and files on their way to a bot. The files are on the computer already. */
+export interface Gift { text: string; files: { id: string; name: string }[]; problem?: string }
 declare global {
   interface Window {
     ReactNativeWebView?: { postMessage(message: string): void };
@@ -24,6 +27,8 @@ declare global {
     };
     /** Closes what is open on top. Called for Android's back button. */
     tmBack?: () => void;
+    /** Something another app on the phone shared. */
+    tmShare?: (gift: Gift) => void;
     tmOpenSession?: (request: OpenSessionRequest) => void;
     tmReceive?: (message: {
       id: number;
@@ -89,12 +94,13 @@ export function embeddedClient() {
         return (
           bot: string,
           handlers: { onMessage(row: BotMessageRow): void },
+          working?: string,
         ) => {
           const id = ++serial;
           pending.set(id, (value) =>
             handlers.onMessage(value as BotMessageRow),
           );
-          native("subscribe", bot, id);
+          native("subscribe", bot, id, working);
           return {
             close() {
               pending.delete(id);

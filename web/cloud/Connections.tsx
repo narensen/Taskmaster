@@ -13,6 +13,7 @@ export function Connections({
   state,
   status,
   online,
+  route,
   alerts,
   persona,
   leave,
@@ -24,6 +25,8 @@ export function Connections({
   state: string;
   status: string;
   online: boolean;
+  /** The road in use now. */
+  route?: "direct" | "cloud";
   alerts: () => void;
   persona: () => void;
   leave?: () => void;
@@ -79,7 +82,7 @@ export function Connections({
                 else select(p.id);
               })}
             >
-              <span>{p.name}<small>{p.cloud ? "Supabase Cloud" : "Direct HTTPS"}{p.id === profile.id ? " · " + status : ""}</small></span>
+              <span>{p.name}<small>{p.id === profile.id && route ? (route === "direct" ? "Connected directly" : p.direct ? "Through the cloud, until it is near again" : "Through the cloud") : p.cloud && p.direct ? "Direct and cloud" : p.cloud ? "Through the cloud" : "Direct"}{p.id === profile.id && status !== "Live" ? " · " + status : ""}</small></span>
               {profile.id === p.id && <Check size={18} aria-hidden />}
             </button>
           ))}

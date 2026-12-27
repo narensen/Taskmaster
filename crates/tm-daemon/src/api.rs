@@ -1377,6 +1377,12 @@ pub(crate) fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
         .is_some_and(|raw| raw == etag || raw.split(',').any(|part| part.trim() == etag))
 }
 
+/// The tag is the content itself. Counters start again with the daemon, and a browser that kept a
+/// reply from before a restart would then be told that nothing changed.
+pub(crate) fn content_etag(bytes: &[u8]) -> String {
+    format!("W/\"{}\"", crate::preview_codec::sha256_short(bytes))
+}
+
 pub(crate) fn json_bytes_reply(
     headers: &HeaderMap,
     etag: Option<&str>,
@@ -2490,19 +2496,12 @@ pub(crate) async fn list_runs(
             .collect();
         ok(json!({ "runs": delta_runs, "seq": seq, "all_ids": all_ids, "delta": true }))
     } else {
-        let etag = format!("W/\"runs-{seq}\"");
-        if etag_matches(&headers, &etag) {
-            return Ok((
-                StatusCode::NOT_MODIFIED,
-                [(header::ETAG, etag.as_str()), (header::CACHE_CONTROL, "no-cache")],
-            )
-                .into_response());
-        }
         let runs: Vec<Value> = pairs.into_iter().map(|(_, _, v)| v).collect();
         let bytes = axum::body::Bytes::from(
             serde_json::to_vec(&json!({ "runs": runs, "seq": seq }))
                 .unwrap_or_else(|_| b"{\"runs\":[],\"seq\":0}".to_vec()),
         );
+        let etag = content_etag(&bytes);
         json_bytes_reply(&headers, Some(&etag), bytes)
     }
 }
@@ -4252,6 +4251,18 @@ mod tests {
         assert!(!is_tailscale("100.63.0.1".parse().unwrap()));
         assert!(!is_tailscale("127.0.0.1".parse().unwrap()));
         assert!(!is_tailscale("10.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_reply_tag_follows_the_content_and_outlives_a_restart() {
+        let tag = content_etag(b"[1]");
+        assert_eq!(tag, content_etag(b"[1]"));
+        // Same length, different content.
+        assert_ne!(tag, content_etag(b"[2]"));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, tag.parse().unwrap());
+        assert!(etag_matches(&headers, &tag));
+        assert!(!etag_matches(&headers, &content_etag(b"[2]")));
     }
 
     #[tokio::test]

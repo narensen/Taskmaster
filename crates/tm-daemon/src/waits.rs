@@ -982,10 +982,14 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
                 }
             }
             drop(app);
-            let sleep_secs = if has_open { LOOP_TICK_SECS } else { IDLE_TICK_SECS };
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
-                _ = waits_wake().notified() => {}
+            if has_open {
+                // Not woken by a save: each look saves the file, and the loop would never rest.
+                tokio::time::sleep(Duration::from_secs(LOOP_TICK_SECS)).await;
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(IDLE_TICK_SECS)) => {}
+                    _ = waits_wake().notified() => {}
+                }
             }
         }
     });

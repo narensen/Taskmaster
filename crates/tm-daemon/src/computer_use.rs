@@ -60,9 +60,9 @@ struct CaptureState {
     shot: Mutex<Option<(String, String)>>,
     raw: Mutex<Option<Vec<u8>>>,
     /// One recently encoded preview shared by viewers polling in the same frame window.
-    preview: Mutex<Option<(std::time::Instant, ScreenPreview)>>,
-    watched: Mutex<Option<(std::time::Instant, ScreenPreview)>>,
-    watched_raw: Mutex<Option<Vec<u8>>>,
+    preview: Mutex<Option<PreviewSlot>>,
+    /// The last frame for a viewer: when, what was captured, and what was sent. They change together.
+    watched: Mutex<Option<(std::time::Instant, Vec<u8>, ScreenPreview)>>,
     ocr: Mutex<Option<Vec<CachedOcrWord>>>,
     space: Mutex<Option<ScreenCoordSpace>>,
     agent_frame_hash: Mutex<Option<String>>,
@@ -89,7 +89,6 @@ fn seen_on(target: &crate::virtual_desktop::ComputerTarget) -> &'static CaptureS
         raw: Mutex::default(),
         preview: Mutex::default(),
         watched: Mutex::default(),
-        watched_raw: Mutex::default(),
         ocr: Mutex::default(),
         space: Mutex::default(),
         agent_frame_hash: Mutex::default(),
@@ -151,7 +150,6 @@ pub fn reset_capture_session_for(target: &crate::virtual_desktop::ComputerTarget
     *s.raw.lock().unwrap() = None;
     *s.preview.lock().unwrap() = None;
     *s.watched.lock().unwrap() = None;
-    *s.watched_raw.lock().unwrap() = None;
     *s.ocr.lock().unwrap() = None;
     *s.space.lock().unwrap() = None;
     *s.agent_frame_hash.lock().unwrap() = None;
@@ -1022,38 +1020,45 @@ fn encode_preview_from_bytes(
     encode_preview_from_bytes_with(bytes, info, since_hash, true).0
 }
 
+/// A frame made for viewers, with the capture it was made from. The bot's own looks replace `raw`
+/// and `space` without making one, so neither can say whether this frame is still the newest.
+struct PreviewSlot {
+    at: std::time::Instant,
+    source: (usize, u64),
+    /// Unknown when the frame was made from a picture the bot had already taken.
+    space: Option<ScreenCoordSpace>,
+    /// Always holds its data, because the next viewer may not have the picture.
+    frame: ScreenPreview,
+}
+
+fn capture_source(bytes: &[u8]) -> (usize, u64) {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(bytes);
+    (bytes.len(), hasher.finish())
+}
+
+/// What a viewer that already has `since_hash` gets: the picture only when it differs.
+fn preview_for(frame: &ScreenPreview, since_hash: Option<&str>) -> ScreenPreview {
+    let unchanged = since_hash == Some(frame.hash.as_str());
+    ScreenPreview {
+        mime: frame.mime.clone(),
+        data: if unchanged { None } else { frame.data.clone() },
+        info: frame.info.clone(),
+        hash: frame.hash.clone(),
+        unchanged,
+    }
+}
+
 /// Frequency × cardinality: live screen viewers (<= 5 fps) × 1 display capture.
-/// Skips `xdotool`, PNG decode, thumbnail resize, SHA-256, and JPEG encode when the raw captured
-/// bytes match the previous frame bit-for-bit.
+/// Skips PNG decode, thumbnail resize, SHA-256, and JPEG encode when the capture is the one the
+/// last frame was made from.
 fn process_captured_preview_bytes(
     backend: &str,
     bytes: &[u8],
     since_hash: Option<&str>,
     use_vision_worker: bool,
 ) -> ScreenPreview {
-    let raw_unchanged = seen()
-        .raw
-        .lock()
-        .unwrap()
-        .as_deref()
-        .is_some_and(|prev| prev == bytes);
-    if raw_unchanged {
-        let mut preview_guard = seen().preview.lock().unwrap();
-        if let Some((at, cached)) = preview_guard.as_mut()
-            && cached.data.is_some()
-        {
-            *at = std::time::Instant::now();
-            seen().stale.store(false, Ordering::Relaxed);
-            record_capture_time();
-            let unchanged = since_hash == Some(cached.hash.as_str());
-            return ScreenPreview {
-                data: if unchanged { None } else { cached.data.clone() },
-                unchanged,
-                ..cached.clone()
-            };
-        }
-    }
-
     let dims_opt = image_dimensions(bytes);
     let dims = dims_opt
         .map(|(w, h)| {
@@ -1067,66 +1072,62 @@ fn process_captured_preview_bytes(
     seen().stale.store(false, Ordering::Relaxed);
     record_capture_time();
 
-    let (preview, preview_dims) = encode_preview_from_bytes_with(bytes, info, since_hash, use_vision_worker);
+    let source = capture_source(bytes);
+    let known = seen().preview.lock().unwrap().as_mut().and_then(|slot| {
+        let space = slot.space.filter(|_| slot.source == source)?;
+        slot.at = std::time::Instant::now();
+        slot.frame.info = info.clone();
+        Some((space, preview_for(&slot.frame, since_hash)))
+    });
+    if let Some((space, reply)) = known {
+        *seen().space.lock().unwrap() = Some(space);
+        return reply;
+    }
+
+    let (frame, preview_dims) = encode_preview_from_bytes_with(bytes, info, None, use_vision_worker);
     if let Some((sw, sh)) = dims_opt {
         let (iw, ih) = preview_dims.unwrap_or((sw, sh));
         record_capture_coord_space(sw, sh, iw, ih);
     }
-    let mut cache_slot = seen().preview.lock().unwrap();
-    let cached_preview = if preview.data.is_none()
-        && let Some((_, prev)) = cache_slot.as_ref()
-        && prev.hash == preview.hash
-        && prev.data.is_some()
-    {
-        ScreenPreview {
-            data: prev.data.clone(),
-            unchanged: false,
-            ..preview.clone()
-        }
-    } else {
-        preview.clone()
-    };
-    *cache_slot = Some((std::time::Instant::now(), cached_preview));
-    preview
+    let reply = preview_for(&frame, since_hash);
+    *seen().preview.lock().unwrap() = Some(PreviewSlot {
+        at: std::time::Instant::now(),
+        source,
+        space: dims_opt.map(|_| last_coord_space()),
+        frame,
+    });
+    reply
 }
 
 /// Build a lightweight live monitor preview purely from the most recent already-captured
 /// frame in memory (0 OS screenshots). Used by background phone sync in Host mode so we
 /// never poll or snapshot the user's screen between AI tool calls.
 pub fn cached_screen_preview(since_hash: Option<&str>) -> Option<ScreenPreview> {
-    if let Some(prev) = since_hash
-        && let Some((_, cached)) = seen().preview.lock().unwrap().as_ref()
-        && cached.hash == prev
-    {
-        return Some(ScreenPreview {
-            data: None,
-            unchanged: true,
-            ..cached.clone()
-        });
-    }
     let bytes = last_capture_raw()?;
+    let source = capture_source(&bytes);
+    if let Some(slot) = seen().preview.lock().unwrap().as_ref()
+        && slot.source == source
+    {
+        return Some(preview_for(&slot.frame, since_hash));
+    }
     let info = last_capture()
         .map(|(_, info)| info)
         .unwrap_or_else(|| format!("Cached screen ({} bytes).", bytes.len()));
-    let preview = encode_preview_from_bytes(&bytes, info, since_hash);
+    let frame = encode_preview_from_bytes(&bytes, info, None);
+    let reply = preview_for(&frame, since_hash);
     *seen().preview.lock().unwrap() =
-        Some((std::time::Instant::now(), preview.clone()));
-    Some(preview)
+        Some(PreviewSlot { at: std::time::Instant::now(), source, space: None, frame });
+    Some(reply)
 }
 
 /// Capture a lightweight live monitor preview (downscaled <=1280px JPEG + frame hash).
 /// When `since_hash` matches the live frame, returns `unchanged: true` with `data: None` (0 bytes).
 /// Concurrent viewers within one 200 ms frame window share the encoded preview and screenshot.
 pub fn capture_screen_preview(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
-    if let Some((at, cached)) = seen().preview.lock().unwrap().as_ref()
-        && at.elapsed() < std::time::Duration::from_millis(180)
+    if let Some(slot) = seen().preview.lock().unwrap().as_ref()
+        && slot.at.elapsed() < std::time::Duration::from_millis(180)
     {
-        let unchanged = since_hash == Some(cached.hash.as_str());
-        return Ok(ScreenPreview {
-            data: if unchanged { None } else { cached.data.clone() },
-            unchanged,
-            ..cached.clone()
-        });
+        return Ok(preview_for(&slot.frame, since_hash));
     }
     let (_, backend, bytes) = capture_screen_with_backend_bytes()?;
     Ok(process_captured_preview_bytes(&backend, &bytes, since_hash, true))
@@ -1141,54 +1142,23 @@ pub fn watch_frame(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
     if crate::virtual_desktop::current_target().active_display().is_none() {
         bail!("The bot has no screen of its own right now.");
     }
+    if let Some((at, _, frame)) = seen().watched.lock().unwrap().as_ref()
+        && at.elapsed() < std::time::Duration::from_millis(400)
     {
-        let last = seen().watched.lock().unwrap();
-        if let Some((at, cached)) = last.as_ref()
-            && at.elapsed() < std::time::Duration::from_millis(400)
-        {
-            let unchanged = since_hash == Some(cached.hash.as_str());
-            return Ok(ScreenPreview { data: if unchanged { None } else { cached.data.clone() }, unchanged, ..cached.clone() });
-        }
+        return Ok(preview_for(frame, since_hash));
     }
     let (_, _, bytes) = capture_screen_with_backend_bytes()?;
-    let raw_unchanged = seen()
-        .watched_raw
-        .lock()
-        .unwrap()
-        .as_deref()
-        .is_some_and(|prev| prev == bytes.as_slice());
-    if raw_unchanged {
-        let mut last = seen().watched.lock().unwrap();
-        if let Some((at, cached)) = last.as_mut()
-            && cached.data.is_some()
-        {
-            *at = std::time::Instant::now();
-            let unchanged = since_hash == Some(cached.hash.as_str());
-            return Ok(ScreenPreview {
-                data: if unchanged { None } else { cached.data.clone() },
-                unchanged,
-                ..cached.clone()
-            });
-        }
-    }
-    let encoded = encode_preview_from_bytes(&bytes, String::new(), since_hash);
-    *seen().watched_raw.lock().unwrap() = Some(bytes);
-    let mut last = seen().watched.lock().unwrap();
-    let cached_preview = if encoded.data.is_none()
-        && let Some((_, prev)) = last.as_ref()
-        && prev.hash == encoded.hash
-        && prev.data.is_some()
+    if let Some((at, raw, frame)) = seen().watched.lock().unwrap().as_mut()
+        && *raw == bytes
     {
-        ScreenPreview {
-            data: prev.data.clone(),
-            unchanged: false,
-            ..encoded.clone()
-        }
-    } else {
-        encoded.clone()
-    };
-    *last = Some((std::time::Instant::now(), cached_preview));
-    Ok(encoded)
+        *at = std::time::Instant::now();
+        return Ok(preview_for(frame, since_hash));
+    }
+    // Encoded whole even when this viewer has it, because the next viewer may not.
+    let frame = encode_preview_from_bytes(&bytes, String::new(), None);
+    let reply = preview_for(&frame, since_hash);
+    *seen().watched.lock().unwrap() = Some((std::time::Instant::now(), bytes, frame));
+    Ok(reply)
 }
 
 /// When the bot last looked at the screen, in seconds since 1970.
@@ -5040,23 +5010,48 @@ mod tests {
 
     #[test]
     fn unchanged_raw_capture_reuses_cached_preview_and_preserves_data() {
-        // Build a minimal valid P6 PPM (2x2 RGB) so preview_codec decodes and encodes it cleanly.
-        let ppm = b"P6\n2 2\n255\n\x10\x20\x30\x40\x50\x60\x70\x80\x90\xa0\xb0\xc0";
-        let first = process_captured_preview_bytes("test", ppm, None, false);
-        assert!(!first.unchanged);
-        assert!(first.data.is_some());
-        let hash = first.hash.clone();
+        let _guard = VISION_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap();
+        // A computer of its own, so the other tests never see this screen.
+        let own = crate::virtual_desktop::ComputerTarget::virtual_for("preview-test");
+        crate::virtual_desktop::with_target_sync(own, || {
+            let screen = |shade: u8| {
+                let mut ppm = b"P6\n320 180\n255\n".to_vec();
+                ppm.resize(ppm.len() + 320 * 180 * 3, shade);
+                ppm
+            };
+            let ppm = &screen(40)[..];
+            let first = process_captured_preview_bytes("test", ppm, None, false);
+            assert!(!first.unchanged);
+            assert!(first.data.is_some());
+            let hash = first.hash.clone();
 
-        // Same raw bytes with matching since_hash -> unchanged with no payload.
-        let second = process_captured_preview_bytes("test", ppm, Some(&hash), false);
-        assert!(second.unchanged);
-        assert!(second.data.is_none());
-        assert_eq!(second.hash, hash);
+            // Same raw bytes with matching since_hash -> unchanged with no payload.
+            let second = process_captured_preview_bytes("test", ppm, Some(&hash), false);
+            assert!(second.unchanged);
+            assert!(second.data.is_none());
+            assert_eq!(second.hash, hash);
 
-        // A new viewer with since_hash = None still gets the cached image data.
-        let third = process_captured_preview_bytes("test", ppm, None, false);
-        assert!(!third.unchanged);
-        assert_eq!(third.data, first.data);
-        assert_eq!(third.hash, hash);
+            // A new viewer with since_hash = None still gets the cached image data.
+            let third = process_captured_preview_bytes("test", ppm, None, false);
+            assert!(!third.unchanged);
+            assert_eq!(third.data, first.data);
+            assert_eq!(third.hash, hash);
+
+            // A zoomed look moves the coordinates. The same full screen afterwards puts them back.
+            let full = last_coord_space();
+            record_capture_coord_space(1920, 1080, 640, 360);
+            process_captured_preview_bytes("test", ppm, Some(&hash), false);
+            assert_eq!(last_coord_space(), full);
+
+            // The bot looked for itself since then. Its picture is the newest one, for every viewer.
+            let other = &screen(200)[..];
+            *seen().raw.lock().unwrap() = Some(other.to_vec());
+            let phone = cached_screen_preview(Some(&hash)).unwrap();
+            assert!(!phone.unchanged && phone.data.is_some());
+            assert_ne!(phone.hash, hash);
+            let fourth = process_captured_preview_bytes("test", other, Some(&hash), false);
+            assert_ne!(fourth.hash, hash);
+            assert!(fourth.data.is_some());
+        });
     }
 }

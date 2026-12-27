@@ -853,8 +853,7 @@ pub(crate) async fn computer_status(
     })
     .await
     .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
-    let hash = crate::preview_codec::sha256_short(&bytes);
-    let etag = format!("W/\"cstat-{}-{}\"", bytes.len(), &hash[..12]);
+    let etag = super::content_etag(&bytes);
     *cache.lock().unwrap() = Some(CachedComputerStatus {
         key,
         at: std::time::Instant::now(),
@@ -1430,21 +1429,6 @@ pub(crate) async fn start_computer_session(
     ok(json!(session))
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct TerminalSessionCacheKey {
-    id: String,
-    status: String,
-    finished_at: Option<u64>,
-    steps_len: usize,
-    notices_len: usize,
-}
-
-static TERMINAL_SESSION_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<TerminalSessionCacheKey, (String, axum::body::Bytes)>>,
-> = std::sync::OnceLock::new();
-
-/// Frequency × cardinality: room open (up to 16 parallel GETs) × session detail payload (~2-24 KB).
-/// Terminal sessions (`done`/`failed`/`cancelled`) cache serialized bytes + ETag for O(1) 304/200.
 pub(super) async fn get_computer_session(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
@@ -1454,43 +1438,11 @@ pub(super) async fn get_computer_session(
         .computer_team
         .get(&id)
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")))?;
-    let is_terminal = matches!(session.status.as_str(), "done" | "failed" | "cancelled");
-    if is_terminal {
-        let key = TerminalSessionCacheKey {
-            id: session.id.clone(),
-            status: session.status.clone(),
-            finished_at: session.finished_at,
-            steps_len: session.steps.len(),
-            notices_len: session.notices.len(),
-        };
-        let cache = TERMINAL_SESSION_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        if let Some((etag, bytes)) = cache.lock().unwrap().get(&key).cloned() {
-            return super::json_bytes_reply(&headers, Some(&etag), bytes);
-        }
-        let bytes = axum::body::Bytes::from(
-            serde_json::to_vec(&session).unwrap_or_else(|_| b"{}".to_vec()),
-        );
-        let etag = format!(
-            "W/\"csess-{}-{}-{}-{}\"",
-            key.status,
-            key.finished_at.unwrap_or(0),
-            key.steps_len,
-            bytes.len()
-        );
-        {
-            let mut map = cache.lock().unwrap();
-            if map.len() >= 64 {
-                map.clear();
-            }
-            map.insert(key, (etag.clone(), bytes.clone()));
-        }
-        return super::json_bytes_reply(&headers, Some(&etag), bytes);
-    }
+    // Not cached: a finished job can still change, for example when its check comes in.
     let bytes = axum::body::Bytes::from(
         serde_json::to_vec(&session).unwrap_or_else(|_| b"{}".to_vec()),
     );
-    let hash = crate::preview_codec::sha256_short(&bytes);
-    let etag = format!("W/\"csess-live-{}-{}\"", bytes.len(), &hash[..12]);
+    let etag = super::content_etag(&bytes);
     super::json_bytes_reply(&headers, Some(&etag), bytes)
 }
 
@@ -3129,7 +3081,6 @@ fn bump_bots_rev() {
 struct BotsReplyKey {
     rev: u64,
     stamp: Option<OpsFileStamp>,
-    count: usize,
 }
 
 static BOTS_REPLY_CACHE: std::sync::OnceLock<
@@ -3192,7 +3143,6 @@ pub(crate) async fn list_bots(
         let key = BotsReplyKey {
             rev,
             stamp: bots_stamp,
-            count: bots.len(),
         };
         let bytes = axum::body::Bytes::from(
             serde_json::to_vec(&json!({
@@ -3205,7 +3155,7 @@ pub(crate) async fn list_bots(
             }))
             .unwrap_or_else(|_| b"{}".to_vec()),
         );
-        let etag = format!("W/\"bots-{}-{}-{}\"", rev, key.count, bytes.len());
+        let etag = super::content_etag(&bytes);
         *cache.lock().unwrap() = Some((key, etag.clone(), bytes.clone()));
         return super::json_bytes_reply(&headers, Some(&etag), bytes);
     }
@@ -3461,10 +3411,7 @@ pub(crate) async fn bot_inbox(
         })
         .await
         .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not load the inbox"))?;
-        let etag = format!(
-            "W/\"inbox-{}-{}-{}-{}\"",
-            key.bots_rev, key.cards_rev, key.watch_rev, bytes.len()
-        );
+        let etag = super::content_etag(&bytes);
         *cache.lock().unwrap() = Some((key, etag.clone(), bytes.clone()));
         return super::json_bytes_reply(&headers, Some(&etag), bytes);
     }
@@ -3520,7 +3467,7 @@ pub(crate) async fn list_bot_cards(
         serde_json::to_vec(&json!({ "cards": cards }))
             .unwrap_or_else(|_| b"{\"cards\":[]}".to_vec()),
     );
-    let etag = format!("W/\"bcards-{rev}-{}\"", bytes.len());
+    let etag = super::content_etag(&bytes);
     {
         let mut map = cache.lock().unwrap();
         if map.len() >= 64 {
@@ -3814,7 +3761,7 @@ pub(crate) async fn list_bot_pages(
         serde_json::to_vec(&json!({ "pages": pages }))
             .unwrap_or_else(|_| b"{\"pages\":[]}".to_vec()),
     );
-    let etag = format!("W/\"bpages-{rev}-{}\"", bytes.len());
+    let etag = super::content_etag(&bytes);
     {
         let mut map = cache.lock().unwrap();
         if map.len() >= 64 {
@@ -5613,10 +5560,14 @@ pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
                 }
             }
             drop(app);
-            let wait_secs = if any_pending { 2 } else { 30 };
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(wait_secs)) => {}
-                _ = crate::workflows::supervisor_notified() => {}
+            if any_pending {
+                // Not woken by a save: resuming a workflow saves it, and the loop would never rest.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                    _ = crate::workflows::supervisor_notified() => {}
+                }
             }
         }
     });

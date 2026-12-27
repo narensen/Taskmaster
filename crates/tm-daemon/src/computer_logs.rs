@@ -961,16 +961,7 @@ pub(crate) fn query_cached_json(
     let bytes = axum::body::Bytes::from(
         serde_json::to_vec(&report).unwrap_or_else(|_| b"{}".to_vec()),
     );
-    let etag = match stamp {
-        Some(st) => format!(
-            "W/\"clogs-{}-{}-{}-{}\"",
-            st.len,
-            st.mtime_nanos,
-            limit,
-            bytes.len()
-        ),
-        None => format!("W/\"clogs-empty-{limit}-{}\"", bytes.len()),
-    };
+    let etag = crate::api::content_etag(&bytes);
     *cache.lock().unwrap() = Some((key, etag.clone(), bytes.clone()));
     (etag, bytes)
 }

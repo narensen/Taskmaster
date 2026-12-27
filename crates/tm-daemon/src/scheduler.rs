@@ -3612,17 +3612,7 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
                 let mut claimed_routines = Vec::new();
                 let mut rpath_out = None;
                 if let Ok(rpath) = routines_path() {
-                    let needs_statuses = {
-                        let _g = routine_lock().lock().unwrap();
-                        read_routines_locked(&rpath).iter().any(|r| {
-                            r.last_status.as_deref() == Some("running") || r.follow_up.is_some()
-                        })
-                    };
-                    let statuses = if needs_statuses {
-                        app_tick.computer_team.session_statuses()
-                    } else {
-                        HashMap::new()
-                    };
+                    let statuses = app_tick.computer_team.session_statuses();
                     let host_busy = false;
                     let (claimed, expired_follow_ups) =
                         claim_due_and_expired_routines_at(&rpath, &now, &statuses, host_busy);

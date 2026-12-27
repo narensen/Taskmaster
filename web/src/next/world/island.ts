@@ -2,7 +2,7 @@ import {
   CapsuleGeometry, Color, ConeGeometry, CylinderGeometry, IcosahedronGeometry, LatheGeometry, OctahedronGeometry, SphereGeometry, TorusGeometry, Vector2,
   BufferAttribute, type BufferGeometry,
 } from "three";
-import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { mergeGeometries, mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import type { BotShape } from "../store/types";
 
@@ -46,69 +46,123 @@ function seeded(text: string) {
   };
 }
 
-function paint(geo: BufferGeometry, hex: string | Color): BufferGeometry {
+type Paint = string | Color | ((x: number, y: number, z: number, out: Color) => void);
+
+/** `sway` is how far a point moves in the wind. Below zero it is water. */
+function paint(geo: BufferGeometry, color: Paint, sway: number | ((y: number) => number) = 0): BufferGeometry {
   const g = geo.index ? geo.toNonIndexed() : geo;
   g.deleteAttribute("uv");
-  const c = new Color(hex);
-  const n = g.getAttribute("position").count;
-  const data = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) data.set([c.r, c.g, c.b], i * 3);
+  const c = new Color();
+  if (typeof color !== "function") c.set(color);
+  const p = g.getAttribute("position");
+  const data = new Float32Array(p.count * 3);
+  const wind = new Float32Array(p.count);
+  for (let i = 0; i < p.count; i++) {
+    if (typeof color === "function") color(p.getX(i), p.getY(i), p.getZ(i), c);
+    c.toArray(data, i * 3);
+    wind[i] = typeof sway === "number" ? sway : sway(p.getY(i));
+  }
   g.setAttribute("color", new BufferAttribute(data, 3));
+  g.setAttribute("sway", new BufferAttribute(wind, 1));
   return g;
 }
 
+const AROUND = 120;
+
+/** The coast: how far the edge lies from a true circle at one angle. */
+const coast = (a: number, phase: number, wob: number) =>
+  1 + wob * (Math.sin(a * 2 + phase) * 0.5 + Math.sin(a * 3 - phase * 1.3) * 0.35 + Math.sin(a * 5 + phase * 2.1) * 0.15);
+
+interface Slab { r: number; y: number; tall: number; phase: number; wob: number; color: Paint; drip?: number; rings?: number; rough?: number; sway?: number }
+
 /** One layer of the island: a thick slab with a soft rim and an uneven coast. */
-function slab(r: number, y: number, tall: number, phase: number, wob: number, color: string | Color) {
+function slab({ r, y, tall, phase, wob, color, drip = 0, rings = 5, rough = 0, sway = 0 }: Slab) {
   const line: Vector2[] = [];
-  for (let i = 0; i <= 8; i++) line.push(new Vector2((r * 0.9 * i) / 8, y));
-  for (let i = 1; i <= 6; i++) {
-    const a = (i / 6) * Math.PI * 0.5;
-    line.push(new Vector2(r * (0.9 + 0.1 * Math.sin(a)), y - 0.16 * (1 - Math.cos(a))));
+  for (let i = 0; i < rings; i++) line.push(new Vector2((r * 0.93 * i) / rings, y));
+  const lip = Math.min(0.17, tall * 0.42);
+  for (let i = 0; i <= 8; i++) {
+    const a = (i / 8) * Math.PI * 0.5;
+    line.push(new Vector2(r * (0.93 + 0.07 * Math.sin(a)), y - lip * (1 - Math.cos(a))));
   }
-  line.push(new Vector2(r * 0.985, y - tall * 0.6), new Vector2(r * 0.93, y - tall * 0.86), new Vector2(r * 0.82, y - tall), new Vector2(0, y - tall));
-  const geo = new LatheGeometry(line.reverse(), 72);
+  const rim = line.length;
+  line.push(new Vector2(r * 0.996, y - tall * 0.62), new Vector2(r * 0.975, y - tall * 0.82), new Vector2(r * 0.93, y - tall * 0.95), new Vector2(r * 0.84, y - tall), new Vector2(0, y - tall));
+  const geo = new LatheGeometry(line, AROUND);
+  // The outline runs from the top down, so its faces have to be turned to look outwards.
+  const index = geo.getIndex()!;
+  for (let i = 0; i < index.count; i += 3) {
+    const a = index.getX(i);
+    index.setX(i, index.getX(i + 1));
+    index.setX(i + 1, a);
+  }
   const p = geo.getAttribute("position") as BufferAttribute;
+  const row = line.length;
   for (let i = 0; i < p.count; i++) {
-    const x = p.getX(i);
-    const z = p.getZ(i);
+    const [x, h, z] = [p.getX(i), p.getY(i), p.getZ(i)];
+    const at = i % row;
     const a = Math.atan2(z, x);
-    const k = 1 + wob * (Math.sin(a * 3 + phase) * 0.6 + Math.sin(a * 5 - phase * 1.7) * 0.4);
+    let k = coast(a, phase, wob);
+    if (rough && at >= rim - 4) k += rough * (Math.sin(a * 9 + phase * 3 + h * 7) * 0.5 + Math.sin(a * 17 - h * 11) * 0.3);
     p.setX(i, x * k);
     p.setZ(i, z * k);
+    // The turf hangs over the soil in soft, uneven tongues.
+    if (drip && at >= rim && at < row - 1) p.setY(i, h - drip * (0.5 + 0.5 * Math.sin(a * 12 + phase + 1.4 * Math.sin(a * 5))) * (at === rim ? 0.6 : 1));
   }
   geo.computeVertexNormals();
   // The seam of the lathe has two copies of each point. Give both the same normal.
   const nn = geo.getAttribute("normal") as BufferAttribute;
-  const row = line.length;
   for (let i = 0; i < row; i++) {
-    const j = 72 * row + i;
+    const j = AROUND * row + i;
     const v = [nn.getX(i) + nn.getX(j), nn.getY(i) + nn.getY(j), nn.getZ(i) + nn.getZ(j)] as const;
     const l = Math.hypot(...v) || 1;
     nn.setXYZ(i, v[0] / l, v[1] / l, v[2] / l);
     nn.setXYZ(j, v[0] / l, v[1] / l, v[2] / l);
   }
-  return paint(geo, color);
+  return paint(geo, color, sway);
+}
+
+/** Anything that grows bends more the higher it is. */
+const bend = (much: number) => (y: number) => Math.max(0, y) * much;
+
+/** A soft cone with a rounded hem. */
+function skirt(w: number, t: number) {
+  const line = [[0, -t * 0.42], [w * 0.8, -t * 0.46], [w * 0.97, -t * 0.42], [w, -t * 0.34], [w * 0.93, -t * 0.24], [w * 0.55, t * 0.14], [w * 0.2, t * 0.46], [w * 0.07, t * 0.54], [0, t * 0.56]];
+  return new LatheGeometry(line.map(([x, y]) => new Vector2(x, y)), 28);
+}
+
+/** A stone with soft, uneven faces. */
+function boulder(s: number, f: number) {
+  const g = new IcosahedronGeometry(s, 4);
+  const p = g.getAttribute("position") as BufferAttribute;
+  for (let i = 0; i < p.count; i++) {
+    const [x, y, z] = [p.getX(i) / s, p.getY(i) / s, p.getZ(i) / s];
+    const k = 1 + 0.13 * Math.sin(x * 3.1 + f) + 0.1 * Math.sin(y * 4.3 + f * 2) + 0.1 * Math.sin(z * 3.7 - f) + 0.03 * Math.sin(x * 9 - y * 8 + f);
+    p.setXYZ(i, p.getX(i) * k * 1.25, p.getY(i) * k * 0.82, p.getZ(i) * k);
+  }
+  const smooth = mergeVertices(g.deleteAttribute("uv").deleteAttribute("normal"));
+  smooth.computeVertexNormals();
+  return smooth;
 }
 
 function build(kind: Prop, r: () => number, accent: Color): BufferGeometry[] {
-  const at = (g: BufferGeometry, x: number, y: number, z: number, c: string | Color) => paint(g.translate(x, y, z), c);
+  const wind = kind === "tree" || kind === "pine" ? 0.05 : kind === "tuft" ? 0.32 : kind === "flower" ? 0.24 : kind === "coral" ? 0.12 : 0;
+  const at = (g: BufferGeometry, x: number, y: number, z: number, c: string | Color) => paint(g.translate(x, y, z), c, wind ? bend(wind) : 0);
   const green = ["#5f9e52", "#74b25c", "#4d8a5b"][(r() * 3) | 0]!;
   switch (kind) {
     case "tree": {
       const h = 0.4 + r() * 0.25;
       return [
         at(new CylinderGeometry(0.06, 0.09, h, 10), 0, h / 2, 0, "#8a5b3d"),
-        at(new SphereGeometry(0.34, 18, 14), 0, h + 0.2, 0, green),
-        at(new SphereGeometry(0.23, 16, 12), 0.2, h + 0.06, 0.1, green),
-        at(new SphereGeometry(0.2, 16, 12), -0.2, h + 0.1, 0.04, green),
+        at(new SphereGeometry(0.33, 24, 18), 0, h + 0.2, 0, green),
+        at(new SphereGeometry(0.24, 20, 16), 0.21, h + 0.07, 0.1, green),
+        at(new SphereGeometry(0.21, 20, 16), -0.21, h + 0.1, 0.05, green),
+        at(new SphereGeometry(0.2, 20, 16), 0.04, h + 0.42, 0.04, new Color(green).lerp(new Color("#ffffff"), 0.12)),
+        ...(r() > 0.5 ? [[0.16, 0.28, 0.27], [-0.13, 0.1, 0.27], [0.27, 0.06, 0.28]].map(([x, y, z]) => at(new SphereGeometry(0.042, 10, 8), x!, h + y!, z!, accent)) : []),
       ];
     }
     case "pine":
       return [
         at(new CylinderGeometry(0.05, 0.07, 0.25, 8), 0, 0.12, 0, "#7b4f38"),
-        at(new ConeGeometry(0.34, 0.5, 14), 0, 0.45, 0, green),
-        at(new ConeGeometry(0.27, 0.44, 14), 0, 0.72, 0, green),
-        at(new ConeGeometry(0.19, 0.38, 14), 0, 0.98, 0, green),
+        ...[[0.35, 0.44, 0.42], [0.28, 0.4, 0.68], [0.2, 0.36, 0.92]].map(([w, t, y], i) => at(skirt(w!, t!), 0, y!, 0, new Color(green).lerp(new Color("#ffffff"), i * 0.05))),
       ];
     case "cactus": {
       const c = "#5da06c";
@@ -140,19 +194,28 @@ function build(kind: Prop, r: () => number, accent: Color): BufferGeometry[] {
     }
     case "rock": {
       const s = 0.1 + r() * 0.15;
-      return [at(new IcosahedronGeometry(s, 2).scale(1.25, 0.8, 1).rotateY(r() * 3), 0, s * 0.45, 0, "#a79c95")];
+      const smooth = boulder(s, r() * 9);
+      const stone = new Color("#a79c95").lerp(accent, 0.06);
+      return [
+        at(smooth, 0, s * 0.42, 0, stone),
+        ...(s > 0.17 ? [at(new SphereGeometry(s * 0.34, 14, 10), s * 1.35, s * 0.18, s * 0.5, stone)] : []),
+      ];
     }
     case "crater": {
       const s = 0.13 + r() * 0.2;
-      return [at(new TorusGeometry(s, 0.045, 10, 28).rotateX(Math.PI / 2), 0, 0.005, 0, "#b5afc0")];
+      return [
+        at(new TorusGeometry(s, 0.05, 14, 40).scale(1, 1, 0.7).rotateX(Math.PI / 2), 0, 0, 0, "#c3bccf"),
+        at(new CylinderGeometry(s, s, 0.012, 40), 0, 0, 0, "#9d95ad"),
+      ];
     }
     case "tuft":
-      return [-0.5, 0, 0.5].map((a, i) => at(new ConeGeometry(0.028, 0.16 + (i === 1 ? 0.07 : 0), 6).translate(0, 0.09, 0).rotateZ(a), a * 0.06, 0, 0, green));
+      return [[-0.62, 0.13], [-0.25, 0.2], [0.12, 0.25], [0.45, 0.18], [0.75, 0.12]].map(([a, t], i) =>
+        at(new ConeGeometry(0.024, t!, 7).translate(0, t! / 2, 0).rotateZ(-a!), a! * 0.05, 0, (i % 2) * 0.03, new Color(green).lerp(new Color("#d8f09a"), 0.12 + i * 0.05)));
     case "flower": {
-      const c = r() > 0.4 ? accent.clone().lerp(new Color("#ffffff"), 0.25) : new Color("#fff3d6");
+      const c = r() > 0.45 ? accent.clone().lerp(new Color("#ffffff"), 0.35) : new Color("#fff3d6");
       return [
         at(new CylinderGeometry(0.012, 0.012, 0.18, 6), 0, 0.09, 0, "#5f9e52"),
-        ...[0, 1, 2, 3, 4].map((i) => at(new SphereGeometry(0.036, 8, 8), Math.cos(i * 1.257) * 0.045, 0.19, Math.sin(i * 1.257) * 0.045, c)),
+        ...[0, 1, 2, 3, 4].map((i) => at(new SphereGeometry(0.04, 12, 10).scale(1, 0.55, 1), Math.cos(i * 1.257) * 0.045, 0.19, Math.sin(i * 1.257) * 0.045, c)),
         at(new SphereGeometry(0.03, 8, 8), 0, 0.205, 0, "#f3b53f"),
       ];
     }
@@ -173,7 +236,12 @@ function build(kind: Prop, r: () => number, accent: Color): BufferGeometry[] {
     case "crate": {
       const s = 0.2 + r() * 0.16;
       const c = r() > 0.55 ? accent : new Color(r() > 0.5 ? "#c98d5b" : "#f7ead2");
-      return [at(new RoundedBoxGeometry(s, s, s, 3, s * 0.14).rotateY(r() * 1.5), 0, s / 2, 0, c)];
+      const turn = r() * 1.5;
+      const band = new Color(c).lerp(new Color("#3a2118"), 0.28);
+      return [
+        at(new RoundedBoxGeometry(s, s, s, 4, s * 0.12).rotateY(turn), 0, s / 2, 0, c),
+        ...[0.2, 0.8].map((h) => at(new RoundedBoxGeometry(s * 1.05, s * 0.11, s * 1.05, 2, s * 0.04).rotateY(turn), 0, s * h, 0, band)),
+      ];
     }
     case "cloud":
       return [[0, 0.2, 0.17], [0.19, 0.17, 0.13], [-0.18, 0.16, 0.12]].map(([x, y, s]) => at(new SphereGeometry(s, 16, 12), x!, y! + 0.02, 0, "#f6f8fc"));
@@ -189,36 +257,31 @@ function clear(x: number, z: number, r: number) {
   if (Math.hypot(x + 0.35, z) < 1.05 + r) return false;
   if (Math.hypot(x - DESK.x, z - DESK.z) < 0.85 + r) return false;
   // Keep the view of the bot open, and the front edge free for the day's lanterns.
-  return !(z > 0.7 && Math.hypot(x, z) > 1.75);
+  return !(z > 0.5 && Math.hypot(x, z) + r > 1.72);
 }
 
+export interface Built { land: BufferGeometry; drift: BufferGeometry; edge: (day: number) => [number, number] }
+
 /** The whole island is one mesh with painted corners, so it costs one draw. Built once per bot. */
-export function islandGeometry(shape: BotShape, accentHex: string, id: string): BufferGeometry {
+export function buildIsland(shape: BotShape, accentHex: string, id: string): Built {
   const land = LANDS[shape];
   const r = seeded(id + shape);
   const accent = new Color(accentHex);
   const tint = (hex: string, k = land.mix) => new Color(hex).lerp(accent, k);
   const phase = r() * 6;
   const list: BufferGeometry[] = [];
-  if (land.sea) {
-    list.push(slab(ISLAND_R, -0.1, 0.42, phase, 0.03, tint(land.sea, 0.06)));
-    list.push(slab(ISLAND_R * 0.84, 0, 0.3, phase + 1, 0.06, tint(land.ground)));
-  } else list.push(slab(ISLAND_R, 0, 0.42, phase, 0.05, tint(land.ground)));
-  list.push(slab(ISLAND_R * 0.93, -0.38, 0.5, phase + 0.6, 0.06, tint(land.soil)));
-  list.push(slab(ISLAND_R * 0.72, -0.82, 0.55, phase + 1.4, 0.08, tint(land.deep, land.mix * 0.7)));
-  list.push(slab(ISLAND_R * 0.42, -1.3, 0.5, phase + 2.4, 0.1, tint(land.deep, land.mix * 0.4)));
 
-  const reach = land.sea ? ISLAND_R * 0.74 : ISLAND_R * 0.88;
+  const reach = land.sea ? ISLAND_R * 0.72 : ISLAND_R * 0.86;
   const taken: [number, number, number][] = [];
   for (const [kind, count] of land.props) {
-    const wide = kind === "tree" || kind === "pine" || kind === "cloud" ? 0.36 : kind === "tuft" || kind === "flower" ? 0.08 : 0.2;
+    const wide = kind === "tree" || kind === "pine" || kind === "cloud" ? 0.36 : kind === "tuft" || kind === "flower" ? 0.08 : 0.22;
     for (let i = 0; i < count; i++) {
-      for (let attempt = 0; attempt < 24; attempt++) {
+      for (let attempt = 0; attempt < 30; attempt++) {
         const a = r() * Math.PI * 2;
         const d = Math.sqrt(r()) * (reach - wide * 0.5);
         const [x, z] = [Math.cos(a) * d, Math.sin(a) * d];
         const tall = kind === "tree" || kind === "pine" || kind === "lamp" || kind === "cactus" || kind === "crystal";
-        if ((tall && z > 0) || !clear(x, z, wide) || taken.some(([tx, tz, tr]) => Math.hypot(x - tx, z - tz) < tr + wide)) continue;
+        if ((tall && z > 0) || (wide > 0.1 && z > 0.3 && Math.abs(x + 0.35) < 1.15) || !clear(x, z, wide) || taken.some(([tx, tz, tr]) => Math.hypot(x - tx, z - tz) < tr + wide)) continue;
         taken.push([x, z, wide]);
         const turn = r() * 6.28;
         for (const g of build(kind, r, accent)) list.push(g.rotateY(kind === "crate" ? 0 : turn).translate(x, 0, z));
@@ -228,19 +291,89 @@ export function islandGeometry(shape: BotShape, accentHex: string, id: string): 
   }
 
   // The desk the bot works at.
-  const wood = new Color("#c98d5b");
+  const wood = new Color("#cf9560");
+  const cos = Math.cos(DESK.yaw);
+  const sin = Math.sin(DESK.yaw);
+  const onDesk = (x: number, z: number): [number, number] => [DESK.x + x * cos + z * sin, DESK.z - x * sin + z * cos];
   const desk: BufferGeometry[] = [
-    paint(new RoundedBoxGeometry(1.02, 0.09, 0.62, 3, 0.04).translate(0, 0.62, 0), wood),
-    ...[-0.42, 0.42].flatMap((x) => [-0.22, 0.22].map((z) => paint(new CylinderGeometry(0.035, 0.03, 0.6, 8).translate(x, 0.3, z), "#a26a42"))),
-    paint(new RoundedBoxGeometry(0.74, 0.5, 0.09, 4, 0.045).translate(0.02, 1.03, -0.1), "#fbf4e8"),
-    paint(new CylinderGeometry(0.05, 0.12, 0.16, 12).translate(0.02, 0.72, -0.1), "#e6d9c5"),
-    paint(new RoundedBoxGeometry(0.46, 0.035, 0.16, 2, 0.015).translate(0, 0.68, 0.17), "#fbf4e8"),
-    paint(new CylinderGeometry(0.05, 0.045, 0.11, 14).translate(0.4, 0.72, 0.14), accent),
+    paint(new RoundedBoxGeometry(1.04, 0.085, 0.64, 4, 0.04).translate(0, 0.62, 0), wood),
+    paint(new RoundedBoxGeometry(0.9, 0.07, 0.05, 2, 0.02).translate(0, 0.55, -0.24), "#b57c4b"),
+    ...[-0.43, 0.43].flatMap((x) => [-0.23, 0.23].map((z) => paint(new CylinderGeometry(0.04, 0.026, 0.6, 14).translate(x, 0.3, z), "#a86e45"))),
+    paint(new RoundedBoxGeometry(0.76, 0.52, 0.08, 5, 0.04).translate(0.02, 1.05, -0.1), "#fbf4e8"),
+    paint(new RoundedBoxGeometry(0.34, 0.26, 0.09, 4, 0.04).translate(0.02, 1.02, -0.15), "#e6d9c5"),
+    paint(new CylinderGeometry(0.04, 0.055, 0.16, 16).translate(0.02, 0.74, -0.12), "#e6d9c5"),
+    paint(new CylinderGeometry(0.14, 0.15, 0.022, 28).translate(0.02, 0.672, -0.1), "#efe4d2"),
+    paint(new RoundedBoxGeometry(0.46, 0.03, 0.17, 3, 0.014).translate(-0.02, 0.68, 0.17), "#f3e9d9"),
+    // Three rows of keys.
+    ...[0, 1, 2].flatMap((k) => Array.from({ length: 9 }, (_, i) => paint(new RoundedBoxGeometry(0.038, 0.016, 0.036, 1, 0.006).translate(-0.21 + i * 0.047, 0.7, 0.12 + k * 0.048), i === 8 && k === 2 ? accent : "#fffaf0"))),
+    // A mug with a handle.
+    paint(new LatheGeometry([[0, 0], [0.045, 0], [0.052, 0.012], [0.054, 0.11], [0.046, 0.112], [0.043, 0.03], [0, 0.026]].map(([x, y]) => new Vector2(x, y)), 24).translate(0.4, 0.665, 0.14), accent),
+    paint(new TorusGeometry(0.03, 0.009, 8, 18).translate(0.462, 0.725, 0.14), accent),
   ];
   for (const g of desk) list.push(g.rotateY(DESK.yaw).translate(DESK.x, 0, DESK.z));
 
-  const merged = mergeGeometries(list, false)!;
-  for (const g of list) g.dispose();
-  merged.computeBoundingSphere();
-  return merged;
+  // The ground is darker where something stands on it, and drifts a little in colour.
+  const feet = [-0.43, 0.43].flatMap((x) => [-0.23, 0.23].map((z) => onDesk(x, z)));
+  const base = tint(land.ground);
+  const deepTone = base.clone().multiplyScalar(0.72).lerp(accent, 0.05);
+  const pale = base.clone().lerp(new Color("#ffffff"), 0.16);
+  const ground: Paint = (x, _y, z, out) => {
+    let dark = 0;
+    for (const [tx, tz, w] of taken) {
+      const d = Math.hypot(x - tx, z - tz) / (w * 1.5 + 0.05);
+      if (d < 1) dark = Math.max(dark, (1 - d) ** 2 * (w > 0.1 ? 0.75 : 0.32));
+    }
+    for (const [fx, fz] of feet) dark = Math.max(dark, Math.max(0, 1 - Math.hypot(x - fx, z - fz) / 0.18) ** 2 * 0.6);
+    dark = Math.max(dark, Math.max(0, 1 - Math.hypot(x - DESK.x, z - DESK.z) / 0.8) ** 2 * 0.32);
+    const drift = Math.sin(x * 1.9 + phase) * Math.sin(z * 2.3 - phase) + 0.5 * Math.sin(x * 4.1 - z * 3.3 + phase * 2);
+    out.copy(base).lerp(pale, Math.max(0, drift) * 0.5).lerp(deepTone, Math.max(0, -drift) * 0.14).lerp(deepTone, dark);
+  };
+  const soil = tint(land.soil);
+  const deep = tint(land.deep, land.mix * 0.7);
+  const lower = (from: Color, to: Color, y0: number, y1: number): Paint => (_x, y, _z, out) => { out.copy(from).lerp(to, Math.min(1, Math.max(0, (y0 - y) / (y0 - y1)))); };
+  const seaside = tint(land.ground).lerp(new Color("#ffffff"), 0.55);
+
+  if (land.sea) {
+    const sea = tint(land.sea, 0.06);
+    const shoal = sea.clone().lerp(new Color("#ffffff"), 0.4);
+    const inner = ISLAND_R * 0.8;
+    // Paler over the sand, with a line of foam where it meets the shore.
+    list.push(slab({ r: ISLAND_R, y: -0.09, tall: 0.42, phase, wob: 0.05, rings: 34, sway: -1, color: (x, _y, z, out) => {
+      const edge = Math.hypot(x, z) / (inner * coast(Math.atan2(z, x), phase + 1, 0.06));
+      out.copy(sea).lerp(shoal, Math.max(0, 1 - Math.abs(edge - 1) * 4.5)).lerp(seaside, Math.max(0, 1 - Math.abs(edge - 1.035) * 32));
+    } }));
+    list.push(slab({ r: inner, y: 0, tall: 0.3, phase: phase + 1, wob: 0.06, rings: 26, color: ground }));
+  } else list.push(slab({ r: ISLAND_R, y: 0, tall: 0.3, phase, wob: 0.05, rings: 32, drip: 0.2, color: ground }));
+  list.push(slab({ r: ISLAND_R * 0.945, y: -0.26, tall: 0.56, phase, wob: 0.055, rough: 0.012, color: lower(soil, soil.clone().lerp(deep, 0.4), -0.35, -0.85) }));
+  list.push(slab({ r: ISLAND_R * 0.76, y: -0.74, tall: 0.5, phase: phase + 0.5, wob: 0.08, rough: 0.03, color: lower(soil.clone().lerp(deep, 0.55), deep, -0.75, -1.25) }));
+  list.push(slab({ r: ISLAND_R * 0.52, y: -1.16, tall: 0.42, phase: phase + 1.2, wob: 0.11, rough: 0.045, color: lower(deep, deep.clone().multiplyScalar(0.8), -1.2, -1.6) }));
+  list.push(slab({ r: ISLAND_R * 0.27, y: -1.5, tall: 0.36, phase: phase + 2, wob: 0.14, rough: 0.06, color: deep.clone().multiplyScalar(0.78) }));
+
+  // Stones that came loose and float along underneath.
+  const loose: BufferGeometry[] = [];
+  for (let i = 0; i < 6; i++) {
+    const a = phase + i * 1.05;
+    const s = 0.05 + r() * 0.09;
+    const g = boulder(s, r() * 9).rotateZ(r() - 0.5);
+    loose.push(paint(g.translate(Math.cos(a) * (1.75 + r() * 0.5), -0.95 - r() * 0.6, Math.sin(a) * (1.75 + r() * 0.5)), i % 2 ? soil : deep));
+  }
+
+  const join = (parts: BufferGeometry[]) => {
+    const merged = mergeGeometries(parts, false)!;
+    for (const g of parts) g.dispose();
+    merged.computeBoundingSphere();
+    return merged;
+  };
+  const front = (land.sea ? ISLAND_R * 0.8 : ISLAND_R) * 0.885;
+  const [shorePhase, shoreWob] = land.sea ? [phase + 1, 0.06] : [phase, 0.05];
+  return {
+    land: join(list),
+    drift: join(loose),
+    // Midnight on the left, midnight on the right, along the real coast.
+    edge: (day) => {
+      const a = Math.PI * (0.97 - day * 0.94);
+      const d = front * coast(a, shorePhase, shoreWob);
+      return [Math.cos(a) * d, Math.sin(a) * d];
+    },
+  };
 }

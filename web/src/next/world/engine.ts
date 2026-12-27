@@ -1,12 +1,13 @@
 import {
-  NeutralToneMapping, AmbientLight, BufferGeometry, CapsuleGeometry, Color, CylinderGeometry, DirectionalLight, Fog, Group, HemisphereLight,
-  Mesh, MeshBasicMaterial, MeshStandardMaterial, PCFShadowMap, PMREMGenerator, PerspectiveCamera, PlaneGeometry, Raycaster, Scene, SphereGeometry, SRGBColorSpace,
+  NeutralToneMapping, AmbientLight, BufferGeometry, CapsuleGeometry, Color, DirectionalLight, Fog, Group, HemisphereLight, LatheGeometry,
+  Mesh, MeshStandardMaterial, PCFShadowMap, PMREMGenerator, PerspectiveCamera, PlaneGeometry, Raycaster, Scene, SphereGeometry, SRGBColorSpace,
   CustomBlending, ShaderMaterial, SrcAlphaFactor, Vector2, Vector3, WebGLRenderer, ZeroFactor, type Texture,
 } from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { BotMoodState, BotShape, DayMark } from "../store/types";
+import { Confetti, Lamp, breeze, clock, contact, motes, screenPattern, stars } from "./air";
 import { Character } from "./character";
-import { DESK, ISLAND_R, islandGeometry } from "./island";
+import { DESK, ISLAND_R, buildIsland, type Built } from "./island";
 import { skyFor } from "./sky";
 
 export type WorldMode = "room" | "overview" | "talk";
@@ -18,28 +19,37 @@ interface Place {
   at: Vector3;
   group: Group;
   character: Character;
+  built: Built;
+  drift: Mesh;
+  shade: ReturnType<typeof contact>;
   screen: MeshStandardMaterial;
+  glow: number;
   alarm: Group;
   state: BotMoodState;
   grow: number;
 }
 
-/** Ambient life runs at 30 frames a second. Flights, drags and hops use every frame. */
-const AMBIENT_MS = 32;
+/** Breathing and drifting run at 60 frames a second. Flights, drags and hops use every frame. */
+const AMBIENT_MS = 16;
 const CALM_AFTER_MS = 45_000;
 const FOV = 30;
-const HOP_S = 0.95;
+const FLIGHT_S = 1.15;
+/** Where the bot stands on its island. */
+const STAND = new Vector3(-0.35, 0, 0.1);
 
-const lampGeo = new SphereGeometry(0.075, 16, 12);
-const postGeo = new CylinderGeometry(0.018, 0.026, 0.24, 8);
-const screenGeo = new PlaneGeometry(0.64, 0.4);
-const puffGeo = new SphereGeometry(1, 20, 14);
+const line = (points: [number, number][], round: number) => new LatheGeometry(points.map(([x, y]) => new Vector2(x, y)), round);
+/** A lantern: foot, post and cap in one piece, and the glass between them. */
+const postGeo = line([[0, 0], [0.062, 0], [0.062, 0.014], [0.03, 0.03], [0.017, 0.05], [0.017, 0.2], [0.05, 0.222], [0.05, 0.236], [0, 0.238]], 20);
+const capGeo = line([[0.066, 0.374], [0.07, 0.382], [0.045, 0.41], [0.014, 0.424], [0.016, 0.442], [0, 0.45]], 20);
+const lampGeo = line([[0, 0.232], [0.042, 0.236], [0.064, 0.27], [0.068, 0.31], [0.06, 0.35], [0.044, 0.378], [0, 0.382]], 24);
+const screenGeo = new PlaneGeometry(0.66, 0.42);
+const puffGeo = new SphereGeometry(1, 32, 22);
 
 /** Slots on a sunflower spiral, so any number of islands spreads evenly without touching. */
 function slot(i: number): Vector3 {
   const a = i * 2.39996;
   const d = i === 0 ? 0 : 7.2 * Math.sqrt(i + 0.4);
-  return new Vector3(Math.cos(a) * d, Math.sin(i * 1.7) * 1.5, Math.sin(a) * d);
+  return new Vector3(Math.cos(a) * d, Math.sin(i * 1.7) * 0.5, Math.sin(a) * d);
 }
 
 class World {
@@ -50,12 +60,18 @@ class World {
   private readonly key = new DirectionalLight("#fff1dc", 2.6);
   private readonly fill = new HemisphereLight("#ffffff", "#b08968", 0.7);
   private readonly flat = new AmbientLight("#ffffff", 0.15);
-  private readonly orbBall: Mesh<SphereGeometry, MeshBasicMaterial>;
+  /** Colour from behind, so every outline stands clear of the sky. */
+  private readonly rim = new DirectionalLight("#ffffff", 1);
+  private readonly orbBall = new Lamp();
+  private readonly stars = stars();
+  private readonly motes = motes();
+  private readonly paper = new Confetti();
+  private readonly screenMap = screenPattern();
   private readonly clouds = new Group();
   private readonly lamps = new Group();
-  private readonly ground = new MeshStandardMaterial({ vertexColors: true, roughness: 0.82 });
-  private readonly cloudMat = new MeshStandardMaterial({ color: "#ffffff", roughness: 1, transparent: true, opacity: 0.94 });
-  private readonly postMat = new MeshStandardMaterial({ color: "#6b564c", roughness: 0.8 });
+  private readonly ground = breeze(new MeshStandardMaterial({ vertexColors: true, roughness: 0.78 }));
+  private readonly cloudMat = new MeshStandardMaterial({ color: "#ffffff", roughness: 1 });
+  private readonly postMat = new MeshStandardMaterial({ color: "#5b4a48", roughness: 0.5, metalness: 0.2 });
   private env: Texture | null = null;
   private readonly air = new Fog("#ffffff", 14, 44);
 
@@ -98,6 +114,8 @@ class World {
   private wantY = 0;
   private level = 0;
   private heard = 0;
+  private flying = false;
+  private bank = 0;
   private mood: BotMoodState | null = null;
 
   private still = false;
@@ -121,6 +139,13 @@ class World {
     blending: CustomBlending, blendSrc: ZeroFactor, blendDst: SrcAlphaFactor, blendSrcAlpha: ZeroFactor, blendDstAlpha: SrcAlphaFactor,
   }));
 
+  /** Some graphics drivers now and then lose whatever is drawn first in a frame. This is there to be lost: one triangle nobody can see. */
+  private readonly decoy = new Mesh(new PlaneGeometry(2, 2), new ShaderMaterial({
+    vertexShader: "void main() { gl_Position = vec4(position.xy * 0.001 - 1.0, 0.9999, 1.0); }",
+    fragmentShader: "void main() { gl_FragColor = vec4(0.0); }",
+    colorWrite: false, depthWrite: false, depthTest: false,
+  }));
+
   constructor() {
     this.gl = new WebGLRenderer({ canvas: this.canvas, alpha: true, antialias: true, powerPreference: "high-performance" });
     this.gl.outputColorSpace = SRGBColorSpace;
@@ -138,22 +163,25 @@ class World {
     this.scene.fog = this.air;
 
     this.key.castShadow = true;
-    this.key.shadow.mapSize.set(1024, 1024);
-    this.key.shadow.radius = 5;
+    this.key.shadow.mapSize.set(2048, 2048);
+    this.key.shadow.radius = 7;
     this.key.shadow.bias = -0.0004;
     this.key.shadow.normalBias = 0.03;
     const cam = this.key.shadow.camera;
     cam.left = -3.4; cam.right = 3.4; cam.top = 3.4; cam.bottom = -3.4; cam.near = 1; cam.far = 24;
-    this.orbBall = new Mesh(new SphereGeometry(1, 32, 24), new MeshBasicMaterial({ fog: false, toneMapped: false }));
-    this.scene.add(this.key, this.key.target, this.fill, this.flat, this.orbBall, this.clouds, this.lamps, this.veil);
+    this.orbBall.mesh.frustumCulled = false;
+    this.scene.add(this.key, this.key.target, this.fill, this.flat, this.rim, this.rim.target, this.orbBall.mesh, this.stars, this.motes, this.paper.mesh, this.clouds, this.lamps, this.veil);
+    this.scene.add(this.decoy);
+    this.decoy.frustumCulled = false;
+    this.decoy.renderOrder = -100;
     this.veil.renderOrder = 100;
     this.veil.frustumCulled = false;
     for (let i = 0; i < 7; i++) {
       const cloud = new Group();
-      for (const [x, y, s] of [[0, 0, 0.62], [0.68, -0.08, 0.45], [-0.66, -0.1, 0.42], [0.25, 0.26, 0.42]] as const) {
+      for (const [x, y, s] of [[0, 0, 0.62], [0.68, -0.08, 0.45], [-0.66, -0.1, 0.42], [0.24, 0.24, 0.46], [-0.26, 0.2, 0.36], [1.12, -0.16, 0.26], [-1.06, -0.17, 0.24]] as const) {
         const puff = new Mesh(puffGeo, this.cloudMat);
-        puff.position.set(x, y, 0);
-        puff.scale.set(s, s * 0.72, s * 0.8);
+        puff.position.set(x, y, x * 0.12);
+        puff.scale.set(s, s * 0.8, s * 0.7);
         cloud.add(puff);
       }
       cloud.userData = { a: i * 0.93 + 0.4, d: 7.5 + (i % 3) * 2.4, y: -1.9 + ((i * 1.37) % 4.6), s: 0.55 + (i % 3) * 0.22 };
@@ -224,7 +252,6 @@ class World {
     if (this.focusId && !this.places.has(this.focusId)) {
       this.ensure(this.focusId);
       this.jump();
-      this.hangLamps();
     }
     this.fitKey = "";
     this.dress();
@@ -257,8 +284,7 @@ class World {
     this.orbitSpeed = 0;
     if (had && !this.still) this.fly();
     else this.jump();
-    if (!this.still) this.places.get(id)?.character.hop(this.time + (had && !this.still ? HOP_S * 0.62 : 0.05), 0.6);
-    this.hangLamps();
+    if (!this.still) this.places.get(id)?.character.hop(this.time + (had && !this.still ? FLIGHT_S * 0.5 : 0.05), 0.42);
     this.wake();
   }
 
@@ -312,14 +338,19 @@ class World {
     const at = slot(i);
     const group = new Group();
     group.position.copy(at);
-    const land = new Mesh(islandGeometry(bot.shape, bot.accent, bot.id), this.ground);
+    const built = buildIsland(bot.shape, bot.accent, bot.id);
+    const land = new Mesh(built.land, this.ground);
+    const drift = new Mesh(built.drift, this.ground);
+    // The same shadow setting as the land: two settings on one material make it change program on every draw.
+    drift.receiveShadow = true;
     land.castShadow = true;
     land.receiveShadow = true;
     const character = new Character(bot.shape, bot.body);
     const stand = new Group();
-    stand.position.set(-0.35, 0, 0.1);
-    stand.add(character.root);
-    const screen = new MeshStandardMaterial({ color: "#23202a", emissive: new Color(bot.accent).lerp(new Color("#ffffff"), 0.45), emissiveIntensity: 0, roughness: 0.25 });
+    stand.position.copy(STAND);
+    const shade = contact();
+    stand.add(character.root, shade);
+    const screen = new MeshStandardMaterial({ color: "#2b2836", emissive: new Color(bot.accent).lerp(new Color("#ffffff"), 0.4), emissiveMap: this.screenMap, emissiveIntensity: 0, roughness: 0.14 });
     const glass = new Mesh(screenGeo, screen);
     glass.position.set(0.02, 1.03, -0.05);
     const desk = new Group();
@@ -335,9 +366,9 @@ class World {
     alarm.add(stick, dot);
     alarm.position.set(-0.35, 2.4, 0.1);
     alarm.visible = false;
-    group.add(land, stand, desk, alarm);
+    group.add(land, drift, stand, desk, alarm);
     this.scene.add(group);
-    const place: Place = { bot, at, group, character, screen, alarm, state: "rest", grow: id === this.focusId || this.still ? 1 : 0 };
+    const place: Place = { bot, at, group, character, built, drift, shade, glow: 0, screen, alarm, state: "rest", grow: id === this.focusId || this.still ? 1 : 0 };
     this.places.set(id, place);
     this.lookAhead();
     this.applyState(place, this.states.get(id) ?? "rest");
@@ -347,8 +378,16 @@ class World {
     const state = place.bot.id === this.focusId && this.mood ? this.mood : told;
     place.state = state;
     place.character.setState(state, this.still ? -10 : this.time);
-    place.screen.emissiveIntensity = state === "working" ? 0.95 : 0;
     place.alarm.visible = state === "waiting";
+  }
+
+  /** A finished job is thrown a little paper. Only the caller knows that it went well. */
+  celebrate(id: string) {
+    const place = this.places.get(id);
+    if (this.still || !place || id !== this.focusId || this.mode === "overview") return;
+    place.character.spin(this.time);
+    this.paper.throw(place.at.clone().add(STAND).add(new Vector3(0, 1.5, 0.3)), place.bot.accent, this.time + 0.15);
+    this.wake();
   }
 
   private raze(id: string) {
@@ -373,17 +412,22 @@ class World {
     start.setHours(0, 0, 0, 0);
     for (const mark of this.marks) {
       const day = Math.min(1, Math.max(0, (mark.atMs - start.getTime()) / 86_400_000));
-      const a = Math.PI * (0.98 - day * 0.96);
       const lit = mark.status !== "scheduled" && mark.status !== "stopped";
       const color = mark.status === "failed" ? "#e2473f" : lit ? place.bot.accent : "#fff8ec";
-      const glass = new Mesh(lampGeo, new MeshStandardMaterial({ color, emissive: color, emissiveIntensity: lit ? 0.75 : 0.05, roughness: 0.3 }));
-      glass.position.y = 0.3;
+      const glass = new Mesh(lampGeo, new MeshStandardMaterial({ color, emissive: color, emissiveIntensity: lit ? (this.theme === "dark" ? 1.3 : 0.6) : 0.05, roughness: 0.2 }));
       const post = new Mesh(postGeo, this.postMat);
-      post.position.y = 0.12;
+      const cap = new Mesh(capGeo, this.postMat);
+      post.castShadow = glass.castShadow = true;
       const lamp = new Group();
-      lamp.add(glass, post);
+      lamp.add(glass, post, cap);
+      if (lit && this.theme === "dark") {
+        const pool = contact(color, 0.5);
+        pool.scale.setScalar(0.34);
+        lamp.add(pool);
+      }
       lamp.userData = { mark };
-      lamp.position.set(Math.cos(a) * ISLAND_R * 0.86, 0, Math.sin(a) * ISLAND_R * 0.86);
+      const [x, z] = place.built.edge(day);
+      lamp.position.set(x, 0, z);
       this.lamps.add(lamp);
     }
     this.lamps.position.copy(place.at);
@@ -397,16 +441,24 @@ class World {
     const hour = new Date().getHours() + new Date().getMinutes() / 60;
     const daytime = hour >= 6 && hour < 18;
     this.key.color.set(dark ? "#c9d4ff" : daytime ? "#fff0d6" : "#ffe2c4");
-    this.key.intensity = dark ? 1.7 : 2.3;
+    this.key.intensity = dark ? 2.1 : 2.4;
     this.fill.color.set(dark ? sky.low : "#ffffff");
     this.fill.groundColor.set(dark ? "#1a1420" : "#c9a184");
     this.fill.intensity = dark ? 1.1 : 0.85;
     this.flat.intensity = dark ? 0.1 : 0.2;
-    this.scene.environmentIntensity = dark ? 0.32 : 0.45;
+    this.scene.environmentIntensity = dark ? 0.42 : 0.45;
     this.gl.toneMappingExposure = dark ? 1 : 0.98;
-    this.cloudMat.color.set(dark ? sky.low : "#ffffff");
-    this.cloudMat.opacity = dark ? 0.8 : 0.94;
-    this.orbBall.material.color.set(daytime ? (dark ? "#ffcf8a" : "#fff6df") : dark ? "#f4efe2" : "#fffdf6");
+    this.rim.color.set(accent).lerp(new Color(dark ? "#a9b8ff" : "#ffffff"), 0.45);
+    this.rim.intensity = dark ? 2.4 : 1.5;
+    this.cloudMat.color.set(dark ? new Color(sky.low).lerp(new Color("#ffffff"), 0.12) : "#ffffff");
+    this.cloudMat.emissive.set(dark ? "#000000" : sky.low);
+    this.cloudMat.emissiveIntensity = 0.25;
+    this.orbBall.dress(daytime ? (dark ? "#ffcf8a" : "#fff3cf") : dark ? "#f4efe2" : "#fffdf6", dark ? 0.32 : 0.6, !daytime);
+    this.stars.visible = dark;
+    const tiny = this.motes.material.uniforms;
+    (tiny.tint!.value as Color).set(dark ? "#ffe08a" : "#ffffff");
+    tiny.much!.value = dark ? 1 : 0.8;
+    this.hangLamps();
   }
 
   // The camera.
@@ -472,16 +524,18 @@ class World {
     this.whole.dist = dist;
   }
 
-  /** The three islands in front of the camera, nearest first. Worked out once per arrival. */
+  /** Up to three islands that stand well behind and to the side, nearest first. Worked out once per arrival. */
   private lookAhead() {
     this.near.clear();
     const at = this.focusId ? this.places.get(this.focusId)?.at : null;
     if (!at) return;
-    const ahead = [...this.places.values()]
-      .map((p) => ({ id: p.bot.id, d: p.at.distanceTo(at), z: p.at.z - at.z }))
-      .filter((p) => p.d > 0 && p.z < 1)
-      .sort((a, b) => a.d - b.d);
-    for (const p of ahead.slice(0, 3)) this.near.add(p.id);
+    [...this.places.values()]
+      .map((p) => ({ id: p.bot.id, d: p.at.distanceTo(at), back: at.z - p.at.z, x: Math.abs(p.at.x - at.x) }))
+      // One right behind the bot, or one so near that the pane cuts it, only gets in the way.
+      .filter((p) => p.back > 5 && p.x / (p.back + 12) > 0.13)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 3)
+      .forEach((p) => this.near.add(p.id));
   }
 
   private jump() {
@@ -508,8 +562,8 @@ class World {
     const jumped = this.width > 0 && this.flight >= 1;
     this.width = w;
     this.height = h;
-    // Never more than about 2.4 million pixels, whatever the screen.
-    this.ratio = Math.min(this.slow > 0 ? 1 : 2, window.devicePixelRatio || 1, Math.sqrt(2_400_000 / (cw * ch)));
+    // Never more than about 3.7 million pixels, whatever the screen.
+    this.ratio = Math.min(this.slow > 0 ? 1 : 2, window.devicePixelRatio || 1, Math.sqrt(3_700_000 / (cw * ch)));
     this.gl.setPixelRatio(this.ratio);
     this.gl.setSize(cw, ch, false);
     this.fullW = cw;
@@ -517,6 +571,8 @@ class World {
     this.bleedX = -this.canvas.offsetLeft;
     this.bleedY = -this.canvas.offsetTop;
     this.camera.aspect = w / h;
+    this.stars.material.uniforms.size!.value = Math.max(1, this.ratio);
+    this.motes.material.uniforms.size!.value = (this.ratio * h) / 800;
     const veil = this.veil.material.uniforms;
     veil.from!.value = this.bleedX > 60 ? (this.bleedX * 0.86) / cw : 0;
     veil.to!.value = this.bleedX > 60 ? (this.bleedX + 90) / cw : 0;
@@ -664,9 +720,10 @@ class World {
     } else this.orbitSpeed = 0;
 
     if (this.flight < 1) {
-      this.flight = Math.min(1, this.flight + dt / HOP_S);
+      this.flight = Math.min(1, this.flight + dt / FLIGHT_S);
       const p = this.flight;
-      const k = p < 0.5 ? 4 * p ** 3 : 1 - (-2 * p + 2) ** 3 / 2;
+      // Leaves from rest, and spends most of the time arriving.
+      const k = 1 - (1 - p) ** 4 * (1 + 4 * p);
       const eye = new Vector3();
       const aim = new Vector3();
       this.pose(eye, aim);
@@ -676,6 +733,9 @@ class World {
       fast = true;
     } else this.pose(this.eye, this.aim);
 
+    const front = this.focusId ? this.places.get(this.focusId) : null;
+    if (front?.character.lively || this.flying) fast = true;
+    if (!this.still && Math.abs(this.wantX - this.lookX) + Math.abs(this.wantY - this.lookY) > 0.02) fast = true;
     this.heard += (this.level - this.heard) * (1 - Math.exp(-dt * 18));
     if (this.level > 0.01 || this.heard > 0.01) fast = true;
     for (const place of this.places.values()) if (place.grow < 1 && place.group.visible) fast = true;
@@ -688,9 +748,20 @@ class World {
     const ease = 1 - Math.exp(-dt * 5);
     this.lookX += (Math.max(-1, Math.min(1, this.wantX)) - this.lookX) * ease;
     this.lookY += (this.wantY - this.lookY) * ease;
-    this.camera.position.copy(this.eye);
-    this.camera.lookAt(this.aim);
     const away = this.eye.distanceTo(this.aim);
+    const back = new Vector3().subVectors(this.aim, this.eye).setY(0).normalize();
+    const side = new Vector3(-back.z, 0, back.x);
+    // The camera leans a little towards the pointer, and into a flight like a glider.
+    this.camera.position.copy(this.eye);
+    if (!this.still) this.camera.position.addScaledVector(side, this.lookX * away * 0.022).add(new Vector3(0, -this.lookY * away * 0.012, 0));
+    this.camera.lookAt(this.aim);
+    const swerve = this.flight < 1 ? new Vector3().subVectors(this.aim, this.fromAim).dot(side) : 0;
+    const lean = this.flight < 1 ? Math.max(-1, Math.min(1, swerve / 6)) * Math.sin(Math.PI * Math.min(1, this.flight * 1.5)) * 0.05 : 0;
+    this.bank += (lean - this.bank) * (1 - Math.exp(-dt * 7));
+    if (!this.still) this.camera.rotateZ(-this.bank);
+    clock.value = now;
+    this.screenMap.offset.y = -(now * 0.11) % 1;
+    this.flying = this.paper.step(now);
     this.air.near = away + 2;
     this.air.far = this.mode === "overview" ? away * 3.4 + 24 : away * 1.1 + 20;
 
@@ -702,31 +773,52 @@ class World {
       if (place.grow < 1) place.grow = Math.min(1, place.grow + dt / 0.7);
       const g = 1 - (1 - place.grow) ** 4;
       place.group.scale.setScalar(0.2 + 0.8 * g);
-      place.group.position.y = place.at.y - (1 - g) * 2.5 + (here ? 0 : Math.sin(now * 0.7 + place.at.x) * 0.08);
+      const bob = this.still ? 0 : Math.sin(now * 0.7 + place.at.x) * (here ? 0.025 : 0.09);
+      place.group.position.y = place.at.y - (1 - g) * 2.5 + bob;
+      place.drift.rotation.y = this.still ? 0 : now * 0.035;
+      place.drift.position.y = this.still ? 0 : Math.sin(now * 0.5 + place.at.z) * 0.07;
+      if (here) this.lamps.position.y = place.group.position.y;
       place.character.update(now, dt, here ? this.lookX : 0, here ? this.lookY : 0, here ? this.heard : 0);
-      if (place.state === "working") place.screen.emissiveIntensity = 0.85 + Math.sin(now * 7) * 0.06 + Math.sin(now * 2.3) * 0.08;
+      const up = Math.min(1, place.character.height);
+      place.shade.scale.setScalar(0.92 - up * 0.3);
+      place.shade.material.uniforms.much!.value = 0.46 * (1 - up * 0.75);
+      place.glow += ((place.state === "working" ? 1 : 0) - place.glow) * ease;
+      place.screen.emissiveIntensity = place.glow * 1.05;
       if (place.alarm.visible) {
         place.alarm.position.y = 2.42 + Math.sin(now * 3) * 0.06;
         place.alarm.rotation.y = now * 1.6;
       }
     }
-    this.lamps.visible = this.mode === "room" && this.flight > 0.55;
+    this.lamps.visible = this.mode === "room" && this.flight > 0.45;
+    // The lanterns come up one after another, from morning to night.
+    if (this.lamps.visible) {
+      this.lamps.children.forEach((lamp, i) => {
+        const p = this.still ? 1 : Math.max(0, Math.min(1, (this.flight - 0.45 - Math.min(0.2, i * 0.02)) / 0.3));
+        lamp.scale.setScalar(Math.max(0.001, 1 + 2.2 * (p - 1) ** 3 + 1.2 * (p - 1) ** 2));
+      });
+    }
 
     // The sun or the moon stands where the clock says, from the left edge to the right.
-    const clock = new Date();
-    const hour = clock.getHours() + clock.getMinutes() / 60;
+    const today = new Date();
+    const hour = today.getHours() + today.getMinutes() / 60;
     const day = ((hour + 18) % 12) / 12;
     const at = this.places.get(this.focusId ?? "")?.at ?? this.aim;
     const swing = (0.5 - day) * 2;
-    const back = new Vector3().subVectors(this.aim, this.eye).setY(0).normalize();
-    const side = new Vector3(-back.z, 0, back.x);
     const depth = 26;
     const reach = this.eye.distanceTo(this.aim) + depth;
     const half = Math.tan((FOV * Math.PI) / 360) * reach;
-    this.orbBall.position.copy(this.aim).addScaledVector(back, depth).addScaledVector(side, -swing * half * Math.min(0.72, this.camera.aspect * 0.72));
-    this.orbBall.position.y += half * (0.3 + 0.32 * Math.sin(day * Math.PI)) - depth * 0.3;
-    this.orbBall.scale.setScalar(half * 0.1);
+    const orb = this.orbBall.mesh;
+    orb.position.copy(this.aim).addScaledVector(back, depth).addScaledVector(side, -swing * half * Math.min(0.72, this.camera.aspect * 0.72));
+    orb.position.y += half * (0.3 + 0.32 * Math.sin(day * Math.PI)) - depth * 0.3;
+    orb.scale.setScalar(half * 0.1);
+    orb.quaternion.copy(this.camera.quaternion);
     this.key.position.set(at.x - swing * 4.4, at.y + 7.5, at.z + 4.6);
+    this.rim.position.copy(at).addScaledVector(back, 6).addScaledVector(side, swing * 5);
+    this.rim.position.y += 4.5;
+    this.rim.target.position.copy(at);
+    this.rim.target.updateMatrixWorld();
+    this.motes.visible = this.mode !== "overview" && !this.still;
+    this.motes.position.copy(at);
     this.key.target.position.copy(at);
     this.key.target.updateMatrixWorld();
 
@@ -740,7 +832,23 @@ class World {
       cloud.quaternion.copy(this.camera.quaternion);
     }
     this.gl.render(this.scene, this.camera);
+    if (this.checks < 4 && this.mode === "room" && this.flight >= 1) this.checkGround();
     if (this.onLabels) this.label();
+  }
+
+  private checks = 0;
+  /** A graphics driver that is still starting up can leave the ground out. One pixel tells, and then it is built again. */
+  private checkGround() {
+    const place = this.places.get(this.focusId ?? "");
+    if (!place || place.grow < 1) return;
+    const p = place.at.clone().add(new Vector3(0, -0.12, ISLAND_R * 0.97)).project(this.camera);
+    const gl = this.gl.getContext();
+    const px = new Uint8Array(4);
+    gl.readPixels(Math.round((p.x * 0.5 + 0.5) * gl.drawingBufferWidth), Math.round((p.y * 0.5 + 0.5) * gl.drawingBufferHeight), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    if (px[3]! > 200) return void (this.checks = 4);
+    const go = ++this.checks;
+    this.ground.customProgramCacheKey = () => `ground${go}`;
+    this.ground.needsUpdate = true;
   }
 
   private label() {

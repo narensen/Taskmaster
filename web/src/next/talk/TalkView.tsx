@@ -190,7 +190,11 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     voice.current = vc;
     const opener = document.activeElement as HTMLElement | null;
     const el = dialog.current;
-    if (el && !el.open) el.showModal();
+    if (el && !el.open) {
+      el.showModal();
+      // Otherwise the first button has the focus, and that one hides the window.
+      el.focus();
+    }
     void api.voiceWarm().catch(() => {});
     void api.computerSettings()
       .then((s) => {
@@ -373,6 +377,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       className={`tm-talk ${live ? "is-live" : ""}`}
       aria-label={`Talk to ${botName}`}
       ref={dialog}
+      tabIndex={-1}
       data-testid="talk-view"
       data-mood={mood}
       onCancel={(e) => {

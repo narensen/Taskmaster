@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Copy, Download, ExternalLink, FileText, Play, RotateCcw } from "lucide-react";
-import { api, type Bot, type BotAside, type ComputerSession, type SessionNotice } from "../../api";
+import { CalendarClock, Check, ChevronRight, Copy, Download, ExternalLink, FileText, Lightbulb, Play, Repeat2, RotateCcw } from "lucide-react";
+import { api, ApiError, type Bot, type BotAside, type ComputerSession, type SessionNotice } from "../../api";
 import { store, useStore } from "../store/clientStore";
 import {
   catchUpText,
@@ -22,14 +22,17 @@ import { DEFAULT_BOT_ID } from "../store/selectors";
 import { CardAsk, HandoffAsk, LimitAsk } from "../ui/AskView";
 import { BotMark } from "../ui/BotMark";
 import { NextMarkdown } from "../ui/NextMarkdown";
+import { askedFor } from "./again";
 import { CheckedFoot } from "./CheckedFoot";
 import { restWhenFar } from "./farTurns";
 import { LiveWork, StreamingReply } from "./LiveWork";
+import { RoutineForm } from "./RoutineForm";
 import { sameTurnSlice, selectTurnSlice, useRoomStore } from "./roomSelectors";
 
 const EMPTY_CHECKS: { text: string; state: CheckState }[] = [];
 const EMPTY_NOTICES: SessionNotice[] = [];
 const EMPTY_ASIDES: BotAside[] = [];
+const EMPTY_LEARNED: { id: string; text: string }[] = [];
 const EMPTY_STEERS: NonNullable<NonNullable<ComputerSession["job"]>["steers"]> = [];
 
 function formatBytes(bytes: number): string {
@@ -51,6 +54,8 @@ export const TurnItem = memo(function TurnItem({
 }) {
   const [copied, setCopied] = useState(false);
   const [carryingOn, setCarryingOn] = useState(false);
+  const [planning, setPlanning] = useState(false);
+  const [sendingAgain, setSendingAgain] = useState(false);
 
   // Up to ~80 mounted turns × ~6 store updates/sec; one O(1) subscription per turn via WeakMap indexes.
   const { summary, detail, cards, retrying } = useRoomStore(
@@ -83,6 +88,9 @@ export const TurnItem = memo(function TurnItem({
     if (isSettled && there && turnRef.current) return restWhenFar(turnRef.current);
   }, [isSettled, there]);
 
+  // Once per finished turn: at most four look-ups among the sessions already loaded.
+  const again = useMemo(() => (isSettled && summary ? askedFor(summary, store.getState().sessions) : null), [isSettled, summary]);
+
   if (!summary) return null;
 
   const nonUser = isNonUserSession(turn ?? summary);
@@ -90,6 +98,7 @@ export const TurnItem = memo(function TurnItem({
   const notices = turn?.notices ?? summary.notices ?? EMPTY_NOTICES;
   const steers = turn?.job?.steers ?? EMPTY_STEERS;
   const asides = turn?.job?.asides ?? EMPTY_ASIDES;
+  const learned = turn?.job?.learned ?? EMPTY_LEARNED;
   const unconfirmed = status === "done" ? unconfirmedNote(verification) : null;
   const finalReply = turn?.final_reply ?? "";
   const handoff = turn?.handoff ?? summary.handoff ?? null;
@@ -102,6 +111,34 @@ export const TurnItem = memo(function TurnItem({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     });
+  };
+
+  const doAgain = async () => {
+    if (!again || sendingAgain) return;
+    if (store.getState().sessions.some((s) => s.bot_id === botId && s.status === "running")) {
+      store.pushNotice(`${bot?.name ?? "The bot"} is still working. Try again when that is done.`);
+      return;
+    }
+    setSendingAgain(true);
+    try {
+      const files = again === summary.task.trim() ? turn?.attachments?.map((a) => a.id) : undefined;
+      await store.sendMessage(botId, again, files?.length ? files : undefined);
+    } finally {
+      setSendingAgain(false);
+    }
+  };
+
+  const forgetLesson = async (id: string) => {
+    try {
+      await api.deleteMemory(id);
+    } catch (err) {
+      // Already gone, for example from Settings.
+      if (!(err instanceof ApiError && err.status === 404)) {
+        store.pushNotice("Couldn’t forget that. Try again.", "error");
+        return;
+      }
+    }
+    await store.fetchSessionDetail(summary.id);
   };
 
   const carryOn = async () => {
@@ -232,9 +269,31 @@ export const TurnItem = memo(function TurnItem({
                 {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
                 <span>{copied ? "Copied" : "Copy"}</span>
               </button>
+              {again && (
+                <>
+                  <button type="button" className="tm-btn-text tm-reply-copy" disabled={sendingAgain} data-tip={again === summary.task.trim() ? undefined : again.slice(0, 90)} onClick={() => void doAgain()} data-testid="do-again">
+                    <Repeat2 size={13} aria-hidden />
+                    <span>Do it again</span>
+                  </button>
+                  <button type="button" className="tm-btn-text tm-reply-copy" aria-expanded={planning} onClick={() => setPlanning((v) => !v)} data-testid="make-routine">
+                    <CalendarClock size={12} aria-hidden />
+                    <span>Make it a routine</span>
+                  </button>
+                </>
+              )}
             </CheckedFoot>
+            {planning && again && (
+              <RoutineForm botId={botId} botName={bot?.name ?? "Taskmaster"} task={again} askedAt={summary.created_at} onClose={() => setPlanning(false)} />
+            )}
           </div>
         )}
+        {learned.map((l) => (
+          <p key={l.id} className="tm-learned" data-testid="learned">
+            <Lightbulb size={14} strokeWidth={1.8} aria-hidden />
+            <span>Kept for next time: {l.text}</span>
+            <button type="button" className="tm-btn-text" onClick={() => void forgetLesson(l.id)}>Forget</button>
+          </p>
+        ))}
         {!finalReply && checks.length > 0 && <CheckedFoot items={checks} />}
 
         {turn?.artifacts && turn.artifacts.length > 0 && (

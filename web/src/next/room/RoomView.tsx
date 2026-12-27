@@ -105,6 +105,8 @@ export function RoomView({
   botId: rawBotId,
   focusSessionId,
   focusSeq,
+  talkAsked,
+  onTalkTaken,
   focusPageId,
   resolvedTheme,
   composerRef,
@@ -114,6 +116,9 @@ export function RoomView({
   botId: string;
   focusSessionId: string | null;
   focusSeq: number;
+  /** Someone pressed the desktop's Talk key. Pressed again, it ends the talk. */
+  talkAsked: boolean;
+  onTalkTaken: () => void;
   focusPageId: string | null;
   resolvedTheme: "light" | "dark";
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
@@ -270,6 +275,12 @@ export function RoomView({
     setOpenPage(null);
     setTalking(false);
   }, [botId]);
+
+  useEffect(() => {
+    if (!talkAsked) return;
+    setTalking((on) => !on);
+    onTalkTaken();
+  }, [talkAsked, onTalkTaken]);
 
   useEffect(() => {
     if (turnList.totalCount > 0) void store.loadRoom(botId);

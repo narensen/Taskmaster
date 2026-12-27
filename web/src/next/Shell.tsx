@@ -163,8 +163,8 @@ const Rail = memo(function Rail({
           <button
             type="button"
             className="tm-icon-btn"
-            aria-label="Jump to"
-            data-tip="Jump to"
+            aria-label="Find anything"
+            data-tip="Find anything"
             data-keys={`${MOD} K`}
             onClick={onOpenPalette}
             data-testid="rail-palette-btn"
@@ -369,6 +369,29 @@ export function Shell() {
   const airBot = useStore((s) => s.bots.find((b) => b.id === lastRoom.current) ?? null);
   const sky = skyFor(botPalette(airBot).accent, appearance.resolvedTheme);
 
+  // The desktop's own shortcut, or the app's icon, asks to talk: with the bot of the last room.
+  const [talkAsked, setTalkAsked] = useState(false);
+  const talkTaken = useCallback(() => setTalkAsked(false), []);
+  useEffect(() => {
+    const ask = () => {
+      const bot = lastRoom.current;
+      const { pathname } = window.location;
+      const to = bot === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(bot)}`;
+      if (pathname !== to) go(to);
+      setPaletteOpen(false);
+      setTalkAsked(true);
+    };
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("talk")) {
+      params.delete("talk");
+      const rest = params.toString();
+      window.history.replaceState(null, "", window.location.pathname + (rest ? `?${rest}` : ""));
+      ask();
+    }
+    window.addEventListener("taskmaster:talk", ask);
+    return () => window.removeEventListener("taskmaster:talk", ask);
+  }, []);
+
   const openPalette = useCallback(() => setPaletteOpen(true), []);
   const closePalette = useCallback(() => setPaletteOpen(false), []);
   const pickFromRail = useCallback(() => setMobileListOpen(false), []);
@@ -418,6 +441,8 @@ export function Shell() {
               botId={activeBotId}
               focusSessionId={loc.sessionId}
               focusSeq={loc.focusSeq}
+              talkAsked={talkAsked}
+              onTalkTaken={talkTaken}
               focusPageId={loc.pageId}
               resolvedTheme={appearance.resolvedTheme}
               composerRef={composerRef}
@@ -448,6 +473,7 @@ export function Shell() {
 
       <Palette
         open={paletteOpen}
+        botId={lastRoom.current}
         onClose={closePalette}
         onNewBot={openNewBotFromPalette}
       />

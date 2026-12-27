@@ -39,6 +39,27 @@ export async function installUpdate(): Promise<void> {
   await t.core.invoke("install_update");
 }
 
+export interface TalkShortcut {
+  supported: boolean;
+  enabled: boolean;
+  /** Such as "Super + J". */
+  keys: string;
+}
+
+/** The desktop-wide key that opens Talk. Null in a browser and in an older app. */
+export async function talkShortcut(): Promise<TalkShortcut | null> {
+  const t = tauri();
+  if (!t) return null;
+  const now = await t.core.invoke<TalkShortcut | null>("get_talk_shortcut").catch(() => null);
+  return now?.supported ? now : null;
+}
+
+export async function setTalkShortcut(enabled: boolean): Promise<TalkShortcut> {
+  const t = tauri();
+  if (!t) throw new Error("only in the desktop app");
+  return t.core.invoke<TalkShortcut>("set_talk_shortcut", { enabled });
+}
+
 interface TauriWindow {
   label?: string;
   minimize: () => Promise<void>;

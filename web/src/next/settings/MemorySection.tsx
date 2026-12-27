@@ -1,7 +1,7 @@
 import { Select } from "../ui/Select";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api, type UserMemory } from "../../api";
-import { store } from "../store/clientStore";
+import { store, useStore } from "../store/clientStore";
 import {
   InlineConfirm,
   SectionEmpty,
@@ -36,6 +36,10 @@ function categoryLabel(cat: string): string {
 }
 const CATEGORY_CHOICES = CATEGORY_ORDER.map((c) => ({ value: c, label: categoryLabel(c) }));
 
+/** A lesson belongs to the bot that was corrected. */
+const LESSON = "lesson:";
+const taughtTo = (m: UserMemory) => (m.source.startsWith(LESSON) ? m.source.slice(LESSON.length) : null);
+
 function snippetOf(text: string): string {
   const clean = text.trim().replace(/\s+/g, " ");
   return clean.length > 64 ? `${clean.slice(0, 61)}…` : clean;
@@ -51,6 +55,8 @@ function MemoryItem({
   onDeleted: (removed: UserMemory) => void;
 }) {
   const [editing, setEditing] = useState(false);
+  const botId = taughtTo(memory);
+  const botName = useStore((s) => (botId ? s.bots.find((b) => b.id === botId)?.name ?? null : null));
   const [content, setContent] = useState(memory.content);
   const [category, setCategory] = useState(memory.category || "preference");
   const [pinned, setPinned] = useState(memory.pinned);
@@ -162,7 +168,11 @@ function MemoryItem({
         <div className="tm-setting-row-top">
           <div className="tm-setting-copy">
             <p className="tm-memory-content">{memory.content}</p>
-            {memory.pinned && <p className="tm-setting-desc">Always kept in mind</p>}
+            {botId ? (
+              <p className="tm-setting-desc">{botName ? `${botName} learned this from you` : "Learned by a bot that is gone"}</p>
+            ) : (
+              memory.pinned && <p className="tm-setting-desc">Always kept in mind</p>
+            )}
           </div>
           <div className="tm-setting-actions">
             <button
@@ -265,6 +275,7 @@ export function MemorySection() {
         content: undoItem.content,
         pinned: undoItem.pinned,
         importance: undoItem.importance,
+        bot_id: taughtTo(undoItem) ?? undefined,
       });
       setMemories((prev) => [res.memory, ...prev]);
       setUndoItem(null);
@@ -289,20 +300,21 @@ export function MemorySection() {
 
     const map = new Map<string, UserMemory[]>();
     for (const m of filtered) {
-      const key = (m.category || "fact").trim().toLowerCase();
+      const key = taughtTo(m) ? LESSON : (m.category || "fact").trim().toLowerCase();
       const bucket = map.get(key);
       if (bucket) bucket.push(m);
       else map.set(key, [m]);
     }
 
     const keys = [
+      ...(map.has(LESSON) ? [LESSON] : []),
       ...CATEGORY_ORDER.filter((k) => map.has(k)),
-      ...[...map.keys()].filter((k) => !CATEGORY_ORDER.includes(k as (typeof CATEGORY_ORDER)[number])),
+      ...[...map.keys()].filter((k) => k !== LESSON && !CATEGORY_ORDER.includes(k as (typeof CATEGORY_ORDER)[number])),
     ];
 
     return keys.map((key) => ({
       key,
-      label: categoryLabel(key),
+      label: key === LESSON ? "What you taught your bots" : categoryLabel(key),
       items: (map.get(key) ?? []).slice().sort((a, b) => Number(b.pinned) - Number(a.pinned)),
     }));
   }, [memories, query]);

@@ -2937,6 +2937,7 @@ export const api = {
       `/api/computer/sessions/${enc(id)}/ask`,
       { question, allow_model: allowModel },
     ),
+  searchSaid: (q: string) => call<{ hits: SaidHit[] }>("GET", `/api/computer/search?q=${enc(q)}`).then((r) => r.hits),
   /** Talk to a bot while it works. It answers at once, passes a change to its work, or keeps something for after. */
   talkComputerSession: (id: string, text: string) =>
     call<{ kind: "talk" | "change" | "later"; say: string }>("POST", `/api/computer/sessions/${enc(id)}/talk`, { text }),
@@ -3662,7 +3663,7 @@ export const api = {
     watch_path?: string;
     watch?: FeedWatch;
     follow_up?: FollowUpSpec;
-    mode?: "virtual" | "host" | "keep";
+    mode?: ComputerRoutine["mode"];
     harness?: string;
     model?: string;
     parent_session_id?: string;
@@ -3733,7 +3734,7 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return call<{ memories: UserMemory[] }>("GET", `/api/memories${suffix}`).then((r) => r.memories);
   },
-  saveMemory: (body: { id?: string; category?: string; content: string; pinned?: boolean; importance?: number }) =>
+  saveMemory: (body: { id?: string; category?: string; content: string; pinned?: boolean; importance?: number; bot_id?: string }) =>
     call<{ ok: boolean; memory: UserMemory }>("POST", "/api/memories", body),
   deleteMemory: (id: string) => call<{ ok: boolean; id: string }>("POST", `/api/memories/${enc(id)}/delete`, {}),
   supabaseMigration: () => call<{ sql: string }>("GET", "/api/connect/supabase/migration"),
@@ -4283,7 +4284,18 @@ export interface BotJobState {
   milestones: BotMilestone[];
   asides: BotAside[];
   steers: BotSteerNote[];
+  /** What the bot keeps for next time, from this turn. */
+  learned?: { id: string; text: string }[];
   status_line?: string;
+}
+
+/** A place where the words someone looks for were said. */
+export interface SaidHit {
+  session_id: string;
+  bot_id: string;
+  at: number;
+  by: "you" | "bot";
+  snippet: string;
 }
 
 export interface DocArtifact {

@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Bell, CalendarClock, Code2, Plus, Search, Settings, SunMoon } from "lucide-react";
-import { useStore } from "../store/clientStore";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Bell, CalendarClock, Code2, MessageSquareText, Plus, Search, Send, Settings, SunMoon } from "lucide-react";
+import { api, type SaidHit } from "../../api";
+import { isMac } from "../../desktop";
+import { store, useStore } from "../store/clientStore";
+import { formatPosted } from "../store/humanize";
 import { go } from "../store/router";
 import { DEFAULT_BOT_ID, selectNeeds } from "../store/selectors";
 import { getNextThemePref, setNextThemePref } from "../store/appearance";
@@ -13,38 +16,72 @@ interface PaletteItem {
   keywords: string;
   icon: React.ReactNode;
   run: () => void;
+  /** The first of the places where the words were said. */
+  heads?: string;
+  said?: boolean;
 }
+
+const NO_HITS: SaidHit[] = [];
+const PAUSE_MS = 140;
+const SEND = "act:send";
+
+/** The words looked for, marked where they are. */
+function Marked({ text, query }: { text: string; query: string }) {
+  const words = query.trim().split(/\s+/).filter(Boolean).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (words.length === 0) return text;
+  return text.split(new RegExp(`(${words.join("|")})`, "gi")).map((part, i) => (i % 2 ? <mark key={i}>{part}</mark> : part));
+}
+
+const roomOf = (botId: string) => (botId === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(botId)}`);
 
 export function Palette({
   open,
+  botId,
   onClose,
   onNewBot,
 }: {
   open: boolean;
+  /** The bot whose room is open, or was last. It gets what is typed when nothing else is meant. */
+  botId: string;
   onClose: () => void;
   onNewBot: () => void;
 }) {
   if (!open) return null;
-  return <PaletteDialog onClose={onClose} onNewBot={onNewBot} />;
+  return <PaletteDialog botId={botId} onClose={onClose} onNewBot={onNewBot} />;
 }
 
 function PaletteDialog({
+  botId,
   onClose,
   onNewBot,
 }: {
+  botId: string;
   onClose: () => void;
   onNewBot: () => void;
 }) {
   const bots = useStore((s) => s.bots);
   const needsCount = useStore((s) => selectNeeds(s).length);
   const [query, setQuery] = useState("");
-  const [active, setActive] = useState(0);
+  const [picked, setPicked] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  // Before the first paint, so not one letter typed after the shortcut is lost.
+  useLayoutEffect(() => inputRef.current?.focus(), []);
+
+  // One request per pause in typing, for one open palette. A late answer to older words is dropped.
+  const [found, setFound] = useState<{ q: string; hits: SaidHit[] }>({ q: "", hits: NO_HITS });
+  const asked = query.trim();
   useEffect(() => {
-    const raf = requestAnimationFrame(() => inputRef.current?.focus());
-    return () => cancelAnimationFrame(raf);
-  }, []);
+    if (asked.length < 2) return setFound({ q: "", hits: NO_HITS });
+    let live = true;
+    const timer = window.setTimeout(() => {
+      api.searchSaid(asked).then((hits) => live && setFound({ q: asked, hits }), () => live && setFound({ q: asked, hits: NO_HITS }));
+    }, PAUSE_MS);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [asked]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const botItems: PaletteItem[] = bots.map((b) => ({
@@ -55,7 +92,7 @@ function PaletteDialog({
       icon: <BotMark bot={b} size={18} />,
       run: () => {
         onClose();
-        go(b.id === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(b.id)}`);
+        go(roomOf(b.id));
       },
     }));
 
@@ -117,12 +154,48 @@ function PaletteDialog({
     const all = [...botItems, ...navItems];
     const q = query.trim().toLowerCase();
     if (!q) return all;
-    return all.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q));
-  }, [bots, needsCount, query, onClose, onNewBot]);
+    const places = all.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q));
 
+    const said = found.hits.map<PaletteItem>((hit, i) => {
+      const bot = bots.find((b) => b.id === hit.bot_id);
+      return {
+        id: `said:${hit.session_id}`,
+        label: hit.snippet,
+        hint: `${hit.by === "you" ? "You to " : ""}${bot?.name ?? "A bot that is gone"}, ${formatPosted(hit.at * 1000)}`,
+        keywords: "",
+        icon: bot ? <BotMark bot={bot} size={18} /> : <MessageSquareText size={15} strokeWidth={1.7} aria-hidden />,
+        heads: i === 0 ? "Said in your chats" : undefined,
+        said: true,
+        run: () => { onClose(); go(`${roomOf(hit.bot_id)}?turn=${encodeURIComponent(hit.session_id)}`); },
+      };
+    });
+
+    const to = bots.find((b) => b.id === botId) ?? bots[0];
+    const ask: PaletteItem[] = to
+      ? [{
+          id: SEND,
+          hint: isMac ? "⌘ Enter" : "Ctrl Enter",
+          label: `Send this to ${to.name}`,
+          keywords: "",
+          icon: <Send size={14} strokeWidth={1.7} aria-hidden />,
+          run: () => { onClose(); go(roomOf(to.id)); void store.sendMessage(to.id, query); },
+        }]
+      : [];
+    return [...places, ...said, ...ask];
+  }, [bots, botId, found, needsCount, query, onClose, onNewBot]);
+
+  // Sending is never the first choice: a quick Enter must not send half a search to a bot.
+  const pickedAt = items.findIndex((i) => i.id === picked);
+  const active = pickedAt >= 0 ? pickedAt : items[0]?.id === SEND ? -1 : 0;
+  const move = (by: number) => {
+    if (items.length) setPicked(items[(Math.max(active, by > 0 ? -1 : 0) + by + items.length) % items.length]!.id);
+  };
+
+  // Arrow keys can go past the edge of the list.
+  const activeId = items[active]?.id;
   useEffect(() => {
-    setActive(0);
-  }, [query]);
+    if (activeId) document.getElementById(`tm-palette-opt-${activeId}`)?.scrollIntoView({ block: "nearest" });
+  }, [activeId]);
 
   return (
     <div
@@ -132,7 +205,7 @@ function PaletteDialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="tm-palette" role="dialog" aria-modal="true" aria-label="Jump to">
+      <div className="tm-palette" role="dialog" aria-modal="true" aria-label="Find">
         <div className="tm-palette-head">
           <Search size={15} strokeWidth={1.7} aria-hidden />
           <input
@@ -141,10 +214,13 @@ function PaletteDialog({
             aria-expanded="true"
             aria-controls="tm-palette-list"
             aria-activedescendant={items[active] ? `tm-palette-opt-${items[active]!.id}` : undefined}
-            aria-label="Jump to a bot or page"
-            placeholder="Jump to a bot, Needs you, Promises, Settings, Studio…"
+            aria-label="Find a bot, a page or something said"
+            placeholder="Find a bot, a page, or anything said in a chat"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setPicked(null);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
@@ -152,13 +228,13 @@ function PaletteDialog({
                 onClose();
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setActive((i) => (items.length ? (i + 1) % items.length : 0));
+                move(1);
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
-                setActive((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
+                move(-1);
               } else if (e.key === "Enter") {
                 e.preventDefault();
-                items[active]?.run();
+                (e.ctrlKey || e.metaKey ? items.find((i) => i.id === SEND) : items[active])?.run();
               }
             }}
           />
@@ -169,20 +245,22 @@ function PaletteDialog({
             <div className="tm-palette-empty">Nothing matches “{query}”.</div>
           ) : (
             items.map((item, idx) => (
+              <Fragment key={item.id}>
+              {item.heads && <div className="tm-palette-heads" role="presentation">{item.heads}</div>}
               <button
-                key={item.id}
                 id={`tm-palette-opt-${item.id}`}
                 type="button"
                 role="option"
                 aria-selected={idx === active}
-                className={`tm-palette-item ${idx === active ? "is-active" : ""}`}
-                onMouseEnter={() => setActive(idx)}
+                className={`tm-palette-item ${item.said ? "is-said" : ""} ${idx === active ? "is-active" : ""}`}
+                onMouseMove={() => setPicked(item.id)}
                 onClick={item.run}
               >
                 <span className="tm-palette-ico">{item.icon}</span>
-                <span className="tm-palette-label">{item.label}</span>
+                <span className="tm-palette-label">{item.said ? <Marked text={item.label} query={found.q} /> : item.label}</span>
                 {item.hint && <span className="tm-palette-hint">{item.hint}</span>}
               </button>
+              </Fragment>
             ))
           )}
         </div>

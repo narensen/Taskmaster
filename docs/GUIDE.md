@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="../assets/logo.png" alt="Taskmaster" width="420">
+  <img src="../assets/icon.png" alt="Taskmaster" width="160">
 </p>
 
 <h3 align="center">Describe the product once. Let many models build it, and have a different one check the work.</h3>

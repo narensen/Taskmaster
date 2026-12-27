@@ -20537,3 +20537,47 @@ async fn screen_requests_name_the_session_they_are_about() {
     .unwrap();
     assert_eq!(answers, [404, 404]);
 }
+
+#[tokio::test]
+async fn polled_endpoints_return_etag_and_304_not_modified() {
+    let tmp = repo("etag-polled");
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let opts = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(opts).await.unwrap();
+    let base = server.url.trim_end_matches('/').to_string();
+    tokio::task::spawn_blocking(move || {
+        let paired: serde_json::Value = ureq::post(&format!("{base}/api/pair"))
+            .send_json(serde_json::json!({ "code": code }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let token = format!("Bearer {}", paired["token"].as_str().unwrap());
+        for path in [
+            "/api/bots",
+            "/api/inbox/bots?offset=0",
+            "/api/bots/taskmaster-pa/cards",
+            "/api/bots/taskmaster-pa/pages",
+            "/api/computer/status",
+            "/api/runs",
+        ] {
+            let first = ureq::get(&format!("{base}{path}"))
+                .set("authorization", &token)
+                .call()
+                .unwrap();
+            assert_eq!(first.status(), 200, "first GET {path}");
+            let etag = first
+                .header("etag")
+                .unwrap_or_else(|| panic!("missing ETag header on {path}"))
+                .to_string();
+            let second = ureq::get(&format!("{base}{path}"))
+                .set("authorization", &token)
+                .set("if-none-match", &etag)
+                .call()
+                .unwrap();
+            assert_eq!(second.status(), 304, "expected 304 Not Modified on {path}");
+        }
+    })
+    .await
+    .unwrap();
+}

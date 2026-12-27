@@ -85,6 +85,11 @@ async function shootAll() {
     await waitForCalm();
     await nextIdle(60);
     if (isWorldBusy()) return;
+    if (!worldRuns()) {
+      wanted.clear();
+      reelsWanted.clear();
+      return;
+    }
     const { Studio } = await import("./portrait");
     studio ??= new Studio();
     while (wanted.size) {
@@ -135,7 +140,7 @@ function subscribe(cb: () => void) {
 export function usePortrait(shape: BotShape, color: string, state: BotMoodState, skip: boolean): string | null {
   const key = `${shape}|${color}|${poseOf(state)}`;
   const url = useSyncExternalStore(subscribe, () => ready.get(key) ?? null);
-  if (!skip && !url && !wanted.has(key) && !given.has(key) && worldRuns()) {
+  if (!skip && !url && !wanted.has(key) && !given.has(key)) {
     wanted.set(key, [shape, color, poseOf(state)]);
     if (wanted.size === 1 && !shooting) window.setTimeout(() => void shootAll(), LIGHT ? 1800 : 350);
   }
@@ -152,7 +157,7 @@ export function useReel(shape: BotShape, color: string, kind: ReelKind | null): 
 
 export function wantReel(shape: BotShape, color: string, kind: ReelKind) {
   const key = `${shape}|${color}|${kind}`;
-  if (LIGHT || reels.has(key) || reelsWanted.has(key) || given.has(key) || !worldRuns()) return;
+  if (LIGHT || reels.has(key) || reelsWanted.has(key) || given.has(key)) return;
   reelsWanted.set(key, [shape, color, kind]);
   if (!shooting) window.setTimeout(() => void shootAll(), 60);
 }

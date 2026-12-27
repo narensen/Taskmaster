@@ -956,7 +956,11 @@ export class StoreCore {
   async loadRoom(botId: string) {
     const id = normalizeBotId(botId);
     const prevId = this.activeRoomBotId;
-    if (prevId !== id && this.state.ready) void this.refreshWaits();
+    if (!this.state.ready) {
+      this.activeRoomBotId = id;
+      return;
+    }
+    if (prevId !== id) void this.refreshWaits();
     this.activeRoomBotId = id;
     const count = this.state.loadedCountByBot[id] ?? PAGE_SIZE;
     const needsTrimPrev = prevId !== null && prevId !== id && (this.state.loadedCountByBot[prevId] ?? PAGE_SIZE) > PAGE_SIZE;

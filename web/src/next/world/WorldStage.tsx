@@ -114,7 +114,33 @@ export const WorldStage = memo(function WorldStage({
   onPick?: (id: string) => void;
   onWorld?: (world: World | null) => void;
 }) {
-  const runs = useSyncExternalStore(subscribeWorld, worldRuns);
+  const storeReady = useStore((s) => s.ready);
+  const roomPainted = useStore(
+    useCallback(
+      (s) => {
+        if (!s.ready) return false;
+        const list = indexSessionsByBot(s.sessions).get(botId);
+        if (!list || list.length === 0) return true;
+        const latest = list[list.length - 1];
+        return Boolean(latest && s.sessionDetails[latest.id]);
+      },
+      [botId],
+    ),
+  );
+  const [stageReady, setStageReady] = useState(() => loaded !== null);
+  useEffect(() => {
+    if (stageReady || !storeReady) return;
+    // Let the initial room's first turns paint before WebGL2 + PMREM init runs (capped at 150 ms for slow remotes).
+    if (roomPainted) {
+      const raf = requestAnimationFrame(() => setStageReady(true));
+      return () => cancelAnimationFrame(raf);
+    }
+    const timer = window.setTimeout(() => setStageReady(true), 150);
+    return () => window.clearTimeout(timer);
+  }, [stageReady, storeReady, roomPainted]);
+
+  const getRuns = useCallback(() => (stageReady ? worldRuns() : false), [stageReady]);
+  const runs = useSyncExternalStore(subscribeWorld, getRuns);
   const { resolvedTheme, reducedMotion } = useAppearance();
   const bots = useStore((s) => s.bots);
   const host = useRef<HTMLDivElement>(null);

@@ -12,6 +12,7 @@ import { Character, prepare } from "./character";
 import { DESK, ISLAND_R, buildIsland, type Built } from "./island";
 import { skyFor } from "./sky";
 import { LIGHT } from "./quality";
+import { markWorldLive, takeBootWebGL } from "./support";
 
 export type WorldMode = "room" | "overview" | "talk";
 export interface WorldBot { id: string; shape: BotShape; body: string; accent: string }
@@ -77,7 +78,7 @@ function slot(i: number): Vector3 {
 }
 
 class World {
-  readonly canvas = document.createElement("canvas");
+  readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGLRenderer;
   private readonly scene = new Scene();
   private readonly camera = new PerspectiveCamera(FOV, 1, 0.5, 120);
@@ -208,7 +209,17 @@ class World {
 
   constructor() {
     setWorldBusy(true);
-    this.gl = new WebGLRenderer({ canvas: this.canvas, alpha: true, antialias: true, stencil: false, powerPreference: "high-performance" });
+    const boot = takeBootWebGL();
+    this.canvas = boot?.canvas ?? document.createElement("canvas");
+    this.gl = new WebGLRenderer({
+      canvas: this.canvas,
+      context: boot?.context,
+      alpha: true,
+      antialias: true,
+      stencil: false,
+      powerPreference: "high-performance",
+    });
+    markWorldLive();
     this.gl.outputColorSpace = SRGBColorSpace;
     this.gl.toneMapping = NeutralToneMapping;
     this.gl.toneMappingExposure = 1.12;

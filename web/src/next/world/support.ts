@@ -1,8 +1,34 @@
-/** Whether the 3D world should run here. Asked once, with a context that is given back at once. */
+/** Whether the 3D world should run here. Reuses the probed hardware WebGL2 context so the world never pays for a second context init. */
 
 const KEY = "taskmaster.next.world";
 export type WorldPref = "on" | "off";
 const listeners = new Set<() => void>();
+
+export interface BootWebGL {
+  canvas: HTMLCanvasElement;
+  context: WebGL2RenderingContext;
+}
+
+let bootWebGL: BootWebGL | null = null;
+let liveWorld = false;
+
+/** Records that the singleton 3D renderer is alive so toggling preferences never probes a second context. */
+export function markWorldLive() {
+  liveWorld = true;
+}
+
+function releaseBootWebGL() {
+  if (!bootWebGL) return;
+  bootWebGL.context.getExtension("WEBGL_lose_context")?.loseContext();
+  bootWebGL = null;
+}
+
+/** Hands over the hardware WebGL2 canvas/context created during capability probing, once. */
+export function takeBootWebGL(): BootWebGL | null {
+  const hit = bootWebGL;
+  bootWebGL = null;
+  return hit;
+}
 
 export function worldPref(): WorldPref | null {
   try {
@@ -19,6 +45,7 @@ export function setWorldPref(v: WorldPref) {
   } catch {
     // Kept for this visit only.
   }
+  if (v === "off") releaseBootWebGL();
   answer = null;
   for (const l of listeners) l();
 }
@@ -31,6 +58,7 @@ export function subscribeWorld(cb: () => void) {
 let failed = false;
 export function worldFailed() {
   failed = true;
+  releaseBootWebGL();
   answer = null;
   for (const l of listeners) l();
 }
@@ -40,11 +68,23 @@ export function worldRuns(): boolean {
   if (answer !== null) return answer;
   const pref = worldPref();
   if (failed || pref === "off" || typeof document === "undefined") return (answer = false);
-  const gl = document.createElement("canvas").getContext("webgl2");
+  if (liveWorld) return (answer = true);
+  const canvas = document.createElement("canvas");
+  const gl = canvas.getContext("webgl2", {
+    alpha: true,
+    antialias: true,
+    stencil: false,
+    powerPreference: "high-performance",
+  });
   if (!gl) return (answer = false);
   const info = gl.getExtension("WEBGL_debug_renderer_info");
   const card = String(info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
-  gl.getExtension("WEBGL_lose_context")?.loseContext();
+  const ok = pref === "on" || !/swiftshader|llvmpipe|softpipe|software/i.test(card);
+  if (ok) {
+    bootWebGL = { canvas, context: gl };
+  } else {
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+  }
   // Drawn by the processor it would only slow the page down.
-  return (answer = pref === "on" || !/swiftshader|llvmpipe|softpipe|software/i.test(card));
+  return (answer = ok);
 }

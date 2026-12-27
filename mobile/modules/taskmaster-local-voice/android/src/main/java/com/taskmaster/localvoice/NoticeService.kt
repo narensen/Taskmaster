@@ -52,7 +52,7 @@ class NoticeService : Service() {
     const val ANSWER = "dev.taskmaster.ANSWER"
     private const val PLACE = 7433
     private const val HOLD_S = 50
-    private const val IDLE_MS = 3 * 60_000L
+    private const val IDLE_MS = 90_000L
     private const val WAKE_MS = 10 * 60_000L
     private const val FIRST_RETRY_MS = 5_000L
     private const val LAST_RETRY_MS = 5 * 60_000L
@@ -115,7 +115,7 @@ class NoticeService : Service() {
     Notices.channels(this)
     val wishes = Notices.kept(this)
     val names = wishes?.hosts?.joinToString(" and ") { it.name }.orEmpty()
-    val line = Notices.builder(this, Notices.FOLLOW).setContentTitle("Listening for your bots").setContentText(names).setOngoing(true).setShowWhen(false)
+    val line = Notices.builder(this, Notices.FOLLOW).setContentTitle("Listening for your bots").setContentText(names).setOngoing(true).setShowWhen(false).setGroup("listening")
     packageManager.getLaunchIntentForPackage(packageName)?.let {
       line.setContentIntent(PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE))
     }
@@ -161,7 +161,8 @@ class NoticeService : Service() {
         (FIRST_RETRY_MS shl failed.coerceAtMost(6)).coerceAtMost(LAST_RETRY_MS).also { failed++ }
       }
       if (rest == 0L) continue
-      Notices.whenAway { PhoneRoads.background() }
+      // At once, while the phone is still awake: a road left open would wake it all night.
+      Notices.whenAway { PhoneRoads.background(2_000) }
       withTimeoutOrNull(rest) { nudged.first { it != seen } }
     }
   }

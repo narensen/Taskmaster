@@ -10,7 +10,7 @@ const bots = [
 ];
 
 /** The page as the Android app holds it. `answer` stands in for the computer and `calls` keeps what it was asked. */
-async function phone(page: Page, sessions: Row[], answer: Record<string, (...args: never[]) => unknown> = {}, reducedMotion: "reduce" | "no-preference" = "reduce") {
+async function phone(page: Page, sessions: Row[], answer: Record<string, (...args: never[]) => unknown> = {}, reducedMotion: "reduce" | "no-preference" = "reduce", home = true) {
   const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
   const calls: { action: string; args: unknown[] }[] = [];
   const state: { sessions: Row[]; online: boolean; down: boolean } = { sessions, online: true, down: false };
@@ -42,7 +42,7 @@ async function phone(page: Page, sessions: Row[], answer: Record<string, (...arg
     body: html.replace("__TM_HOST__", () => JSON.stringify({ nativeVoice: true, active: "direct", hosts: [{ id: "direct", name: "Laptop", direct: true }] })),
   }));
   await page.goto("https://taskmaster.invalid/");
-  await expect(page.getByRole("button", { name: /^Chat with Scout/ })).toBeVisible();
+  if (home) await expect(page.getByRole("button", { name: /^Chat with Scout/ })).toBeVisible();
   const of = (action: string) => calls.filter((c) => c.action === action).map((c) => c.args);
   /** Asks the computer again, as coming back to the app does. */
   const again = () => page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
@@ -303,7 +303,7 @@ test("AFK Mode is switched in the chat, and what the bot did alone can be read t
   await p.open();
   await expect(page.locator(".ph-between")).toHaveText(/Found all three papers.*Where are you\?Halfway\..*Posting it now/s);
   await expect(page.getByText("It says the goal is not reached: The third post was refused")).toBeVisible();
-  await page.getByText("Went on without asking you once").click();
+  await page.getByText("Decided one thing without you").click();
   await expect(page.getByText("Post it now? Yes.")).toBeVisible();
 
   const moon = page.getByRole("button", { name: "AFK Mode" });
@@ -356,5 +356,13 @@ test("notifications are set on the phone, and a refusal is said", async ({ page 
   state = null;
   await show();
   await expect.poll(() => p.of("alerts").length).toBe(1);
+  expect(p.errors).toEqual([]);
+});
+
+test("a notification tapped before the page is ready still opens its chat", async ({ page }) => {
+  await page.addInitScript(() => { window.tmLeft = { open: { bot: "tester", session: "one", nonce: 1 } }; });
+  const p = await phone(page, [turn("one", { final_reply: "All posted.", job: { milestones: [] } })], {}, "reduce", false);
+  await expect(page.getByRole("region", { name: "Chat with Scout" })).toBeVisible();
+  await expect(page.getByText("All posted.")).toBeVisible();
   expect(p.errors).toEqual([]);
 });

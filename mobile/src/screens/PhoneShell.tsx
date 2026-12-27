@@ -121,11 +121,9 @@ export function PhoneShell({
   const pendingOpen = useRef<SessionOpenRequest | null>(null);
   const injectedNonce = useRef<number | null>(bootOpen?.nonce ?? null);
   function injectOpen(request: SessionOpenRequest) {
-    ref.current?.injectJavaScript(
-      "window.tmOpenSession?.(" +
-        JSON.stringify(request).replaceAll("<", "\\u003c") +
-        ");true;",
-    );
+    // The page may still be starting. It then takes what was left for it.
+    const what = JSON.stringify(request).replaceAll("<", "\\u003c");
+    ref.current?.injectJavaScript(`window.tmOpenSession?window.tmOpenSession(${what}):window.tmLeft={...window.tmLeft,open:${what}};true;`);
   }
   useEffect(() => {
     if (!bootOpen || bootAcknowledged.current) return;
@@ -145,7 +143,8 @@ export function PhoneShell({
   const [ready, setReady] = useState(false);
   useEffect(() => {
     if (!share || !ready) return;
-    ref.current?.injectJavaScript("window.tmShare?.(" + JSON.stringify(share).replaceAll("<", "\\u003c") + ");true;");
+    const what = JSON.stringify(share).replaceAll("<", "\\u003c");
+    ref.current?.injectJavaScript(`window.tmShare?window.tmShare(${what}):window.tmLeft={...window.tmLeft,share:${what}};true;`);
     onShareConsumed?.();
   }, [share, ready, onShareConsumed]);
   function clearPendingFrame() {

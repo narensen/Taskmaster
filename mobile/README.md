@@ -77,7 +77,7 @@ A build for Google Play must leave out `REQUEST_INSTALL_PACKAGES` and `UPDATE_PA
 
 ## Notifications
 
-`NoticeService.kt` is a foreground service (`remoteMessaging`) that asks each paired computer `GET /api/phone/notes?after=&wait=` over the phone's own road, LAN or Tailscale. It holds the request open while the computer says `busy` or the phone charges, asks every three minutes otherwise, and is woken by an alarm about every ten minutes in deep sleep. It starts again after a restart of the phone and after an update. Whom to follow, with the tokens, is kept encrypted with a key of the Android Keystore. A computer paired only through the cloud cannot be followed. `src/notices.ts` holds the settings the page shows.
+`NoticeService.kt` is a foreground service (`remoteMessaging`) that asks each paired computer `GET /api/phone/notes?after=&wait=` over the phone's own road, LAN or Tailscale. It holds the request open while the computer says `busy` or the phone charges, asks every minute and a half otherwise, and is woken by an alarm about every ten minutes in deep sleep. It starts again after a restart of the phone and after an update. Whom to follow, with the tokens, is kept encrypted with a key of the Android Keystore. A computer paired only through the cloud cannot be followed. `src/notices.ts` holds the settings the page shows.
 
 ## Production updates and bot alerts
 

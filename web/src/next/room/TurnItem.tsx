@@ -307,7 +307,7 @@ export const TurnItem = memo(function TurnItem({
         )}
         {isSettled && decided.length > 0 && (
           <details className="tm-asides" data-testid="afk-decided">
-            <summary>Went on without asking you {decided.length === 1 ? "once" : `${decided.length} times`}</summary>
+            <summary>Decided {decided.length === 1 ? "one thing" : `${decided.length} things`} without you</summary>
             <ul className="tm-decided">
               {decided.map((text, idx) => <li key={`${idx}-${text}`}>{text}</li>)}
             </ul>

@@ -161,6 +161,8 @@ internal object Notices {
     val channel = when { note.optString("kind") == "said" || quiet -> SAID; needs -> ASKS; else -> ENDS }
     val made = builder(context, channel)
       .setContentTitle(title).setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
+      // Alone in its group. Android would bundle it with the listening line, and a tap on a bundle opens no chat.
+      .setGroup(place)
       .setWhen(note.optLong("id")).setShowWhen(true).setAutoCancel(true)
       .setCategory(if (needs) Notification.CATEGORY_MESSAGE else Notification.CATEGORY_STATUS)
       .setPublicVersion(builder(context, channel).setContentTitle(title).build())

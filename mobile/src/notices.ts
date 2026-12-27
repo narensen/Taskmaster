@@ -3,23 +3,13 @@ import * as Notifications from "expo-notifications";
 import { useEffect } from "react";
 import { getLocalVoiceNative } from "../modules/taskmaster-local-voice";
 import type { MachineProfile } from "./types";
-import { followed } from "./noticeLogic";
+import { followed, type NoticeState, type Wish } from "./noticeLogic";
 
 /**
  * Notifications about the bots, straight from the person's own computers. The phone's own service holds a line to
  * each computer that has work going on, so nothing passes a push service. This file only says whom to follow.
  */
 const KEY = "taskmaster.notices";
-interface Wish { on: boolean; said: boolean }
-export interface NoticeState extends Wish {
-  /** Android lets this app show notifications. */
-  allowed: boolean;
-  /** Android lets it run while the phone sleeps. */
-  battery: boolean;
-  /** At least one computer can be asked without the cloud. */
-  reach: boolean;
-}
-
 const native = getLocalVoiceNative();
 let machines: MachineProfile[] = [];
 let wish: Wish | undefined;

@@ -194,7 +194,7 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
         )}
         {decided.length > 0 && (
           <details className="ph-decided">
-            <summary>Went on without asking you {decided.length === 1 ? "once" : `${decided.length} times`}</summary>
+            <summary>Decided {decided.length === 1 ? "one thing" : `${decided.length} things`} without you</summary>
             <ul>{decided.map((text, i) => <li key={i + text}>{text}</li>)}</ul>
           </details>
         )}

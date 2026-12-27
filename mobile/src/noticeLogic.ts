@@ -1,5 +1,16 @@
 import type { MachineProfile } from "./types";
 
+export interface Wish { on: boolean; said: boolean }
+
+export interface NoticeState extends Wish {
+  /** Android lets this app show notifications. */
+  allowed: boolean;
+  /** Android lets it run while the phone sleeps. */
+  battery: boolean;
+  /** At least one computer can be asked without the cloud. */
+  reach: boolean;
+}
+
 export interface Followed {
   id: string;
   name: string;

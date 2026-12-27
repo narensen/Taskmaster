@@ -55,6 +55,6 @@ test("what a bot said on the way stays in the chat, with what it decided and whe
   await expect(turn.getByTestId("bot-said")).toHaveCount(2);
   await expect(turn.getByTestId("bot-said").nth(1).locator("strong")).toHaveText("online");
   await expect(turn.getByTestId("goal-verdict")).toContainText("the goal is reached");
-  await turn.getByText("Went on without asking you once").click();
+  await turn.getByText("Decided one thing without you").click();
   await expect(turn.getByTestId("afk-decided")).toContainText("Send the link to Mia? Yes.");
 });

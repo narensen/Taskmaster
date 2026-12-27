@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { NoticeState } from "../../mobile/src/notices";
+import type { NoticeState } from "../../mobile/src/noticeLogic";
 import { rpc } from "./embedded";
 import { touch } from "./feel";
 import { Sheet } from "./Sheet";

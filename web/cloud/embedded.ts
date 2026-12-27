@@ -29,6 +29,8 @@ declare global {
     tmBack?: () => void;
     /** Something another app on the phone shared. */
     tmShare?: (gift: Gift) => void;
+    /** What the phone wanted from the page before it could listen. */
+    tmLeft?: { open?: OpenSessionRequest; share?: Gift };
     tmOpenSession?: (request: OpenSessionRequest) => void;
     tmReceive?: (message: {
       id: number;

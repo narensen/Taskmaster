@@ -57,6 +57,8 @@ Everything else keeps today's routes and stream events.
 
 ## Design direction
 
+> 27 Dec 2026: the look is now the 3D islands in `DESIGN.md`. Where this section asks for restraint (no gradients, warm paper everywhere, a flat character at the head), `DESIGN.md` wins. The rules about truth, state, keyboard use and both themes still hold.
+
 The app opens in a conversation with Taskmaster, not in a directory. Its three ideas:
 
 - **Rooms.** Each bot has a room tinted by its own colour. Its character stands at the head of the conversation and shows its true

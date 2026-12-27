@@ -1,0 +1,136 @@
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { Bot } from "../../api";
+import { selectBotRailStatus } from "../store/selectors";
+import { useAppearance } from "../store/appearance";
+import { useStore } from "../store/clientStore";
+import { botPalette } from "../store/humanize";
+import type { BotMoodState, DayMark } from "../store/types";
+import { BotMark } from "../ui/BotMark";
+import type { Label, World, WorldMode } from "./engine";
+import { subscribeWorld, worldFailed, worldRuns } from "./support";
+import "./world.css";
+
+const NO_MARKS: DayMark[] = [];
+
+/** Tells the world what one bot is doing. Renders nothing, and wakes only when that bot changes. */
+const Pulse = memo(function Pulse({ id, world }: { id: string; world: World }) {
+  const status = useStore(useCallback((s) => selectBotRailStatus(s, id), [id]));
+  useEffect(() => world.setState(id, status.state), [world, id, status.state]);
+  return null;
+});
+
+const IslandLabel = memo(function IslandLabel({ bot, onPick, place }: { bot: Bot; onPick: (id: string) => void; place: (id: string, el: HTMLElement | null) => void }) {
+  const status = useStore(useCallback((s) => selectBotRailStatus(s, bot.id), [bot.id]));
+  return (
+    <button type="button" className="tm-island-label" ref={useCallback((el: HTMLElement | null) => place(bot.id, el), [place, bot.id])} onClick={() => onPick(bot.id)}>
+      <span className="tm-island-name">{bot.name}</span>
+      <span className="tm-island-state">{status.runningStartedAt !== null ? "Working" : status.line}</span>
+    </button>
+  );
+});
+
+export const WorldStage = memo(function WorldStage({
+  botId,
+  mode,
+  mood,
+  marks = NO_MARKS,
+  onMark,
+  onPick,
+  onWorld,
+}: {
+  botId: string;
+  mode: WorldMode;
+  /** Set while talking, when the voice decides how the bot stands. */
+  mood?: BotMoodState;
+  marks?: DayMark[];
+  onMark?: (mark: DayMark) => void;
+  onPick?: (id: string) => void;
+  onWorld?: (world: World | null) => void;
+}) {
+  const runs = useSyncExternalStore(subscribeWorld, worldRuns);
+  const { resolvedTheme, reducedMotion } = useAppearance();
+  const bots = useStore((s) => s.bots);
+  const host = useRef<HTMLDivElement>(null);
+  const [world, setWorld] = useState<World | null>(null);
+  const labels = useRef(new Map<string, HTMLElement>());
+
+  useEffect(() => {
+    if (!runs) return;
+    let live = true;
+    let mine: World | null = null;
+    const el = host.current;
+    void import("./engine")
+      .then(({ theWorld }) => {
+        if (!live || !el) return;
+        mine = theWorld();
+        mine.attach(el);
+        setWorld(mine);
+        onWorld?.(mine);
+      })
+      .catch(worldFailed);
+    return () => {
+      live = false;
+      if (el) mine?.detach(el);
+      setWorld(null);
+      onWorld?.(null);
+    };
+  }, [runs, onWorld]);
+
+  // Order matters here: the bots and the light come before the camera.
+  useEffect(() => world?.setStill(reducedMotion), [world, reducedMotion]);
+  useEffect(() => {
+    world?.setBots(bots.map((b) => {
+      const p = botPalette(b);
+      return { id: b.id, shape: p.shape, body: p.body, accent: p.accent };
+    }));
+  }, [world, bots]);
+  useEffect(() => world?.focus(botId), [world, botId]);
+  useEffect(() => world?.setTheme(resolvedTheme), [world, resolvedTheme]);
+  useEffect(() => world?.setMode(mode), [world, mode]);
+  useEffect(() => {
+    if (mode !== "talk") world?.setMarks(marks, onMark ?? (() => undefined));
+  }, [world, marks, onMark, mode]);
+  useEffect(() => {
+    if (mode !== "talk") world?.setPick(onPick ?? null);
+  }, [world, onPick, mode]);
+  useEffect(() => {
+    if (!world || !mood) return;
+    world.setMood(mood);
+  }, [world, mood]);
+  useEffect(() => {
+    if (!world || mode !== "talk") return;
+    return () => {
+      world.setMood(null);
+      world.setLevel(0);
+      world.setMode("room");
+    };
+  }, [world, mode]);
+
+  const place = useCallback((id: string, el: HTMLElement | null) => {
+    if (el) labels.current.set(id, el);
+    else labels.current.delete(id);
+  }, []);
+  useEffect(() => {
+    if (!world || mode !== "overview") return;
+    world.setLabels((list: Label[]) => {
+      for (const l of list) {
+        const el = labels.current.get(l.id);
+        if (el) el.style.transform = `translate(${l.x.toFixed(1)}px, ${l.y.toFixed(1)}px) translateX(-50%)`;
+      }
+    });
+    return () => world.setLabels(null);
+  }, [world, mode]);
+
+  const bot = bots.find((b) => b.id === botId) ?? null;
+  return (
+    <div ref={host} className={`tm-world ${world ? "is-live" : ""}`} data-mode={mode} data-testid="world">
+      {!runs && <span className="tm-world-flat"><BotMark bot={bot} size={168} state={mood ?? "rest"} /></span>}
+      {world && mode !== "talk" && bots.map((b) => <Pulse key={b.id} id={b.id} world={world} />)}
+      {world && mode === "overview" && onPick && (
+        <div className="tm-island-labels">
+          {bots.map((b) => <IslandLabel key={b.id} bot={b} onPick={onPick} place={place} />)}
+        </div>
+      )}
+    </div>
+  );
+});

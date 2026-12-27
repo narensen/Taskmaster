@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent } from "react";
-import { ArrowLeft, AudioLines, Monitor, X } from "lucide-react";
+import { ArrowLeft, AudioLines, Monitor, Orbit, X } from "lucide-react";
 import type { BotPage } from "../../api";
 import { welcomeCards } from "../../components/botWelcome";
 import { store, useStore } from "../store/clientStore";
@@ -28,6 +28,10 @@ import {
   selectTrailingCards,
   useRoomStore,
 } from "./roomSelectors";
+import type { DayMark } from "../store/types";
+import type { World } from "../world/engine";
+import { skyFor } from "../world/sky";
+import { WorldStage } from "../world/WorldStage";
 import { TurnItem } from "./TurnItem";
 import { WaitStrip } from "./WaitStrip";
 import "./room.css";
@@ -35,22 +39,6 @@ import "./room.css";
 const TalkView = lazy(() => import("../talk/TalkView"));
 
 const EMPTY_PAGES: BotPage[] = [];
-
-/** Pre-blend the room tint wash into an opaque sRGB value so scrolling stays on a single opaque layer. */
-function blendRoomBg(accentHex: string, theme: "light" | "dark"): string {
-  const m = /^#?([0-9a-f]{6})$/i.exec(accentHex.trim());
-  const base = theme === "dark" ? [17, 17, 16] : [247, 246, 242];
-  if (!m) return `rgb(${base[0]}, ${base[1]}, ${base[2]})`;
-  const hex = m[1]!;
-  const ar = parseInt(hex.slice(0, 2), 16);
-  const ag = parseInt(hex.slice(2, 4), 16);
-  const ab = parseInt(hex.slice(4, 6), 16);
-  const alpha = theme === "dark" ? 0.042 : 0.032;
-  const r = Math.round(base[0]! * (1 - alpha) + ar * alpha);
-  const g = Math.round(base[1]! * (1 - alpha) + ag * alpha);
-  const b = Math.round(base[2]! * (1 - alpha) + ab * alpha);
-  return `rgb(${r}, ${g}, ${b})`;
-}
 
 /** 1 tick/sec for 1 mounted room header while running; updates only its own text node. */
 const RunningStatusText = memo(function RunningStatusText({ startUnix }: { startUnix: number }) {
@@ -180,6 +168,36 @@ export function RoomView({
   useEffect(() => () => {
     if (markTimerRef.current !== null) window.clearTimeout(markTimerRef.current);
   }, []);
+
+  const [live, setLive] = useState(false);
+  const onWorld = useCallback((w: World | null) => setLive(w !== null), []);
+  const [overview, setOverview] = useState(false);
+  const roomRef = useRef<HTMLElement>(null);
+  const leaveOverview = useCallback(() => setOverview(false), []);
+
+  useEffect(() => {
+    if (!overview) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      setOverview(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [overview]);
+
+  // The sheet swings in as the camera reaches the next island. One composited move per visit.
+  const lastBot = useRef(botId);
+  useEffect(() => {
+    if (lastBot.current === botId) return;
+    lastBot.current = botId;
+    setOverview(false);
+    if (prefersReducedMotion()) return;
+    roomRef.current?.animate?.(
+      [{ transform: "perspective(1600px) translateX(34px) rotateY(-7deg)" }, { transform: "perspective(1600px) translateX(0) rotateY(0deg)" }],
+      { duration: 520, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+    );
+  }, [botId]);
 
   const palette = useMemo(() => botPalette(bot), [bot]);
 
@@ -359,6 +377,26 @@ export function RoomView({
     go(`/promises?id=${encodeURIComponent(routineId)}`);
   }, []);
 
+  const dayMarks = useMemo(() => [...dayLine.past, ...dayLine.future], [dayLine]);
+  const openMark = useCallback((mark: DayMark) => {
+    if (mark.side === "past" && mark.sessionId) jumpToSession(mark.sessionId);
+    else if (mark.routineId) selectFutureRoutine(mark.routineId);
+  }, [jumpToSession, selectFutureRoutine]);
+  const visitBot = useCallback((id: string) => {
+    setOverview(false);
+    go(`/bot/${encodeURIComponent(id)}`);
+  }, []);
+  const line = (
+    <DayLine
+      bot={bot}
+      state={statusInfo.state}
+      past={dayLine.past}
+      future={dayLine.future}
+      onSelectPast={jumpToSession}
+      onSelectFuture={selectFutureRoutine}
+    />
+  );
+
   const suggestions = useMemo(() => (bot ? welcomeCards(bot).slice(0, 4) : []), [bot]);
 
   const roomVars = useMemo(
@@ -368,7 +406,7 @@ export function RoomView({
         "--bot-btn-bg": palette.buttonBg,
         "--bot-btn-ink": palette.onButton,
         "--bot-accent-ink": resolvedTheme === "dark" ? palette.accentDark : palette.accentLight,
-        "--room-painted-bg": blendRoomBg(palette.accent, resolvedTheme),
+        "--room-painted-bg": skyFor(palette.accent, resolvedTheme).paper,
       }) as CSSProperties,
     [palette, resolvedTheme],
   );
@@ -394,7 +432,7 @@ export function RoomView({
 
   return (
     <div
-      className={`tm-room-layout ${windowOpen ? "has-window" : ""}`}
+      className={`tm-room-layout ${windowOpen ? "has-window" : ""} ${overview && !windowOpen ? "is-overview" : ""}`}
       style={roomVars}
       onTouchStart={onTouchStart}
       onTouchEnd={onTouchEnd}
@@ -406,7 +444,32 @@ export function RoomView({
           <TalkView bot={bot} botId={botId} botName={botName} onClose={endTalk} />
         </Suspense>
       )}
-      <section className="tm-room" aria-label={`${botName} conversation`}>
+      {!windowOpen && (
+        <aside className={`tm-world-pane ${live ? "is-live" : ""}`} aria-label={`${botName}’s day`}>
+          <WorldStage
+            botId={botId}
+            mode={overview ? "overview" : "room"}
+            marks={dayMarks}
+            onMark={openMark}
+            onPick={visitBot}
+            onWorld={onWorld}
+          />
+          {live && (
+            <button
+              type="button"
+              className="tm-btn-subtle tm-world-far"
+              aria-pressed={overview}
+              onClick={() => (overview ? leaveOverview() : setOverview(true))}
+              data-testid="world-overview-btn"
+            >
+              <Orbit size={15} strokeWidth={1.7} aria-hidden />
+              <span>{overview ? `Back to ${botName}` : "All islands"}</span>
+            </button>
+          )}
+          {line}
+        </aside>
+      )}
+      <section className="tm-room" ref={roomRef} inert={overview && !windowOpen} aria-label={`${botName} conversation`}>
         <header className="tm-room-head">
           <div className="tm-room-head-inner">
             <button
@@ -454,14 +517,7 @@ export function RoomView({
           </div>
         </header>
 
-        <DayLine
-          bot={bot}
-          state={statusInfo.state}
-          past={dayLine.past}
-          future={dayLine.future}
-          onSelectPast={jumpToSession}
-          onSelectFuture={selectFutureRoutine}
-        />
+        {windowOpen && line}
 
         <WaitStrip waits={openWaits} />
 

@@ -1,7 +1,10 @@
+import { useSyncExternalStore } from "react";
+import { setWorldPref, subscribeWorld, worldRuns } from "../world/support";
 import { useAppearance, type NextThemePref } from "../store/appearance";
 
 export function AppearanceSection() {
   const appearance = useAppearance();
+  const world = useSyncExternalStore(subscribeWorld, worldRuns);
 
   return (
     <div className="tm-settings-section-body" data-testid="settings-appearance">
@@ -22,6 +25,27 @@ export function AppearanceSection() {
                 onClick={() => appearance.setThemePref(mode)}
               >
                 {mode === "system" ? "System" : mode === "light" ? "Light" : "Dark"}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="tm-setting-row">
+          <div className="tm-setting-copy">
+            <div className="tm-setting-label">3D islands</div>
+            <p className="tm-setting-desc">Each bot on its own island. Off shows a flat drawing and uses no graphics memory.</p>
+          </div>
+          <div className="tm-segmented" role="radiogroup" aria-label="3D islands">
+            {([true, false] as const).map((on) => (
+              <button
+                key={String(on)}
+                type="button"
+                role="radio"
+                aria-checked={world === on}
+                className={`tm-seg-btn ${world === on ? "is-on" : ""}`}
+                onClick={() => setWorldPref(on ? "on" : "off")}
+              >
+                {on ? "On" : "Off"}
               </button>
             ))}
           </div>

@@ -58,3 +58,19 @@ test("what a bot said on the way stays in the chat, with what it decided and whe
   await turn.getByText("Decided one thing without you").click();
   await expect(turn.getByTestId("afk-decided")).toContainText("Send the link to Mia? Yes.");
 });
+
+test("an errand for another bot never looks like the goal, and the work above it stays in view", async ({ openFixture, page }) => {
+  const errand = { afk: true, asides: [], steers: [], milestones: [], goal: { met: true } };
+  await room(page, [
+    work("build", { task: "Build the whole game", status: "running", final_reply: "", job: { afk: true, asides: [], steers: [], milestones: [] } }),
+    ...Array.from({ length: 5 }, (_, i) => work(`note${i}`, { origin: "bot", title: "Asked by Social Man", task: "Meshy is signed in", created_at: now - 300 + i, final_reply: `Noted.\n\n${"Thanks for telling me. ".repeat(60)}`, job: errand })),
+  ]);
+  await openFixture("/");
+  await expect(page.locator("[data-session-id=note4]")).toBeVisible();
+  await expect(page.getByTestId("goal-verdict")).toHaveCount(0);
+  const strip = page.getByTestId("work-above");
+  await expect(strip).toContainText("Taskmaster is still working on “Build the whole game”");
+  await expect(page.locator("[data-session-id=build]")).not.toBeInViewport();
+  await strip.click();
+  await expect(page.locator("[data-session-id=build]")).toBeInViewport();
+});

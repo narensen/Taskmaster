@@ -329,6 +329,16 @@ button.tm-checked:hover { color: var(--ink); }
 .tm-composer-box textarea::placeholder { color: var(--muted); }
 .tm-composer-box.is-afk { border-color: var(--bot-accent-ink); }
 .tm-afk-line { margin: 0; padding: 0 16px; font-size: var(--text-sm); color: var(--ink-secondary); animation: tm-said-in 220ms var(--ease-out); }
+.tm-work-above {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 38px; padding: 6px 12px 6px 16px;
+  border: 0; border-radius: 14px; background: var(--bot-soft, var(--surface-hover)); color: var(--ink); font: inherit; font-size: var(--text-sm); text-align: left; cursor: pointer;
+  animation: tm-said-in 220ms var(--ease-out);
+}
+.tm-work-above-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tm-work-above-go { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; font-weight: 600; color: var(--bot-accent-ink); }
+.tm-work-above:hover .tm-work-above-go > svg { transform: translateY(-2px); }
+.tm-work-above-go > svg { transition: transform var(--dur-fast) var(--ease-out); }
+.tm-work-above:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .tm-afk-btn {
   display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px 0 10px; border: 0; border-radius: 17px;
   background: transparent; color: var(--muted); font: inherit; font-size: var(--text-sm); font-weight: 550; cursor: pointer;

@@ -1599,6 +1599,7 @@ pub(crate) async fn cancel_computer_session(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply {
+    crate::log::note(&format!("computer {id}: Stop was pressed in the app"));
     if !app.computer_team.cancel(&id) {
         return Err(fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")));
     }

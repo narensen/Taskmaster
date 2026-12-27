@@ -141,7 +141,7 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
   const view = handoffView(s);
   const reply = s.final_reply?.trim() ? s.final_reply : !s.final_reply && s.status === "done" ? row?.text : undefined;
   const fresh = answer && !s.job?.asides?.some((a) => a.ts === answer.ts) ? answer : undefined;
-  const goal = s.status === "running" ? undefined : s.job?.goal;
+  const goal = s.status === "running" || s.origin === "bot" ? undefined : s.job?.goal;
   const decided = s.status === "running" ? [] : withoutYou(steps);
   const learned = (s.job?.learned ?? []).filter((l) => !forgot.includes(l.id));
   return (

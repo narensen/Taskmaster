@@ -11,7 +11,8 @@ import { LIGHT } from "./quality";
  */
 
 let worker: Worker | null = null;
-let workerBroken = false;
+// The phone app is one page with no files beside it (`tmHost` is set there), so it has no worker to load.
+let workerBroken = "tmHost" in globalThis;
 let blueprintWorkerBroken = false;
 let nextReqId = 1;
 

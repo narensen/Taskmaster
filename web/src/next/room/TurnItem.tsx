@@ -133,7 +133,8 @@ export const TurnItem = memo(function TurnItem({
   const steers = turn?.job?.steers ?? EMPTY_STEERS;
   const asides = turn?.job?.asides ?? EMPTY_ASIDES;
   const said = turn?.job?.said ?? EMPTY_SAID;
-  const goal = turn?.job?.goal;
+  // An errand for another bot reaches no goal of the person.
+  const goal = peer ? null : turn?.job?.goal;
   const decided = withoutYou(turn?.job?.milestones);
   const learned = turn?.job?.learned ?? EMPTY_LEARNED;
   const unconfirmed = status === "done" ? unconfirmedNote(verification) : null;

@@ -1,8 +1,8 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { ArrowUp, Mic, MicOff, Moon, Paperclip, Square, X } from "lucide-react";
+import { ArrowUp, ChevronUp, Mic, MicOff, Moon, Paperclip, Square, X } from "lucide-react";
 import { api, type BrowseEntry, type DocArtifact } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
-import { store } from "../store/clientStore";
+import { store, useStore } from "../store/clientStore";
 import { filesAreHere } from "../ui/filesHere";
 
 const FilePicker = lazy(() => import("../ui/FilePicker").then((m) => ({ default: m.FilePicker })));
@@ -121,10 +121,23 @@ const ComposerBar = memo(function ComposerBar({
   );
 });
 
+/** Newer messages stand below the work, so the end of the chat looks finished while the bot still works. */
+const WorkAbove = memo(function WorkAbove({ sessionId, botName, onShow }: { sessionId: string; botName: string; onShow: (id: string) => void }) {
+  const task = useStore(useCallback((s) => s.sessions.find((x) => x.id === sessionId)?.task.split("\n")[0]?.trim() ?? "", [sessionId]));
+  return (
+    <button type="button" className="tm-work-above" onClick={() => onShow(sessionId)} data-testid="work-above">
+      <span className="tm-work-above-text">{botName} is still working{task ? ` on “${task}”` : ""}</span>
+      <span className="tm-work-above-go">Show <ChevronUp size={14} aria-hidden /></span>
+    </button>
+  );
+});
+
 export const Composer = memo(function Composer({
   botId,
   botName,
   runningSessionId,
+  workAbove,
+  onShowWork,
   afk,
   inputRef,
   fillDraftRef,
@@ -133,6 +146,8 @@ export const Composer = memo(function Composer({
   botName: string;
   afk: boolean;
   runningSessionId: string | null;
+  workAbove: boolean;
+  onShowWork: (sessionId: string) => void;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
   fillDraftRef?: React.MutableRefObject<((next: string) => void) | null>;
 }) {
@@ -383,6 +398,8 @@ export const Composer = memo(function Composer({
           {voicePhase === "processing" && <span className="tm-voice-note">Transcribing…</span>}
         </div>
       )}
+
+      {workAbove && runningSessionId && <WorkAbove sessionId={runningSessionId} botName={botName} onShow={onShowWork} />}
 
       {afk && (
         <p className="tm-afk-line" role="status" data-testid="afk-line">

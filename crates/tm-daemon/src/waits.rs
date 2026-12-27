@@ -918,6 +918,10 @@ fn probe_bot_job(app: &crate::api::App, session_id: &str) -> ProbeResult {
 fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
     // A bot that asked another bot gets the whole answer, with a card that leads to the other chat.
     let ended = matches!(report.status.as_str(), "finished" | "failed");
+    // The work it was asked for is still going: the answer belongs there, not beside it.
+    if report.kind == "bot_job" && ended && app.computer_team.tell_running_job(&report.session_id, &report.target_id) {
+        return;
+    }
     let posted = (report.kind == "bot_job" && ended)
         .then(|| app.computer_team.post_peer_reply(&report.bot_id, &report.session_id, &report.target_id, now_unix))
         .flatten()

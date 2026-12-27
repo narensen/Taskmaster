@@ -665,6 +665,8 @@ export function RoomView({
               botName={botName}
               afk={Boolean(bot?.afk)}
               runningSessionId={statusInfo.runningSessionId}
+              workAbove={statusInfo.runningSessionId !== null && latestId !== statusInfo.runningSessionId}
+              onShowWork={jumpToSession}
               inputRef={composerRef}
               fillDraftRef={fillDraftRef}
             />

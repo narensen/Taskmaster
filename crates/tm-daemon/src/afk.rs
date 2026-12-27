@@ -139,20 +139,31 @@ fn go_ahead(options: &[String]) -> Option<String> {
 /// The part of the brief that replaces "ask before".
 pub const RULES: &str = "\n\nAFK MODE IS ON. The person is away and wants this finished without them.\n\
 - Go on until the goal is reached, however long it takes. There is no limit on time or on steps. If one way fails, try another.\n\
+- The goal is everything the person asked for, with the plans and files they gave you, at the quality they asked for. \"Resume\" or \"finish it\" means all of the earlier work, not the next piece. A first version that runs is a step on the way.\n\
+- For big work keep a list of what has to be done and work through all of it. Do not call it finished while your own list has open points.\n\
 - Do not ask. Make the sensible choice, prefer what can be undone, and say at the end what you chose. Sending, publishing, installing, changing settings and storing project secrets in GitHub or Vercel are all fine when the goal needs them.\n\
 - Delete only what the request asks you to remove.\n\
 - Two things still belong to the person: anything that spends money, and giving a password, key, code or other secret to anyone except GitHub or Vercel. Ask for those with `request_human_intervention`, and do the rest of the work first.\n\
 - Leave a short message with `tell_person` when something worth knowing happens: what you found, what is done, what comes next. Write it as you would text a friend, in one or two sentences. Not for every step.\n\
-- Check the result itself before you call it finished. Then call `finish_goal` with met=true and give your answer. Use met=false only when nothing is left to try, and say why.";
+- Check the result itself before you call it finished. Then call `finish_goal` with met=true, what is `done` and what is `missing`, and give your answer. Use met=false only when nothing is left to try, and say why.\n\
+- Never claim more than you saw.";
 
 pub const CAME_BACK: &str = "The person is back and AFK Mode is off. Ask them again before you send, delete, or change something that cannot be undone.";
 
+/// Steps that only look or talk. A turn made of these alone has no goal that could be reached.
+pub fn is_work(tool: &str) -> bool {
+    !matches!(
+        tool,
+        "tell_person" | "finish_goal" | "report_milestone" | "whats_going_on" | "update_steps" | "list_bots" | "read_file" | "view_file" | "list_dir"
+            | "grep" | "grep_search" | "ToolSearch" | "Read" | "Glob" | "Grep" | "TodoWrite"
+    )
+}
+
 /// How the last stretch of work ended.
 pub struct Turn<'a> {
-    pub reply: &'a str,
     pub error: Option<&'a str>,
-    /// It did something, apart from talking about it.
-    pub acted: bool,
+    /// Steps of real work in this stretch.
+    pub did: usize,
     /// What it said with `finish_goal`.
     pub verdict: Option<(bool, String)>,
 }
@@ -161,6 +172,8 @@ pub struct Turn<'a> {
 pub enum Next {
     Stop,
     Go { after: Duration, note: String },
+    /// It says all is done. It has to show that before it counts.
+    Review { note: String },
 }
 
 /// Whether a job goes on after its engine has stopped talking.
@@ -170,26 +183,43 @@ pub struct Chase {
     idle: u32,
     errors: u32,
     not_met: u32,
+    total: usize,
+    reviews: usize,
 }
 
 const CARE: &str = "Look at the current state first. Do not repeat anything that is already sent, paid, published or deleted.";
+/// Below this a job is small enough to take at its word.
+const SMALL_JOB: usize = 6;
+/// A review that still changed this much is followed by another one. It grows, so checking comes to an end.
+const REVIEW_STEP: usize = 12;
+/// "Not reached" this often without much work in between: it is stuck, and the person hears so.
+const MAX_NOT_MET: u32 = 4;
 
 impl Chase {
     pub fn next(&mut self, turn: &Turn<'_>) -> Next {
         let go = |note: String| Next::Go { after: Duration::ZERO, note: format!("\n\n{note}") };
         self.stretches += 1;
-        if turn.acted {
+        self.total += turn.did;
+        if turn.did > 0 {
             (self.idle, self.errors) = (0, 0);
+        }
+        if turn.did >= REVIEW_STEP {
+            self.not_met = 0;
         }
         if let Some((met, why)) = &turn.verdict {
             if *met {
-                return Next::Stop;
+                let settled = self.reviews > 0 && turn.did < REVIEW_STEP * self.reviews;
+                if self.total < SMALL_JOB || settled {
+                    return Next::Stop;
+                }
+                self.reviews += 1;
+                return Next::Review { note: format!("\n\n{REVIEW}") };
             }
             self.not_met += 1;
-            if self.not_met > 1 {
+            if self.not_met > MAX_NOT_MET || self.not_met > 1 && turn.did == 0 {
                 return Next::Stop;
             }
-            return go(format!("You said the goal is not reached: {why}\nThe person is away and wants it done. Think about what has not been tried yet and try it. {CARE} If there is truly nothing left, call `finish_goal` with met=false again and say what is missing."));
+            return go(format!("The goal is not reached yet. Still open: {why}\nThe person is away and wants it done. Do what is open now, and where a way failed, take one that has not been tried. {CARE} If there is truly nothing left to try, call `finish_goal` with met=false again and say what is missing."));
         }
         if let Some(error) = turn.error {
             self.errors += 1;
@@ -200,7 +230,7 @@ impl Chase {
             let error: String = error.chars().take(300).collect();
             return Next::Go { after, note: format!("\n\nYou were cut off: {error}\nGo on with the same work from where it stands. {CARE}") };
         }
-        if !turn.acted {
+        if turn.did == 0 {
             // Plain talk has no goal to chase, and a bot with nothing left to do has said so twice.
             self.idle += 1;
             if self.stretches == 1 || self.idle > 1 {
@@ -209,6 +239,29 @@ impl Chase {
         }
         go(format!("AFK Mode: is the goal reached? {CARE} If something is missing, do it now. If all of it is done and you have seen that it is, call `finish_goal` with met=true and answer with one short line; your last answer is kept."))
     }
+}
+
+const REVIEW: &str = "Before this counts as finished, check your own work as someone who doubts it.\n\
+1. Go back to what the person asked for, in this chat and in every file or plan they gave you, and to the plan you made yourself (task lists, manifests, to-do files). Write down each thing that was promised.\n\
+2. For each one, look at the real result now: open it, run it, take a picture of it. A file that exists, a build without errors or a test you wrote yourself does not show that it is good enough. A stand-in, a placeholder or a cut-down version counts as not done, unless the person agreed to it.\n\
+3. Do everything that is missing or below what was asked. Keep going as long as it takes. Bring your own task list up to date with what is true.\n\
+4. Then call `finish_goal` again. `done` lists each thing with how you saw it work. `missing` lists what is still open; leave it empty only when nothing is. After that give your whole final answer again, in full, and say plainly what is not done.\n\
+Do not repeat anything that is already sent, paid, published or deleted.";
+
+/// The words for a job that would stop while something for it came in.
+pub fn news(came: &[String]) -> String {
+    format!(
+        "\n\nWhile you worked, this came in:\n{}\n\nUse what helps the goal and do what is still open. Then call `finish_goal` again and give your whole final answer.",
+        came.join("\n\n")
+    )
+}
+
+/// Another bot only tells something. Nothing is asked for, so nobody has to answer.
+pub fn only_tells(text: &str) -> bool {
+    let said = words(text);
+    ["fyi", "for your information", "no action needed", "no action required", "no reply needed", "no need to reply", "just letting you know"]
+        .iter()
+        .any(|p| said.contains(&format!(" {p} ")))
 }
 
 #[cfg(test)]
@@ -257,41 +310,61 @@ mod tests {
         assert_eq!(question("confirmation", "Send this mail?", "", &yes_no(), true, 0), Answer::Ask);
     }
 
-    fn turn(acted: bool, verdict: Option<bool>, error: Option<&'static str>) -> Turn<'static> {
-        Turn { reply: "x", error, acted, verdict: verdict.map(|m| (m, "why".into())) }
+    fn turn(did: usize, verdict: Option<bool>, error: Option<&'static str>) -> Turn<'static> {
+        Turn { error, did, verdict: verdict.map(|m| (m, "why".into())) }
     }
 
     #[test]
     fn it_goes_on_until_the_goal_is_reached() {
         let mut c = Chase::default();
         for _ in 0..200 {
-            assert!(matches!(c.next(&turn(true, None, None)), Next::Go { .. }), "steps have no limit");
+            assert!(matches!(c.next(&turn(3, None, None)), Next::Go { .. }), "steps have no limit");
         }
-        assert_eq!(c.next(&turn(false, Some(true), None)), Next::Stop);
+        assert!(matches!(c.next(&turn(1, Some(true), None)), Next::Review { .. }), "its word alone does not end a big job");
+        assert_eq!(c.next(&turn(4, Some(true), None)), Next::Stop);
+    }
+
+    #[test]
+    fn a_big_job_is_looked_at_again_until_the_look_finds_nothing() {
+        let mut c = Chase::default();
+        assert!(matches!(c.next(&turn(38, Some(true), None)), Next::Review { .. }));
+        assert!(matches!(c.next(&turn(60, Some(true), None)), Next::Review { .. }), "the look found a lot of work");
+        assert!(matches!(c.next(&turn(20, Some(false), None)), Next::Go { .. }), "something is still open");
+        assert_eq!(c.next(&turn(9, Some(true), None)), Next::Stop);
+        assert_eq!(Chase::default().next(&turn(2, Some(true), None)), Next::Stop, "a small job is taken at its word");
     }
 
     #[test]
     fn it_ends_when_nothing_is_left() {
-        assert_eq!(Chase::default().next(&turn(false, None, None)), Next::Stop, "a chat is only a chat");
+        assert_eq!(Chase::default().next(&turn(0, None, None)), Next::Stop, "a chat is only a chat");
+        assert_eq!(Chase::default().next(&turn(0, Some(true), None)), Next::Stop);
         let mut c = Chase::default();
-        assert!(matches!(c.next(&turn(true, Some(false), None)), Next::Go { .. }));
-        assert_eq!(c.next(&turn(true, Some(false), None)), Next::Stop);
+        assert!(matches!(c.next(&turn(1, Some(false), None)), Next::Go { .. }));
+        assert_eq!(c.next(&turn(0, Some(false), None)), Next::Stop);
         let mut c = Chase::default();
-        c.next(&turn(true, None, None));
-        assert!(matches!(c.next(&turn(false, None, None)), Next::Go { .. }));
-        assert_eq!(c.next(&turn(false, None, None)), Next::Stop);
+        assert_eq!((0..20).take_while(|_| c.next(&turn(3, Some(false), None)) != Next::Stop).count(), MAX_NOT_MET as usize);
+        let mut c = Chase::default();
+        c.next(&turn(1, None, None));
+        assert!(matches!(c.next(&turn(0, None, None)), Next::Go { .. }));
+        assert_eq!(c.next(&turn(0, None, None)), Next::Stop);
     }
 
     #[test]
     fn a_broken_engine_is_tried_again_with_longer_waits() {
         let mut c = Chase::default();
         let mut waits = Vec::new();
-        while let Next::Go { after, .. } = c.next(&turn(false, None, Some("gone"))) {
+        while let Next::Go { after, .. } = c.next(&turn(0, None, Some("gone"))) {
             waits.push(after.as_secs());
         }
         assert_eq!(waits.len() as u32, MAX_ERRORS);
         assert!(waits.is_sorted() && waits[0] < 15);
-        c.next(&turn(true, None, Some("gone")));
-        assert!(matches!(c.next(&turn(false, None, Some("gone"))), Next::Go { .. }), "progress clears the count");
+        c.next(&turn(1, None, Some("gone")));
+        assert!(matches!(c.next(&turn(0, None, Some("gone"))), Next::Go { .. }), "progress clears the count");
+    }
+
+    #[test]
+    fn a_bot_that_only_tells_something_starts_no_work() {
+        assert!(only_tells("Status update from Social Man, FYI only (no action needed beyond noting it): Meshy is signed in."));
+        assert!(!only_tells("Check whether Meshy is signed in and tell me."));
     }
 }

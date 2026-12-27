@@ -309,7 +309,8 @@ pub fn plan_startup_sweep(
     for s in sessions {
         // A background job is not replaced by a chat that went on beside it. A chat turn is.
         let mut claimed_bots = going.clone();
-        if s.task_id.is_none() {
+        // Work for someone who is away is not replaced either: nobody is there to start it again.
+        if s.task_id.is_none() && !s.job.afk {
             claimed_bots.extend(answered_since.iter().cloned());
         }
         match s.status.as_str() {
@@ -890,7 +891,13 @@ mod tests {
         let newer = make_session("s-b1-new", "bot-same", "running", now.saturating_sub(30));
         let older = make_session("s-b1-old", "bot-same", "running", now.saturating_sub(90));
 
-        save_sessions(&hist, &[old, promise, looped, newer, older]);
+        // For someone who is away, a newer finished note from another bot does not end the older work.
+        let mut away = make_session("s-away", "bot-away", "running", now.saturating_sub(90));
+        away.job.afk = true;
+        let mut note = make_session("s-note", "bot-away", "done", now.saturating_sub(20));
+        note.origin = "bot".into();
+
+        save_sessions(&hist, &[old, promise, looped, newer, older, note, away]);
 
         let mgr = Arc::new(ComputerTeamManager::new_with_history_path(Some(hist)));
         let actions = mgr.recover_on_startup(Some(test_launch_ctx(&dir)));
@@ -914,6 +921,8 @@ mod tests {
             session_id: "s-b1-old".into(),
             reason: InterruptReason::SupersededByNewer,
         }));
+
+        assert!(actions.contains(&SweepAction::ResumeRunning { session_id: "s-away".into() }));
 
         // Calling recover_on_startup again in the same boot must NOT resume s-b1-new a second time.
         let second = mgr.recover_on_startup(None);

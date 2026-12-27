@@ -278,7 +278,7 @@ test("the islands stop drawing while the app is in the background", async ({ pag
   await expect(page.locator(".ph-stage canvas.is-warm")).toBeVisible({ timeout: 12000 });
   await drawsMore();
   // The stills for the list are taken once, on their own.
-  await page.waitForFunction(() => localStorage.getItem("taskmaster.stills.1"), null, { timeout: 15000 });
+  await page.waitForFunction(() => localStorage.getItem("taskmaster.stills.2"), null, { timeout: 15000 });
   await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
   const was = await drawn();
   await page.waitForTimeout(700);

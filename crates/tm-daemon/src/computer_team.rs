@@ -1149,6 +1149,13 @@ pub struct ComputerTeamManager {
     pub(crate) local_chats: broadcast::Sender<String>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
     last_timing_log: Mutex<Option<String>>,
+    /// Per-session mutation revision for incremental `persist_history` serialization/redaction.
+    session_revs: Mutex<HashMap<String, u64>>,
+    /// Cached redacted JSON per session id, keyed by `(rev, structural_fingerprint)`.
+    /// Avoids O(history) full-history re-serialization and regex redaction on every save.
+    persisted_cache: Mutex<HashMap<String, (u64, u64, Value)>>,
+    #[cfg(test)]
+    persist_redactions: std::sync::atomic::AtomicU64,
 }
 
 impl Default for ComputerTeamManager {
@@ -1180,6 +1187,27 @@ fn mark_scheduled(s: &mut ComputerSession) {
         s.origin = "promise".into();
         s.title = s.task.split('"').nth(1).map(|name| name.chars().take(120).collect());
     }
+}
+
+/// O(1) structural fingerprint of a session for incremental `persist_history` cache validation.
+fn session_persist_fingerprint(s: &ComputerSession) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    s.status.hash(&mut h);
+    s.finished_at.hash(&mut h);
+    s.final_reply.len().hash(&mut h);
+    s.stream_text.len().hash(&mut h);
+    s.error.as_deref().map(str::len).hash(&mut h);
+    s.steps.len().hash(&mut h);
+    s.artifacts.len().hash(&mut h);
+    s.ui_previews.len().hash(&mut h);
+    s.notices.len().hash(&mut h);
+    s.job.milestones.len().hash(&mut h);
+    s.job.asides.len().hash(&mut h);
+    s.job.steers.len().hash(&mut h);
+    s.input_tokens.hash(&mut h);
+    s.output_tokens.hash(&mut h);
+    h.finish()
 }
 
 /// Keep `finished_at` true to the status, whichever path changed it.
@@ -1252,6 +1280,10 @@ impl ComputerTeamManager {
             local_chats: broadcast::channel(32).0,
             stream_tx,
             last_timing_log: Mutex::new(None),
+            session_revs: Mutex::new(HashMap::new()),
+            persisted_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            persist_redactions: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1319,6 +1351,10 @@ impl ComputerTeamManager {
             local_chats: broadcast::channel(32).0,
             stream_tx,
             last_timing_log: Mutex::new(None),
+            session_revs: Mutex::new(HashMap::new()),
+            persisted_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            persist_redactions: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1409,6 +1445,7 @@ impl ComputerTeamManager {
             order.insert(0, id.clone());
             trim_history(&mut order, &mut sessions, &bot.id);
         }
+        self.mark_session_dirty(&id);
         self.bump_list_rev();
         self.persist_history();
         let mut ev = ComputerStreamEvent::of(&id, "done");
@@ -1437,25 +1474,56 @@ impl ComputerTeamManager {
         let _ = self.stream_tx.send((ev.session_id.clone(), ev));
     }
 
+    fn mark_session_dirty(&self, id: &str) {
+        let mut revs = self.session_revs.lock().unwrap();
+        let entry = revs.entry(id.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
     fn persist_history(&self) {
         let Some(ref path) = self.history_path else { return };
         self.saved_at.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
         let order = self.order.lock().unwrap().clone();
+        let now = unix_now();
+        // Multiplicative path: persist_history (turn start/end + every 5s of steps) x MAX_SESSIONS.
+        // Serialize and regex-redact only sessions whose revision or structural fingerprint changed
+        // since the previous save (O(dirty) instead of O(history) redactions per save).
+        let revs = self.session_revs.lock().unwrap().clone();
+        let mut cache = self.persisted_cache.lock().unwrap();
+        cache.retain(|id, _| order.iter().any(|o| o == id));
         let mut sessions = self.sessions.lock().unwrap();
-        let mut list = Vec::with_capacity(order.len());
+        let mut dirty: Vec<(usize, String, u64, u64, ComputerSession)> = Vec::new();
+        let mut list: Vec<Value> = Vec::with_capacity(order.len());
         for id in &order {
-            if let Some(s) = sessions.get_mut(id) {
-                stamp_finish(s, unix_now());
+            let Some(s) = sessions.get_mut(id) else { continue };
+            stamp_finish(s, now);
+            let rev = revs.get(id).copied().unwrap_or(0);
+            let fp = session_persist_fingerprint(s);
+            if let Some((c_rev, c_fp, cached_val)) = cache.get(id)
+                && *c_rev == rev
+                && *c_fp == fp
+            {
+                list.push(cached_val.clone());
+            } else {
                 let mut clean = s.clone();
                 clean.latest_screen = None;
-                list.push(clean);
+                let idx = list.len();
+                list.push(Value::Null);
+                dirty.push((idx, id.clone(), rev, fp, clean));
             }
         }
         drop(sessions);
-        // One linear pass for each save, over a file that is written whole anyway. A password said
-        // in a chat works for that turn and is never kept on disk.
-        let Ok(mut value) = serde_json::to_value(&list) else { return };
-        crate::redact::redact_json(&mut value);
+        for (idx, id, rev, fp, clean) in dirty {
+            if let Ok(mut val) = serde_json::to_value(&clean) {
+                crate::redact::redact_json(&mut val);
+                #[cfg(test)]
+                self.persist_redactions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                cache.insert(id, (rev, fp, val.clone()));
+                list[idx] = val;
+            }
+        }
+        drop(cache);
+        let value = Value::Array(list);
         if let Err(err) = crate::log::write_private_json(path, &value) {
             crate::log::note(&format!("computer: could not save the conversation history: {err:#}"));
         }
@@ -2893,6 +2961,7 @@ impl ComputerTeamManager {
             updated = true;
         }
         if updated {
+            self.mark_session_dirty(id);
             self.bump_list_rev();
         }
     }
@@ -3382,6 +3451,7 @@ impl ComputerTeamManager {
             order.insert(0, id.clone());
             trim_history(&mut order, &mut sessions, &bot.id);
         }
+        self.mark_session_dirty(&id);
         self.bump_list_rev();
         self.persist_history_background();
         let ask_local = !local && !needs_job && !open_t3 && chain_depth == 0 && attachments.is_empty() && session.origin == default_origin() && {
@@ -10600,6 +10670,39 @@ for line in sys.stdin:
             at_bytes <= 8_562,
             "AgentTools schemas must be <= 8,562 bytes (>=40% off 14,270), got {at_bytes}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_history_redacts_incrementally_and_tracks_dirty_sessions() {
+        let dir = std::env::temp_dir().join(format!("tm-inc-persist-{}", crate::secret::random_hex(4).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let mgr = ComputerTeamManager::new_with_history_path(Some(path.clone()));
+        let s1 = mgr.post_bot_message(Some("taskmaster-pa"), Origin::user(), "First reply".into(), 100);
+        let s2 = mgr.post_bot_message(Some("taskmaster-pa"), Origin::user(), "Second reply".into(), 200);
+        // s1 was serialized on first insert; s2 was serialized on second insert (s1 hit cache!).
+        let after_two = mgr.persist_redactions.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after_two, 2, "each session should be serialized+redacted once across 2 inserts");
+        // Another persist with no mutations should serialize+redact 0 sessions.
+        mgr.persist_history();
+        assert_eq!(
+            mgr.persist_redactions.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "unchanged sessions must hit persisted_cache"
+        );
+        // Mutating s1 only re-serializes s1 (1 redaction, not 2).
+        mgr.update_session(&s1.id, |s| s.final_reply = "Updated reply".into());
+        mgr.persist_history();
+        assert_eq!(
+            mgr.persist_redactions.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "only the dirty session should be re-serialized and redacted"
+        );
+        // Verify persisted file has both sessions with updated s1.
+        let reloaded = ComputerTeamManager::new_with_history_path(Some(path));
+        assert_eq!(reloaded.get(&s1.id).unwrap().final_reply, "Updated reply");
+        assert_eq!(reloaded.get(&s2.id).unwrap().final_reply, "Second reply");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

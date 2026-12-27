@@ -1762,8 +1762,12 @@ fn estimate_value_tokens(val: &Value) -> u64 {
     }
 }
 
+fn estimate_message_tokens(msg: &Value) -> u64 {
+    8 + estimate_value_tokens(msg)
+}
+
 fn estimate_messages_tokens(messages: &[Value]) -> u64 {
-    messages.iter().map(|m| 8 + estimate_value_tokens(m)).sum()
+    messages.iter().map(estimate_message_tokens).sum()
 }
 
 /// Fit `messages` into `max_ctx_tokens` (minus `reserve_tokens` for tools + generation).
@@ -1771,6 +1775,9 @@ fn estimate_messages_tokens(messages: &[Value]) -> u64 {
 /// results if needed. NEVER drops the system/opening brief, the latest real user request (ignoring
 /// synthetic screenshot/no-vision notes), or the current active tool-calling round.
 /// Returns a plain error if the brief + latest request + current round still cannot fit.
+///
+/// Multiplicative path: runs every tool round x messages. Tracks token sum incrementally so
+/// trimming and dropping are O(N) instead of O(N^2).
 pub(crate) fn fit_messages_to_context(
     messages: &[Value],
     max_ctx_tokens: u64,
@@ -1779,7 +1786,8 @@ pub(crate) fn fit_messages_to_context(
 ) -> Result<Vec<Value>> {
     let budget = max_ctx_tokens.saturating_sub(reserve_tokens);
     let mut out = messages.to_vec();
-    if estimate_messages_tokens(&out) <= budget {
+    let mut total_tokens = estimate_messages_tokens(&out);
+    if total_tokens <= budget {
         return Ok(out);
     }
 
@@ -1805,30 +1813,30 @@ pub(crate) fn fit_messages_to_context(
     // Pass 1: trim ONLY older tool results (before the current round).
     let latest_user = find_latest_real_user(&out);
     let current_round_start = find_current_round_start(&out, latest_user);
-    for idx in 0..current_round_start {
-        if estimate_messages_tokens(&out) <= budget {
+    for msg in out.iter_mut().take(current_round_start) {
+        if total_tokens <= budget {
             return Ok(out);
         }
-        if out[idx].get("role").and_then(Value::as_str) == Some("tool") {
-            let current_len = out[idx]["content"].as_str().map(str::len).unwrap_or(0);
+        if msg.get("role").and_then(Value::as_str) == Some("tool") {
+            let current_len = msg["content"].as_str().map(str::len).unwrap_or(0);
             if current_len > 80 {
-                out[idx]["content"] = json!("[Earlier tool result trimmed to fit local context]");
+                let before = estimate_message_tokens(msg);
+                msg["content"] = json!("[Earlier tool result trimmed to fit local context]");
+                let after = estimate_message_tokens(msg);
+                total_tokens = total_tokens.saturating_sub(before).saturating_add(after);
             }
         }
     }
-    if estimate_messages_tokens(&out) <= budget {
+    if total_tokens <= budget {
         return Ok(out);
     }
 
     // Pass 2: drop oldest unprotected turns BEFORE the current round (keeping opening brief,
     // system messages, latest real user request, and the entire current round).
+    let mut cur_latest_user = find_latest_real_user(&out);
+    let mut cur_round_start = find_current_round_start(&out, cur_latest_user);
     let mut i = 0;
-    while i < out.len() && estimate_messages_tokens(&out) > budget {
-        let cur_latest_user = find_latest_real_user(&out);
-        let cur_round_start = find_current_round_start(&out, cur_latest_user);
-        if i >= cur_round_start {
-            break;
-        }
+    while i < cur_round_start && total_tokens > budget {
         let protected = i == 0
             || out[i].get("role").and_then(Value::as_str) == Some("system")
             || cur_latest_user == Some(i);
@@ -1837,41 +1845,53 @@ pub(crate) fn fit_messages_to_context(
             continue;
         }
         let role = out[i].get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "assistant" {
+        let removed_count = if role == "assistant" {
             let mut end = i + 1;
             while end < cur_round_start && out[end].get("role").and_then(Value::as_str) == Some("tool") {
                 end += 1;
             }
+            for m in &out[i..end] {
+                total_tokens = total_tokens.saturating_sub(estimate_message_tokens(m));
+            }
             out.drain(i..end);
+            end - i
         } else {
+            total_tokens = total_tokens.saturating_sub(estimate_message_tokens(&out[i]));
             out.remove(i);
+            1
+        };
+        cur_round_start = cur_round_start.saturating_sub(removed_count);
+        if let Some(lu) = cur_latest_user
+            && lu > i
+        {
+            cur_latest_user = Some(lu.saturating_sub(removed_count));
         }
     }
-    if estimate_messages_tokens(&out) <= budget {
+    if total_tokens <= budget {
         return Ok(out);
     }
 
     // Pass 3: if still over budget, shorten (never blank or drop) very long tool results
     // in the current round so the model still sees what just happened.
-    let cur_latest_user = find_latest_real_user(&out);
-    let cur_round_start = find_current_round_start(&out, cur_latest_user);
-    for idx in cur_round_start..out.len() {
-        if estimate_messages_tokens(&out) <= budget {
+    for msg in out.iter_mut().skip(cur_round_start) {
+        if total_tokens <= budget {
             return Ok(out);
         }
-        if out[idx].get("role").and_then(Value::as_str) == Some("tool")
-            && let Some(text) = out[idx]["content"].as_str()
+        if msg.get("role").and_then(Value::as_str) == Some("tool")
+            && let Some(text) = msg["content"].as_str()
             && text.len() > 600
         {
+            let before = estimate_message_tokens(msg);
             let head: String = text.chars().take(500).collect();
-            out[idx]["content"] = json!(format!("{head}\n...[tool output shortened to fit local context]"));
+            msg["content"] = json!(format!("{head}\n...[tool output shortened to fit local context]"));
+            let after = estimate_message_tokens(msg);
+            total_tokens = total_tokens.saturating_sub(before).saturating_add(after);
         }
     }
 
-    let final_est = estimate_messages_tokens(&out);
-    if final_est > budget {
+    if total_tokens > budget {
         bail!(
-            "This prompt is too large for `{model_name}`'s local context (~{final_est} tokens + {reserve_tokens} reserved, limit {max_ctx_tokens}). Start a shorter conversation or switch to a larger model."
+            "This prompt is too large for `{model_name}`'s local context (~{total_tokens} tokens + {reserve_tokens} reserved, limit {max_ctx_tokens}). Start a shorter conversation or switch to a larger model."
         );
     }
     Ok(out)
@@ -2412,10 +2432,10 @@ impl NativeSession {
                         })
                         .await;
                 }
-                (kept, used)
+                (Arc::new(kept), used)
             } else {
                 let used = estimate_value_tokens(&Value::Array(raw_tools.clone()));
-                (raw_tools, used)
+                (Arc::new(raw_tools), used)
             };
 
             for _round in 0..MAX_ROUNDS {
@@ -2431,7 +2451,8 @@ impl NativeSession {
                 } else {
                     self.messages.clone()
                 };
-                let tools = active_tools.clone();
+                // Multiplicative path: tool rounds x 48 JSON schemas. Share via Arc instead of deep-cloning every round.
+                let tools = Arc::clone(&active_tools);
                 let ev_tx = events.clone();
                 let turn_timing = crate::current_turn_timing();
 
@@ -3261,5 +3282,27 @@ mod tests {
         assert_eq!(second.context_length, Some(32768));
         assert_eq!(first.supports_tools, Some(true));
         assert_eq!(hits.load(Ordering::SeqCst), 1, "second probe should hit cache");
+    }
+
+    #[test]
+    fn fit_messages_to_context_trims_incrementally_in_linear_time() {
+        let mut msgs = vec![json!({ "role": "system", "content": "opening brief" })];
+        for i in 0..120 {
+            msgs.push(json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{ "id": format!("c{i}"), "type": "function", "function": { "name": "t", "arguments": "{}" } }]
+            }));
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{i}"),
+                "content": "x".repeat(600)
+            }));
+        }
+        msgs.push(json!({ "role": "user", "content": "latest user request" }));
+        let fitted = fit_messages_to_context(&msgs, 2000, 500, "test-model").unwrap();
+        assert!(estimate_messages_tokens(&fitted) <= 1500);
+        assert_eq!(fitted.first().unwrap()["content"], "opening brief");
+        assert_eq!(fitted.last().unwrap()["content"], "latest user request");
     }
 }

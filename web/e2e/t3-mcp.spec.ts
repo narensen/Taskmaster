@@ -39,7 +39,7 @@ test("MCP discovery requires initialization and a lost response never replays a 
       }
       calls++;
       if (calls === 1) return res.destroy();
-      return respond({ structuredContent: { ok: true, link: "local-test-link" } });
+      return respond({ structuredContent: { ok: true, link: "t3://thread/local" } });
     }
     res.writeHead(404).end();
   });
@@ -54,7 +54,7 @@ test("MCP discovery requires initialization and a lost response never replays a 
     const headers = { authorization: "Bearer " + daemon.token, "content-type": "application/json" };
     const url = daemon.url + "/api/computer/sessions";
     const started = await fetch(url, {
-      method: "POST", headers, body: JSON.stringify({ task: "Open T3", bot_id: "taskmaster-pa" }),
+      method: "POST", headers, body: JSON.stringify({ task: "Show T3 threads", bot_id: "taskmaster-pa" }),
     });
     expect(started.ok).toBeTruthy();
     const { id } = await started.json();
@@ -79,7 +79,7 @@ test("MCP discovery requires initialization and a lost response never replays a 
     });
     expect(await search.json()).toMatchObject({ threads: [{ id: "local", title: "Fixture" }] });
     const workspace = await openWorkspace("done");
-    expect(workspace.final_reply).toContain("Fixture · running");
+    expect(workspace.final_reply).toContain("Fixture — running");
     expect(lists).toBe(1);
     const command = { goal: "Review fixture", thread_id: "local" };
     const uncertain = await post("prompt", command);
@@ -87,7 +87,7 @@ test("MCP discovery requires initialization and a lost response never replays a 
     expect(await uncertain.text()).toContain("Delivery unconfirmed");
     expect(calls).toBe(1);
     const next = await post("prompt", { ...command, goal: "Read the fixture" });
-    expect(await next.json()).toMatchObject({ ok: true, link: "local-test-link" });
+    expect(await next.json()).toMatchObject({ ok: true, link: "t3://thread/local" });
     expect(calls).toBe(2);
 
     tokenExpired = true;

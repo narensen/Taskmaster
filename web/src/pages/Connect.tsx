@@ -1676,7 +1676,7 @@ function T3CodeCard() {
 
   const issue = failure || (!login && info?.connection_error);
   const local = isDesktop() || ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
-  const rejected = issue && issue.includes("rejected the MCP credential");
+  const rejected = issue && issue.includes("not authorized (401)");
   const count = info?.discovered_tools.length ?? 0;
   const connected = !issue && !login && !!info?.mcp_reachable && count > 0;
   const label = login ? "Waiting for approval" : issue ? "Reconnect" : status.error ? "Unavailable"

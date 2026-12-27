@@ -1450,18 +1450,492 @@ fn openai_messages_to_gemini(messages: &[Value]) -> (Option<String>, Vec<Value>)
     (system, contents)
 }
 
+const MAX_KEPT_IMAGE_MESSAGES: usize = 2;
+
+fn is_ollama_profile(profile: &NativeProviderProfile) -> bool {
+    profile.id == "ollama" || profile.base_url.contains(":11434")
+}
+
+fn ollama_root_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
+}
+
+#[derive(Debug, Clone, Default)]
+struct OllamaModelInfo {
+    context_length: Option<u64>,
+    param_count: Option<u64>,
+    supports_vision: Option<bool>,
+    supports_tools: Option<bool>,
+}
+
+fn total_system_ram_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Choose an Ollama `num_ctx` that fits bot prompts (16k-32k) without exceeding the model's
+/// own limit or blowing out VRAM/RAM on modest machines (e.g. 8 GB GPU / 14 GB RAM).
+pub(crate) fn choose_ollama_num_ctx(
+    model_limit: Option<u64>,
+    param_count: Option<u64>,
+    total_ram_bytes: Option<u64>,
+) -> u64 {
+    let ram_gb = total_ram_bytes.map(|b| b / (1024 * 1024 * 1024));
+    let mut target: u64 = match param_count {
+        Some(p) if p <= 5_500_000_000 => 32_768,
+        Some(p) if p <= 9_000_000_000 => {
+            if ram_gb.is_some_and(|gb| gb < 12) { 16_384 } else { 24_576 }
+        }
+        _ => 16_384,
+    };
+    if ram_gb.is_some_and(|gb| gb < 10) {
+        target = target.min(16_384);
+    }
+    match model_limit.filter(|&n| n > 0) {
+        Some(limit) => target.min(limit),
+        None => target,
+    }
+}
+
+fn query_ollama_model_info(base_url: &str, model: &str) -> OllamaModelInfo {
+    let root = ollama_root_url(base_url);
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(500))
+        .timeout(Duration::from_secs(2))
+        .build();
+    let Ok(resp) = agent
+        .post(&format!("{root}/api/show"))
+        .set("Content-Type", "application/json")
+        .send_json(json!({ "model": model }))
+    else {
+        return OllamaModelInfo::default();
+    };
+    let Ok(val) = resp.into_json::<Value>() else {
+        return OllamaModelInfo::default();
+    };
+    let mut info = OllamaModelInfo::default();
+    if let Some(caps) = val.get("capabilities").and_then(Value::as_array) {
+        let cap_strs: Vec<&str> = caps.iter().filter_map(Value::as_str).collect();
+        if !cap_strs.is_empty() {
+            info.supports_vision = Some(cap_strs.iter().any(|c| c.eq_ignore_ascii_case("vision")));
+            info.supports_tools = Some(cap_strs.iter().any(|c| c.eq_ignore_ascii_case("tools")));
+        }
+    }
+    if let Some(mi) = val.get("model_info").and_then(Value::as_object) {
+        info.context_length = mi
+            .iter()
+            .find(|(k, _)| k.ends_with(".context_length"))
+            .and_then(|(_, v)| v.as_u64())
+            .filter(|&n| n > 0);
+        info.param_count = mi
+            .get("general.parameter_count")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+    }
+    info
+}
+
+fn is_image_user_message(msg: &Value) -> bool {
+    msg.get("role").and_then(Value::as_str) == Some("user")
+        && msg
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("image_url")))
+}
+
+/// Attach screenshots returned by MCP tools to `messages`, keeping at most [`MAX_KEPT_IMAGE_MESSAGES`]
+/// image messages for vision models and sending a short text note for non-vision models.
+pub(crate) fn attach_round_images(
+    messages: &mut Vec<Value>,
+    round_images: Vec<(String, String)>,
+    supports_vision: bool,
+) -> Option<Value> {
+    if round_images.is_empty() {
+        return None;
+    }
+    if !supports_vision {
+        let note = json!({
+            "role": "user",
+            "content": "[Screenshot captured, but this local model does not support vision. Rely on the text output from tools.]"
+        });
+        messages.push(note.clone());
+        return Some(note);
+    }
+    // Keep only the newest couple of image messages in the conversation.
+    let existing_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| is_image_user_message(m).then_some(i))
+        .collect();
+    let keep_existing = MAX_KEPT_IMAGE_MESSAGES.saturating_sub(1);
+    if existing_indices.len() > keep_existing {
+        let drop_count = existing_indices.len() - keep_existing;
+        for idx in existing_indices.into_iter().take(drop_count) {
+            messages[idx]["content"] = json!("[Earlier screenshot omitted to keep context fast]");
+        }
+    }
+    let mut parts = vec![json!({
+        "type": "text",
+        "text": "Captured desktop screenshot from the tool call above:"
+    })];
+    let kept: Vec<(String, String)> = if round_images.len() > MAX_KEPT_IMAGE_MESSAGES {
+        round_images[round_images.len() - MAX_KEPT_IMAGE_MESSAGES..].to_vec()
+    } else {
+        round_images
+    };
+    for (mime, data) in kept {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:{mime};base64,{data}") }
+        }));
+    }
+    let msg = json!({
+        "role": "user",
+        "content": parts,
+    });
+    messages.push(msg.clone());
+    Some(msg)
+}
+
+fn estimate_value_tokens(val: &Value) -> u64 {
+    match val {
+        Value::String(s) => (s.len() as u64).div_ceil(3),
+        Value::Array(arr) => arr
+            .iter()
+            .map(|item| {
+                if item.get("type").and_then(Value::as_str) == Some("image_url") {
+                    768
+                } else {
+                    estimate_value_tokens(item)
+                }
+            })
+            .sum(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                if k == "images" {
+                    v.as_array().map(|a| a.len() as u64 * 768).unwrap_or(0)
+                } else {
+                    (k.len() as u64).div_ceil(3) + estimate_value_tokens(v)
+                }
+            })
+            .sum(),
+        _ => 2,
+    }
+}
+
+fn estimate_messages_tokens(messages: &[Value]) -> u64 {
+    messages.iter().map(|m| 8 + estimate_value_tokens(m)).sum()
+}
+
+/// Fit `messages` into `max_ctx_tokens` (minus `reserve_tokens` for tools + generation).
+/// Trims old tool results first, then drops old turns, NEVER dropping the system/opening brief
+/// or the latest user message. Returns a plain error if the brief + latest message still cannot fit.
+pub(crate) fn fit_messages_to_context(
+    messages: &[Value],
+    max_ctx_tokens: u64,
+    reserve_tokens: u64,
+    model_name: &str,
+) -> Result<Vec<Value>> {
+    let budget = max_ctx_tokens.saturating_sub(reserve_tokens);
+    let mut out = messages.to_vec();
+    if estimate_messages_tokens(&out) <= budget {
+        return Ok(out);
+    }
+
+    // Protected indices: system messages, index 0 (opening brief), and the latest user message.
+    let latest_user_idx = out
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user") && !is_image_user_message(m))
+        .or_else(|| out.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")));
+    let is_protected = |idx: usize, m: &Value| -> bool {
+        idx == 0
+            || m.get("role").and_then(Value::as_str) == Some("system")
+            || latest_user_idx == Some(idx)
+    };
+
+    // Pass 1: trim old tool results first (oldest to newest), leaving the newest couple intact if possible.
+    let tool_indices: Vec<usize> = out
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.get("role").and_then(Value::as_str) == Some("tool")).then_some(i))
+        .collect();
+    for idx in tool_indices {
+        if estimate_messages_tokens(&out) <= budget {
+            return Ok(out);
+        }
+        let current_len = out[idx]["content"].as_str().map(str::len).unwrap_or(0);
+        if current_len > 80 {
+            out[idx]["content"] = json!("[Earlier tool result trimmed to fit local context]");
+        }
+    }
+    if estimate_messages_tokens(&out) <= budget {
+        return Ok(out);
+    }
+
+    // Pass 2: drop oldest unprotected turns (assistant + its following tool results together).
+    let mut i = 0;
+    while i < out.len() && estimate_messages_tokens(&out) > budget {
+        let cur_latest_user = out
+            .iter()
+            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user") && !is_image_user_message(m))
+            .or_else(|| out.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")));
+        let protected = i == 0
+            || out[i].get("role").and_then(Value::as_str) == Some("system")
+            || cur_latest_user == Some(i);
+        if protected {
+            i += 1;
+            continue;
+        }
+        let role = out[i].get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" {
+            let mut end = i + 1;
+            while end < out.len() && out[end].get("role").and_then(Value::as_str) == Some("tool") {
+                end += 1;
+            }
+            out.drain(i..end);
+        } else {
+            out.remove(i);
+        }
+    }
+
+    let _ = is_protected;
+    let final_est = estimate_messages_tokens(&out);
+    if final_est > budget {
+        bail!(
+            "This prompt is too large for `{model_name}`'s local context (~{final_est} tokens, limit {max_ctx_tokens}). Start a shorter conversation or switch to a larger model."
+        );
+    }
+    Ok(out)
+}
+
+/// Convert internal OpenAI-format messages into Ollama's native `/api/chat` message list.
+pub(crate) fn openai_messages_to_ollama(messages: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        let role = m["role"].as_str().unwrap_or("user");
+        match role {
+            "system" => {
+                if let Some(s) = m["content"].as_str() {
+                    out.push(json!({ "role": "system", "content": s }));
+                }
+            }
+            "user" => {
+                if let Some(s) = m["content"].as_str() {
+                    out.push(json!({ "role": "user", "content": s }));
+                } else if let Some(arr) = m["content"].as_array() {
+                    let mut texts = Vec::new();
+                    let mut images = Vec::new();
+                    for part in arr {
+                        match part["type"].as_str() {
+                            Some("text") => {
+                                if let Some(t) = part["text"].as_str() {
+                                    texts.push(t.to_string());
+                                }
+                            }
+                            Some("image_url") => {
+                                if let Some(url) = part.pointer("/image_url/url").and_then(Value::as_str) {
+                                    let b64 = url
+                                        .split_once("base64,")
+                                        .map(|(_, data)| data)
+                                        .unwrap_or(url);
+                                    if !b64.is_empty() {
+                                        images.push(Value::String(b64.to_string()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut obj = json!({ "role": "user", "content": texts.join("\n") });
+                    if !images.is_empty() {
+                        obj["images"] = Value::Array(images);
+                    }
+                    out.push(obj);
+                }
+            }
+            "assistant" => {
+                let mut obj = json!({
+                    "role": "assistant",
+                    "content": m["content"].as_str().unwrap_or(""),
+                });
+                if let Some(tcs) = m["tool_calls"].as_array()
+                    && !tcs.is_empty()
+                {
+                    let ollama_calls: Vec<Value> = tcs
+                        .iter()
+                        .map(|tc| {
+                            let name = tc["function"]["name"].as_str().unwrap_or("");
+                            let args_val: Value = match &tc["function"]["arguments"] {
+                                Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                                other if other.is_object() => other.clone(),
+                                _ => json!({}),
+                            };
+                            json!({
+                                "function": {
+                                    "name": name,
+                                    "arguments": args_val,
+                                }
+                            })
+                        })
+                        .collect();
+                    obj["tool_calls"] = Value::Array(ollama_calls);
+                }
+                out.push(obj);
+            }
+            "tool" => {
+                out.push(json!({
+                    "role": "tool",
+                    "content": m["content"].as_str().unwrap_or(""),
+                }));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Apply one NDJSON chunk from Ollama's `/api/chat` stream into [`StreamTurn`].
+fn apply_ollama_chat_chunk(
+    chunk: &Value,
+    turn: &mut StreamTurn,
+    call_seq: &mut usize,
+    events: &mpsc::Sender<HarnessEvent>,
+) -> Result<bool> {
+    if let Some(err) = chunk.get("error").and_then(Value::as_str)
+        && !err.trim().is_empty()
+    {
+        bail!("Ollama error: {err}");
+    }
+    if turn.model.is_none()
+        && let Some(m) = chunk.get("model").and_then(Value::as_str)
+        && !m.trim().is_empty()
+    {
+        turn.model = Some(m.to_string());
+    }
+    if let Some(msg) = chunk.get("message") {
+        if let Some(thinking) = msg.get("thinking").and_then(Value::as_str)
+            && !thinking.is_empty()
+        {
+            let _ = events.blocking_send(HarnessEvent::Thought { text: thinking.to_string() });
+        }
+        if let Some(content) = msg.get("content").and_then(Value::as_str)
+            && !content.is_empty()
+        {
+            turn.text.push_str(content);
+            let _ = events.blocking_send(HarnessEvent::Text { text: content.to_string() });
+        }
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                *call_seq += 1;
+                let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("").to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let args = match tc.pointer("/function/arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_string(),
+                };
+                let id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("ollama_call_{}", *call_seq));
+                turn.tool_calls.push(PendingCall { id, name, arguments: args });
+            }
+        }
+    }
+    if chunk.get("done").and_then(Value::as_bool) == Some(true) {
+        if let Some(p) = chunk.get("prompt_eval_count").and_then(Value::as_u64) {
+            turn.usage.input = p;
+        }
+        if let Some(c) = chunk.get("prompt_eval_cached_count").and_then(Value::as_u64) {
+            turn.usage.cache_read = c;
+        }
+        if let Some(e) = chunk.get("eval_count").and_then(Value::as_u64) {
+            turn.usage.output = e;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn format_ureq_error(provider: &str, err: ureq::Error) -> anyhow::Error {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            let brief: String = body.trim().chars().take(400).collect();
+            if brief.is_empty() {
+                anyhow::anyhow!("{provider} HTTP {code}")
+            } else {
+                anyhow::anyhow!("{provider} HTTP {code}: {brief}")
+            }
+        }
+        other => anyhow::anyhow!("{provider} HTTP error: {other}"),
+    }
+}
+
 fn stream_one_round_blocking(
     profile: &NativeProviderProfile,
     api_key: Option<&str>,
     model: &str,
     messages: &[Value],
     tools: &[Value],
+    num_ctx: Option<u64>,
     events: &mpsc::Sender<HarnessEvent>,
 ) -> Result<StreamTurn> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .build();
+
+    if profile.kind == NativeProviderKind::OpenAiCompat && is_ollama_profile(profile) {
+        let root = ollama_root_url(&profile.base_url);
+        let url = format!("{root}/api/chat");
+        let ollama_msgs = openai_messages_to_ollama(messages);
+        let mut body = json!({
+            "model": model,
+            "messages": ollama_msgs,
+            "stream": true,
+        });
+        if let Some(ctx) = num_ctx {
+            body["options"] = json!({ "num_ctx": ctx });
+        }
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools.to_vec());
+        }
+        let mut req = agent.post(&url).set("Content-Type", "application/json");
+        if let Some(key) = api_key {
+            req = req.set("Authorization", &format!("Bearer {key}"));
+        }
+        for (k, v) in &profile.extra_headers {
+            req = req.set(k, v);
+        }
+        let resp = req.send_json(&body).map_err(|e| format_ureq_error(&profile.name, e))?;
+        let mut turn = StreamTurn::default();
+        let mut call_seq = 0usize;
+        let reader = BufReader::new(resp.into_reader());
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else { continue };
+            if apply_ollama_chat_chunk(&chunk, &mut turn, &mut call_seq, events)? {
+                break;
+            }
+        }
+        return Ok(turn);
+    }
 
     match profile.kind {
         NativeProviderKind::OpenAiCompat => {
@@ -1484,7 +1958,7 @@ fn stream_one_round_blocking(
             for (k, v) in &profile.extra_headers {
                 req = req.set(k, v);
             }
-            let resp = req.send_json(&body).map_err(|e| anyhow::anyhow!("{} HTTP error: {e}", profile.name))?;
+            let resp = req.send_json(&body).map_err(|e| format_ureq_error(&profile.name, e))?;
             let mut turn = StreamTurn::default();
             let mut pending: BTreeMap<usize, PendingCall> = BTreeMap::new();
             let reader = BufReader::new(resp.into_reader());
@@ -1693,6 +2167,9 @@ pub struct NativeSession {
     tools: Vec<Value>,
     gate: Arc<dyn PermissionGate>,
     messages: Vec<Value>,
+    num_ctx: Option<u64>,
+    supports_vision: Option<bool>,
+    supports_tools: Option<bool>,
 }
 
 impl NativeSession {
@@ -1712,17 +2189,30 @@ impl NativeSession {
             let mut denied: u32 = 0;
             let mut requests: u32 = 0;
 
+            let active_tools = if self.supports_tools == Some(false) {
+                Vec::new()
+            } else {
+                self.tools.clone()
+            };
+            let tools_tokens = estimate_value_tokens(&Value::Array(active_tools.clone()));
+
             for _round in 0..MAX_ROUNDS {
                 requests += 1;
                 let profile = self.profile.clone();
                 let key = self.api_key.clone();
                 let model = self.model.clone();
-                let msgs = self.messages.clone();
-                let tools = self.tools.clone();
+                let num_ctx = self.num_ctx;
+                let msgs = if let Some(ctx) = num_ctx {
+                    let reserve = (tools_tokens + 1024).min(ctx / 2);
+                    fit_messages_to_context(&self.messages, ctx, reserve, &model)?
+                } else {
+                    self.messages.clone()
+                };
+                let tools = active_tools.clone();
                 let ev_tx = events.clone();
 
                 let turn = tokio::task::spawn_blocking(move || {
-                    stream_one_round_blocking(&profile, key.as_deref(), &model, &msgs, &tools, &ev_tx)
+                    stream_one_round_blocking(&profile, key.as_deref(), &model, &msgs, &tools, num_ctx, &ev_tx)
                 })
                 .await
                 .context("native agent HTTP thread panicked")??;
@@ -1768,6 +2258,7 @@ impl NativeSession {
                     "tool_calls": assistant_calls,
                 }));
 
+                let mut round_images: Vec<(String, String)> = Vec::new();
                 for (i, tc) in turn.tool_calls.into_iter().enumerate() {
                     let call_id = if tc.id.is_empty() { format!("call_{requests}_{i}") } else { tc.id };
                     let parsed_args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
@@ -1804,8 +2295,11 @@ impl NativeSession {
                             denied += 1;
                             "permission denied".to_string()
                         } else if let Some(dict) = &self.dictionary {
-                            match crate::openrouter::call_mcp_tool_pub(dict, &tc.name, parsed_args).await {
-                                Ok(reply) => reply,
+                            match crate::openrouter::call_mcp_tool_reply_pub(dict, &tc.name, parsed_args).await {
+                                Ok(reply) => {
+                                    round_images.extend(reply.images);
+                                    reply.text
+                                }
                                 Err(err) => format!("error: {err:#}"),
                             }
                         } else {
@@ -1841,6 +2335,12 @@ impl NativeSession {
                         "tool_call_id": call_id,
                         "content": clipped,
                     }));
+                }
+                if !round_images.is_empty() {
+                    let can_see = self.supports_vision != Some(false);
+                    if let Some(img_msg) = attach_round_images(&mut self.messages, round_images, can_see) {
+                        append_session_message(&self.sessions_dir, &self.session_id, &img_msg);
+                    }
                 }
             }
             bail!("{} exceeded {MAX_ROUNDS} tool-calling rounds", self.profile.name);
@@ -1937,6 +2437,18 @@ impl Harness for NativeAgent {
             .send(HarnessEvent::ModelSelected { requested: task.model.clone(), used: model.clone() })
             .await;
 
+        let (num_ctx, supports_vision, supports_tools) = if is_ollama_profile(&self.profile) {
+            let base = self.profile.base_url.clone();
+            let m = model.clone();
+            let info = tokio::task::spawn_blocking(move || query_ollama_model_info(&base, &m))
+                .await
+                .unwrap_or_default();
+            let ctx = choose_ollama_num_ctx(info.context_length, info.param_count, total_system_ram_bytes());
+            (Some(ctx), info.supports_vision, info.supports_tools)
+        } else {
+            (None, None, None)
+        };
+
         let mut session = NativeSession {
             session_id,
             sessions_dir: self.sessions_dir.clone(),
@@ -1951,6 +2463,9 @@ impl Harness for NativeAgent {
             tools,
             gate,
             messages: Vec::new(),
+            num_ctx,
+            supports_vision,
+            supports_tools,
         };
         let brief = task.framed_brief_for("run_code");
         session.push_and_persist(json!({ "role": "user", "content": brief }));
@@ -2001,6 +2516,18 @@ impl Harness for NativeAgent {
             .send(HarnessEvent::SessionStarted { session_id: session_id.to_string() })
             .await;
 
+        let (num_ctx, supports_vision, supports_tools) = if is_ollama_profile(&self.profile) {
+            let base = self.profile.base_url.clone();
+            let m = model.clone();
+            let info = tokio::task::spawn_blocking(move || query_ollama_model_info(&base, &m))
+                .await
+                .unwrap_or_default();
+            let ctx = choose_ollama_num_ctx(info.context_length, info.param_count, total_system_ram_bytes());
+            (Some(ctx), info.supports_vision, info.supports_tools)
+        } else {
+            (None, None, None)
+        };
+
         let mut session = NativeSession {
             session_id: session_id.to_string(),
             sessions_dir: self.sessions_dir.clone(),
@@ -2015,6 +2542,9 @@ impl Harness for NativeAgent {
             tools,
             gate,
             messages: prior,
+            num_ctx,
+            supports_vision,
+            supports_tools,
         };
         session.push_and_persist(json!({ "role": "user", "content": prompt }));
         let res = session.run_turn(events, task.timeout).await;
@@ -2233,5 +2763,114 @@ mod tests {
         assert_eq!(parsed["stdout"], "hello world");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ollama_num_ctx_respects_model_limit_and_memory() {
+        let ram_14gb = Some(14 * 1024 * 1024 * 1024);
+        assert_eq!(choose_ollama_num_ctx(Some(262_144), Some(4_200_000_000), ram_14gb), 32_768);
+        assert_eq!(choose_ollama_num_ctx(Some(16_384), Some(4_200_000_000), ram_14gb), 16_384);
+        assert_eq!(choose_ollama_num_ctx(Some(32_768), Some(7_600_000_000), ram_14gb), 24_576);
+        assert_eq!(choose_ollama_num_ctx(Some(32_768), Some(7_600_000_000), Some(8 * 1024 * 1024 * 1024)), 16_384);
+    }
+
+    #[test]
+    fn vision_images_pass_through_capped_and_non_vision_gets_text_note() {
+        let mut msgs = vec![json!({ "role": "user", "content": "brief" })];
+        attach_round_images(&mut msgs, vec![("image/jpeg".into(), "IMG1".into())], true);
+        attach_round_images(&mut msgs, vec![("image/jpeg".into(), "IMG2".into())], true);
+        attach_round_images(&mut msgs, vec![("image/jpeg".into(), "IMG3".into())], true);
+
+        let image_msgs: Vec<&Value> = msgs.iter().filter(|m| is_image_user_message(m)).collect();
+        assert_eq!(image_msgs.len(), 2, "must keep at most the newest 2 screenshot messages");
+        assert_eq!(msgs[1]["content"], "[Earlier screenshot omitted to keep context fast]");
+
+        // Ollama conversion turns data URI into raw base64 `images` array.
+        let ollama = openai_messages_to_ollama(&msgs);
+        let last = ollama.last().unwrap();
+        assert_eq!(last["images"], json!(["IMG3"]));
+
+        // Non-vision model receives a short text note instead of base64 image data.
+        let mut no_vis = vec![json!({ "role": "user", "content": "brief" })];
+        attach_round_images(&mut no_vis, vec![("image/png".into(), "SECRET_B64".into())], false);
+        assert!(!is_image_user_message(no_vis.last().unwrap()));
+        let text = no_vis.last().unwrap()["content"].as_str().unwrap();
+        assert!(text.contains("does not support vision"));
+        assert!(!text.contains("SECRET_B64"));
+    }
+
+    #[test]
+    fn ollama_chat_chunk_parses_thinking_text_tool_calls_and_usage() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut turn = StreamTurn::default();
+        let mut seq = 0;
+        let done1 = apply_ollama_chat_chunk(
+            &json!({
+                "model": "qwen3.5:4b",
+                "message": {
+                    "role": "assistant",
+                    "thinking": "checking files",
+                    "content": "Let me look.",
+                    "tool_calls": [{ "function": { "name": "read_file", "arguments": { "path": "README.md" } } }]
+                },
+                "done": false
+            }),
+            &mut turn,
+            &mut seq,
+            &tx,
+        )
+        .unwrap();
+        assert!(!done1);
+        let done2 = apply_ollama_chat_chunk(
+            &json!({ "done": true, "prompt_eval_count": 5120, "eval_count": 42 }),
+            &mut turn,
+            &mut seq,
+            &tx,
+        )
+        .unwrap();
+        assert!(done2);
+        assert_eq!(turn.text, "Let me look.");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "read_file");
+        assert!(turn.tool_calls[0].arguments.contains("README.md"));
+        assert_eq!(turn.usage.input, 5120);
+        assert_eq!(turn.usage.output, 42);
+        drop(tx);
+        let mut saw_thought = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, HarnessEvent::Thought { text } if text == "checking files") {
+                saw_thought = true;
+            }
+        }
+        assert!(saw_thought);
+    }
+
+    #[test]
+    fn context_trimming_trims_old_tool_results_then_turns_and_keeps_brief_and_latest() {
+        let big_tool = "x".repeat(3000);
+        let old_turn = "y".repeat(1200);
+        let msgs = vec![
+            json!({ "role": "user", "content": "SYSTEM BRIEF MUST STAY" }),
+            json!({ "role": "user", "content": old_turn }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "t", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": big_tool }),
+            json!({ "role": "user", "content": "LATEST QUESTION MUST STAY" }),
+        ];
+
+        // Budget tight enough to require trimming tool result, then dropping old turn, while keeping brief + latest.
+        let fitted = fit_messages_to_context(&msgs, 300, 50, "qwen3.5:4b").unwrap();
+        assert_eq!(fitted.first().unwrap()["content"], "SYSTEM BRIEF MUST STAY");
+        assert_eq!(fitted.last().unwrap()["content"], "LATEST QUESTION MUST STAY");
+        assert!(fitted.len() < msgs.len());
+
+        // When only tool results need trimming, turns stay intact and tool content is replaced.
+        let fitted_tools_only = fit_messages_to_context(&msgs, 700, 50, "qwen3.5:4b").unwrap();
+        assert_eq!(fitted_tools_only.len(), msgs.len());
+        assert_eq!(fitted_tools_only[3]["content"], "[Earlier tool result trimmed to fit local context]");
+
+        // When even brief + latest cannot fit, return a plain error.
+        let huge = vec![json!({ "role": "user", "content": "z".repeat(10_000) })];
+        let err = fit_messages_to_context(&huge, 500, 100, "qwen3.5:4b").unwrap_err().to_string();
+        assert!(err.contains("too large") && err.contains("qwen3.5:4b"));
     }
 }

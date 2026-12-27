@@ -1439,9 +1439,9 @@ fn tool_json(entry: &CachedToolEntry) -> Value {
     let t = &entry.tool;
     let mut desc = format!("[MCP:{}] {}", entry.server, t.description);
     if entry.require_approval {
-        desc.push_str(" (approval)");
+        desc.push_str(" (requires approval)");
     }
-    let obj_raw = json!({
+    let mut obj = json!({
         "name": format!("mcp_{}__{}", entry.server, t.name),
         "description": desc,
         "inputSchema": if t.input_schema.is_object() {
@@ -1450,7 +1450,6 @@ fn tool_json(entry: &CachedToolEntry) -> Value {
             json!({ "type": "object", "properties": {} })
         }
     });
-    let mut obj = crate::computer_team::compact_tool_schema(obj_raw);
     if let Some(ref ann) = t.annotations {
         obj.as_object_mut().unwrap().insert("annotations".into(), json!(ann));
     }

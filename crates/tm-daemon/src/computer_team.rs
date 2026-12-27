@@ -718,9 +718,8 @@ pub fn save_computer_settings_at(path: &std::path::Path, cfg: ComputerSettings) 
     Ok(clean)
 }
 
-/// Whether a turn needs live desktop / Chrome CDP / Dexter / playbook probes before spawning.
-/// Plain questions ("what is 2+2") skip all pre-spawn GUI/browser probes; if the bot later
-/// invokes a desktop or browser tool, `call_on_computer` starts the virtual computer lazily.
+/// Whether the prompt should describe this computer: its apps, front window and open tabs.
+/// A plain question ("what is 2+2") goes without; the bot can still look by itself.
 pub(crate) fn task_needs_live_desktop_probe(task: &str, has_attachments: bool) -> bool {
     crate::bot_cards::triage_needs_background_job(task, has_attachments)
 }
@@ -1483,13 +1482,13 @@ impl ComputerTeamManager {
     fn persist_history(&self) {
         let Some(ref path) = self.history_path else { return };
         self.saved_at.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
+        let mut cache = self.persisted_cache.lock().unwrap();
         let order = self.order.lock().unwrap().clone();
         let now = unix_now();
         // Multiplicative path: persist_history (turn start/end + every 5s of steps) x MAX_SESSIONS.
         // Serialize and regex-redact only sessions whose revision or structural fingerprint changed
         // since the previous save (O(dirty) instead of O(history) redactions per save).
         let revs = self.session_revs.lock().unwrap().clone();
-        let mut cache = self.persisted_cache.lock().unwrap();
         cache.retain(|id, _| order.iter().any(|o| o == id));
         let mut sessions = self.sessions.lock().unwrap();
         let mut dirty: Vec<(usize, String, u64, u64, ComputerSession)> = Vec::new();
@@ -1522,11 +1521,12 @@ impl ComputerTeamManager {
                 list[idx] = val;
             }
         }
-        drop(cache);
         let value = Value::Array(list);
         if let Err(err) = crate::log::write_private_json(path, &value) {
             crate::log::note(&format!("computer: could not save the conversation history: {err:#}"));
         }
+        // Held until the file is written, so a save from another thread cannot put older history back.
+        drop(cache);
     }
 
     fn persist_history_background(self: &Arc<Self>) {
@@ -3766,8 +3766,9 @@ impl ComputerTeamManager {
         let terminal_enabled =
             !t3_turn && comp_settings.allow_terminal && (computer_desktop_enabled || bot.has_capability("code"));
         let wants_live_probe = task_needs_live_desktop_probe(&task, !attachments.is_empty());
-        let check_cdp = wants_live_probe
-            && (computer_desktop_enabled || bot.has_capability("browser") || bot.has_capability("meet"));
+        // One look off the async thread. The answer decides which tools the prompt names, so a turn
+        // must not leave it out: the opening prompt would change from one turn to the next.
+        let check_cdp = computer_desktop_enabled || bot.has_capability("browser") || bot.has_capability("meet");
         let has_virtual = crate::virtual_desktop::active_virtual_display().is_some();
 
         // Run Desk::open (SQLite + TCP bind) concurrently with off-thread context probes
@@ -3789,8 +3790,9 @@ impl ComputerTeamManager {
                 "Current local time: {}",
                 crate::scheduler::format_local_clock(&clock)
             )];
-            let mut cdp_up = false;
-            if check_cdp {
+            let port = crate::virtual_desktop::virtual_cdp_port();
+            let cdp_up = check_cdp && crate::browser_cdp::is_cdp_reachable(port);
+            if check_cdp && wants_live_probe {
                 parts.push(crate::computer_platform::laptop_reach_summary().to_string());
                 if !has_virtual
                     && computer_desktop_enabled
@@ -3799,8 +3801,6 @@ impl ComputerTeamManager {
                 {
                     parts.push(win_summary);
                 }
-                let port = crate::virtual_desktop::virtual_cdp_port();
-                cdp_up = crate::browser_cdp::is_cdp_reachable(port);
                 if cdp_up
                     && let Ok(tabs) = crate::browser_cdp::list_page_targets(port)
                     && !tabs.is_empty()
@@ -3818,16 +3818,8 @@ impl ComputerTeamManager {
                 }
             }
             let live_desktop_ctx = format!("\n\nRUNTIME CONTEXT:\n{}", parts.join("\n"));
-            let dexter_available = if wants_live_probe && computer_desktop_enabled {
-                dexter_available_cached()
-            } else {
-                false
-            };
-            let playbook_block = if wants_live_probe {
-                crate::computer_logs::format_relevant_playbooks(&probe_task, &live_desktop_ctx)
-            } else {
-                String::new()
-            };
+            let dexter_available = computer_desktop_enabled && dexter_available_cached();
+            let playbook_block = crate::computer_logs::format_relevant_playbooks(&probe_task, &live_desktop_ctx);
             // Resolve and deliver pinned Bot skills + `$skill` + auto-matched skills into scratch.
             let mut active_skill_names: Vec<String> = probe_bot_skills;
             for s in crate::skills::asked_for(&probe_task) {
@@ -3835,11 +3827,9 @@ impl ComputerTeamManager {
                     active_skill_names.push(s);
                 }
             }
-            if wants_live_probe {
-                for s in crate::skills::auto_match_prompt(&probe_project, &probe_task) {
-                    if !active_skill_names.contains(&s) {
-                        active_skill_names.push(s);
-                    }
+            for s in crate::skills::auto_match_prompt(&probe_project, &probe_task) {
+                if !active_skill_names.contains(&s) {
+                    active_skill_names.push(s);
                 }
             }
             let delivered_skills = if active_skill_names.is_empty() {
@@ -5268,153 +5258,6 @@ fn report_milestone_tool() -> Value {
     })
 }
 
-/// Compact a tool's descriptions without dropping any tool, parameter, type, required field,
-/// enum, range, or constraint. Keeps every schema strict-Gemini valid.
-pub(crate) fn compact_tool_schema(mut tool: Value) -> Value {
-    if let Some(desc) = tool.get("description").and_then(Value::as_str) {
-        let short = compact_description(desc, 85, true);
-        if !short.is_empty() {
-            tool["description"] = Value::String(short);
-        }
-    }
-    if let Some(schema) = tool.get_mut("inputSchema") {
-        compact_schema_node(schema, 0);
-    }
-    tool
-}
-
-fn has_constraint_signal(desc: &str) -> bool {
-    let low = desc.to_ascii_lowercase();
-    low.contains("default")
-        || low.contains("0-1000")
-        || low.contains("0–1000")
-        || low.contains("hh:mm")
-        || low.contains("iso")
-        || low.contains("json")
-        || low.contains("base64")
-        || low.contains("<= ")
-        || low.contains("<=")
-        || low.contains(">=")
-        || low.contains("ms")
-        || low.contains("sec")
-        || low.contains("px")
-        || low.contains("max ")
-        || low.contains("min ")
-        || low.contains("must ")
-        || low.contains("only ")
-        || low.contains("..")
-}
-
-fn compact_schema_node(node: &mut Value, depth: usize) {
-    let Some(obj) = node.as_object_mut() else {
-        return;
-    };
-    if depth > 0 {
-        let has_enum = obj.contains_key("enum");
-        if let Some(desc) = obj.get("description").and_then(Value::as_str).map(str::to_string) {
-            if has_enum {
-                // Enum values are self-documenting; only keep a default hint if present.
-                if let Some(def) = extract_default_hint(&desc) {
-                    obj.insert("description".into(), Value::String(def));
-                } else {
-                    obj.remove("description");
-                }
-            } else if has_constraint_signal(&desc) {
-                let short = compact_description(&desc, 36, true);
-                if short.is_empty() {
-                    obj.remove("description");
-                } else {
-                    obj.insert("description".into(), Value::String(short));
-                }
-            } else {
-                // Property name + type + parent tool description already define self-explanatory fields.
-                obj.remove("description");
-            }
-        }
-    }
-    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
-        for (_k, v) in props.iter_mut() {
-            compact_schema_node(v, depth + 1);
-        }
-    }
-    if let Some(items) = obj.get_mut("items") {
-        compact_schema_node(items, depth + 1);
-    }
-}
-
-fn extract_default_hint(desc: &str) -> Option<String> {
-    let low = desc.to_ascii_lowercase();
-    let idx = low.find("default")?;
-    let tail = &desc[idx..];
-    let end = tail
-        .find([')', '.', ';', ','])
-        .unwrap_or(tail.len())
-        .min(28);
-    let hint = tail[..end].trim();
-    (!hint.is_empty()).then(|| hint.to_string())
-}
-
-fn compact_description(raw: &str, max_chars: usize, strip_parens: bool) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut s = collapsed.trim().to_string();
-    if strip_parens && s.len() > max_chars {
-        // Drop long parenthetical examples like "(e.g. ...)" while keeping short default/range notes.
-        let mut out = String::with_capacity(s.len());
-        let mut rest = s.as_str();
-        while let Some(open) = rest.find('(') {
-            out.push_str(&rest[..open]);
-            let after = &rest[open + 1..];
-            if let Some(close) = after.find(')') {
-                let inner = &after[..close];
-                let keep = inner.len() <= 24
-                    && (inner.to_ascii_lowercase().contains("default")
-                        || inner.contains("..")
-                        || inner.contains('-'));
-                if keep {
-                    out.push('(');
-                    out.push_str(inner);
-                    out.push(')');
-                }
-                rest = &after[close + 1..];
-            } else {
-                out.push_str(&rest[open..]);
-                rest = "";
-                break;
-            }
-        }
-        out.push_str(rest);
-        s = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    }
-    if s.chars().count() <= max_chars {
-        return s;
-    }
-    // Prefer ending at the first sentence boundary if it's informative.
-    if let Some(dot) = s.find(". ")
-        && dot >= 20
-        && dot < max_chars
-    {
-        return s[..=dot].to_string();
-    }
-    // Otherwise truncate cleanly at a word boundary.
-    let mut end = 0;
-    for (idx, ch) in s.char_indices() {
-        if idx > max_chars {
-            break;
-        }
-        if ch.is_whitespace() {
-            end = idx;
-        }
-    }
-    let cut = if end >= 16 { &s[..end] } else {
-        let mut b = max_chars.min(s.len());
-        while b > 0 && !s.is_char_boundary(b) {
-            b -= 1;
-        }
-        &s[..b]
-    };
-    cut.trim_end_matches([' ', ',', ';', ':', '-', '(', '[']).to_string()
-}
-
 /// Wraps a session's tool extensions so a queued steer rides along with the next tool
 /// result: the worker reads it mid-run, without a restart.
 struct SteerAware {
@@ -5428,9 +5271,7 @@ struct SteerAware {
 #[async_trait::async_trait]
 impl Extension for SteerAware {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        crate::virtual_desktop::with_target_sync(self.target(), || {
-            self.inner.tools(grant).into_iter().map(compact_tool_schema).collect()
-        })
+        crate::virtual_desktop::with_target_sync(self.target(), || self.inner.tools(grant))
     }
 
     /// Every tool call of the bot and its specialists comes through here, on a request of its own,
@@ -5462,9 +5303,7 @@ pub(crate) struct OnComputer {
 #[async_trait::async_trait]
 impl Extension for OnComputer {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        crate::virtual_desktop::with_target_sync(self.target.clone(), || {
-            self.inner.tools(grant).into_iter().map(compact_tool_schema).collect()
-        })
+        crate::virtual_desktop::with_target_sync(self.target.clone(), || self.inner.tools(grant))
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
@@ -6619,7 +6458,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
 
     let terminal_tool_doc = if p.terminal_enabled {
         format!(
-            "\n- Terminal: `{use_terminal_tool}` FIRST for CLI/install/script tasks (pass `--yes`/`-y`; never open GUI terminal). Sensitive commands auto-confirm."
+            "\n- Terminal: `{use_terminal_tool}` FIRST for CLI/install/script tasks (pass `--yes`/`-y`; never open GUI terminal). Sensitive commands ask the user for approval by themselves."
         )
     } else {
         String::new()
@@ -6749,9 +6588,10 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
          1. MCP discovery: tools appear directly ({named_tools}) or prefixed (`taskmaster__*`/`mcp__taskmaster__*`/`mcp_taskmaster_*`/`taskmaster_*`). If deferred, call `search_tool` once for `taskmaster`; do not re-search missing names.\n\
          2. Clean replies: keep reasoning brief and plain-English; NEVER expose internal tool names, raw coordinates, or internal IDs (`rt-...`, `comp-...`, `doc_id`) in final replies.\n\
          3. Truthful & calibrated: report only outputs, files, and results you actually observed; state caveats on uncertain or external outcomes, flag items to verify, and acknowledge corrections.\n\
-         4. Thorough & autonomous: exhaust every available avenue (web search angles, page fetches, and browser/apps when enabled) before reporting 'not found'; finish whole lists; pick smart defaults without asking trivial questions.\n\
+         4. Thorough & autonomous: exhaust every available avenue (web search angles, page fetches, and browser/apps when enabled) before reporting 'not found'; finish whole lists; pick smart defaults without asking trivial questions or permission for normal research steps.\n\
          5. Safety & handoffs: {approval_rule} At sign-in pages, multi-account choosers, 2FA, CAPTCHA, or payment steps, call `request_human_intervention` once (`login`/`captcha`/`payment`) and wait — never inspect browser profiles or cookies to guess accounts. Never create unprompted recurring routines (`routine_offer` first).\n\
-         6. Goal check & evidence: complete every part of the request; inspect the resulting state (screen, page, saved artifact, receipt, or tool result) before finishing — a click, draft, plan, or screenshot alone is not proof. Never repeat an uncertain send, purchase, deletion, or submission. If blocked or unable to verify, call `request_human_intervention`. Stop once the result answers the request."
+         6. Goal check & evidence: complete every part of the request; inspect the resulting state (screen, page, saved artifact, receipt, or tool result) before finishing — a click, draft, plan, or screenshot alone is not proof. Never repeat an uncertain send, purchase, deletion, or submission. If blocked or unable to verify, call `request_human_intervention`. Stop once the result answers the request; do not look again to confirm what you already read.\n\
+         7. If a tool result ends with `USER STEER`, follow it from your next step without restarting."
     );
 
     let stable_prefix = format!(
@@ -6767,7 +6607,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
     );
 
     let job_rules = if p.is_background_job {
-        "\n\nBACKGROUND JOB RULES:\n- Call `report_milestone` (2-6 words) when a major stage ends, alongside your next tool call (skip for quick lookups).\n- If a tool result ends with `USER STEER`, follow it from your next step without restarting."
+        "\n\nBACKGROUND JOB RULES:\n- Call `report_milestone` (2-6 words) when a major stage ends, alongside your next tool call (skip for quick lookups)."
     } else {
         ""
     };
@@ -6789,9 +6629,11 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
 
     let full = format!("{stable_prefix}{dynamic_suffix}");
 
-    // On resumed sessions, do not resend static rules, tools, persona, or static mode description.
+    // A resumed session has the rules, tools and persona. The environment is one line and can
+    // change between turns, for example when the Chrome extension connects.
     let resumed_message = format!(
-        "Continue under the same rules and tools.{}{}{}{}{}{}{}{}\n\nUser request:\n{}",
+        "Continue under the same rules and tools.{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}",
+        mode_block,
         job_rules,
         p.live_desktop_ctx,
         p.awareness_block,
@@ -10572,108 +10414,8 @@ for line in sys.stdin:
         assert!(!parts.full.contains("BACKGROUND JOB RULES"));
         // Resumed message must not resend static tools/rules/persona/environment.
         assert!(parts.resumed_message.len() < 400, "resumed message too large: {}", parts.resumed_message.len());
-        assert!(!parts.resumed_message.contains("ENVIRONMENT:"));
+        assert!(parts.resumed_message.contains("ENVIRONMENT:"), "a resumed turn must say what is connected now");
         assert!(!parts.resumed_message.contains("Goal check & evidence"));
-    }
-
-    #[test]
-    fn compacted_bot_tool_schemas_cut_tokens_by_40pct_and_keep_all_constraints() {
-        let dir = std::env::temp_dir().join(format!("tm-compact-schema-{}", crate::secret::random_hex(4).unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("store")));
-        let live = Arc::new(Live::new(Arc::clone(&store)));
-        let records = Records::new(store);
-        let cdp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let cdp = BrowserCdpTools::with_port(cdp_listener.local_addr().unwrap().port());
-        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
-        let team_tools: Arc<dyn Extension> = Arc::new(test_team(&dir, Arc::clone(&mgr), Arc::clone(&live)));
-        let raw_exts: Arc<dyn Extension> = Arc::new(crate::code::Extensions(vec![
-            WebTools::new(dir.clone(), Default::default(), "", Arc::clone(&live), records.clone()),
-            ComputerTools::new(true, Arc::clone(&live)),
-            crate::computer_access::ComputerAccessTools::new(true, Arc::clone(&cdp)),
-            Arc::clone(&cdp) as Arc<dyn Extension>,
-            crate::meet::MeetTools::new(Arc::clone(&cdp), Arc::clone(&live), dir.clone()),
-            crate::user_memory::UserMemoryTools::global(),
-            DocTools::new(None),
-            crate::scheduler::ScheduleTools::for_computer(
-                Arc::clone(&mgr),
-                dir.clone(),
-                Arc::clone(&live),
-                records.clone(),
-                "ollama".into(),
-                None,
-                "comp-test".into(),
-                0,
-            ),
-            team_tools,
-            crate::awareness::AwarenessTools::new(
-                Arc::clone(&mgr),
-                records,
-                crate::awareness::TurnIdentity {
-                    bot_id: "taskmaster-pa".into(),
-                    bot_name: "Taskmaster".into(),
-                    session_id: "comp-test".into(),
-                    harness_id: "ollama".into(),
-                    model: None,
-                },
-            ),
-            Arc::new(crate::t3_code::T3CodeTools::new(dir.clone())),
-        ]));
-        let grant = Grant { run: "comp-test".into(), page: "main".into(), unit: String::new() };
-        let raw = raw_exts.tools(&grant);
-        let steer = SteerAware {
-            inner: raw_exts,
-            manager: mgr,
-            session_id: "comp-test".into(),
-            guard: None,
-        };
-        let compacted = steer.tools(&grant);
-        assert_eq!(raw.len(), compacted.len(), "no tools may be dropped");
-        let compacted_bytes: usize = compacted
-            .iter()
-            .map(|t| serde_json::to_string(t).unwrap().len())
-            .sum();
-        // Baseline full bot toolset was 38,897 bytes; 40% reduction = <= 23,338 bytes.
-        assert!(
-            compacted_bytes <= 23_338,
-            "compacted bot tool schemas must be <= 23,338 bytes (>=40% off 38,897), got {compacted_bytes}"
-        );
-        for (r, c) in raw.iter().zip(compacted.iter()) {
-            let name = r["name"].as_str().unwrap();
-            assert_eq!(r["name"], c["name"]);
-            assert!(!c["description"].as_str().unwrap_or("").is_empty(), "{name}: empty description");
-            assert_strict_gemini_schema(name, "parameters", &c["inputSchema"]);
-            assert_eq!(r["inputSchema"]["required"], c["inputSchema"]["required"], "{name}: required changed");
-            let r_props = r["inputSchema"]["properties"].as_object();
-            let c_props = c["inputSchema"]["properties"].as_object();
-            assert_eq!(r_props.map(|m| m.len()), c_props.map(|m| m.len()), "{name}: property count changed");
-            if let (Some(rp), Some(cp)) = (r_props, c_props) {
-                for (k, rv) in rp {
-                    let cv = cp.get(k).unwrap_or_else(|| panic!("{name}: missing prop {k}"));
-                    assert_eq!(rv.get("type"), cv.get("type"), "{name}.{k}: type changed");
-                    assert_eq!(rv.get("enum"), cv.get("enum"), "{name}.{k}: enum changed");
-                }
-            }
-        }
-        // AgentTools baseline was 14,270 bytes; 40% reduction = <= 8,562 bytes.
-        let agent_tools = crate::agent_tools::AgentTools::new(
-            dir.clone(),
-            live,
-            tm_harness::harness("claude").unwrap(),
-            None,
-        );
-        let planner_grant = Grant { run: "comp-test".into(), page: "master".into(), unit: String::new() };
-        let at_list = agent_tools.tools(&planner_grant);
-        let at_bytes: usize = at_list
-            .iter()
-            .map(|t| serde_json::to_string(t).unwrap().len())
-            .sum();
-        assert_eq!(at_list.len(), 22, "all 22 AgentTools must remain");
-        assert!(
-            at_bytes <= 8_562,
-            "AgentTools schemas must be <= 8,562 bytes (>=40% off 14,270), got {at_bytes}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -69,14 +69,18 @@ export function LiveWindow({
   const steps = useMemo(() => collectPlainSteps(session).slice(-8).reverse(), [session]);
 
   const runAction = (body: Record<string, unknown>) => {
+    const actionToken = clientRef.current?.beginAction();
     void store.sendScreenAction({ ...body, session_id: session.id }).then((next) => {
       if (next?.data) {
-        clientRef.current?.pushImmediateFrame({
-          mime: next.mime,
-          data: next.data,
-          info: next.info,
-          hash: next.hash,
-        });
+        clientRef.current?.pushImmediateFrame(
+          {
+            mime: next.mime,
+            data: next.data,
+            info: next.info,
+            hash: next.hash,
+          },
+          actionToken,
+        );
       }
     });
   };

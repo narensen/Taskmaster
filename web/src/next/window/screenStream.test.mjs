@@ -192,7 +192,7 @@ describe("LiveScreenClient and FramePresenter", () => {
     assert.equal(aborted, true);
   });
 
-  it("FramePresenter decodes off hot path, coalesces superseded frames, and frees all object URLs", async () => {
+  it("FramePresenter shows each decoded frame even under slow decode, then takes the newest pending one", async () => {
     let urlId = 0;
     const created = [];
     const revoked = [];
@@ -214,7 +214,7 @@ describe("LiveScreenClient and FramePresenter", () => {
     });
 
     presenter.present({ mime: "image/jpeg", data: TINY_B64, hash: "f1" });
-    // While f1 is decoding, f2 and f3 arrive -> f1 is superseded, f2 is overwritten by f3.
+    // While f1 is decoding, f2 and f3 arrive -> f2 is coalesced into f3, and f1 is still shown once decoded.
     presenter.present({ mime: "image/jpeg", data: TINY_B64_2, hash: "f2" });
     presenter.present({ mime: "image/jpeg", data: TINY_B64_3, hash: "f3" });
 
@@ -222,31 +222,140 @@ describe("LiveScreenClient and FramePresenter", () => {
     pendingDecodes.shift()();
     await sleep(10);
 
-    // f1's URL should have been revoked without ever being swapped, and f3 should now be decoding.
-    assert.deepEqual(swapped, []);
-    assert.deepEqual(revoked, ["blob:test-1"]);
+    // f1 MUST be shown (forward progress under slow decode), and f3 starts decoding next (f2 skipped).
+    assert.deepEqual(swapped, [{ url: "blob:test-1", hash: "f1" }]);
+    assert.deepEqual(revoked, []);
     assert.equal(pendingDecodes.length, 1);
 
     pendingDecodes.shift()();
     await sleep(10);
 
-    // f3 is swapped onto the image.
-    assert.deepEqual(swapped, [{ url: "blob:test-2", hash: "f3" }]);
-
-    // Next frame swaps and revokes previous URL.
-    presenter.present({ mime: "image/jpeg", data: TINY_B64, hash: "f4" });
-    assert.equal(pendingDecodes.length, 1);
-    pendingDecodes.shift()();
-    await sleep(10);
+    // f3 is swapped onto the image and f1's URL is revoked.
     assert.deepEqual(swapped, [
+      { url: "blob:test-1", hash: "f1" },
       { url: "blob:test-2", hash: "f3" },
-      { url: "blob:test-3", hash: "f4" },
     ]);
-    assert.deepEqual(revoked, ["blob:test-1", "blob:test-2"]);
+    assert.deepEqual(revoked, ["blob:test-1"]);
 
     // Dispose revokes the active URL too.
     presenter.dispose();
-    assert.deepEqual(revoked, ["blob:test-1", "blob:test-2", "blob:test-3"]);
+    assert.deepEqual(revoked, ["blob:test-1", "blob:test-2"]);
     assert.equal(created.length, revoked.length);
+  });
+
+  it("FramePresenter clears an older pending frame when the decoding frame arrives again (A, B, A ends on A)", async () => {
+    let urlId = 0;
+    const swapped = [];
+    const pendingDecodes = [];
+
+    const presenter = new mod.FramePresenter({
+      createObjectURL: () => `blob:aba-${++urlId}`,
+      revokeObjectURL: () => {},
+      decodeImage: () =>
+        new Promise((resolve) => {
+          pendingDecodes.push(resolve);
+        }),
+      onSwap: (_url, frame) => swapped.push(frame.hash),
+    });
+
+    // A starts decoding; while it decodes, B arrives, then A arrives again -> B must be cleared so we end on A.
+    presenter.present({ mime: "image/jpeg", data: TINY_B64, hash: "A" });
+    presenter.present({ mime: "image/jpeg", data: TINY_B64_2, hash: "B" });
+    presenter.present({ mime: "image/jpeg", data: TINY_B64, hash: "A" });
+
+    assert.equal(pendingDecodes.length, 1);
+    pendingDecodes.shift()();
+    await sleep(10);
+
+    assert.deepEqual(swapped, ["A"]);
+    assert.equal(pendingDecodes.length, 0);
+    presenter.dispose();
+  });
+
+  it("LiveScreenClient throttles streams that end early instead of spinning in a tight loop", async () => {
+    let clock = 10_000;
+    let fetches = 0;
+
+    const client = new mod.LiveScreenClient({
+      sessionId: "sess-early",
+      baseUrl: () => "http://127.0.0.1:47737",
+      getToken: () => "",
+      isHidden: () => false,
+      now: () => clock,
+      earlyStreamCloseMs: 1_000,
+      earlyStreamFloorMs: 120,
+      onFrame: () => {},
+      fetchImpl: async () => {
+        fetches += 1;
+        // Stream returns one line and closes immediately (elapsed = 0ms < 1000ms).
+        return ndjsonResponse([{ mime: "image/jpeg", data: TINY_B64, hash: `e${fetches}` }]);
+      },
+    });
+
+    client.start();
+    await sleep(180);
+    client.stop();
+
+    // With a floor of >= 250ms backoff on early close, a 180ms window must NOT spin (>2 fetches would mean a tight loop).
+    assert.ok(fetches <= 2, `expected throttled reconnects on early close, got ${fetches} fetches in 180ms`);
+  });
+
+  it("orders takeover action frames ahead of late stream frames and out-of-order actions", async () => {
+    const frames = [];
+    const encoder = new TextEncoder();
+    let emitLateStreamFrame = null;
+    let streamCount = 0;
+
+    const client = new mod.LiveScreenClient({
+      sessionId: "sess-order",
+      baseUrl: () => "http://127.0.0.1:47737",
+      getToken: () => "",
+      isHidden: () => false,
+      onFrame: (f) => frames.push(f.hash),
+      fetchImpl: async (_url, init) => {
+        streamCount += 1;
+        if (streamCount === 1) {
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode(`${JSON.stringify({ mime: "image/jpeg", data: TINY_B64, hash: "pre-click" })}\n`));
+              emitLateStreamFrame = () => {
+                try {
+                  controller.enqueue(
+                    encoder.encode(`${JSON.stringify({ mime: "image/jpeg", data: TINY_B64_2, hash: "stale-late-stream" })}\n`),
+                  );
+                } catch {
+                  // Stream already aborted/closed.
+                }
+              };
+            },
+          });
+          return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+        }
+        return ndjsonResponse([{ mime: "image/jpeg", data: TINY_B64_3, hash: "post-click-stream" }], {
+          hang: true,
+          signal: init.signal,
+        });
+      },
+    });
+
+    client.start();
+    for (let i = 0; i < 30 && frames.length < 1; i++) await sleep(10);
+    assert.deepEqual(frames, ["pre-click"]);
+
+    // User performs two takeover clicks; click 2 finishes before click 1, and a late stream frame arrives.
+    const tok1 = client.beginAction();
+    const tok2 = client.beginAction();
+    client.pushImmediateFrame({ mime: "image/png", data: TINY_B64_3, hash: "click-2" }, tok2);
+    // Late pre-click stream chunk tries to arrive after click-2.
+    emitLateStreamFrame?.();
+    // Out-of-order click-1 response arrives after click-2.
+    client.pushImmediateFrame({ mime: "image/png", data: TINY_B64_2, hash: "click-1-late" }, tok1);
+
+    for (let i = 0; i < 30 && !frames.includes("post-click-stream"); i++) await sleep(10);
+    client.stop();
+
+    assert.ok(!frames.includes("stale-late-stream"), `late stream frame overwrote click frame: ${JSON.stringify(frames)}`);
+    assert.ok(!frames.includes("click-1-late"), `older click response overwrote newer click: ${JSON.stringify(frames)}`);
+    assert.deepEqual(frames, ["pre-click", "click-2", "post-click-stream"]);
   });
 });

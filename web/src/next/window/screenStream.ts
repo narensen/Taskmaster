@@ -18,6 +18,7 @@ interface WireScreenPayload {
 export const RECONNECT_QUIET_MS = 3_000;
 export const POLL_INTERVAL_MS = 200;
 export const POLL_RETRY_STREAM_MS = 10_000;
+export const EARLY_STREAM_CLOSE_MS = 1_000;
 const WATCHDOG_INTERVAL_MS = 500;
 const ERROR_BACKOFF_MS = [250, 500, 1_000, 2_000];
 
@@ -64,6 +65,7 @@ export class FramePresenter {
   private currentUrl: string | null = null;
   private pending: LiveScreenFrame | null = null;
   private decoding = false;
+  private decodingHash: string | undefined;
   private disposed = false;
   private lastHash: string | undefined;
 
@@ -76,11 +78,21 @@ export class FramePresenter {
 
   present(frame: LiveScreenFrame): void {
     if (this.disposed || !frame.data) return;
-    if (frame.hash && frame.hash === this.lastHash && this.currentUrl !== null) return;
-    this.pending = frame;
-    if (!this.decoding) {
-      void this.drain();
+    if (this.decoding) {
+      if (frame.hash && frame.hash === this.decodingHash) {
+        // The frame currently decoding is already this one; clear any superseded pending frame.
+        this.pending = null;
+        return;
+      }
+      this.pending = frame;
+      return;
     }
+    if (frame.hash && frame.hash === this.lastHash && this.currentUrl !== null) {
+      this.pending = null;
+      return;
+    }
+    this.pending = frame;
+    void this.drain();
   }
 
   private async drain(): Promise<void> {
@@ -89,31 +101,36 @@ export class FramePresenter {
       while (!this.disposed && this.pending) {
         const frame = this.pending;
         this.pending = null;
+        this.decodingHash = frame.hash;
 
         let nextUrl: string;
         try {
           const blob = base64ToBlob(frame.mime, frame.data);
           nextUrl = this.createUrl(blob);
         } catch {
+          this.decodingHash = undefined;
           continue;
         }
 
         await this.decodeImg(nextUrl);
 
-        if (this.disposed || this.pending !== null) {
-          // Superseded while decoding or closed: free immediately.
+        if (this.disposed) {
           this.revokeUrl(nextUrl);
-          continue;
+          break;
         }
 
+        // Always show the decoded frame even if a newer one arrived while decoding,
+        // so slow decoding still makes forward progress, then pick up the newest pending one.
         const prevUrl = this.currentUrl;
         this.currentUrl = nextUrl;
         this.lastHash = frame.hash;
+        this.decodingHash = undefined;
         this.onSwap(nextUrl, frame);
         if (prevUrl) this.revokeUrl(prevUrl);
       }
     } finally {
       this.decoding = false;
+      this.decodingHash = undefined;
     }
   }
 
@@ -141,6 +158,8 @@ export interface LiveScreenClientOptions {
   pollIntervalMs?: number;
   reconnectQuietMs?: number;
   pollRetryStreamMs?: number;
+  earlyStreamCloseMs?: number;
+  earlyStreamFloorMs?: number;
 }
 
 /**
@@ -165,6 +184,8 @@ export class LiveScreenClient {
   private readonly pollIntervalMs: number;
   private readonly reconnectQuietMs: number;
   private readonly pollRetryStreamMs: number;
+  private readonly earlyStreamCloseMs: number;
+  private readonly earlyStreamFloorMs: number;
 
   private running = false;
   private paused = false;
@@ -180,7 +201,12 @@ export class LiveScreenClient {
   private streamUnsupported = false;
   private pollUntil = 0;
   private errorStreak = 0;
+  private earlyCloseStreak = 0;
   private loopGen = 0;
+  private frameEpoch = 0;
+  private nextActionToken = 0;
+  private lastAppliedActionToken = 0;
+  private actionRestartRequested = false;
 
   constructor(opts: LiveScreenClientOptions) {
     this.sessionId = opts.sessionId;
@@ -195,6 +221,8 @@ export class LiveScreenClient {
     this.pollIntervalMs = opts.pollIntervalMs ?? POLL_INTERVAL_MS;
     this.reconnectQuietMs = opts.reconnectQuietMs ?? RECONNECT_QUIET_MS;
     this.pollRetryStreamMs = opts.pollRetryStreamMs ?? POLL_RETRY_STREAM_MS;
+    this.earlyStreamCloseMs = opts.earlyStreamCloseMs ?? EARLY_STREAM_CLOSE_MS;
+    this.earlyStreamFloorMs = opts.earlyStreamFloorMs ?? ERROR_BACKOFF_MS[0]!;
   }
 
   start(): void {
@@ -241,12 +269,31 @@ export class LiveScreenClient {
     this.setReconnecting(false);
   }
 
-  /** Push a frame returned directly by an immediate takeover action (`computerAct`). */
-  pushImmediateFrame(frame: LiveScreenFrame): void {
+  /** Reserve a monotonic token when starting a takeover action so out-of-order responses never regress. */
+  beginAction(): number {
+    this.nextActionToken += 1;
+    return this.nextActionToken;
+  }
+
+  /**
+   * Push a frame returned directly by an immediate takeover action (`computerAct`).
+   * Advances `frameEpoch` and restarts any in-flight stream/poll so a late frame captured
+   * before the click cannot overwrite the newer post-action frame.
+   */
+  pushImmediateFrame(frame: LiveScreenFrame, actionToken?: number): void {
     if (!this.running || !frame.data) return;
+    if (actionToken !== undefined) {
+      if (actionToken < this.lastAppliedActionToken) return;
+      this.lastAppliedActionToken = actionToken;
+    }
+    this.frameEpoch += 1;
     this.markAnswer();
     if (frame.hash) this.lastHash = frame.hash;
     this.onFrame(frame);
+    if (this.controller) {
+      this.actionRestartRequested = true;
+      this.abortInFlight();
+    }
   }
 
   private pause(): void {
@@ -356,8 +403,21 @@ export class LiveScreenClient {
       if (!shouldPoll) {
         const outcome = await this.consumeStream(gen);
         if (!this.running || this.paused || this.loopGen !== gen) break;
+        if (outcome === "action_restart") {
+          // A takeover action already updated the frame; open a fresh stream immediately.
+          continue;
+        }
         if (outcome === "reconnect") {
           // Clean 5 s boundary: reconnect immediately with no flicker or gap.
+          this.earlyCloseStreak = 0;
+          continue;
+        }
+        if (outcome === "reconnect_early") {
+          // Stream ended before the normal boundary: apply a floor/backoff so we never spin in a tight loop.
+          const step = Math.min(this.earlyCloseStreak, ERROR_BACKOFF_MS.length - 1);
+          const delay = Math.max(this.earlyStreamFloorMs, ERROR_BACKOFF_MS[step]!);
+          this.earlyCloseStreak += 1;
+          await this.sleep(delay);
           continue;
         }
         if (outcome === "unsupported") {
@@ -369,6 +429,10 @@ export class LiveScreenClient {
 
       const pollOk = await this.pollOnce(gen);
       if (!this.running || this.paused || this.loopGen !== gen) break;
+      if (this.actionRestartRequested) {
+        this.actionRestartRequested = false;
+        continue;
+      }
       if (pollOk) {
         await this.sleep(this.pollIntervalMs);
       } else {
@@ -379,9 +443,13 @@ export class LiveScreenClient {
     }
   }
 
-  private async consumeStream(gen: number): Promise<"reconnect" | "fallback" | "unsupported"> {
+  private async consumeStream(
+    gen: number,
+  ): Promise<"reconnect" | "reconnect_early" | "action_restart" | "fallback" | "unsupported"> {
     const controller = new AbortController();
     this.controller = controller;
+    const epoch = this.frameEpoch;
+    const startedAt = this.now();
     const url = `${this.baseUrl()}/api/computer/screen/stream?session_id=${encodeURIComponent(this.sessionId)}`;
     try {
       const res = await this.fetchImpl(url, {
@@ -390,6 +458,10 @@ export class LiveScreenClient {
         signal: controller.signal,
       });
       if (!this.running || this.paused || this.loopGen !== gen) return "fallback";
+      if (this.actionRestartRequested || epoch !== this.frameEpoch) {
+        this.actionRestartRequested = false;
+        return "action_restart";
+      }
       if (res.status === 404 || res.status === 405 || res.status === 501) {
         return "unsupported";
       }
@@ -404,6 +476,10 @@ export class LiveScreenClient {
 
       while (this.running && !this.paused && this.loopGen === gen) {
         const { done, value } = await reader.read();
+        if (this.actionRestartRequested || epoch !== this.frameEpoch) {
+          this.actionRestartRequested = false;
+          return "action_restart";
+        }
         if (done) break;
         if (!value) continue;
         buf += decoder.decode(value, { stream: true });
@@ -415,7 +491,7 @@ export class LiveScreenClient {
             try {
               const parsed = JSON.parse(line) as WireScreenPayload;
               gotLine = true;
-              this.handlePayload(parsed);
+              if (epoch === this.frameEpoch) this.handlePayload(parsed);
             } catch {
               // Skip malformed line.
             }
@@ -425,7 +501,7 @@ export class LiveScreenClient {
       }
 
       const tail = (buf + decoder.decode()).trim();
-      if (tail && this.running && !this.paused && this.loopGen === gen) {
+      if (tail && this.running && !this.paused && this.loopGen === gen && epoch === this.frameEpoch) {
         try {
           const parsed = JSON.parse(tail) as WireScreenPayload;
           gotLine = true;
@@ -435,8 +511,18 @@ export class LiveScreenClient {
         }
       }
 
-      return gotLine ? "reconnect" : "fallback";
+      if (this.actionRestartRequested || epoch !== this.frameEpoch) {
+        this.actionRestartRequested = false;
+        return "action_restart";
+      }
+      if (!gotLine) return "fallback";
+      const elapsed = this.now() - startedAt;
+      return elapsed >= this.earlyStreamCloseMs ? "reconnect" : "reconnect_early";
     } catch {
+      if (this.actionRestartRequested || epoch !== this.frameEpoch) {
+        this.actionRestartRequested = false;
+        return "action_restart";
+      }
       return "fallback";
     } finally {
       if (this.controller === controller) this.controller = null;
@@ -446,6 +532,7 @@ export class LiveScreenClient {
   private async pollOnce(gen: number): Promise<boolean> {
     const controller = new AbortController();
     this.controller = controller;
+    const epoch = this.frameEpoch;
     const url = `${this.baseUrl()}/api/computer/screen`;
     try {
       const res = await this.fetchImpl(url, {
@@ -460,9 +547,11 @@ export class LiveScreenClient {
         signal: controller.signal,
       });
       if (!this.running || this.paused || this.loopGen !== gen) return false;
+      if (epoch !== this.frameEpoch) return true;
       if (!res.ok) return false;
       const parsed = (await res.json()) as WireScreenPayload;
       if (!this.running || this.paused || this.loopGen !== gen) return false;
+      if (epoch !== this.frameEpoch) return true;
       this.handlePayload(parsed);
       return true;
     } catch {

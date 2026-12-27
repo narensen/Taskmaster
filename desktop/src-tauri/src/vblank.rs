@@ -79,4 +79,14 @@ mod tests {
         assert_eq!(super::effective_rate(144_000, false), 144_000);
         assert_eq!(super::effective_rate(144_000, true), super::HIDDEN_RATE_MHZ);
     }
+
+    #[test]
+    fn set_rate_tracks_monitor_changes_and_ignores_invalid() {
+        super::set_rate(144_000);
+        assert_eq!(super::RATE.load(super::Ordering::Relaxed), 144_000);
+        super::set_rate(200_000);
+        assert_eq!(super::RATE.load(super::Ordering::Relaxed), 200_000);
+        super::set_rate(0);
+        assert_eq!(super::RATE.load(super::Ordering::Relaxed), 200_000);
+    }
 }

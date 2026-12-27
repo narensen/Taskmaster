@@ -24,6 +24,24 @@ import {
   SettingSwitch,
 } from "./sectionShared";
 
+interface DrawingModeInfo {
+  mode: "gpu" | "cpu" | string;
+  is_slow: boolean;
+  crashes_in_window: number;
+}
+
+interface TauriCore {
+  invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const core = (window as unknown as { __TAURI__?: { core?: TauriCore } }).__TAURI__?.core;
+  if (!core) {
+    return Promise.reject(new Error("Desktop commands are unavailable."));
+  }
+  return core.invoke<T>(command, args);
+}
+
 const APPROVAL_COPY: Record<ApprovalMode, string> = {
   always: "Always ask",
   risky: "Risky actions",
@@ -58,9 +76,11 @@ export function AdvancedSection() {
   const [doctorError, setDoctorError] = useState<string | null>(null);
   const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
 
-  // Updates
+  // Updates & desktop drawing mode
   const desktop = isDesktop();
   const [desktopVer, setDesktopVer] = useState<string | null>(null);
+  const [drawingMode, setDrawingMode] = useState<DrawingModeInfo | null>(null);
+  const [restartingWindow, setRestartingWindow] = useState(false);
   const [updateState, setUpdateState] = useState<
     "idle" | "checking" | "latest" | "available" | "installing" | "done" | "error"
   >("idle");
@@ -87,8 +107,23 @@ export function AdvancedSection() {
     void load();
     if (desktop) {
       void appVersion().then(setDesktopVer).catch(() => undefined);
+      void invokeDesktop<DrawingModeInfo>("get_drawing_mode")
+        .then((info) => {
+          if (info && typeof info.mode === "string") setDrawingMode(info);
+        })
+        .catch(() => undefined);
     }
   }, [load, desktop]);
+
+  const restartWindow = async () => {
+    setRestartingWindow(true);
+    try {
+      await invokeDesktop<void>("restart_webview");
+    } catch {
+      store.pushNotice("Couldn’t restart the window. Try again.", "error");
+      setRestartingWindow(false);
+    }
+  };
 
   const updateApprovalMode = async (mode: ApprovalMode) => {
     if (!settings) return;
@@ -263,6 +298,33 @@ export function AdvancedSection() {
   return (
     <div className="tm-settings-section-body" data-testid="settings-advanced">
       <BackgroundSection />
+      {drawingMode && (
+        <div className="tm-setting-group" data-testid="advanced-drawing-section">
+          <div className="tm-setting-row">
+            <div className="tm-setting-copy">
+              <p className="tm-setting-desc" data-testid="advanced-drawing-mode">
+                {drawingMode.is_slow
+                  ? "Drawing: Processor (slower mode after repeated web view crashes)."
+                  : "Drawing: Graphics card."}
+              </p>
+            </div>
+            {drawingMode.is_slow && (
+              <div className="tm-setting-actions">
+                <button
+                  type="button"
+                  className="tm-btn-subtle"
+                  disabled={restartingWindow}
+                  onClick={() => void restartWindow()}
+                  data-testid="advanced-restart-window-btn"
+                >
+                  <RefreshCw size={14} strokeWidth={1.7} aria-hidden />
+                  <span>{restartingWindow ? "Restarting…" : "Restart the window"}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       {loading ? (
         <SectionLoading label="Loading advanced settings…" />
       ) : error && !settings ? (

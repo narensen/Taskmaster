@@ -14,13 +14,27 @@ const CheckedAgoText = memo(function CheckedAgoText({ unixSec }: { unixSec: numb
     const el = spanRef.current;
     if (!el || !unixSec) return;
     const paint = () => {
-      if (document.hidden) return;
       const next = `checked ${formatCheckedAgo(unixSec)}`;
       if (el.textContent !== next) el.textContent = next;
     };
-    paint();
-    const timer = window.setInterval(paint, 5_000);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const sync = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      paint();
+      if (timer === null) timer = window.setInterval(paint, 5_000);
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      if (timer !== null) window.clearInterval(timer);
+    };
   }, [unixSec]);
 
   if (!unixSec) return null;

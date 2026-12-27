@@ -48,6 +48,11 @@
   color: var(--ink);
 }
 
+.tm-window-reconnecting {
+  font-weight: 400;
+  color: var(--muted);
+}
+
 .tm-window-sub {
   font-size: var(--text-xs);
   color: var(--muted);

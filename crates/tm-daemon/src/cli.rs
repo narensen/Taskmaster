@@ -3339,6 +3339,8 @@ mod tests {
                 id: "claude-sonnet-4-6".into(),
                 name: "Sonnet 4.6".into(),
                 default: true,
+                capabilities: None,
+                context_length: None,
             }],
             error: None,
         }]);

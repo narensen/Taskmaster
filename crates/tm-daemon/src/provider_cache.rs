@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tm_harness::{HARNESSES, ProviderReport, provider_report};
+use tm_harness::{HARNESSES, LOCAL_PROVIDERS, ProviderReport, provider_report};
 
 /// A report this young is used without asking again.
 pub const FRESH: Duration = Duration::from_secs(60);
@@ -155,6 +155,34 @@ impl ProviderCache {
         }
     }
 
+    /// Return a cached report immediately without ever blocking on a live CLI/server probe.
+    /// If the slot is stale or absent, triggers a coalesced background refresh and returns
+    /// the cached report (if still within [`KEEP`]) or `None`.
+    pub fn cached_or_refresh(&self, id: &str) -> Option<ProviderReport> {
+        let (out, should_refresh) = {
+            let mut slots = self.slots.lock().unwrap();
+            match slots.get_mut(id) {
+                Some(slot) if slot.at.elapsed() < if slot.failed { FAIL_FRESH } else { FRESH } => {
+                    (Some(slot.report.clone()), false)
+                }
+                Some(slot) if slot.at.elapsed() < KEEP => {
+                    let start = !slot.refreshing;
+                    slot.refreshing = true;
+                    (Some(slot.report.clone()), start)
+                }
+                _ => (None, true),
+            }
+        };
+        if should_refresh {
+            let me = self.clone();
+            let id = id.to_string();
+            tokio::spawn(async move {
+                let _ = me.fetch_coalesced(&id).await;
+            });
+        }
+        out
+    }
+
     /// Ask the harness now, and keep the answer (using a short freshness window if listing failed).
     pub async fn fetch(&self, id: &str) -> ProviderReport {
         let report = provider_report(id).await;
@@ -164,9 +192,12 @@ impl ProviderCache {
         report
     }
 
-    /// Every harness's report, in [`HARNESSES`] order, asked at the same time.
+    /// Every harness's (and local server's) report, asked at the same time.
     pub async fn reports(&self, fresh: bool) -> Vec<ProviderReport> {
-        let asks = HARNESSES.iter().map(|id| async move { if fresh { self.fetch(id).await } else { self.report_within(id, LIST_WAIT).await } });
+        let asks = HARNESSES
+            .iter()
+            .chain(LOCAL_PROVIDERS.iter())
+            .map(|id| async move { if fresh { self.fetch(id).await } else { self.report_within(id, LIST_WAIT).await } });
         futures_util::future::join_all(asks).await
     }
 
@@ -296,5 +327,22 @@ mod tests {
         let report = waiter.await.unwrap();
         assert_eq!(report.models.len(), 1);
         assert_eq!(report.models[0].id, "warm-m1");
+    }
+
+    #[tokio::test]
+    async fn cached_or_refresh_never_blocks_on_cold_or_stale_provider() {
+        let cache = ProviderCache::default();
+        // Hold an inflight lock simulating a slow probe.
+        cache.inflight.lock().unwrap().insert("slow-prov".into(), Arc::new(tokio::sync::Notify::new()));
+        let started = Instant::now();
+        assert!(cache.cached_or_refresh("slow-prov").is_none());
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        // Stale entry returns immediately without blocking.
+        cache.put(fake("slow-prov", "cached-m1"), FRESH + Duration::from_secs(10));
+        let started = Instant::now();
+        let got = cache.cached_or_refresh("slow-prov").unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(got.models[0].id, "cached-m1");
     }
 }

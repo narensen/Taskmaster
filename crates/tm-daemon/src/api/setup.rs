@@ -139,6 +139,7 @@ pub async fn runtime_install(State(app): State<Arc<App>>, UrlPath(id): UrlPath<S
     if tm_harness::setup::runtime(&id).is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no runtime `{id}`")));
     }
+    tm_harness::setup::forget_runtime_statuses();
     started(app.jobs.start(Target::Runtime(&id), Action::Install))
 }
 

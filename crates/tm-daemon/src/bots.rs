@@ -372,6 +372,9 @@ pub struct Bot {
     /// Preferred model id ("" = provider default)
     #[serde(default)]
     pub model: String,
+    /// Optional backup engine id to try if the primary engine fails ("" = default failover policy)
+    #[serde(default)]
+    pub backup_harness: String,
     /// Preferred desktop execution mode: "" (inherit) | "virtual" | "host"
     #[serde(default)]
     pub desktop_mode: String,
@@ -440,6 +443,7 @@ pub struct BotUpsert {
     pub pinned: Option<bool>,
     pub harness: Option<String>,
     pub model: Option<String>,
+    pub backup_harness: Option<String>,
     pub desktop_mode: Option<String>,
     pub greeting: Option<String>,
     pub instructions: Option<String>,
@@ -799,6 +803,7 @@ pub fn builtin_bots() -> Vec<Bot> {
             pinned: true,
             harness: String::new(),
             model: String::new(),
+            backup_harness: String::new(),
             desktop_mode: String::new(),
             greeting: "What should I handle for you today?".into(),
             instructions: "You are Taskmaster — the user's calm, high-agency Personal Assistant (PA). Speak concisely, anticipate follow-ups without bloat, save important user preferences with `user_memory_save` when asked or clearly helpful, and execute tasks end-to-end across desktop apps, meetings, presentations, interactive Muse canvases, schedules, web research, and repositories.".into(),
@@ -1023,6 +1028,9 @@ impl BotStore {
             if let Some(ref m) = patch.model {
                 b.model = m.trim().chars().take(120).collect();
             }
+            if let Some(ref bh) = patch.backup_harness {
+                b.backup_harness = bh.trim().chars().take(40).collect();
+            }
             if let Some(ref dm) = patch.desktop_mode {
                 b.desktop_mode = normalize_desktop_mode(Some(dm), &b.desktop_mode);
             }
@@ -1118,6 +1126,7 @@ impl BotStore {
                 pinned: patch.pinned.unwrap_or(true),
                 harness: patch.harness.as_deref().map(str::trim).unwrap_or("").chars().take(40).collect(),
                 model: patch.model.as_deref().map(str::trim).unwrap_or("").chars().take(120).collect(),
+                backup_harness: patch.backup_harness.as_deref().map(str::trim).unwrap_or("").chars().take(40).collect(),
                 desktop_mode: normalize_desktop_mode(patch.desktop_mode.as_deref(), ""),
                 greeting: patch
                     .greeting
@@ -1202,6 +1211,7 @@ impl BotStore {
             pinned: Some(true),
             harness: Some(src.harness),
             model: Some(src.model),
+            backup_harness: Some(src.backup_harness),
             desktop_mode: Some(src.desktop_mode),
             greeting: Some(src.greeting),
             instructions: Some(src.instructions),
@@ -1842,6 +1852,50 @@ mod tests {
             assert_eq!(rem_notifs[0].title, "Keep notice");
         });
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_bots_json_loads_without_backup_harness_and_persists_backup() {
+        let dir = std::env::temp_dir().join(format!("tm-bots-legacy-{}", random_hex(4).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bots.json");
+        let legacy = r#"{
+            "bots": [
+                {
+                    "id": "legacy-bot",
+                    "name": "Legacy",
+                    "tagline": "Old file",
+                    "description": "",
+                    "avatar": "/bots/spark-bot.png",
+                    "category": "custom",
+                    "builtin": false,
+                    "pinned": true,
+                    "harness": "ollama",
+                    "model": "qwen3.5:4b",
+                    "created_at": "2025-01-01T00:00:00Z",
+                    "updated_at": "2025-01-01T00:00:00Z"
+                }
+            ]
+        }"#;
+        std::fs::write(&path, legacy).unwrap();
+        let store = BotStore::open_at(path.clone());
+        let bot = store.get("legacy-bot").expect("legacy bot must load");
+        assert_eq!(bot.harness, "ollama");
+        assert_eq!(bot.model, "qwen3.5:4b");
+        assert_eq!(bot.backup_harness, "");
+
+        let updated = store
+            .upsert(BotUpsert {
+                id: Some("legacy-bot".into()),
+                backup_harness: Some("claude".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.backup_harness, "claude");
+
+        let reloaded = BotStore::open_at(path);
+        assert_eq!(reloaded.get("legacy-bot").unwrap().backup_harness, "claude");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

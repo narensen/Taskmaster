@@ -253,13 +253,45 @@ pub fn resting(engine: &str, now: u64) -> bool {
     RESTING.lock().unwrap().get(tm_harness::canonical_name(engine)).is_some_and(|&until| until > now)
 }
 
+fn engine_available(name: &str, now: u64) -> bool {
+    if resting(name, now) {
+        return false;
+    }
+    let canonical = tm_harness::canonical_name(name);
+    if canonical == "openrouter" {
+        return tm_harness::openrouter::has_api_key();
+    }
+    if tm_harness::is_local_provider(canonical) {
+        return tm_harness::harness(canonical).is_ok();
+    }
+    tm_harness::sandbox::resolve_binary(canonical).is_ok()
+}
+
 /// The next engine that is installed, not resting and not already tried for this job.
 pub fn next_engine(tried: &[String], now: u64) -> Option<String> {
+    next_engine_with_backup(tried, None, now)
+}
+
+/// The next engine to try, honouring an explicit per-bot `backup` engine if the person chose one.
+/// Without a chosen backup, a local or custom engine never moves to a cloud one; cloud bots keep
+/// today's automatic failover across [`TAKEOVER`].
+pub fn next_engine_with_backup(tried: &[String], backup: Option<&str>, now: u64) -> Option<String> {
     // Unit tests must never start a real provider that happens to be installed.
     if cfg!(test) {
         return None;
     }
-    pick(tried, |name| !resting(name, now) && tm_harness::sandbox::resolve_binary(name).is_ok())
+    pick_with_backup(tried, backup, |name| engine_available(name, now))
+}
+
+fn pick_with_backup(tried: &[String], backup: Option<&str>, ready: impl Fn(&str) -> bool) -> Option<String> {
+    if let Some(chosen) = backup.map(str::trim).filter(|s| !s.is_empty()) {
+        let canonical = tm_harness::canonical_name(chosen);
+        let already_tried = tried.iter().any(|t| tm_harness::canonical_name(t) == canonical);
+        if !already_tried && ready(canonical) {
+            return Some(canonical.to_string());
+        }
+    }
+    pick(tried, ready)
 }
 
 fn pick(tried: &[String], ready: impl Fn(&str) -> bool) -> Option<String> {
@@ -305,6 +337,9 @@ pub fn display_name(engine: &str) -> &str {
         "grok" => "Grok Build",
         "opencode" => "OpenCode",
         "openrouter" => "OpenRouter",
+        "ollama" => "Ollama (Local)",
+        "lmstudio" => "LM Studio (Local)",
+        "vllm" => "vLLM (Local)",
         other => other,
     }
 }
@@ -355,9 +390,33 @@ mod tests {
 
     #[test]
     fn a_bot_on_a_local_or_chosen_engine_never_moves_to_a_cloud_one() {
-        for own in ["ollama", "local-qwen", "openrouter", "opencode"] {
+        for own in ["ollama", "lmstudio", "vllm", "local-qwen", "openrouter", "opencode"] {
             assert_eq!(pick(&[own.into()], |_| true), None, "{own}");
+            assert_eq!(pick_with_backup(&[own.into()], None, |_| true), None, "{own} without backup");
         }
+    }
+
+    #[test]
+    fn a_local_bot_uses_its_chosen_backup_only_when_configured_and_does_not_cascade() {
+        assert_eq!(
+            pick_with_backup(&["ollama".into()], Some("claude"), |_| true).as_deref(),
+            Some("claude")
+        );
+        // Once the chosen backup has also been tried, it must not cascade to other cloud engines.
+        assert_eq!(
+            pick_with_backup(&["ollama".into(), "claude".into()], Some("claude"), |_| true),
+            None
+        );
+        // Cloud bots with no chosen backup keep today's takeover order.
+        assert_eq!(
+            pick_with_backup(&["claude".into()], None, |_| true).as_deref(),
+            Some("codex")
+        );
+        // Cloud bots with a chosen backup prefer it first.
+        assert_eq!(
+            pick_with_backup(&["claude".into()], Some("grok"), |_| true).as_deref(),
+            Some("grok")
+        );
     }
 
     #[test]

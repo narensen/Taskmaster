@@ -3545,7 +3545,7 @@ async fn providers(State(app): State<Arc<App>>, Query(query): Query<HashMap<Stri
     // `fresh=1` asks the CLIs now; otherwise a recent list is answered at once.
     let fresh = query.get("fresh").is_some_and(|v| v == "1" || v == "true");
     let reports = match query.get("harness") {
-        Some(id) if HARNESSES.contains(&id.as_str()) => vec![if fresh { app.providers.fetch(id).await } else { app.providers.report(id).await }],
+        Some(id) if tm_harness::is_known_provider(id) => vec![if fresh { app.providers.fetch(id).await } else { app.providers.report(id).await }],
         Some(id) => return Err(fail(StatusCode::BAD_REQUEST, format!("unknown harness `{id}`"))),
         None => app.providers.reports(fresh).await,
     };
@@ -3619,9 +3619,10 @@ impl App {
         .await
     }
 
-    /// A provider was installed, updated or signed in to: its list is asked for again.
+    /// A provider was installed, updated or signed in to: its list and status are asked for again.
     pub(crate) fn forget_provider(&self, id: &str) {
         self.providers.forget(id);
+        tm_harness::setup::forget_provider_status(id);
     }
 }
 

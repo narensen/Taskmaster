@@ -234,6 +234,8 @@ pub fn parse_openrouter_models(text: &str) -> anyhow::Result<Vec<ModelChoice>> {
             id: id.to_string(),
             name: name.to_string(),
             default: id == DEFAULT_MODEL,
+            capabilities: None,
+            context_length: None,
         });
     }
     if out.is_empty() {

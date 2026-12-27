@@ -4,8 +4,11 @@
 //! daemon picks a [`Step`] list by provider id and action, and the only free text it passes
 //! on is what a person types into a running sign-in screen.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -13,7 +16,11 @@ use serde_json::Value;
 use crate::providers::{Provider, spec};
 use crate::sandbox::resolve_binary;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const STATUS_FRESH: Duration = Duration::from_secs(60);
+const STATUS_KEEP: Duration = Duration::from_secs(30 * 60);
+const RUNTIME_FRESH: Duration = Duration::from_secs(300);
+const RUNTIME_KEEP: Duration = Duration::from_secs(30 * 60);
 
 /// What a person can ask Taskmaster to do for a provider or a runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -213,33 +220,236 @@ pub struct RuntimeStatus {
     pub used_for: String,
 }
 
-pub async fn runtime_statuses() -> Vec<RuntimeStatus> {
-    let mut out = Vec::new();
-    for rt in &RUNTIMES {
+struct RuntimeCacheSlot {
+    at: Instant,
+    runtimes: Vec<RuntimeStatus>,
+    refreshing: bool,
+}
+
+fn runtime_cache() -> &'static Mutex<Option<RuntimeCacheSlot>> {
+    static CACHE: OnceLock<Mutex<Option<RuntimeCacheSlot>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Drop the cached runtime versions, after a runtime install starts.
+pub fn forget_runtime_statuses() {
+    *runtime_cache().lock().unwrap() = None;
+}
+
+async fn probe_runtime_statuses() -> Vec<RuntimeStatus> {
+    async fn one(rt: &Runtime) -> RuntimeStatus {
         let found = resolve_binary(rt.binary).ok();
         let version = match &found {
             Some(path) => probe(&path.display().to_string(), rt.version_args).await.ok().and_then(|text| parse_version(&text)),
             None => None,
         };
-        out.push(RuntimeStatus { id: rt.id.into(), name: rt.name.into(), installed: found.is_some(), version, used_for: rt.used_for.into() });
+        RuntimeStatus { id: rt.id.into(), name: rt.name.into(), installed: found.is_some(), version, used_for: rt.used_for.into() }
     }
-    out
+    let (a, b, c) = tokio::join!(one(&RUNTIMES[0]), one(&RUNTIMES[1]), one(&RUNTIMES[2]));
+    vec![a, b, c]
+}
+
+pub async fn runtime_statuses() -> Vec<RuntimeStatus> {
+    let cached = {
+        let mut guard = runtime_cache().lock().unwrap();
+        match guard.as_mut() {
+            Some(slot) if slot.at.elapsed() < RUNTIME_FRESH => return slot.runtimes.clone(),
+            Some(slot) if slot.at.elapsed() < RUNTIME_KEEP => {
+                let start = !slot.refreshing;
+                slot.refreshing = true;
+                Some((slot.runtimes.clone(), start))
+            }
+            _ => None,
+        }
+    };
+    if let Some((stale, start)) = cached {
+        if start {
+            tokio::spawn(async move {
+                let fresh = probe_runtime_statuses().await;
+                *runtime_cache().lock().unwrap() = Some(RuntimeCacheSlot {
+                    at: Instant::now(),
+                    runtimes: fresh,
+                    refreshing: false,
+                });
+            });
+        }
+        return stale;
+    }
+    let fresh = probe_runtime_statuses().await;
+    *runtime_cache().lock().unwrap() = Some(RuntimeCacheSlot {
+        at: Instant::now(),
+        runtimes: fresh.clone(),
+        refreshing: false,
+    });
+    fresh
+}
+
+struct StatusSlot {
+    at: Instant,
+    status: ProviderStatus,
+    refreshing: bool,
+}
+
+/// Per-engine status cache: serves fresh entries in O(1), serves stale entries immediately
+/// while refreshing in the background, and drops entries on `forget`.
+#[derive(Clone, Default)]
+pub struct StatusCache {
+    slots: Arc<Mutex<HashMap<String, StatusSlot>>>,
+}
+
+impl StatusCache {
+    /// Get one provider's status, serving a cached or stale entry immediately and refreshing
+    /// stale entries behind the reply using `fetch`.
+    pub async fn get_with<F, Fut>(&self, id: &str, fetch: F) -> ProviderStatus
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ProviderStatus> + Send + 'static,
+    {
+        let cached = {
+            let mut slots = self.slots.lock().unwrap();
+            match slots.get_mut(id) {
+                Some(slot) if slot.at.elapsed() < STATUS_FRESH => return slot.status.clone(),
+                Some(slot) if slot.at.elapsed() < STATUS_KEEP => {
+                    let start = !slot.refreshing;
+                    slot.refreshing = true;
+                    Some((slot.status.clone(), start))
+                }
+                _ => None,
+            }
+        };
+        if let Some((stale, start)) = cached {
+            if start {
+                let me = self.clone();
+                let key = id.to_string();
+                tokio::spawn(async move {
+                    let fresh = fetch(key.clone()).await;
+                    me.slots.lock().unwrap().insert(
+                        key,
+                        StatusSlot { at: Instant::now(), status: fresh, refreshing: false },
+                    );
+                });
+            }
+            return stale;
+        }
+        let fresh = fetch(id.to_string()).await;
+        self.slots.lock().unwrap().insert(
+            id.to_string(),
+            StatusSlot { at: Instant::now(), status: fresh.clone(), refreshing: false },
+        );
+        fresh
+    }
+
+    pub fn forget(&self, id: &str) {
+        self.slots.lock().unwrap().remove(id);
+    }
+
+    #[cfg(test)]
+    fn put(&self, status: ProviderStatus, age: Duration) {
+        let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        self.slots.lock().unwrap().insert(status.id.clone(), StatusSlot { at, status, refreshing: false });
+    }
+}
+
+fn global_status_cache() -> &'static StatusCache {
+    static CACHE: OnceLock<StatusCache> = OnceLock::new();
+    CACHE.get_or_init(StatusCache::default)
+}
+
+/// Drop cached status (and latest version) for one provider after install, update, sign-in, or key change.
+pub fn forget_provider_status(id: &str) {
+    let canonical = crate::canonical_name(id);
+    global_status_cache().forget(id);
+    global_status_cache().forget(canonical);
+    latest_cache().lock().unwrap().remove(canonical);
+}
+
+pub async fn cached_provider_status(id: &str) -> ProviderStatus {
+    global_status_cache()
+        .get_with(id, |key| async move { provider_status(&key).await })
+        .await
 }
 
 pub async fn provider_statuses() -> Vec<ProviderStatus> {
     let ids = crate::HARNESSES;
-    let (a, b, c, d, e, f) = tokio::join!(
-        provider_status(ids[0]),
-        provider_status(ids[1]),
-        provider_status(ids[2]),
-        provider_status(ids[3]),
-        provider_status(ids[4]),
-        provider_status(ids[5]),
+    let local = crate::LOCAL_PROVIDERS;
+    // Frequency x cardinality: 1 /api/setup call x 9 engines; O(1) warm cache hit, 2s cold cap.
+    let (a, b, c, d, e, f, l0, l1, l2) = tokio::join!(
+        cached_provider_status(ids[0]),
+        cached_provider_status(ids[1]),
+        cached_provider_status(ids[2]),
+        cached_provider_status(ids[3]),
+        cached_provider_status(ids[4]),
+        cached_provider_status(ids[5]),
+        cached_provider_status(local[0]),
+        cached_provider_status(local[1]),
+        cached_provider_status(local[2]),
     );
-    vec![a, b, c, d, e, f]
+    vec![a, b, c, d, e, f, l0, l1, l2]
+}
+
+async fn local_server_status(id: &str) -> ProviderStatus {
+    let profile = crate::native_agent::all_profiles()
+        .into_iter()
+        .find(|p| p.id == id);
+    let (name, base_url) = match profile {
+        Some(p) => (p.name, p.base_url),
+        None => (id.to_string(), String::new()),
+    };
+    let mut status = ProviderStatus {
+        id: id.into(),
+        name,
+        ..Default::default()
+    };
+    if base_url.is_empty() {
+        return status;
+    }
+    let id_owned = id.to_string();
+    let base_owned = base_url.clone();
+    let probed = tokio::task::spawn_blocking(move || probe_local_server(&id_owned, &base_owned))
+        .await
+        .ok()
+        .flatten();
+    if let Some((version, display_base)) = probed {
+        status.installed = true;
+        status.version = Some(version);
+        status.signed_in = Some(true);
+        status.account = Some(format!("Local ({display_base})"));
+    }
+    status
+}
+
+/// Fast local HTTP probe (300ms connect, 1.5s read) returning `(version, display_url)` when reachable.
+fn probe_local_server(id: &str, base_url: &str) -> Option<(String, String)> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(300))
+        .timeout(Duration::from_millis(1500))
+        .build();
+    let trimmed = base_url.trim_end_matches('/');
+    if id == "ollama" {
+        let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+        if let Ok(resp) = agent.get(&format!("{root}/api/version")).call() {
+            let ver = resp
+                .into_json::<Value>()
+                .ok()
+                .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| "local".into());
+            return Some((ver, root.to_string()));
+        }
+        if agent.get(&format!("{root}/api/tags")).call().is_ok() {
+            return Some(("local".into(), root.to_string()));
+        }
+        return None;
+    }
+    if agent.get(&format!("{trimmed}/models")).call().is_ok() {
+        return Some(("local".into(), trimmed.to_string()));
+    }
+    None
 }
 
 pub async fn provider_status(id: &str) -> ProviderStatus {
+    if crate::is_local_provider(id) {
+        return local_server_status(id).await;
+    }
     let Some(spec) = spec(id) else {
         return ProviderStatus { id: id.into(), name: id.into(), notes: vec![format!("unknown harness `{id}`")], ..Default::default() };
     };
@@ -322,7 +532,8 @@ async fn auth_status(spec: &Provider, program: &str) -> anyhow::Result<Auth> {
         AuthProbe::ListsModels => match text {
             Ok(text) if text.lines().any(|l| l.contains('\t')) => Auth { signed_in: Some(true), account: None },
             Ok(_) => Auth { signed_in: Some(false), account: None },
-            Err(_) => Auth { signed_in: Some(false), account: None },
+            // A timed-out or failed probe is "status not known", never "signed out".
+            Err(err) => return Err(err),
         },
         AuthProbe::OpenRouterKey => unreachable!(),
     })
@@ -433,7 +644,7 @@ async fn latest_version(spec: &Provider, program: &str) -> anyhow::Result<Option
     let value = match spec.latest {
         Latest::Npm(package) => {
             let url = format!("https://registry.npmjs.org/{package}/latest");
-            let text = probe("curl", &["-fsSL", "--max-time", "10", &url]).await?;
+            let text = probe("curl", &["-fsSL", "--max-time", "2", &url]).await?;
             json_in(&text).and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
         }
         Latest::GrokCheck => {
@@ -579,5 +790,58 @@ mod tests {
         assert_eq!(step.command_line(), "curl -fsSL https://example.com | bash");
         let step = Step { label: "x".into(), program: "/home/u/.local/bin/codex".into(), args: vec!["login".into(), "--device-auth".into()], terminal: true };
         assert_eq!(step.command_line(), "codex login --device-auth");
+    }
+
+    #[tokio::test]
+    async fn status_cache_serves_stale_immediately_and_refreshes_in_background() {
+        let cache = StatusCache::default();
+        let stale = ProviderStatus {
+            id: "slow".into(),
+            name: "Slow".into(),
+            installed: true,
+            signed_in: Some(true),
+            account: Some("old".into()),
+            ..Default::default()
+        };
+        cache.put(stale, STATUS_FRESH + Duration::from_secs(5));
+
+        let started = Instant::now();
+        let got = cache
+            .get_with("slow", |id| async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                ProviderStatus {
+                    id,
+                    name: "Slow".into(),
+                    installed: true,
+                    signed_in: Some(true),
+                    account: Some("refreshed".into()),
+                    ..Default::default()
+                }
+            })
+            .await;
+        assert!(started.elapsed() < Duration::from_millis(50), "stale entry must return immediately");
+        assert_eq!(got.account.as_deref(), Some("old"));
+
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let updated = cache
+            .get_with("slow", |_| async { panic!("fresh cache must not re-probe") })
+            .await;
+        assert_eq!(updated.account.as_deref(), Some("refreshed"));
+
+        cache.forget("slow");
+        let after_forget = cache
+            .get_with("slow", |id| async move {
+                ProviderStatus { id, name: "Slow".into(), installed: true, signed_in: None, ..Default::default() }
+            })
+            .await;
+        assert_eq!(after_forget.signed_in, None);
+    }
+
+    #[tokio::test]
+    async fn timed_out_auth_probe_is_unknown_never_signed_out() {
+        // `agy` uses `AuthProbe::ListsModels`, which previously returned `Some(false)` on Err.
+        let agy_spec = spec("agy").unwrap();
+        let err = auth_status(agy_spec, "/nonexistent-binary-that-fails-to-run").await;
+        assert!(err.is_err(), "a failed/timed-out probe must return Err so signed_in stays None");
     }
 }

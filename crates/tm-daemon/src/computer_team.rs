@@ -3104,7 +3104,11 @@ impl ComputerTeamManager {
         let (mut harness_id, mut model) = (harness_id, model);
         let mut notices = Vec::new();
         if !local && bot_threads::resting(&harness_id, unix_now())
-            && let Some(next) = bot_threads::next_engine(std::slice::from_ref(&harness_id), unix_now())
+            && let Some(next) = bot_threads::next_engine_with_backup(
+                std::slice::from_ref(&harness_id),
+                (!bot.backup_harness.is_empty()).then_some(bot.backup_harness.as_str()),
+                unix_now(),
+            )
         {
             // Said once, not on every message for as long as the other engine is away.
             let said = parent_session_id.as_ref().is_some_and(|id| {
@@ -4394,7 +4398,13 @@ impl ComputerTeamManager {
                 let may_have_sent = requests_delivery(&snapshot.task.to_ascii_lowercase())
                     && compute_verification(&snapshot.task, &snapshot.steps).mutating_actions > 0
                     || evidence.pressed();
-                if !may_have_sent && let Some(next) = bot_threads::next_engine(tried, unix_now()) {
+                let backup = crate::bots::BotStore::global()
+                    .get(&snapshot.bot_id)
+                    .map(|b| b.backup_harness)
+                    .filter(|s| !s.is_empty());
+                if !may_have_sent
+                    && let Some(next) = bot_threads::next_engine_with_backup(tried, backup.as_deref(), unix_now())
+                {
                     let text = format!("{why} Continuing with {}.", bot_threads::display_name(&next));
                     crate::log::note(&format!(
                         "computer {session_id}: {text} | detail={}",
@@ -8622,7 +8632,7 @@ for line in sys.stdin:
             login: String::new(),
             models: models
                 .iter()
-                .map(|id| tm_harness::ModelChoice { id: (*id).into(), name: (*id).into(), default: false })
+                .map(|id| tm_harness::ModelChoice { id: (*id).into(), name: (*id).into(), default: false, capabilities: None, context_length: None })
                 .collect(),
             error: None,
         }

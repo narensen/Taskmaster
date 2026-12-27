@@ -425,6 +425,8 @@ pub fn probe_local_models(profile: &NativeProviderProfile) -> Vec<ModelChoice> {
                     id: id.to_string(),
                     name: item["name"].as_str().unwrap_or(id).to_string(),
                     default: id == profile.default_model,
+                    capabilities: None,
+                    context_length: None,
                 })
             })
             .collect();
@@ -453,6 +455,8 @@ pub fn probe_local_models(profile: &NativeProviderProfile) -> Vec<ModelChoice> {
                         id: id.to_string(),
                         name: id.to_string(),
                         default: id == profile.default_model,
+                        capabilities: None,
+                        context_length: None,
                     })
                 })
                 .collect();

@@ -1190,7 +1190,11 @@ test("Engines: quick replies on this computer turn on with a model and stay on",
   ]);
   // The bot's own engine stays behind it, so work never lands on the small model alone.
   expect(saved.postDataJSON()).toMatchObject({ fast_chat_enabled: true, fast_chat_fallback: true });
-  await choose(page.locator("#quick-replies-model"), "llama3.2:3b");
+  // A save reads the settings first, so the reload has to wait for its answer.
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith("/api/computer/settings") && r.request().method() === "POST"),
+    choose(page.locator("#quick-replies-model"), "llama3.2:3b"),
+  ]);
   await page.reload();
   await expect(toggle).toBeChecked();
   await expect(page.locator("#quick-replies-model")).toHaveAttribute("data-value", "llama3.2:3b");

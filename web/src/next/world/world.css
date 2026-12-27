@@ -23,7 +23,7 @@
 .tm-room-layout.is-overview .tm-dayline { visibility: hidden; }
 
 /* Every island at once. The conversation steps aside and stays where it was. */
-.tm-island-labels { position: absolute; inset: 0; pointer-events: none; }
+.tm-island-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .tm-island-label {
   position: absolute; left: 0; top: 0; max-width: 168px; padding: 6px 12px; pointer-events: auto;
   display: flex; flex-direction: column; align-items: center; border: 0; border-radius: var(--radius-sm);

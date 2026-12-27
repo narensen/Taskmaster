@@ -44,6 +44,11 @@ pub enum Kind {
 
 /// `(agent_page, question)`: `None` when the person said yes, else what they said instead.
 pub struct Question {
+    pub kind: Kind,
+    /// The site the button is on.
+    pub host: Option<String>,
+    /// What would go out.
+    pub values: Vec<String>,
     pub reason: String,
     pub instructions: String,
     pub yes: String,
@@ -206,13 +211,14 @@ impl CommitGate {
             Kind::Delete => ("Delete this?", "Delete", "Keep it"),
             Kind::Send => ("Send this?", "Send", "Don't send"),
         };
-        let host = crate::chrome_extension::extract_host(&commit.page).map(|h| format!(" on {h}")).unwrap_or_default();
+        let site = crate::chrome_extension::extract_host(&commit.page).map(|h| h.to_string());
+        let host = site.as_ref().map(|h| format!(" on {h}")).unwrap_or_default();
         let mut instructions = format!("Button: {}{host}", label.chars().take(80).collect::<String>());
         for value in commit.values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()) {
             instructions.push_str("\n\n");
             instructions.extend(value.chars().take(1200));
         }
-        let question = Question { reason: reason.into(), instructions, yes: yes.into(), no: no.into() };
+        let question = Question { kind, host: site, values: commit.values.clone(), reason: reason.into(), instructions, yes: yes.into(), no: no.into() };
         match (self.asker)(agent_page.to_string(), question).await {
             None => {
                 self.seen.lock().unwrap().granted.push(commit.key());

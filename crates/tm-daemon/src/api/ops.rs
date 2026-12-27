@@ -3333,6 +3333,25 @@ pub(crate) async fn pin_bot(
     ok(json!({ "ok": true, "bot": bot }))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct AfkBody {
+    on: bool,
+}
+
+pub(crate) fn switch_afk(app: &App, id: &str, on: bool) -> anyhow::Result<crate::bots::Bot> {
+    let bot = crate::bots::BotStore::global().set_afk(id, on)?;
+    app.computer_team.set_afk(&bot.id, on);
+    bump_bots_rev();
+    app.supabase.wake_sync();
+    Ok(bot)
+}
+
+/// `POST /api/bots/{id}/afk` `{on}`: AFK Mode for this bot, also for what it is doing now.
+pub(crate) async fn afk_bot(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<AfkBody>) -> Reply {
+    let bot = switch_afk(&app, &id, body.on).map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "bot": bot }))
+}
+
 /// `POST /api/bots/{id}/reset` — restore a built-in bot to its factory defaults.
 pub(crate) async fn reset_bot(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     let bot = crate::bots::BotStore::global()

@@ -332,28 +332,6 @@ function SettingsForm({ compact, onSaved, initial, reload }: SettingsProps & { i
               onChange={(e) => setForm((f) => ({ ...f, max_specialists: Number(e.target.value) || 4 }))}
             />
           </label>
-          <label className="comp-settings-field">
-            <span className="small muted">Turn timeout (secs, 60–1800)</span>
-            <input
-              type="number"
-              min={60}
-              max={1800}
-              className="mono"
-              value={form.timeout_secs}
-              onChange={(e) => setForm((f) => ({ ...f, timeout_secs: Number(e.target.value) || 600 }))}
-            />
-          </label>
-          <label className="comp-settings-field">
-            <span className="small muted">Stall watchdog (secs, 20–300)</span>
-            <input
-              type="number"
-              min={20}
-              max={300}
-              className="mono"
-              value={form.stall_secs}
-              onChange={(e) => setForm((f) => ({ ...f, stall_secs: Number(e.target.value) || 75 }))}
-            />
-          </label>
         </div>
       </div>
 

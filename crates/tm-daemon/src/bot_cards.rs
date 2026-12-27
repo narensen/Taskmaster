@@ -1188,6 +1188,11 @@ pub fn infer_outbound_by_name(tool: &str) -> bool {
     tokens.iter().any(|t| contextual.contains(&t.as_str()))
 }
 
+pub fn looks_like_money(tool: &str) -> bool {
+    let low = tool.to_ascii_lowercase();
+    ["pay", "purchase", "transfer", "charge", "refund", "checkout", "invoice", "subscription", "order"].iter().any(|w| low.contains(w))
+}
+
 pub fn looks_like_multi_recipient_or_money(tool: &str, args: &Value) -> bool {
     let low = tool.to_ascii_lowercase();
     if low.contains("pay")

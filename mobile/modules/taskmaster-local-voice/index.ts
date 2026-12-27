@@ -12,7 +12,7 @@ export interface LocalVoiceNativeStatus {
 /** Why the app was opened: something was shared to it, or a shortcut to a bot was pressed. */
 export type Launch =
   | { kind: "share"; text: string; files: { name: string; data: string }[]; skipped: number }
-  | { kind: "open"; bot: string; talk: boolean };
+  | { kind: "open"; bot: string; talk: boolean; session?: string; host?: string };
 
 export interface TaskmasterLocalVoiceInterface {
   /** Opens the door to a computer and gives its port on this phone. */
@@ -34,6 +34,13 @@ export interface TaskmasterLocalVoiceInterface {
   installApp?(quietly: boolean): Promise<boolean>;
   takeLaunch?(): Promise<Launch | null>;
   setShortcuts?(bots: { id: string; name: string }[]): Promise<void>;
+  /** Whom to listen to while the app is closed: `{said, hosts}` as JSON. Null ends it. */
+  followNotes?(wishes: string | null): Promise<void>;
+  notesState?(): Promise<{ allowed: boolean; battery: boolean }>;
+  /** Android's own question whether this app may run while the phone sleeps. */
+  askBattery?(): Promise<void>;
+  /** Android's page with this app's notifications. */
+  notesSettings?(): Promise<void>;
   addListener(event: "onLaunch", fn: () => void): { remove(): void };
   addListener(event: "onInstall", fn: (event: { problem: string }) => void): { remove(): void };
   startLive(): Promise<void>;

@@ -264,6 +264,8 @@ export interface BotSummary {
   connectors?: ConnectorStatus[];
   id: string;
   name: string;
+  /** AFK Mode: it finishes without asking, except for payments and secrets. */
+  afk?: boolean;
   tagline?: string;
   avatar?: string;
   voice?: string;
@@ -301,6 +303,10 @@ export interface BotJobState {
   status_line?: string;
   /** What the bot kept from being put right in this turn. */
   learned?: { id: string; text: string }[];
+  afk?: boolean;
+  /** What the bot told the person on the way. */
+  said?: { ts: number; text: string }[];
+  goal?: { met: boolean; note: string } | null;
 }
 
 /** Where words were said in a bot's chat. */

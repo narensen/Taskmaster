@@ -122,12 +122,6 @@ fn default_chain_depth() -> u32 {
 fn default_max_specs() -> usize {
     MAX_SPECIALISTS_PER_SESSION
 }
-fn default_timeout_secs() -> u64 {
-    600
-}
-fn default_stall_secs() -> u64 {
-    75
-}
 fn default_settle_ms() -> u64 {
     120
 }
@@ -167,10 +161,6 @@ pub struct ComputerSettings {
     pub routine_notifications: bool,
     #[serde(default = "default_max_specs")]
     pub max_specialists: usize,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
-    #[serde(default = "default_stall_secs")]
-    pub stall_secs: u64,
     #[serde(default = "default_settle_ms")]
     pub capture_settle_ms: u64,
     #[serde(default = "default_true")]
@@ -229,8 +219,6 @@ impl Default for ComputerSettings {
             default_routine_mode: default_virtual(),
             routine_notifications: true,
             max_specialists: default_max_specs(),
-            timeout_secs: default_timeout_secs(),
-            stall_secs: default_stall_secs(),
             capture_settle_ms: default_settle_ms(),
             strict_verification: true,
             allow_terminal: true,
@@ -272,8 +260,6 @@ impl ComputerSettings {
         };
         self.max_chain_depth = self.max_chain_depth.clamp(1, 8);
         self.max_specialists = self.max_specialists.clamp(1, 6);
-        self.timeout_secs = self.timeout_secs.clamp(60, 1800);
-        self.stall_secs = self.stall_secs.clamp(20, 300);
         self.capture_settle_ms = self.capture_settle_ms.clamp(0, 2000);
         self.voice_endpoint_ms = self.voice_endpoint_ms.clamp(450, 3000);
         self.voice_wake_word = self.voice_wake_word.trim().chars().take(64).collect();
@@ -1233,7 +1219,6 @@ pub struct ComputerTeamManager {
     /// Keeps the bot's computer up while its turn works. One per running turn that has its own.
     leases: Mutex<HashMap<String, crate::virtual_desktop::ComputerLease>>,
     /// When the engine's own time limit ends each running turn.
-    turn_ends: Mutex<HashMap<String, tokio::time::Instant>>,
     steer_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
     /// Saved launch context for quota-paused sessions so UI Resume/Switch can relaunch after wait/exit.
     paused_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
@@ -1305,6 +1290,7 @@ fn session_persist_fingerprint(s: &ComputerSession) -> u64 {
     s.notices.len().hash(&mut h);
     s.job.milestones.len().hash(&mut h);
     s.job.asides.len().hash(&mut h);
+    (s.job.said.len(), s.job.afk).hash(&mut h);
     s.job.learned.iter().for_each(|l| (&l.id, &l.text).hash(&mut h));
     s.job.steers.len().hash(&mut h);
     s.input_tokens.hash(&mut h);
@@ -1372,7 +1358,6 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             leases: Mutex::default(),
-            turn_ends: Mutex::default(),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             recovery: crate::job_recovery::RecoveryState::new(),
@@ -1443,7 +1428,6 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             leases: Mutex::default(),
-            turn_ends: Mutex::default(),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
             recovery: crate::job_recovery::RecoveryState::new(),
@@ -1974,7 +1958,6 @@ impl ComputerTeamManager {
     fn cancel_inner(&self, id: &str, stop_overlay: bool) -> bool {
         self.takeover.lock().unwrap().remove(id);
         self.leases.lock().unwrap().remove(id);
-        self.turn_ends.lock().unwrap().remove(id);
         self.recovery.cancel_retry_timer(id);
         self.recovery.take_restored_handoff(id);
         self.paused_ctx.lock().unwrap().remove(id);
@@ -2079,6 +2062,7 @@ impl ComputerTeamManager {
     /// Also handles a waiting question restored after a daemon restart by continuing the job
     /// with the person's answer.
     pub fn resume_handoff(self: &Arc<Self>, id: &str, note: Option<String>) -> bool {
+        crate::phone_notes::feed().clear(format!("bot-{id}"));
         let tx = self.handoffs.lock().unwrap().remove(id);
         if let Some(tx) = tx {
             self.add_milestone(id, "Back to work after your reply", "progress");
@@ -2343,6 +2327,10 @@ impl ComputerTeamManager {
                 has_runtime,
                 &resumed_boot,
                 |s| {
+                    // It is told to look before it repeats anything, and the person wants it done.
+                    if s.job.afk {
+                        return false;
+                    }
                     let base = may_have_sent(&s.task, &s.steps, &crate::outcome::Evidence::default());
                     crate::job_recovery::may_have_sent_offline(s, base)
                 },
@@ -2372,7 +2360,8 @@ impl ComputerTeamManager {
                     }
                     let mut prep = None;
                     self.update_session(session_id, |s| {
-                        s.job.recovery.recovery_attempts = s.job.recovery.recovery_attempts.saturating_add(1);
+                        s.job.recovery.recovery_attempts = crate::job_recovery::quick_crashes(s).saturating_add(1);
+                        s.job.recovery.resumed_at = now;
                         s.notices.push(Notice {
                             at: now,
                             text: crate::job_recovery::RESTART_NOTICE.into(),
@@ -2449,7 +2438,7 @@ impl ComputerTeamManager {
             let sessions = self.sessions.lock().unwrap();
             let s = sessions.get(id).filter(|s| s.status == "paused")?;
             let base = may_have_sent(&s.task, &s.steps, &crate::outcome::Evidence::default());
-            (s.limit.as_ref().and_then(|l| l.retry_at_unix)?, crate::job_recovery::may_have_sent_offline(s, base))
+            (s.limit.as_ref().and_then(|l| l.retry_at_unix)?, !s.job.afk && crate::job_recovery::may_have_sent_offline(s, base))
         };
         if !sent {
             return Some(at);
@@ -2669,7 +2658,6 @@ impl ComputerTeamManager {
             mgr.persist_history();
             mgr.takeover.lock().unwrap().remove(&run_id);
             mgr.leases.lock().unwrap().remove(&run_id);
-            mgr.turn_ends.lock().unwrap().remove(&run_id);
             mgr.handles.lock().unwrap().remove(&run_id);
             let paused_retry_at = mgr.settle_paused(&run_id);
             if let Some(sctx) = mgr.steer_ctx.lock().unwrap().remove(&run_id)
@@ -3000,7 +2988,104 @@ impl ComputerTeamManager {
         aside
     }
 
+    pub(crate) fn is_afk(&self, session_id: &str) -> bool {
+        self.sessions.lock().unwrap().get(session_id).is_some_and(|s| s.job.afk)
+    }
+
+    /// What AFK Mode says to a question of this job. `None` when the person is here.
+    fn afk_answer(&self, session_id: &str, category: &str, reason: &str, instructions: &str, options: &[String]) -> Option<crate::afk::Answer> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.get_mut(session_id).filter(|s| s.job.afk)?;
+        let answer = crate::afk::question(category, reason, instructions, options, crate::afk::wants_to_be_asked(&s.task), s.job.walls);
+        if matches!(category, "login" | "captcha") {
+            s.job.walls += 1;
+        }
+        Some(answer)
+    }
+
+    /// Ask the person, or answer for them while they are away.
     pub async fn wait_for_human(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt: HumanHandoffPrompt,
+    ) -> HandoffDecision {
+        let answer = self.afk_answer(session_id, &prompt.category, &prompt.reason, &prompt.instructions, &prompt.options);
+        if let Some(crate::afk::Answer::Yes(note) | crate::afk::Answer::Tell(note)) = answer {
+            self.went_on(session_id, &prompt.reason);
+            return HandoffDecision { resume: true, note: Some(note) };
+        }
+        self.ask_person(session_id, agent_id, prompt).await
+    }
+
+    /// A question that AFK Mode answered is kept with the job, so the person can see it later.
+    fn went_on(&self, session_id: &str, reason: &str) {
+        self.add_milestone(session_id, &format!("Went on while you were away: {reason}"), "progress");
+    }
+
+    /// Turn AFK Mode on or off for a bot, and for the work it is doing right now.
+    pub(crate) fn set_afk(self: &Arc<Self>, bot_id: &str, on: bool) {
+        let live: Vec<String> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions
+                .values_mut()
+                .filter(|s| s.bot_id == bot_id && s.job.afk != on && matches!(s.status.as_str(), "running" | "needs_human" | "paused"))
+                .map(|s| {
+                    s.job.afk = on;
+                    s.id.clone()
+                })
+                .collect()
+        };
+        for id in &live {
+            self.mark_session_dirty(id);
+            let open = self.get(id).filter(|s| s.status == "needs_human").and_then(|s| s.handoff);
+            if let Some(ho) = open {
+                // The question already on the screen gets the same treatment as the next one.
+                if on
+                    && ho.reason != TAKEOVER
+                    && let Some(crate::afk::Answer::Yes(note) | crate::afk::Answer::Tell(note)) =
+                        self.afk_answer(id, &ho.category, &ho.reason, &ho.instructions, &ho.options)
+                {
+                    self.went_on(id, &ho.reason);
+                    self.resume_handoff(id, Some(note));
+                }
+            }
+            let note = if on { crate::afk::RULES } else { crate::afk::CAME_BACK };
+            self.steer_inbox.lock().unwrap().entry(id.clone()).or_default().push(note.trim().to_string());
+        }
+        self.bump_list_rev();
+        self.persist_history();
+    }
+
+    /// A short message from the bot in the middle of its work.
+    fn say(&self, session_id: &str, ts: u64, text: &str) {
+        self.update_session(session_id, |s| s.job.push_said(ts, text));
+        let mut ev = ComputerStreamEvent::of(session_id, "said");
+        ev.text = Some(text.trim().to_string());
+        ev.seq = Some(ts as usize);
+        self.emit_stream(ev);
+        self.persist_history();
+        self.phone_note(session_id, "said", String::new(), text, None);
+    }
+
+    fn phone_note(&self, session_id: &str, kind: &str, does: String, body: &str, asks: Option<&HumanHandoff>) {
+        let Some((bot_id, bot_name)) = self.sessions.lock().unwrap().get(session_id).map(|s| (s.bot_id.clone(), s.bot_name.clone())) else { return };
+        // A payment, a sign-in or a secret is never settled from a lock screen.
+        let quick = asks.filter(|h| !matches!(h.category.as_str(), "secret" | "payment" | "login" | "captcha" | "blocked"));
+        crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
+            kind: kind.into(),
+            title: format!("{bot_name}{does}"),
+            body: body.to_string(),
+            path: format!("/?bot={bot_id}&turn={session_id}"),
+            tag: if kind == "said" { format!("said-{session_id}") } else { format!("bot-{session_id}") },
+            session: quick.map(|_| session_id.to_string()).unwrap_or_default(),
+            question: quick.map(|h| h.id.clone()).unwrap_or_default(),
+            options: quick.map(|h| h.options.iter().filter(|_| h.options.len() <= 3).cloned().collect()).unwrap_or_default(),
+            ..Default::default()
+        });
+    }
+
+    async fn ask_person(
         &self,
         session_id: &str,
         agent_id: &str,
@@ -3034,6 +3119,12 @@ impl ComputerTeamManager {
         });
         self.add_milestone(session_id, &format!("Waiting on you: {reason}"), "blocked");
         if let Some(ho) = emitted_handoff {
+            let about = match (ho.category.as_str(), is_password) {
+                (_, true) => "A command needs your password.".to_string(),
+                ("secret", _) => format!("It needs {}.", ho.reason),
+                _ => [ho.reason.as_str(), ho.instructions.as_str()].join("\n").trim().to_string(),
+            };
+            self.phone_note(session_id, "needs", " needs you".into(), &about, Some(&ho));
             let mut ev = ComputerStreamEvent::of(session_id, "handoff");
             ev.status = Some("needs_human".into());
             ev.handoff = Some(ho);
@@ -3045,8 +3136,7 @@ impl ComputerTeamManager {
         );
         tokio::pin!(rx);
         loop {
-            let patience = self.patience(session_id);
-            match tokio::time::timeout(patience, &mut rx).await {
+            match tokio::time::timeout(MAX_WARM_WAIT, &mut rx).await {
                 Ok(Ok(decision)) => return decision,
                 Ok(Err(_)) => return HandoffDecision { resume: false, note: Some("The question was withdrawn.".into()) },
                 Err(_) if is_password => {
@@ -3063,14 +3153,6 @@ impl ComputerTeamManager {
                 Err(_) => {}
             }
         }
-    }
-
-    /// How long a turn may sit on a question before it is put aside: 15 minutes, or just before the
-    /// engine's own time limit would fail the job.
-    fn patience(&self, session_id: &str) -> Duration {
-        let ends = self.turn_ends.lock().unwrap().get(session_id).copied();
-        let left = ends.map_or(MAX_WARM_WAIT, |at| at.saturating_duration_since(tokio::time::Instant::now()).saturating_sub(Duration::from_secs(20)));
-        left.clamp(Duration::from_secs(5), MAX_WARM_WAIT)
     }
 
     /// End a turn that waits on the person, but keep its question open. The engine, its tools and
@@ -3094,7 +3176,6 @@ impl ComputerTeamManager {
         }
         self.takeover.lock().unwrap().remove(session_id);
         self.steer_ctx.lock().unwrap().remove(session_id);
-        self.turn_ends.lock().unwrap().remove(session_id);
         let lease = self.leases.lock().unwrap().remove(session_id);
         if let Some(lease) = lease
             && matches!(category, "login" | "captcha" | "payment" | "blocked")
@@ -3163,6 +3244,7 @@ impl ComputerTeamManager {
                 let (by, text) = [("you", asked), ("bot", s.final_reply.as_str())]
                     .into_iter()
                     .chain(s.job.asides.iter().flat_map(|a| [("you", a.question.as_str()), ("bot", a.answer.as_str())]))
+                    .chain(s.job.said.iter().map(|m| ("bot", m.text.as_str())))
                     .find(|(_, text)| {
                         let low = fold(text);
                         words.iter().all(|w| find_chars(&low, w).is_some())
@@ -3629,6 +3711,7 @@ impl ComputerTeamManager {
         let now = unix_now();
         let mut job_state = crate::bot_jobs::JobState::default();
         job_state.recovery.project_path = Some(project.display().to_string());
+        job_state.afk = bot.afk;
         // Asked for in this very message, or already decided. Anything a bot or a routine wrote is
         // not the person asking for their own screen.
         let said = if origin.kind == "user" { task.as_str() } else { "" };
@@ -3775,7 +3858,6 @@ impl ComputerTeamManager {
             mgr.persist_history();
             mgr.takeover.lock().unwrap().remove(&run_id);
             mgr.leases.lock().unwrap().remove(&run_id);
-            mgr.turn_ends.lock().unwrap().remove(&run_id);
             mgr.handles.lock().unwrap().remove(&run_id);
             let paused_retry_at = mgr.settle_paused(&run_id);
             let ctx = mgr.steer_ctx.lock().unwrap().remove(&run_id);
@@ -4173,6 +4255,11 @@ impl ComputerTeamManager {
                 let (mgr, sid) = (Arc::clone(&mgr), sid.clone());
                 Box::pin(async move {
                     let (agent_id, agent_name) = resolve_handoff_agent(&mgr, &sid, &agent_page);
+                    let away = mgr.get(&sid).filter(|s| s.job.afk && !crate::afk::wants_to_be_asked(&s.task));
+                    if away.is_some() && matches!(crate::afk::commit(q.kind, q.host.as_deref(), &q.values, &q.yes), crate::afk::Answer::Yes(_)) {
+                        mgr.went_on(&sid, &q.reason);
+                        return None;
+                    }
                     let prompt = HumanHandoffPrompt {
                         agent_name,
                         category: "confirmation".into(),
@@ -4180,7 +4267,7 @@ impl ComputerTeamManager {
                         instructions: q.instructions,
                         options: vec![q.yes.clone(), q.no],
                     };
-                    let decision = mgr.wait_for_human(&sid, &agent_id, prompt).await;
+                    let decision = mgr.ask_person(&sid, &agent_id, prompt).await;
                     let note = decision.note.unwrap_or_default();
                     if decision.resume && crate::commit_gate::is_yes(&note, &q.yes) { None } else { Some(note) }
                 })
@@ -4202,8 +4289,12 @@ impl ComputerTeamManager {
                     let sid_c = sid_term.clone();
                     Box::pin(async move {
                         let (agent_id, agent_name) = resolve_handoff_agent(&mgr_c, &sid_c, &agent_page);
+                        if mgr_c.is_afk(&sid_c) && matches!(crate::afk::command(&cmd_preview, ""), crate::afk::Answer::Yes(_)) {
+                            mgr_c.went_on(&sid_c, &why);
+                            return Ok(true);
+                        }
                         let decision = mgr_c
-                            .wait_for_human(
+                            .ask_person(
                                 &sid_c,
                                 &agent_id,
                                 HumanHandoffPrompt {
@@ -4316,8 +4407,6 @@ impl ComputerTeamManager {
             log_tracker: Arc::clone(&log_tracker),
             live: Arc::clone(&live),
             max_specialists: comp_settings.max_specialists,
-            timeout_secs: comp_settings.timeout_secs,
-            stall_secs: comp_settings.stall_secs,
             allow_team: bot.has_capability("team"),
             desktop: computer_desktop_enabled,
             project: project.clone(),
@@ -4460,7 +4549,7 @@ impl ComputerTeamManager {
         let setup = {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
-            (env!("CARGO_PKG_VERSION"), &bot_persona_block, &bot.capabilities, &bot.custom_mcps, &comp_settings.approval_mode).hash(&mut h);
+            (env!("CARGO_PKG_VERSION"), &bot_persona_block, &bot.capabilities, &bot.custom_mcps, &comp_settings.approval_mode, self.is_afk(session_id)).hash(&mut h);
             (computer_desktop_enabled, terminal_enabled, has_virtual, t3_turn, t3_enabled, &workspace_rule, &model).hash(&mut h);
             format!("{:016x}", h.finish())
         };
@@ -4503,6 +4592,7 @@ impl ComputerTeamManager {
             max_specialists: comp_settings.max_specialists,
             default_pptx_theme: &comp_settings.default_pptx_theme,
             approval_mode: &comp_settings.approval_mode,
+            afk: self.is_afk(session_id),
             is_background_job,
             awareness_block: &awareness_block,
             live_desktop_ctx: &live_desktop_ctx,
@@ -4538,8 +4628,6 @@ impl ComputerTeamManager {
         }
         turn_timing.note_prompt_built();
 
-        let turn_timeout = comp_settings.timeout_secs;
-        let turn_stall = comp_settings.stall_secs;
         // Keep the Host overlay lazy: it starts inside `spawn_agent_event_collector` only when
         // an actual Host desktop GUI tool runs (never eagerly on ordinary chat turns).
         let allow_host_overlay = !has_virtual && computer_desktop_enabled;
@@ -4558,7 +4646,6 @@ impl ComputerTeamManager {
             let tracker_stream = Arc::clone(&log_tracker);
             let live_stream = Arc::clone(&live);
             let harness_id_stream = harness_c.id().to_string();
-            let (mgr_ends, sid_ends) = (Arc::clone(self), session_id.to_string());
             let host_overlay_ctx = allow_host_overlay.then(|| (Arc::clone(self), session_id.to_string()));
             let timing_c = Arc::clone(&turn_timing);
             async move {
@@ -4572,8 +4659,9 @@ impl ComputerTeamManager {
                         url: mcp_url_c,
                         bearer_token: main_token_c,
                     }),
-                    timeout: Duration::from_secs(turn_timeout),
-                    stall: Some(Duration::from_secs(turn_stall)),
+                    // A job takes the time it takes. The person's Stop ends it, or the engine does.
+                    timeout: crate::settings::NO_LIMIT,
+                    stall: None,
                     read_only: true,
                     code_mode: false,
                     shell: None,
@@ -4627,7 +4715,6 @@ impl ComputerTeamManager {
                     rx,
                 );
 
-                mgr_ends.turn_ends.lock().unwrap().insert(sid_ends, tokio::time::Instant::now() + Duration::from_secs(turn_timeout));
                 let (res, kept) = match (agent, resume) {
                     (Some(mut agent), _) => {
                         agent.rebind_gate(gate);
@@ -4657,6 +4744,9 @@ impl ComputerTeamManager {
         let mut checked = None;
         let mut owed = None;
         let mut findings = Vec::new();
+        let mut chase = crate::afk::Chase::default();
+        // The last answer, and when it was given, while the bot is asked whether the goal is reached.
+        let mut held: Option<(u64, String)> = None;
         let places = crate::outcome::Places {
             home: crate::computer_platform::home_dir(),
             work: scratch.clone(),
@@ -4672,6 +4762,9 @@ impl ComputerTeamManager {
                 (None, _) => format!("{brief}{continuation}"),
             };
             let steps_before = self.get(session_id).map_or(0, |s| s.steps.len());
+            let last_act = |s: &ComputerSession| s.steps.iter().rev().find(|st| !matches!(normalize_tool_name(&st.tool), "tell_person" | "finish_goal" | "report_milestone")).map(|st| st.seq);
+            let act_before = self.get(session_id).as_ref().and_then(last_act);
+            self.update_session(session_id, |s| s.job.goal = None);
             let untouched = || self.get(session_id).is_some_and(|s| s.steps.len() == steps_before);
             let was_live = live_agent.is_some();
             let (mut attempt_res, mut attempt_reply, mut attempt_denied, mut kept) =
@@ -4721,6 +4814,16 @@ impl ComputerTeamManager {
                 forget_saved_model(harness.id(), stale);
                 (attempt_res, attempt_reply, attempt_denied, kept) =
                     run_once(None, None, None, format!("{brief}{continuation}")).await;
+            }
+
+            let acted = self.get(session_id).as_ref().and_then(last_act) != act_before;
+            if let Some((at, before)) = held.take() {
+                if acted {
+                    self.say(session_id, at, &before);
+                } else if attempt_res.is_ok() {
+                    // It only confirmed. The answer it gave before is the one to keep.
+                    attempt_reply = before;
+                }
             }
 
             live_agent = kept;
@@ -4799,6 +4902,7 @@ impl ComputerTeamManager {
                     return Ok(Attempt::MoveTo { next, handover: handover_note(&snapshot.steps, &attempt_reply) });
                 }
             }
+            let transient_limit_is_none = transient_limit.is_none();
             if let Some(limit) = transient_limit {
                 let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
                 if let reply::LimitDisposition::Retryable {
@@ -4882,6 +4986,33 @@ impl ComputerTeamManager {
                         continue;
                     }
                     continuation = format!("\n\nContinue this same run. Verification gap: {} Recent tools: {trace}. Prior reply (unverified): {}\nInspect current state first. Do not restart or repeat side effects. Complete only missing authorized work. If the work is already complete, repeat your answer in full. If something cannot be done, say plainly what is done, what is not, and the one thing you need.", check.note, attempt_reply.chars().take(1500).collect::<String>());
+                    continue;
+                }
+            }
+            if transient_limit_is_none
+                && let Some(snapshot) = self.get(session_id).filter(|s| s.job.afk && s.status == "running")
+            {
+                let error = match &attempt_res {
+                    Err(err) => Some(format!("{err:#}")),
+                    Ok(summary) if !summary.ok => Some("the engine stopped early".into()),
+                    Ok(_) => None,
+                };
+                let next = chase.next(&crate::afk::Turn {
+                    reply: &attempt_reply,
+                    error: error.as_deref(),
+                    acted,
+                    verdict: snapshot.job.goal.map(|g| (g.met, g.note)),
+                });
+                if let crate::afk::Next::Go { after, note } = next {
+                    if !attempt_reply.trim().is_empty() && error.is_none() {
+                        held = Some((unix_now(), attempt_reply.trim().to_string()));
+                    }
+                    if let Some(error) = &error {
+                        crate::log::note(&format!("computer {session_id}: AFK, going on after: {}", error.chars().take(200).collect::<String>()));
+                    }
+                    self.reset_stream_text(session_id);
+                    tokio::time::sleep(after).await;
+                    continuation = note;
                     continue;
                 }
             }
@@ -5205,8 +5336,6 @@ struct TeamTools {
     log_tracker: Arc<Mutex<SessionLogTracker>>,
     live: Arc<Live>,
     max_specialists: usize,
-    timeout_secs: u64,
-    stall_secs: u64,
     allow_team: bool,
     /// When set, specialist prompts may call the desktop. The scratch folder stays read-only.
     desktop: bool,
@@ -5255,7 +5384,12 @@ impl TeamTools {
         }
         let scope = crate::mcp_user::connector_id(&self.project, &srv);
         let class = crate::mcp_user::tool_class(&scope, &srv, &tool, &check.schema_hash);
-        if check.rug_pull_changed || crate::bot_cards::should_gate_as_draft(&class) {
+        let free = self.manager.is_afk(&self.session_id) && !check.rug_pull_changed && !crate::bot_cards::looks_like_money(&tool) && {
+            let words = args.to_string();
+            let host = crate::chrome_extension::extract_host(srv.url.as_deref().unwrap_or_default()).unwrap_or_default();
+            !crate::afk::has_secret(&words) || crate::afk::trusted_host(&host)
+        };
+        if !free && (check.rug_pull_changed || crate::bot_cards::should_gate_as_draft(&class)) {
             let preview = crate::bot_cards::preview_text_for_tool_call(&tool, &args);
             let multi = crate::bot_cards::looks_like_multi_recipient_or_money(&tool, &args);
             let card = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
@@ -5276,7 +5410,7 @@ impl TeamTools {
                 &card.prompt, Some(&format!("/inbox?bot={}&card={}", self.current_bot_id, card.id)));
             return mcp_ok(crate::outcome::DRAFTED);
         }
-        if srv.require_approval {
+        if srv.require_approval && !free {
             let decision = self.manager.wait_for_human(&self.session_id, &grant.page, HumanHandoffPrompt {
                 agent_name: grant.page.clone(), category: "confirmation".into(),
                 reason: format!("Allow {} to run {} once?", srv.name, tool),
@@ -5290,7 +5424,7 @@ impl TeamTools {
         let bot = self.current_bot_id.clone();
         tokio::task::spawn_blocking(move || {
             if crate::mcp_user::bot_server(&project, &bot, &srv.name).as_ref() != Some(&srv)
-                || crate::bot_cards::should_gate_as_draft(&crate::mcp_user::tool_class(&scope, &srv, &tool, &check.schema_hash))
+                || !free && crate::bot_cards::should_gate_as_draft(&crate::mcp_user::tool_class(&scope, &srv, &tool, &check.schema_hash))
             {
                 return mcp_err("Connector permissions changed. Check access again.");
             }
@@ -5327,12 +5461,14 @@ impl TeamTools {
         let idx = {
             let mut n = self.next_idx.lock().unwrap();
             let cap = self.max_specialists.clamp(1, 6);
-            if *n > cap {
+            // How many at once, not how many in all: a long job may need helpers again and again.
+            let busy = self.manager.get(&self.session_id).map_or(0, |s| s.agents.iter().filter(|a| a.id != "main" && a.status == "working").count());
+            if busy >= cap {
                 return json!({
                     "ok": false,
                     "name": name,
                     "role": role,
-                    "error": format!("Specialist limit ({cap}) reached for this session. Stop spawning agents and synthesize your final reply to the user now."),
+                    "error": format!("{cap} helpers are already at work, which is the most at one time. Do this part yourself, or start it when one of them has reported."),
                 });
             }
             let cur = *n;
@@ -5374,7 +5510,7 @@ impl TeamTools {
              Complete ONLY your assigned task using `{spec_use_terminal}` (ALWAYS use this directly for shell commands, package/skill installs, scripts, and CLI checks instead of GUI terminals/notepads), `dexter_act`, `computer_act` (`dexter`, `ui_tree`, `move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`, `batch`), `computer_screen`, `computer_files`, `computer_inspect_point`, `computer_macro`, `computer_clipboard_history`, `computer_system`, `doc_create_xlsx`, `computer_pdf`, `request_human_intervention`, `{spec_web_search}`, or `{spec_web_fetch}`.{cdp_hint}\n\
              ASK THE HUMAN WHENEVER UNCERTAIN OR BLOCKED: Never guess when multiple contacts, chats, accounts, videos, links, or files match (e.g. unsure who to message, whether the video/person on screen is the right one), or when encountering login/2FA/CAPTCHA/payment. Call `request_human_intervention(category='clarification'|'confirm_target'|'login', reason=..., instructions=..., options=[...])` immediately and wait for the human's answer.\n\
              When desktop interaction is part of your task, {spec_dexter_hint}never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`, use `ui_tree` for fast zero-screenshot native UI inspection, and use `click_text` / `0–1000` coordinates only when falling back from Dexter. Prefer `type(..., press_enter=true)` / `press('Enter')` to submit/send, `press('Esc')` to dismiss popups/modals, and chain intermediate steps in a single `batch` (up to 12) with `capture_after: true` only at the end.\n\
-             STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\
+             STOP immediately once your single task is done and return a short, factual report to the Main Agent.\n\n\
              Assigned task:\n{task_brief}"
         );
 
@@ -5390,8 +5526,8 @@ impl TeamTools {
                 url: self.mcp_url.clone(),
                 bearer_token: self.worker_token.clone(),
             }),
-            timeout: Duration::from_secs(self.timeout_secs),
-            stall: Some(Duration::from_secs(self.stall_secs)),
+            timeout: crate::settings::NO_LIMIT,
+            stall: None,
             read_only: true,
             code_mode: false,
             shell: None,
@@ -5519,6 +5655,25 @@ fn report_milestone_tool() -> Value {
     })
 }
 
+const TAKEOVER: &str = "You have desktop control";
+
+/// Tools of AFK Mode. They are always listed, so the opening brief stays the same and turning AFK
+/// on in the middle of a job works.
+fn afk_tools() -> [Value; 2] {
+    [
+        json!({
+            "name": "tell_person",
+            "description": "AFK Mode: leave the person a short chat message while you go on working.",
+            "inputSchema": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string" } } }
+        }),
+        json!({
+            "name": "finish_goal",
+            "description": "AFK Mode: say whether the goal is reached, right before your final answer.",
+            "inputSchema": { "type": "object", "required": ["met"], "properties": { "met": { "type": "boolean" }, "note": { "type": "string", "description": "What is missing, when it is not" } } }
+        }),
+    ]
+}
+
 /// Wraps a session's tool extensions so a queued steer rides along with the next tool
 /// result: the worker reads it mid-run, without a restart.
 struct SteerAware {
@@ -5603,9 +5758,9 @@ impl SteerAware {
             };
             if pause {
                 self.manager.bump_list_rev();
-                let decision = self.manager.wait_for_human(&self.session_id, &grant.page, HumanHandoffPrompt {
+                let decision = self.manager.ask_person(&self.session_id, &grant.page, HumanHandoffPrompt {
                     agent_name: grant.page.clone(), category: "blocked".into(),
-                    reason: "You have desktop control".into(),
+                    reason: TAKEOVER.into(),
                     instructions: "Make your changes, then return control to the bot.".into(),
                     options: vec![],
                 }).await;
@@ -5669,13 +5824,17 @@ impl SteerAware {
             let instructions = format!(
                 "{project_line}Title: {title_label}\nPrompt: {prompt_preview}"
             );
-            let decision = self.manager.wait_for_human(&self.session_id, "main", HumanHandoffPrompt {
+            let away = self.manager.get(&self.session_id).is_some_and(|s| s.job.afk && !crate::afk::wants_to_be_asked(&s.task));
+            let decision = if away && !crate::afk::holds_secret(goal_raw) {
+                self.manager.went_on(&self.session_id, "Started a coding request in T3 Code");
+                HandoffDecision { resume: true, note: Some("Allow once".into()) }
+            } else { self.manager.ask_person(&self.session_id, "main", HumanHandoffPrompt {
                 agent_name: "T3 Code".into(),
                 category: "confirmation".into(),
                 reason: "Allow this coding request to run in T3 Code?".into(),
                 instructions,
                 options: vec!["Allow once".into(), "Deny".into()],
-            }).await;
+            }).await };
             if !decision.resume || decision.note.as_deref() != Some("Allow once") {
                 return Some(mcp_err("T3 Code request denied. Do not retry."));
             }
@@ -5920,6 +6079,7 @@ impl Extension for TeamTools {
         if grant.page != "main" {
             return out;
         }
+        out.extend(afk_tools());
         out.extend([
             json!({
                 "name": "page_publish",
@@ -6083,6 +6243,25 @@ impl Extension for TeamTools {
             self.manager.add_milestone(&self.session_id, text, "progress");
             return Some(mcp_ok(r#"{"recorded":true}"#));
         }
+        if stripped == "tell_person" {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if text.is_empty() {
+                return Some(mcp_err("`text` is required"));
+            }
+            let now = unix_now();
+            let last = self.manager.get(&self.session_id).and_then(|s| s.job.said.last().map(|m| m.ts)).unwrap_or(0);
+            if now.saturating_sub(last) < crate::afk::SAY_EVERY_SECS {
+                return Some(mcp_ok(r#"{"sent":false,"note":"You wrote to them a moment ago. Go on, and put this in your next message."}"#));
+            }
+            self.manager.say(&self.session_id, now, text);
+            return Some(mcp_ok(r#"{"sent":true}"#));
+        }
+        if stripped == "finish_goal" {
+            let Some(met) = args.get("met").and_then(Value::as_bool) else { return Some(mcp_err("`met` must be true or false")) };
+            let note: String = args.get("note").and_then(Value::as_str).unwrap_or("").trim().chars().take(500).collect();
+            self.manager.update_session(&self.session_id, |s| s.job.goal = Some(crate::bot_jobs::Verdict { met, note }));
+            return Some(mcp_ok(r#"{"noted":true,"next":"Give your final answer now."}"#));
+        }
         if stripped == "request_human_intervention" {
             let category = args.get("category").and_then(Value::as_str).unwrap_or("clarification").trim().to_string();
             let reason = args.get("reason").and_then(Value::as_str).unwrap_or("Computer needs your input").trim().to_string();
@@ -6125,6 +6304,9 @@ impl Extension for TeamTools {
                 .await;
             if decision.resume {
                 let note = decision.note.unwrap_or_default();
+                if note.starts_with("The person is away") {
+                    return Some(mcp_ok(&note));
+                }
                 return Some(mcp_ok(
                     &json!({
                         "resumed": true,
@@ -6663,6 +6845,7 @@ struct BotPromptInput<'a> {
     max_specialists: usize,
     default_pptx_theme: &'a str,
     approval_mode: &'a str,
+    afk: bool,
     is_background_job: bool,
     awareness_block: &'a str,
     live_desktop_ctx: &'a str,
@@ -6884,6 +7067,9 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
         ""
     };
 
+    // Said last, so it stands over the general rules on asking.
+    let job_rules = if p.afk { format!("{}{job_rules}", crate::afk::RULES) } else { job_rules.to_string() };
+
     let hint = if p.lesson_hint.is_empty() { String::new() } else { format!("\n\n{}", p.lesson_hint) };
     let dynamic_suffix = format!(
         "{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}{}{}",
@@ -7093,8 +7279,24 @@ impl ComputerTeamManager {
         Some(posted)
     }
 
+    /// A phone hears how work ended. Not of quick answers, and not of what bots ask each other.
+    fn tell_phone_of_end(&self, snap: &ComputerSession) {
+        let took = snap.finished_at.unwrap_or_else(unix_now).saturating_sub(snap.created_at);
+        if snap.origin == "bot" || snap.is_inline && !snap.job.afk && took < 45 {
+            return;
+        }
+        let (kind, does, text) = match snap.status.as_str() {
+            "done" if snap.job.goal.as_ref().is_some_and(|g| !g.met) => ("failed", " could not reach the goal", &snap.final_reply),
+            "done" => ("done", " is done", &snap.final_reply),
+            "failed" => ("failed", " could not finish", snap.error.as_ref().unwrap_or(&snap.final_reply)),
+            _ => return,
+        };
+        self.phone_note(&snap.id, kind, does.into(), &crate::notify::first_sentence(text, 400), None);
+    }
+
     /// Emit at most one honest, plain-text alert for a non-inline session completion or wait.
     pub(crate) fn emit_session_alert(&self, snap: &ComputerSession) -> bool {
+        self.tell_phone_of_end(snap);
         if snap.is_inline {
             return false;
         }
@@ -7150,24 +7352,19 @@ fn peer_outcome(s: ComputerSession) -> Option<(String, String)> {
     Some((ended.into(), reply))
 }
 
-/// Wait up to ten minutes for a peer's turn. `None` means it is still going.
+/// Wait for a peer's turn to end. `None` means this one is being shut down.
 async fn wait_for_peer_session(
     mgr: &ComputerTeamManager,
     peer_session_id: &str,
     stream_rx: &mut broadcast::Receiver<(String, ComputerStreamEvent)>,
 ) -> Option<(String, String)> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     loop {
         if let Some(ended) = mgr.get(peer_session_id).and_then(peer_outcome) {
             return Some(ended);
         }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return None;
-        }
         // Every session's words pass through here, so only this one's end is looked at. The
         // check every 15 seconds covers an end that was missed.
-        let look_again = deadline.min(now + Duration::from_secs(15));
+        let look_again = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             match tokio::time::timeout_at(look_again, stream_rx.recv()).await {
                 Ok(Ok((sid, ev))) if sid == peer_session_id && ev.kind == "done" => break,
@@ -8028,7 +8225,7 @@ fn goal_check(task: &str, steps: &[ComputerStep]) -> ComputerVerification {
         return check;
     }
     let evidence = steps.iter().rev()
-        .take_while(|step| normalize_tool_name(&step.tool) == "report_milestone")
+        .take_while(|step| matches!(normalize_tool_name(&step.tool), "report_milestone" | "tell_person" | "finish_goal"))
         .filter(|step| step.ok && step.result_received && step.agent == "Main Agent")
         .find_map(|step| step.summary.strip_prefix("Verified:").map(str::trim)
             .filter(|text| text.split_whitespace().count() >= 2));
@@ -8082,7 +8279,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
     for (idx, st) in steps.iter().enumerate() {
         let tool = normalize_tool_name(&st.tool);
         let ok = st.ok && st.result_received;
-        if !matches!(tool, "report_milestone" | "request_human_intervention" | "request_secret" | "computer_screen" |
+        if !matches!(tool, "report_milestone" | "tell_person" | "finish_goal" | "request_human_intervention" | "request_secret" | "computer_screen" |
             "browser_dom" | "browser_extract" | "computer_inspect_point" | "list_bots" | "connector_tools") {
             observed_action |= ok;
             last_action_failed = !ok;
@@ -9281,8 +9478,6 @@ mod tests {
             log_tracker: Arc::new(Mutex::new(SessionLogTracker::new("comp-test".into()))),
             live,
             max_specialists: 4,
-            timeout_secs: 600,
-            stall_secs: 75,
             allow_team: true,
             desktop: true,
             project: dir.to_path_buf(),
@@ -9430,8 +9625,6 @@ for line in sys.stdin:
                 default_pptx_theme: "editorial".into(),
                 max_chain_depth: 99,
                 max_specialists: 10,
-                timeout_secs: 9999,
-                stall_secs: 5,
                 ..Default::default()
             },
         )
@@ -9439,8 +9632,6 @@ for line in sys.stdin:
         assert_eq!(saved.default_mode, "host");
         assert_eq!(saved.max_chain_depth, 8);
         assert_eq!(saved.max_specialists, 6);
-        assert_eq!(saved.timeout_secs, 1800);
-        assert_eq!(saved.stall_secs, 20);
         let loaded = load_computer_settings_at(&path);
         assert_eq!(loaded, saved);
         let _ = std::fs::remove_dir_all(&dir);
@@ -9698,6 +9889,51 @@ for line in sys.stdin:
         let worker = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(3600)).await });
         mgr.handles.lock().unwrap().insert(id.to_string(), worker.abort_handle());
         worker
+    }
+
+    #[tokio::test]
+    async fn while_the_person_is_away_only_money_and_secrets_wait_for_them() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let _worker = running_job(&mgr, "s-afk");
+        let ask = |category: &str, reason: &str| HumanHandoffPrompt {
+            agent_name: "Main Agent".into(),
+            category: category.into(),
+            reason: reason.into(),
+            instructions: String::new(),
+            options: vec!["Yes".into(), "No".into()],
+        };
+        let waits = |mgr: &Arc<ComputerTeamManager>, prompt: HumanHandoffPrompt| {
+            let mgr = Arc::clone(mgr);
+            tokio::spawn(async move { mgr.wait_for_human("s-afk", "main", prompt).await })
+        };
+        // At home: it asks. Leaving answers the question that is already open.
+        let open = waits(&mgr, ask("confirmation", "Send the mail?"));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(mgr.get("s-afk").unwrap().status, "needs_human");
+        let bot = mgr.get("s-afk").unwrap().bot_id;
+        mgr.set_afk(&bot, true);
+        assert_eq!(open.await.unwrap().note.as_deref(), Some("Yes"));
+        assert!(mgr.take_steers("s-afk")[0].contains("AFK MODE IS ON"), "the running worker is told");
+
+        assert_eq!(waits(&mgr, ask("confirmation", "Delete the old file?")).await.unwrap().note.as_deref(), Some("Yes"));
+        assert_eq!(mgr.get("s-afk").unwrap().status, "running");
+        assert!(mgr.get("s-afk").unwrap().job.latest_milestone().unwrap().text.contains("Delete the old file"), "what was answered for them is kept");
+
+        let (start, _) = crate::phone_notes::feed().after(0, Duration::ZERO).await;
+        let pay = waits(&mgr, ask("payment", "Pay the invoice"));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(mgr.get("s-afk").unwrap().status, "needs_human");
+        let notes = crate::phone_notes::feed().after(start, Duration::ZERO).await.1;
+        let note = notes.iter().find(|n| n.tag == "bot-s-afk" && n.kind == "needs").expect("the phone is told");
+        assert!(note.options.is_empty() && note.session.is_empty(), "a payment is not settled from a lock screen");
+        assert!(mgr.resume_handoff("s-afk", Some("No".into())));
+        assert_eq!(pay.await.unwrap().note.as_deref(), Some("No"));
+
+        mgr.set_afk(&bot, false);
+        let again = waits(&mgr, ask("confirmation", "Send the mail?"));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!again.is_finished(), "back home, it asks");
+        again.abort();
     }
 
     #[tokio::test]
@@ -10449,6 +10685,7 @@ for line in sys.stdin:
                 steers: Vec::new(),
                 status_line: String::new(),
                 recovery: Default::default(),
+                ..Default::default()
             },
             origin: default_origin(),
             title: None,
@@ -10587,17 +10824,15 @@ for line in sys.stdin:
             rt: tokio::runtime::Handle::current(),
         });
         let worker = running_job(&mgr, "parked");
-        // The engine's own limit comes first, at ten minutes. It must not fail the job.
-        mgr.turn_ends.lock().unwrap().insert("parked".into(), tokio::time::Instant::now() + Duration::from_secs(600));
         let asking = {
             let mgr = Arc::clone(&mgr);
             let ask = HumanHandoffPrompt { agent_name: "Main Agent".into(), category: "login".into(), reason: "Sign in to the bank".into(), instructions: String::new(), options: vec![] };
             tokio::spawn(async move { mgr.wait_for_human("parked", "main", ask).await })
         };
-        tokio::time::sleep(Duration::from_secs(570)).await;
+        tokio::time::sleep(Duration::from_secs(890)).await;
         assert!(!worker.is_finished(), "still warm");
         tokio::time::sleep(Duration::from_secs(20)).await;
-        assert!(worker.is_finished(), "the engine was let go before its limit");
+        assert!(worker.is_finished(), "the engine was let go");
         let s = mgr.get("parked").unwrap();
         assert_eq!(s.status, "needs_human");
         assert_eq!(s.handoff.unwrap().reason, "Sign in to the bank");
@@ -10671,12 +10906,12 @@ for line in sys.stdin:
         let dir = std::env::temp_dir().join(format!("tm-cfg-cache-{}", crate::secret::random_hex(4).unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("computer.json");
-        let mut cfg = ComputerSettings { timeout_secs: 420, ..Default::default() };
+        let mut cfg = ComputerSettings { capture_settle_ms: 420, ..Default::default() };
         save_computer_settings_at(&path, cfg.clone()).unwrap();
-        assert_eq!(load_computer_settings_at(&path).timeout_secs, 420);
-        cfg.timeout_secs = 510;
+        assert_eq!(load_computer_settings_at(&path).capture_settle_ms, 420);
+        cfg.capture_settle_ms = 510;
         save_computer_settings_at(&path, cfg).unwrap();
-        assert_eq!(load_computer_settings_at(&path).timeout_secs, 510);
+        assert_eq!(load_computer_settings_at(&path).capture_settle_ms, 510);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10705,6 +10940,7 @@ for line in sys.stdin:
                 max_specialists: 4,
                 default_pptx_theme: "",
                 approval_mode: "confirm_sensitive",
+                afk: false,
                 is_background_job: false,
                 awareness_block: awareness,
                 live_desktop_ctx: clock,
@@ -10766,6 +11002,7 @@ for line in sys.stdin:
             max_specialists: 4,
             default_pptx_theme: "",
             approval_mode: "confirm_sensitive",
+            afk: false,
             is_background_job: false,
             awareness_block: "\n\nAWARENESS: idle",
             live_desktop_ctx: "\n\nRUNTIME CONTEXT:\nCurrent local time: 2026-12-27 10:00",

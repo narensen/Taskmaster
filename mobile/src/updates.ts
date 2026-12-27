@@ -7,7 +7,7 @@ import { appFile, savedPage, startPage, wantsApp, wantsPage, type Page, type Tri
 
 /**
  * The app keeps itself up to date from the person's own computer. New screens come as one signed page and show
- * the next time the app is opened. A new app is fetched on Wi-Fi and put in place while nobody looks, or with one tap
+ * the next time the app is opened. A new app is fetched over whatever network the phone has and put in place while nobody looks, or with one tap
  * where Android wants to ask.
  */
 const inside: Page = require("../phone-shell.json");
@@ -88,11 +88,6 @@ async function look(client: TaskmasterClient): Promise<string | null> {
       next = savedPage(await native.fetchPage!(offer.base, offer.token, offer.page.sign), inside, level);
     }
     if (!wantsApp(offer.app, build.code, (await AsyncStorage.getItem(REFUSED)) ?? "")) return null;
-    // 50 MB is for Wi-Fi. On mobile data it waits for the next look.
-    if (build.metered) {
-      looked.delete(id);
-      return null;
-    }
     try {
       return await native.fetchApp!(offer.base, offer.token, offer.app.size);
     } catch (err) {

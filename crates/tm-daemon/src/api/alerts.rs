@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,6 +84,7 @@ impl App {
                     path: format!("/runs/{run_id}"),
                     tag: format!("run-{run_id}"),
                 };
+                onto_feed(&note, "needs");
                 let base = super::connect::phone_base(&app).await;
                 let sent = push.send(&note, &base).await;
                 for err in sent.errors {
@@ -167,6 +168,37 @@ pub(super) async fn test(State(app): State<Arc<App>>) -> Reply {
     ok(json!(sent))
 }
 
+#[derive(Deserialize)]
+pub(super) struct NotesQuery {
+    #[serde(default)]
+    after: u64,
+    #[serde(default)]
+    wait: u64,
+}
+
+/// `GET /api/phone/notes`: held open until something happens.
+pub(super) async fn phone_notes(State(app): State<Arc<App>>, Query(q): Query<NotesQuery>) -> Reply {
+    let feed = crate::phone_notes::feed();
+    let (last, notes) = feed.after(q.after, std::time::Duration::from_secs(q.wait)).await;
+    // Work goes on, so a phone does well to hold the line. Otherwise it saves its battery and asks now and then.
+    let busy = feed.coding.load(std::sync::atomic::Ordering::Relaxed) || app.computer_team.list().iter().any(|s| s.status == "running");
+    ok(json!({ "last": last, "notes": notes, "busy": busy }))
+}
+
+/// Everything but a bot's own job, which goes to the feed with its real words.
+fn onto_feed(note: &Note, kind: &str) {
+    if !note.tag.starts_with("bot-") {
+        crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
+            kind: kind.into(),
+            title: note.title.clone(),
+            body: note.body.clone(),
+            path: note.path.clone(),
+            tag: note.tag.clone(),
+            ..Default::default()
+        });
+    }
+}
+
 /// The phone relay returns only the public key, never another device's credentials.
 pub(crate) async fn phone(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Reply {
     let push = push_of(&app)?;
@@ -195,6 +227,7 @@ pub(crate) async fn phone(State(app): State<Arc<App>>, Json(body): Json<Value>) 
 
 impl App {
     pub(super) fn send_completion(self: &Arc<Self>, note: Note) {
+        onto_feed(&note, "done");
         let Some(push) = self.push.clone().filter(|p| p.has_targets()) else { return };
         let app = self.clone();
         tokio::spawn(async move {
@@ -216,10 +249,13 @@ impl App {
                 let has_targets = {
                     let Some(app) = weak.upgrade() else { return };
                     // 4 snapshots/min × 50 threads when push targets exist; 1 check/min when idle.
-                    let active = app.push.as_ref().is_some_and(|p| p.has_targets());
+                    let active = crate::phone_notes::feed().followed() || app.push.as_ref().is_some_and(|p| p.has_targets());
                     if !active {
                         previous = None;
+                        crate::phone_notes::feed().coding.store(false, std::sync::atomic::Ordering::Relaxed);
                     } else if let Ok(Ok(snapshot)) = tokio::task::spawn_blocking(|| crate::t3_code::list_threads(None, None, 50, None)).await {
+                        let coding = snapshot["threads"].as_array().is_some_and(|t| t.iter().any(|r| r["status"] == "running"));
+                        crate::phone_notes::feed().coding.store(coding, std::sync::atomic::Ordering::Relaxed);
                         for note in completions(&mut previous, &snapshot) {
                             app.send_completion(note);
                         }

@@ -37,11 +37,11 @@ internal object PhoneRoads {
   fun state(id: String) = made?.state(id)
 
   /** Out of sight and with nothing going on, a phone keeps no connection. A call in progress keeps its own. */
-  @Synchronized fun background() {
+  @Synchronized fun background(ms: Long = REST_MS) {
     val roads = made ?: return
     resting?.cancel()
     resting = scope.launch {
-      do delay(REST_MS) while (!roads.rest(REST_MS))
+      do delay(ms) while (!roads.rest(ms))
     }
   }
 

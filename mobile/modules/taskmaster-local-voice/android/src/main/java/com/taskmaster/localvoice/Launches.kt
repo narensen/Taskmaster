@@ -14,7 +14,7 @@ import java.io.ByteArrayOutputStream
 
 /** What other apps share to a bot, and the shortcuts under the app's icon. */
 object Launches {
-  private const val OPEN = "dev.taskmaster.OPEN"
+  internal const val OPEN = "dev.taskmaster.OPEN"
   private const val MAX_FILES = 4
   private const val MAX_BYTES = 8 * 1024 * 1024
 
@@ -27,6 +27,8 @@ object Launches {
       return mapOf(
         "kind" to "open",
         "bot" to (intent.getStringExtra("bot") ?: ""),
+        "session" to (intent.getStringExtra("session") ?: ""),
+        "host" to (intent.getStringExtra("host") ?: ""),
         "talk" to intent.getBooleanExtra("talk", false),
       )
     }

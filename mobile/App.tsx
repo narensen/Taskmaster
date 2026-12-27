@@ -33,10 +33,13 @@ import { ComputerScreen } from "./src/screens/ComputerScreen";
 import { sessionOpenRequest, type SessionOpenRequest } from "./src/handoff";
 import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
+import { useNotices } from "./src/notices";
 import { openPage, useUpdates } from "./src/updates";
 import { getLocalVoiceNative } from "./modules/taskmaster-local-voice";
 
 const localVoice = getLocalVoiceNative();
+/** A notification about another computer opens its chat once that one is in front. */
+let openNext: { host: string; bot: string; session?: string } | null = null;
 provideRoad(
   localVoice?.openRoad ? async (road) => `http://127.0.0.1:${await localVoice.openRoad!(road.id, road.relay ?? null, road.near)}` : null,
   async (id) => {
@@ -99,6 +102,8 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
     setMachines(list);
     void saveMachines(list, activeIdRef.current);
   }, []);
+
+  useNotices(machines);
 
   function closePairing() {
     setPairingOpen(false);
@@ -354,8 +359,12 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     if (!launch) return;
     if (launch.kind === "open") {
       if (!launch.bot) return;
+      const chat = { bot: launch.bot, session: launch.session || undefined };
       if (launch.talk) phoneAction("voice", launch.bot);
-      else openChat({ bot: launch.bot });
+      else if (launch.host && launch.host !== active.id && machines.some((m) => m.id === launch.host)) {
+        openNext = { host: launch.host, ...chat };
+        switchMachine(launch.host);
+      } else openChat(chat);
       return;
     }
     navigate("Bots");
@@ -373,6 +382,8 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const onArrived = useRef(arrived);
   onArrived.current = arrived;
   useEffect(() => {
+    if (openNext?.host === active.id) openChat(openNext);
+    openNext = null;
     void onArrived.current();
     const sub = localVoice?.takeLaunch ? localVoice.addListener("onLaunch", () => void onArrived.current()) : undefined;
     return () => sub?.remove();

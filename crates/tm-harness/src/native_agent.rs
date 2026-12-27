@@ -829,7 +829,7 @@ fn native_tool_schemas(read_only: bool, code_mode: bool) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "run_shell",
-                    "description": "Execute a shell command inside the worktree (timeout default 60s).",
+                    "description": "Execute a shell command inside the worktree (timeout default 900s; give long work hours).",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -1094,7 +1094,7 @@ async fn run_native_builtin_tool(
                 *denied += 1;
                 return Some("permission denied".into());
             }
-            let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(60).clamp(1, 300);
+            let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(900).clamp(1, 24 * 3600);
             #[cfg(unix)]
             let mut cmd = {
                 let mut c = tokio::process::Command::new("/bin/sh");
@@ -2147,7 +2147,7 @@ fn stream_one_round_blocking(
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
+        .timeout_read(Duration::from_secs(600))
         .build();
     let clean_messages: Vec<Value> = messages.iter().map(strip_internal_keys).collect();
 

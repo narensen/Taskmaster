@@ -21,13 +21,21 @@ use crate::live::Live;
 use crate::store::Records;
 
 /// Unfinished sessions older than this are marked interrupted instead of auto-resumed.
-pub const MAX_AUTO_RESUME_AGE_SECS: u64 = 6 * 3600;
+pub const MAX_AUTO_RESUME_AGE_SECS: u64 = 7 * 24 * 3600;
 
 /// Paused sessions older than this (from last activity) are marked interrupted on startup.
-pub const MAX_PAUSED_AGE_SECS: u64 = 24 * 3600;
+pub const MAX_PAUSED_AGE_SECS: u64 = 7 * 24 * 3600;
 
-/// A job may be auto-resumed after a restart at most twice in total so a crashing job cannot loop.
-pub const MAX_TOTAL_RECOVERY_ATTEMPTS: u32 = 2;
+/// A job goes on after every restart, however many there are. Only one that comes down each time
+/// before it has run for [`STEADY_SECS`] is left alone, or it could keep the app from ever starting.
+pub const MAX_QUICK_CRASHES: u32 = 5;
+pub const STEADY_SECS: u64 = 120;
+
+/// How often in a row it was picked up and went down again at once.
+pub fn quick_crashes(s: &ComputerSession) -> u32 {
+    let r = &s.job.recovery;
+    if session_last_activity(s).saturating_sub(r.resumed_at) > STEADY_SECS { 0 } else { r.recovery_attempts }
+}
 
 /// Upper bound on how many recovered jobs start concurrently on daemon boot.
 pub const MAX_CONCURRENT_RECOVERIES: usize = 2;
@@ -336,7 +344,7 @@ pub fn plan_startup_sweep(
                     continue;
                 }
                 if resumed_this_boot.contains(&s.id)
-                    || s.job.recovery.recovery_attempts >= MAX_TOTAL_RECOVERY_ATTEMPTS
+                    || quick_crashes(s) >= MAX_QUICK_CRASHES
                 {
                     actions.push(SweepAction::MarkInterrupted {
                         session_id: s.id.clone(),
@@ -386,7 +394,7 @@ pub fn plan_startup_sweep(
                     continue;
                 }
                 if resumed_this_boot.contains(&s.id)
-                    || s.job.recovery.recovery_attempts >= MAX_TOTAL_RECOVERY_ATTEMPTS
+                    || quick_crashes(s) >= MAX_QUICK_CRASHES
                 {
                     actions.push(SweepAction::MarkInterrupted {
                         session_id: s.id.clone(),
@@ -871,11 +879,12 @@ mod tests {
         let hist = dir.join("computer-sessions.json");
         let now = now_unix();
 
-        let old = make_session("s-old", "bot-old", "running", now.saturating_sub(7 * 3600));
+        let old = make_session("s-old", "bot-old", "running", now.saturating_sub(8 * 24 * 3600));
         let mut promise = make_session("s-promise", "bot-prom", "running", now.saturating_sub(60));
         promise.origin = "promise".into();
         let mut looped = make_session("s-loop", "bot-loop", "running", now.saturating_sub(60));
-        looped.job.recovery.recovery_attempts = MAX_TOTAL_RECOVERY_ATTEMPTS;
+        looped.job.recovery.recovery_attempts = MAX_QUICK_CRASHES;
+        looped.job.recovery.resumed_at = now.saturating_sub(70);
 
         // Two running sessions for the same bot: only newest is resumed, older is superseded.
         let newer = make_session("s-b1-new", "bot-same", "running", now.saturating_sub(30));

@@ -394,6 +394,9 @@ pub struct Bot {
     pub voice: String,
     #[serde(default)]
     pub auto_speak: bool,
+    /// AFK Mode: finish without asking, except for money and secrets.
+    #[serde(default)]
+    pub afk: bool,
     #[serde(default)]
     pub onboarding: BotOnboarding,
     pub created_at: String,
@@ -818,6 +821,7 @@ pub fn builtin_bots() -> Vec<Bot> {
             custom_mcps: vec!["*".into()],
             voice: "alloy".into(),
             auto_speak: false,
+            afk: false,
             onboarding: BotOnboarding::default(),
             created_at: ts.clone(),
             updated_at: ts,
@@ -1170,6 +1174,7 @@ impl BotStore {
                     .take(48)
                     .collect(),
                 auto_speak: patch.auto_speak.unwrap_or(false),
+                afk: false,
                 onboarding: patch.onboarding.unwrap_or_default(),
                 created_at: now.clone(),
                 updated_at: now,
@@ -1236,6 +1241,19 @@ impl BotStore {
         } else {
             b.pinned = pinned.unwrap_or(!b.pinned);
         }
+        b.updated_at = rfc3339_now();
+        let out = b.clone();
+        self.persist_locked(&guard);
+        Ok(out)
+    }
+
+    pub fn set_afk(&self, id: &str, on: bool) -> anyhow::Result<Bot> {
+        let mut guard = self.bots.lock().unwrap();
+        let b = guard
+            .iter_mut()
+            .find(|x| x.id == id.trim())
+            .with_context(|| format!("unknown bot `{id}`"))?;
+        b.afk = on;
         b.updated_at = rfc3339_now();
         let out = b.clone();
         self.persist_locked(&guard);

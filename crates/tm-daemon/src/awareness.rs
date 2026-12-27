@@ -284,8 +284,11 @@ pub fn build_compact_snapshot(input: &AwarenessInput) -> String {
 
     // 6. Phone/push & desktop notification status.
     let desktop_str = if input.desktop_available { "available" } else { "unavailable" };
-    let phone_str = if input.push_summary.has_targets() {
+    let phone_str = if input.push_summary.has_targets() || crate::phone_notes::feed().followed() {
         let mut ch = Vec::new();
+        if crate::phone_notes::feed().followed() {
+            ch.push("app".into());
+        }
         if input.push_summary.native_devices > 0 {
             ch.push(format!("{} app", input.push_summary.native_devices));
         }
@@ -424,7 +427,7 @@ pub fn build_full_snapshot(input: &AwarenessInput, recent_hours: u64) -> Value {
         "recent_results": recent_results,
         "devices_and_alerts": {
             "desktop_available": input.desktop_available,
-            "phone_linked": input.push_summary.has_targets(),
+            "phone_linked": input.push_summary.has_targets() || crate::phone_notes::feed().followed(),
             "push_channels": {
                 "web_subscriptions": input.push_summary.web_subscriptions,
                 "native_devices": input.push_summary.native_devices,
@@ -537,6 +540,17 @@ pub async fn deliver_notify_me(
     let route = format!("/?bot={bot_id}&turn={session_id}");
     crate::notify::push_inbox("bot_ping", &clean_title, &clean_msg, Some(&route));
 
+    // A phone with the app hears it with the real words, straight from this computer.
+    let app_phone = crate::phone_notes::feed().followed();
+    crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
+        kind: "done".into(),
+        title: format!("{}: {clean_title}", sanitize_data(bot_name, 32)),
+        body: clean_msg.clone(),
+        path: route.clone(),
+        tag: format!("ping-{session_id}"),
+        ..Default::default()
+    });
+
     let desktop_avail = crate::notify::desktop_available();
     let desktop_delivered = crate::notify::try_send_desktop(&clean_title, &clean_msg);
 
@@ -562,6 +576,8 @@ pub async fn deliver_notify_me(
     } else {
         (false, 0, json!({ "web": 0, "native": 0, "ntfy": false }), Vec::new())
     };
+    let phone_linked = phone_linked || app_phone;
+    let phone_delivered_count = phone_delivered_count + usize::from(app_phone);
 
     let delivered = desktop_delivered || phone_delivered_count > 0;
     let setup_hint = if phone_linked {

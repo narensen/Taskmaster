@@ -454,6 +454,11 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
     };
     window.tmOpenSession = open;
     window.tmShare = (next) => setGift(next);
+    // Handed over before this page was ready for it.
+    const left = window.tmLeft;
+    delete window.tmLeft;
+    if (left?.open) open(left.open);
+    if (left?.share) setGift(left.share);
     return () => {
       delete window.tmShare;
       if (window.tmOpenSession === open) delete window.tmOpenSession;

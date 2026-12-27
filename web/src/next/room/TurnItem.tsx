@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CalendarClock, Check, ChevronRight, Copy, Download, ExternalLink, FileText, Lightbulb, Play, Repeat2, RotateCcw } from "lucide-react";
+import { CalendarClock, Check, ChevronRight, Copy, Download, ExternalLink, FileText, Flag, Lightbulb, Play, Repeat2, RotateCcw } from "lucide-react";
 import { api, ApiError, type Bot, type BotAside, type ComputerSession, type SessionNotice } from "../../api";
 import { store, useStore } from "../store/clientStore";
 import {
@@ -23,6 +23,7 @@ import { CardAsk, HandoffAsk, LimitAsk } from "../ui/AskView";
 import { BotMark } from "../ui/BotMark";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { askedFor } from "./again";
+import { withoutYou } from "./away";
 import { CheckedFoot } from "./CheckedFoot";
 import { restWhenFar } from "./farTurns";
 import { LiveWork, StreamingReply } from "./LiveWork";
@@ -69,6 +70,7 @@ const PeerDivider = memo(function PeerDivider({
 const EMPTY_CHECKS: { text: string; state: CheckState }[] = [];
 const EMPTY_NOTICES: SessionNotice[] = [];
 const EMPTY_ASIDES: BotAside[] = [];
+const EMPTY_SAID: { ts: number; text: string }[] = [];
 const EMPTY_LEARNED: { id: string; text: string }[] = [];
 const EMPTY_STEERS: NonNullable<NonNullable<ComputerSession["job"]>["steers"]> = [];
 
@@ -130,6 +132,9 @@ export const TurnItem = memo(function TurnItem({
   const notices = turn?.notices ?? summary.notices ?? EMPTY_NOTICES;
   const steers = turn?.job?.steers ?? EMPTY_STEERS;
   const asides = turn?.job?.asides ?? EMPTY_ASIDES;
+  const said = turn?.job?.said ?? EMPTY_SAID;
+  const goal = turn?.job?.goal;
+  const decided = withoutYou(turn?.job?.milestones);
   const learned = turn?.job?.learned ?? EMPTY_LEARNED;
   const unconfirmed = status === "done" ? unconfirmedNote(verification) : null;
   const finalReply = turn?.final_reply ?? "";
@@ -238,6 +243,13 @@ export const TurnItem = memo(function TurnItem({
           </p>
         ))}
 
+        {said.map((m, idx) => (
+          <div key={`${m.ts}-${idx}`} className="tm-said" data-testid="bot-said">
+            <NextMarkdown text={m.text} />
+            <time dateTime={new Date(m.ts * 1000).toISOString()}>{formatClock(m.ts * 1000)}</time>
+          </div>
+        ))}
+
         {turn && <LiveWork turn={turn} />}
 
         {(steers.length > 0 || asides.length > 0) && (
@@ -296,6 +308,20 @@ export const TurnItem = memo(function TurnItem({
               <RoutineForm botId={botId} botName={bot?.name ?? "Taskmaster"} task={again} askedAt={summary.created_at} onClose={() => setPlanning(false)} />
             )}
           </div>
+        )}
+        {isSettled && goal && (
+          <p className={`tm-goal ${goal.met ? "is-met" : ""}`} data-testid="goal-verdict">
+            {goal.met ? <Check size={14} strokeWidth={2.2} aria-hidden /> : <Flag size={13} strokeWidth={1.9} aria-hidden />}
+            <span>{bot?.name ?? "The bot"} says the goal {goal.met ? "is reached." : `is not reached${goal.note ? `: ${goal.note}` : "."}`}</span>
+          </p>
+        )}
+        {isSettled && decided.length > 0 && (
+          <details className="tm-asides" data-testid="afk-decided">
+            <summary>Decided {decided.length === 1 ? "one thing" : `${decided.length} things`} without you</summary>
+            <ul className="tm-decided">
+              {decided.map((text, idx) => <li key={`${idx}-${text}`}>{text}</li>)}
+            </ul>
+          </details>
         )}
         {learned.map((l) => (
           <p key={l.id} className="tm-learned" data-testid="learned">

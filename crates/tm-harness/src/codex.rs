@@ -77,6 +77,8 @@ impl Codex {
             // TOML string values; `{:?}` quotes and escapes them.
             args.extend(["-c".into(), format!("mcp_servers.{}.url={:?}", dict.name, dict.url)]);
             args.extend(["-c".into(), format!("mcp_servers.{}.bearer_token_env_var={TOKEN_ENV:?}", dict.name)]);
+            // Codex gives a tool one minute otherwise. A long command and a question to the person need more.
+            args.extend(["-c".into(), format!("mcp_servers.{}.tool_timeout_sec=86400", dict.name)]);
         }
         for srv in &task.user_mcp_servers {
             args.extend(["-c".into(), format!("mcp_servers.{}.command={:?}", srv.name, srv.command)]);

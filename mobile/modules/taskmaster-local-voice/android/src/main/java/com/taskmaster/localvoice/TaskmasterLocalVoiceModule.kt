@@ -77,8 +77,39 @@ class TaskmasterLocalVoiceModule : Module() {
     AsyncFunction("roadState") { id: String ->
       PhoneRoads.state(id)?.let { (straight, ms) -> mapOf("straight" to straight, "ms" to ms.toDouble()) }
     }
-    OnActivityEntersForeground { PhoneRoads.foreground() }
-    OnActivityEntersBackground { PhoneRoads.background() }
+    OnActivityEntersForeground {
+      PhoneRoads.foreground()
+      appContext.reactContext?.let { Notices.inFront(it, true) }
+    }
+    OnActivityEntersBackground {
+      PhoneRoads.background()
+      appContext.reactContext?.let { Notices.inFront(it, false) }
+      NoticeService.running?.nudge()
+    }
+
+    // Whom to listen to while the app is closed, as JSON. Nothing ends the listening.
+    AsyncFunction("followNotes") { wishes: String? ->
+      val context = requireNotNull(appContext.reactContext)
+      Notices.keep(context, wishes)
+      NoticeService.match(context)
+    }
+    AsyncFunction("notesState") {
+      val context = requireNotNull(appContext.reactContext)
+      val power = context.getSystemService(android.os.PowerManager::class.java)
+      mapOf("allowed" to Notices.allowed(context), "battery" to power.isIgnoringBatteryOptimizations(context.packageName))
+    }
+    AsyncFunction("askBattery") {
+      val context = requireNotNull(appContext.reactContext)
+      @Suppress("BatteryLife")
+      val ask = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.fromParts("package", context.packageName, null))
+      context.startActivity(ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+    AsyncFunction("notesSettings") {
+      val context = requireNotNull(appContext.reactContext)
+      val page = if (android.os.Build.VERSION.SDK_INT >= 26) Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+        else Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.fromParts("package", context.packageName, null))
+      context.startActivity(page.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
 
     AsyncFunction("appBuild") { Updates.build(requireNotNull(appContext.reactContext)) }
     AsyncFunction("readPage") { Updates.readPage(requireNotNull(appContext.reactContext)) }

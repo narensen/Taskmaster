@@ -3279,7 +3279,7 @@ mod http {
         assert_eq!(run["goal"]["condition"], goal);
         let briefs = world.calls.lock().unwrap().clone();
         let fixer = briefs.iter().find(|brief| brief.contains("agent-2")).expect("an unmet goal starts an Agent turn");
-        assert!(fixer.contains("Goal not yet met (attempt 1/3)") && fixer.contains("test -f app/agent-2/page.ts"), "{fixer}");
+        assert!(fixer.contains("Goal not yet met (attempt 1)") && fixer.contains("test -f app/agent-2/page.ts"), "{fixer}");
         assert!(!briefs.iter().any(|brief| brief.contains("agent-3")), "a met goal starts no further turn");
         let (_, said) = client.get("/api/runs/goal/agents").await;
         let checks: Vec<&Value> = said["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == "goal").collect();

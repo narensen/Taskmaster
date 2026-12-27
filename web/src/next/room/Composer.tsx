@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { ArrowUp, Mic, MicOff, Paperclip, Square, X } from "lucide-react";
+import { ArrowUp, Mic, MicOff, Moon, Paperclip, Square, X } from "lucide-react";
 import { api, type BrowseEntry, type DocArtifact } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
 import { store } from "../store/clientStore";
@@ -37,6 +37,8 @@ const ComposerBar = memo(function ComposerBar({
   runningSessionId,
   voicePhase,
   canSend,
+  afk,
+  onAfk,
   onPickFile,
   onToggleVoice,
   onStop,
@@ -46,6 +48,8 @@ const ComposerBar = memo(function ComposerBar({
   runningSessionId: string | null;
   voicePhase: VoicePhase;
   canSend: boolean;
+  afk: boolean;
+  onAfk: () => void;
   onPickFile: () => void;
   onToggleVoice: () => void;
   onStop: () => void;
@@ -75,6 +79,18 @@ const ComposerBar = memo(function ComposerBar({
           ) : (
             <Mic size={16} strokeWidth={1.7} aria-hidden />
           )}
+        </button>
+        <button
+          type="button"
+          className="tm-afk-btn"
+          aria-pressed={afk}
+          aria-label="AFK Mode"
+          data-tip={afk ? "I’m back" : "Finish without asking me"}
+          onClick={onAfk}
+          data-testid="afk-toggle"
+        >
+          <Moon size={14} strokeWidth={1.8} aria-hidden />
+          <span>AFK</span>
         </button>
       </div>
 
@@ -109,11 +125,13 @@ export const Composer = memo(function Composer({
   botId,
   botName,
   runningSessionId,
+  afk,
   inputRef,
   fillDraftRef,
 }: {
   botId: string;
   botName: string;
+  afk: boolean;
   runningSessionId: string | null;
   inputRef: React.RefObject<HTMLTextAreaElement | null>;
   fillDraftRef?: React.MutableRefObject<((next: string) => void) | null>;
@@ -340,6 +358,8 @@ export const Composer = memo(function Composer({
     if (runningSessionId) void store.stopSession(runningSessionId);
   }, [runningSessionId]);
 
+  const onAfk = useCallback(() => void store.setAfk(botId, !afk), [botId, afk]);
+
   const isRunning = Boolean(runningSessionId);
   const canSend = !sending && draft.trim().length > 0;
 
@@ -364,7 +384,13 @@ export const Composer = memo(function Composer({
         </div>
       )}
 
-      <div className="tm-composer-box">
+      {afk && (
+        <p className="tm-afk-line" role="status" data-testid="afk-line">
+          {isRunning ? `${botName} goes on until it’s done.` : `Give ${botName} a goal and leave.`} It only asks about payments and secrets.
+        </p>
+      )}
+
+      <div className={`tm-composer-box ${afk ? "is-afk" : ""}`}>
         <textarea
           ref={inputRef}
           rows={1}
@@ -372,7 +398,7 @@ export const Composer = memo(function Composer({
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
           aria-label={isRunning ? `Add to what ${botName} is doing` : `Message ${botName}`}
-          placeholder={isRunning ? `Add something while ${botName} works…` : `Message ${botName}…`}
+          placeholder={isRunning ? `Add something while ${botName} works…` : afk ? "What should be done when you’re back?" : `Message ${botName}…`}
           data-testid="composer-input"
         />
 
@@ -383,6 +409,8 @@ export const Composer = memo(function Composer({
           runningSessionId={runningSessionId}
           voicePhase={voicePhase}
           canSend={canSend}
+          afk={afk}
+          onAfk={onAfk}
           onPickFile={onPickFile}
           onToggleVoice={onToggleVoice}
           onStop={onStop}

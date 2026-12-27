@@ -320,6 +320,19 @@ export class NextStore extends StoreCore {
     }
   }
 
+  /** Shown at once; put back when the computer did not take it. */
+  async setAfk(botId: string, on: boolean): Promise<void> {
+    const put = (afk: boolean) => this.setState((prev) => ({ ...prev, bots: prev.bots.map((b) => (b.id === botId ? { ...b, afk } : b)) }));
+    put(on);
+    try {
+      await api.setAfk(botId, on);
+      await this.refreshBots();
+    } catch (err) {
+      put(!on);
+      this.pushNotice(err instanceof Error ? err.message : "Could not switch AFK Mode.", "error");
+    }
+  }
+
   async updateBot(botId: string, patch: BotUpsertPayload): Promise<Bot | null> {
     this.setBusy(`bot:${botId}`, true);
     try {

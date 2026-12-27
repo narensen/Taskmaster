@@ -17,19 +17,16 @@ use tokio::process::Command;
 use crate::preview::Previews;
 use crate::time::rfc3339_now;
 
-pub const DEFAULT_MAX_TURNS: u32 = 5;
-pub const MAX_ALLOWED_TURNS: u32 = 20;
+/// `max_turns` of 0: it goes on until the goal is met or the person stops it.
+pub const NO_CAP: u32 = 0;
 
 /// Stored on `RunRequest`: the goal to keep verifying after each turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalSpec {
     pub condition: String,
-    #[serde(default = "default_max_turns")]
+    /// Only a cap the person set themselves. 0 is none.
+    #[serde(default)]
     pub max_turns: u32,
-}
-
-fn default_max_turns() -> u32 {
-    DEFAULT_MAX_TURNS
 }
 
 impl GoalSpec {
@@ -38,7 +35,7 @@ impl GoalSpec {
         if condition.is_empty() {
             return None;
         }
-        let max_turns = max_turns.unwrap_or(DEFAULT_MAX_TURNS).clamp(1, MAX_ALLOWED_TURNS);
+        let max_turns = max_turns.unwrap_or(NO_CAP);
         Some(GoalSpec { condition, max_turns })
     }
 }
@@ -433,8 +430,8 @@ async fn run_project_tests(project: &Path, dir: &Path) -> GoalCheck {
 /// Build the Agent-turn follow-up prompt when a goal check failed.
 pub fn follow_up_prompt(goal: &GoalSpec, attempt: u32, check: &GoalCheck) -> String {
     format!(
-        "Goal not yet met (attempt {attempt}/{}): {}\n\nVerification failure:\n{}\n\nFix the failure so the goal passes.",
-        goal.max_turns, goal.condition, check.detail
+        "Goal not yet met (attempt {attempt}): {}\n\nVerification failure:\n{}\n\nFix the failure so the goal passes.",
+        goal.condition, check.detail
     )
 }
 
@@ -443,7 +440,7 @@ pub fn next_progress(prev: &GoalProgress, check: &GoalCheck) -> GoalProgress {
     let attempts = prev.attempts + 1;
     let state = if check.met {
         "met".to_string()
-    } else if attempts >= prev.max_turns {
+    } else if prev.max_turns != NO_CAP && attempts >= prev.max_turns {
         "stopped".to_string()
     } else {
         "active".to_string()

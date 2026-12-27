@@ -1973,3 +1973,25 @@ test("the app offer is asked only over a direct road", async () => {
   assert.equal(await new TaskmasterClient({ ...machine, tier: "relay" }, fetchImpl).appOffer(), null);
   assert.equal(asked.length, 1);
 });
+
+test("the phone listens only to computers it can ask on its own", async () => {
+  const { followed } = await import("../src/noticeLogic.ts");
+  const road = { id: "ab", near: ["192.168.1.4:9"] };
+  assert.deepEqual(followed([
+    { id: "a", name: "PC", token: "t", road, directUrl: "http://192.168.1.4:47737/" },
+    { id: "b", name: "Cloud only", supabaseMachineId: "x" },
+    { id: "c", name: "Nowhere", token: "t" },
+    { id: "d", name: "Tail", token: "u", tailscaleUrl: "https://pc.ts.net" },
+  ]), [
+    { id: "a", name: "PC", token: "t", urls: ["http://192.168.1.4:47737"], road: { id: "ab", relay: null, near: ["192.168.1.4:9"] } },
+    { id: "d", name: "Tail", token: "u", urls: ["https://pc.ts.net"] },
+  ]);
+});
+
+test("AFK Mode goes over whichever road there is", async () => {
+  const asked = [];
+  const fetchImpl = async (url, init) => { asked.push([url, init.method, init.body]); return new Response("{}"); };
+  const machine = { id: "m", name: "PC", token: "t", tier: "direct", activeEndpoint: "http://127.0.0.1:9", online: true };
+  await new TaskmasterClient(machine, fetchImpl).setAfk("tester", true);
+  assert.deepEqual(asked, [["http://127.0.0.1:9/api/bots/tester/afk", "POST", '{"on":true}']]);
+});

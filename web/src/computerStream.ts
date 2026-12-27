@@ -24,6 +24,7 @@ const STREAM_EVENTS = [
   "needs_human",
   "milestone",
   "aside",
+  "said",
   "steer_delivered",
   "done",
 ] as const;
@@ -139,6 +140,13 @@ export function applyComputerStreamEvent(
         kind: typeof ev.status === "string" ? ev.status : "progress",
       };
       next = { ...turn, job: { ...job, milestones: [...job.milestones.slice(-39), milestone] } };
+    }
+  } else if (kind === "said" && typeof ev.text === "string") {
+    const job = jobOf(turn);
+    const said = job.said ?? [];
+    const ts = Number(ev.seq ?? Math.floor(Date.now() / 1000));
+    if (!said.some((m) => m.ts === ts && m.text === ev.text)) {
+      next = { ...turn, job: { ...job, said: [...said, { ts, text: ev.text }] } };
     }
   } else if (kind === "aside" && typeof ev.text === "string") {
     const job = jobOf(turn);

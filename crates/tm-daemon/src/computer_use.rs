@@ -157,7 +157,7 @@ pub fn reset_capture_session_for(target: &crate::virtual_desktop::ComputerTarget
     *s.dims.lock().unwrap() = None;
 }
 
-const NOTHING_CHANGED: &str = "\n[You have now done this twice and the screen did not change. Do not do it a third time. Try another way: on a web page use `browser_dom` and then `browser_click` or `browser_fill`; in an app use `click_text`, `ui_tree` or a keyboard shortcut; check with `computer_screen` that the right window is in front or that nothing covers it; or ask the person.]";
+const NOTHING_CHANGED: &str = "\n[You have now done this twice and the screen did not change. Try another way: on a web page use `browser_dom` and then `browser_click` or `browser_fill`; in an app use `click_text`, `ui_tree` or a keyboard shortcut; check with `computer_screen` that the right window is in front or that nothing covers it; or ask the person.]";
 
 fn epoch_millis() -> u64 {
     std::time::SystemTime::now()
@@ -556,9 +556,6 @@ pub fn computer_bot_desktop_enabled(project: &std::path::Path) -> bool {
     crate::settings::computer_use_explicit(project).unwrap_or(false)
 }
 
-const MAX_ACTS_PER_SESSION: usize = 40;
-const MAX_SCREENS_PER_SESSION: usize = 25;
-
 struct AgentShot {
     images: Vec<(String, &'static str)>,
     text: String,
@@ -574,11 +571,8 @@ struct LastAction {
 
 #[derive(Default)]
 struct ActionGuard {
-    acts: usize,
-    screens: usize,
     consecutive_screens: usize,
     last_action: Option<LastAction>,
-    repeat_count: usize,
 }
 
 /// Daemon MCP extension exposing `computer_screen` and `computer_act`.
@@ -659,18 +653,7 @@ impl ComputerTools {
                     "You already have the current full-screen screenshot with no action taken since. Act directly using those coordinates / `click_text`, pass `region` to zoom, or call `computer_act(action='wait', ...)` if waiting for a page to load.",
                 );
             }
-            g.screens += 1;
             g.consecutive_screens += 1;
-            if g.screens > MAX_SCREENS_PER_SESSION {
-                return mcp_err(
-                    "CIRCUIT_BREAKER: Screenshot limit reached for this session. STOP taking screenshots and either report your findings or call `request_human_intervention`.",
-                );
-            }
-            if g.consecutive_screens >= 3 {
-                return mcp_err(
-                    "CIRCUIT_BREAKER: You took 3 screenshots in a row with no action in between. STOP looping — either perform a concrete action, call `request_human_intervention`, or give your final answer now.",
-                );
-            }
         }
         let caps = detect_capabilities(self.enabled);
         let Some(backend) = caps.screenshot_backend.clone() else {
@@ -712,16 +695,9 @@ impl ComputerTools {
         {
             let mut g = self.guard.lock().unwrap();
             if capture_after {
-                g.screens += 1;
                 g.consecutive_screens = 1;
             } else {
                 g.consecutive_screens = 0;
-            }
-            g.acts += 1;
-            if g.acts > MAX_ACTS_PER_SESSION {
-                return mcp_err(
-                    "CIRCUIT_BREAKER: Action budget reached for this session. STOP calling `computer_act` and immediately report what you accomplished or call `request_human_intervention` if blocked.",
-                );
             }
             let x = args.get("x").and_then(Value::as_i64);
             let y = args.get("y").and_then(Value::as_i64);
@@ -754,15 +730,7 @@ impl ComputerTools {
                 false
             };
             again = repeated;
-            if repeated {
-                g.repeat_count += 1;
-                if g.repeat_count >= 3 {
-                    return mcp_err(
-                        "CIRCUIT_BREAKER: Repeated identical action with no screen progress. Try a different approach (`open_url`, keyboard shortcut, or `click_text`), ask the user with a quick Yes/No via `request_human_intervention`, or finish and report.",
-                    );
-                }
-            } else {
-                g.repeat_count = 0;
+            if !repeated {
                 g.last_action = Some(LastAction {
                     action: action.to_string(),
                     x,
@@ -873,11 +841,8 @@ impl ComputerTools {
         .await;
         let res = res.map(|r| {
             r.map(|(mut msg, shot, moved)| {
-                match moved {
-                    // It does something each time, like Tab or Page Down: not a loop.
-                    Some(true) => self.guard.lock().unwrap().repeat_count = 0,
-                    Some(false) => msg.push_str(NOTHING_CHANGED),
-                    None => {}
+                if moved == Some(false) {
+                    msg.push_str(NOTHING_CHANGED);
                 }
                 (msg, shot)
             })

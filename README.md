@@ -58,6 +58,7 @@ All of it is also there in words, for screen readers and for anyone who turns th
 - **It learns from corrections.** Say it once and the bot keeps it for next time. The lesson is shown where it was learned, with **Forget** beside it.
 - **Work you can repeat.** Finished work offers **Do it again** and **Make it a routine**.
 - **Talk that stays open.** Speak over a bot to stop its voice. Keep talking while it works: it answers, passes it on to the job, or does it next. Speech is turned into text on your computer.
+- **AFK Mode.** Press the moon in a chat, give a goal and leave. The bot decides for itself, writes to you on the way, checks at the end whether the goal holds, and goes on if it does not. It only stops for a payment, a secret, or something you told it to ask about. Afterwards the chat lists what it went ahead with.
 - **It picks up again.** Jobs interrupted by a restart, a limit or a closed lid continue or say plainly what happened. If something may already have been sent, it is not sent twice.
 - **Bots write first, within limits.** A morning catch-up, reminders and follow-ups, with quiet hours that you set.
 
@@ -73,7 +74,7 @@ All of it is also there in words, for screen readers and for anyone who turns th
   <img src=".github/readme/phone-inbox.webp" width="31%" alt="Phone: the inbox, where a bot asks before it runs a migration" />
 </p>
 
-The Android app has the same bots, chats, Talk and approvals. Share a link, text or a photo to a bot from any app. Built with your own key, it gets its updates from your computer.
+The Android app has the same bots, chats, Talk and approvals. Share a link, text or a photo to a bot from any app. Notifications come straight from your computer when a bot needs you, is done, or has something to say, and a question can be answered from the notification. Built with your own key, the app gets its updates from your computer, on Wi-Fi or mobile data.
 
 Turn on **Settings → Devices → Reach this computer from anywhere** and scan the code once. The phone then finds your computer by its key, over an encrypted [iroh](https://iroh.computer) connection:
 

@@ -2320,8 +2320,6 @@ export interface ComputerSettings {
   default_routine_mode: "virtual" | "host" | string;
   routine_notifications: boolean;
   max_specialists: number;
-  timeout_secs: number;
-  stall_secs: number;
   capture_settle_ms: number;
   strict_verification: boolean;
   allow_terminal?: boolean;
@@ -2893,6 +2891,8 @@ export const api = {
     call<{ ok: boolean; bot: Bot }>("POST", `/api/bots/${enc(id)}/clone`, name ? { name } : {}),
   pinBot: (id: string, pinned?: boolean) =>
     call<{ ok: boolean; bot: Bot }>("POST", `/api/bots/${enc(id)}/pin`, pinned === undefined ? {} : { pinned }),
+  setAfk: (id: string, on: boolean) =>
+    call<{ ok: boolean; bot: Bot }>("POST", `/api/bots/${enc(id)}/afk`, { on }),
   resetBot: (id: string) =>
     call<{ ok: boolean; bot: Bot }>("POST", `/api/bots/${enc(id)}/reset`, {}),
   deleteBot: (id: string) =>
@@ -4287,6 +4287,12 @@ export interface BotJobState {
   milestones: BotMilestone[];
   asides: BotAside[];
   steers: BotSteerNote[];
+  /** AFK Mode: it goes on without asking. */
+  afk?: boolean;
+  /** Short messages it left while it worked. */
+  said?: { ts: number; text: string }[];
+  /** What it says about the goal. */
+  goal?: { met: boolean; note?: string } | null;
   /** What the bot keeps for next time, from this turn. */
   learned?: { id: string; text: string }[];
   status_line?: string;
@@ -4416,6 +4422,8 @@ export interface Bot {
   custom_mcps?: string[];
   voice?: string;
   auto_speak?: boolean;
+  /** AFK Mode: finish without asking, except for money and secrets. */
+  afk?: boolean;
   starters: string[];
   onboarding?: BotOnboarding;
   created_at: string;

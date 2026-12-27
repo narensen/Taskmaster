@@ -1550,6 +1550,14 @@ export class TaskmasterClient {
   }
 
   /** Takes back something a bot kept from a correction. */
+  /** AFK Mode for one bot, from now on. */
+  async setAfk(botId: string, on: boolean): Promise<void> {
+    await this.withAutoFallback(
+      () => this.directJson(`/api/bots/${encodeURIComponent(botId)}/afk`, { method: "POST", body: { on } }),
+      () => this.sendRelayCommand("bot.afk", { bot_id: botId, on })
+    );
+  }
+
   async forgetLesson(memoryId: string): Promise<void> {
     await this.withAutoFallback(
       () => this.directJson(`/api/memories/${encodeURIComponent(memoryId)}/delete`, { method: "POST", body: {} }),

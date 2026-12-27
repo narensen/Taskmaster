@@ -162,7 +162,8 @@ export function PermissionPicker({
 
 export interface GoalChoice {
   condition: string;
-  maxTurns: number;
+  /** Unset: it goes on until the goal holds. */
+  maxTurns?: number;
 }
 
 const GOAL_IDEAS = ["All tests pass", "The preview opens", "`npm test` is green", "`cargo test` is green"];
@@ -178,16 +179,16 @@ export function GoalButton({
 }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState(value?.condition ?? "");
-  const [turns, setTurns] = useState(value?.maxTurns ?? 5);
+  const [turns, setTurns] = useState(value?.maxTurns ? String(value.maxTurns) : "");
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (!open) return;
     setText(value?.condition ?? "");
-    setTurns(value?.maxTurns ?? 5);
+    setTurns(value?.maxTurns ? String(value.maxTurns) : "");
   }, [open, value]);
   const save = () => {
     const condition = text.trim();
-    onChange(condition ? { condition, maxTurns: Math.min(20, Math.max(1, Math.round(turns) || 5)) } : null);
+    onChange(condition ? { condition, maxTurns: Math.max(0, Math.round(Number(turns)) || 0) || undefined } : null);
     setOpen(false);
   };
   return (
@@ -197,7 +198,7 @@ export function GoalButton({
           type="button"
           className={`model-pill run-opt ${value ? "on" : ""}`}
           aria-label={value ? `Goal: ${value.condition}` : "Set a goal"}
-          title={value ? `Keeps going until: ${value.condition} (up to ${value.maxTurns} turns)` : "Keep going until a condition holds"}
+          title={value ? `Keeps going until: ${value.condition} ${value.maxTurns ? ` (up to ${value.maxTurns} turns)` : ""}` : "Keep going until a condition holds"}
           data-testid="goal-button"
         >
           <Target size={12} strokeWidth={1.9} aria-hidden />
@@ -249,13 +250,13 @@ export function GoalButton({
             </p>
             <div className="goal-foot">
               <label className="goal-turns">
-                <span>Up to</span>
+                <span>Stop after</span>
                 <input
                   type="number"
                   min={1}
-                  max={20}
                   value={turns}
-                  onChange={(e) => setTurns(Number(e.target.value))}
+                  placeholder="any"
+                  onChange={(e) => setTurns(e.target.value)}
                   aria-label="Most turns"
                   data-testid="goal-turns"
                 />

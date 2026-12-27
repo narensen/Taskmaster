@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 
 pub const MAX_MILESTONES: usize = 40;
 pub const MAX_ASIDES: usize = 30;
+const MAX_SAID: usize = 60;
+const MAX_SAID_CHARS: usize = 2000;
 const MAX_MILESTONE_CHARS: usize = 96;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +41,21 @@ pub struct Aside {
     pub source: String,
 }
 
+/// A short message the bot left while it worked, in its own words.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Said {
+    pub ts: u64,
+    pub text: String,
+}
+
+/// What the bot said about the goal when it stopped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Verdict {
+    pub met: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
 /// An instruction sent to the running worker.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SteerNote {
@@ -47,6 +64,10 @@ pub struct SteerNote {
     /// "queued" | "delivered" | "restarted" | "resumed" | "later" (waits for this job to end) | "next" (is the turn after it)
     #[serde(default)]
     pub state: String,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -59,6 +80,9 @@ fn is_zero_u32(v: &u32) -> bool {
 pub struct JobRecoveryMeta {
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub recovery_attempts: u32,
+    /// When it was last picked up after a restart.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resumed_at: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub may_have_sent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +100,7 @@ pub struct JobRecoveryMeta {
 impl JobRecoveryMeta {
     pub fn is_empty(&self) -> bool {
         self.recovery_attempts == 0
+            && self.resumed_at == 0
             && !self.may_have_sent
             && self.project_path.is_none()
             && self.tried_engines.is_empty()
@@ -92,6 +117,16 @@ pub struct JobState {
     pub asides: Vec<Aside>,
     #[serde(default)]
     pub steers: Vec<SteerNote>,
+    /// The person is away: the bot answers its own questions and goes on until the goal is reached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub afk: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<Said>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<Verdict>,
+    /// Sign-ins and captchas met while the person was away.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub walls: u32,
     /// Lessons the bot kept from this turn, by their id in the person's memory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub learned: Vec<Learned>,
@@ -138,6 +173,12 @@ impl JobState {
 
     pub fn latest_milestone(&self) -> Option<&Milestone> {
         self.milestones.last()
+    }
+
+    pub fn push_said(&mut self, ts: u64, text: &str) {
+        self.said.push(Said { ts, text: text.trim().chars().take(MAX_SAID_CHARS).collect() });
+        let extra = self.said.len().saturating_sub(MAX_SAID);
+        self.said.drain(..extra);
     }
 
     pub fn push_aside(&mut self, aside: Aside) {

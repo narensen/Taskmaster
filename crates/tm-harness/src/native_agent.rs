@@ -710,6 +710,14 @@ pub fn load_session_messages(dir: &Path, session_id: &str) -> Vec<Value> {
     };
     raw.lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|mut msg| {
+            // Never reload legacy base64 screenshots from disk on resume.
+            if is_image_user_message(&msg) {
+                msg["content"] = json!("[Earlier screenshot omitted from saved transcript]");
+                msg["_tm_synthetic"] = json!(true);
+            }
+            msg
+        })
         .collect()
 }
 
@@ -1451,6 +1459,99 @@ fn openai_messages_to_gemini(messages: &[Value]) -> (Option<String>, Vec<Value>)
 }
 
 const MAX_KEPT_IMAGE_MESSAGES: usize = 2;
+const LOCAL_OUTPUT_RESERVE_TOKENS: u64 = 1024;
+const LOCAL_MIN_PROMPT_TOKENS: u64 = 2048;
+
+fn is_synthetic_user_message(msg: &Value) -> bool {
+    msg.get("_tm_synthetic").and_then(Value::as_bool) == Some(true) || is_image_user_message(msg)
+}
+
+fn strip_internal_keys(msg: &Value) -> Value {
+    let Some(map) = msg.as_object() else {
+        return msg.clone();
+    };
+    let mut clean = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        if !k.starts_with("_tm_") {
+            clean.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(clean)
+}
+
+fn tool_priority(tool: &Value) -> u8 {
+    let name = tool
+        .pointer("/function/name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.starts_with("computer_")
+        || name.starts_with("browser_")
+        || matches!(name.as_str(), "search_tool" | "use_tool")
+    {
+        0
+    } else if name.starts_with("memory_")
+        || name.starts_with("web_")
+        || name.starts_with("doc_")
+        || matches!(
+            name.as_str(),
+            "read_file" | "list_files" | "grep_files" | "write_file" | "edit_file" | "run_shell" | "run_code"
+        )
+    {
+        1
+    } else if name.starts_with("routine_")
+        || name.starts_with("bot_")
+        || name.starts_with("card_")
+        || name.starts_with("ask_")
+        || name.starts_with("page_")
+    {
+        2
+    } else {
+        3
+    }
+}
+
+/// Select tools that fit within `max_tool_tokens` by priority (desktop/browser -> memory/web/files ->
+/// routines/bots -> other MCP tools). Returns `(kept_tools, dropped_tool_names, kept_tokens)`.
+pub(crate) fn select_tools_for_context(tools: &[Value], max_tool_tokens: u64) -> (Vec<Value>, Vec<String>, u64) {
+    if tools.is_empty() {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let total: u64 = tools.iter().map(estimate_value_tokens).sum();
+    if total <= max_tool_tokens {
+        return (tools.to_vec(), Vec::new(), total);
+    }
+    let mut indexed: Vec<(usize, u8, u64)> = tools
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i, tool_priority(t), estimate_value_tokens(t)))
+        .collect();
+    indexed.sort_by_key(|&(i, prio, _)| (prio, i));
+
+    let mut kept_flags = vec![false; tools.len()];
+    let mut used = 0u64;
+    for (i, _, cost) in indexed {
+        if used + cost <= max_tool_tokens {
+            kept_flags[i] = true;
+            used += cost;
+        }
+    }
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for (i, t) in tools.iter().enumerate() {
+        if kept_flags[i] {
+            kept.push(t.clone());
+        } else {
+            let name = t
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            dropped.push(name);
+        }
+    }
+    (kept, dropped, used)
+}
 
 fn is_ollama_profile(profile: &NativeProviderProfile) -> bool {
     profile.id == "ollama" || profile.base_url.contains(":11434")
@@ -1552,21 +1653,23 @@ fn is_image_user_message(msg: &Value) -> bool {
 
 /// Attach screenshots returned by MCP tools to `messages`, keeping at most [`MAX_KEPT_IMAGE_MESSAGES`]
 /// image messages for vision models and sending a short text note for non-vision models.
+/// Returns `(in_memory_msg, disk_text_note)` — the disk note NEVER contains base64 image data.
 pub(crate) fn attach_round_images(
     messages: &mut Vec<Value>,
     round_images: Vec<(String, String)>,
     supports_vision: bool,
-) -> Option<Value> {
+) -> Option<(Value, Value)> {
     if round_images.is_empty() {
         return None;
     }
     if !supports_vision {
         let note = json!({
             "role": "user",
-            "content": "[Screenshot captured, but this local model does not support vision. Rely on the text output from tools.]"
+            "content": "[Screenshot captured, but this local model does not support vision. Rely on the text output from tools.]",
+            "_tm_synthetic": true
         });
         messages.push(note.clone());
-        return Some(note);
+        return Some((note.clone(), note));
     }
     // Keep only the newest couple of image messages in the conversation.
     let existing_indices: Vec<usize> = messages
@@ -1579,6 +1682,7 @@ pub(crate) fn attach_round_images(
         let drop_count = existing_indices.len() - keep_existing;
         for idx in existing_indices.into_iter().take(drop_count) {
             messages[idx]["content"] = json!("[Earlier screenshot omitted to keep context fast]");
+            messages[idx]["_tm_synthetic"] = json!(true);
         }
     }
     let mut parts = vec![json!({
@@ -1590,6 +1694,7 @@ pub(crate) fn attach_round_images(
     } else {
         round_images
     };
+    let count = kept.len();
     for (mime, data) in kept {
         parts.push(json!({
             "type": "image_url",
@@ -1599,9 +1704,15 @@ pub(crate) fn attach_round_images(
     let msg = json!({
         "role": "user",
         "content": parts,
+        "_tm_synthetic": true,
+    });
+    let disk_note = json!({
+        "role": "user",
+        "content": format!("[{count} desktop screenshot(s) captured in earlier turn; image omitted from saved transcript]"),
+        "_tm_synthetic": true,
     });
     messages.push(msg.clone());
-    Some(msg)
+    Some((msg, disk_note))
 }
 
 fn estimate_value_tokens(val: &Value) -> u64 {
@@ -1636,8 +1747,10 @@ fn estimate_messages_tokens(messages: &[Value]) -> u64 {
 }
 
 /// Fit `messages` into `max_ctx_tokens` (minus `reserve_tokens` for tools + generation).
-/// Trims old tool results first, then drops old turns, NEVER dropping the system/opening brief
-/// or the latest user message. Returns a plain error if the brief + latest message still cannot fit.
+/// Trims old tool results first, then drops old turns, then shortens very long current-round tool
+/// results if needed. NEVER drops the system/opening brief, the latest real user request (ignoring
+/// synthetic screenshot/no-vision notes), or the current active tool-calling round.
+/// Returns a plain error if the brief + latest request + current round still cannot fit.
 pub(crate) fn fit_messages_to_context(
     messages: &[Value],
     max_ctx_tokens: u64,
@@ -1650,43 +1763,52 @@ pub(crate) fn fit_messages_to_context(
         return Ok(out);
     }
 
-    // Protected indices: system messages, index 0 (opening brief), and the latest user message.
-    let latest_user_idx = out
-        .iter()
-        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user") && !is_image_user_message(m))
-        .or_else(|| out.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")));
-    let is_protected = |idx: usize, m: &Value| -> bool {
-        idx == 0
-            || m.get("role").and_then(Value::as_str) == Some("system")
-            || latest_user_idx == Some(idx)
+    let find_latest_real_user = |msgs: &[Value]| -> Option<usize> {
+        msgs.iter()
+            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user") && !is_synthetic_user_message(m))
+            .or_else(|| msgs.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")))
+    };
+    let find_current_round_start = |msgs: &[Value], latest_user: Option<usize>| -> usize {
+        let after = latest_user.unwrap_or(0);
+        msgs.iter()
+            .enumerate()
+            .rev()
+            .find(|&(i, m)| {
+                i > after
+                    && m.get("role").and_then(Value::as_str) == Some("assistant")
+                    && m.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(msgs.len())
     };
 
-    // Pass 1: trim old tool results first (oldest to newest), leaving the newest couple intact if possible.
-    let tool_indices: Vec<usize> = out
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| (m.get("role").and_then(Value::as_str) == Some("tool")).then_some(i))
-        .collect();
-    for idx in tool_indices {
+    // Pass 1: trim ONLY older tool results (before the current round).
+    let latest_user = find_latest_real_user(&out);
+    let current_round_start = find_current_round_start(&out, latest_user);
+    for idx in 0..current_round_start {
         if estimate_messages_tokens(&out) <= budget {
             return Ok(out);
         }
-        let current_len = out[idx]["content"].as_str().map(str::len).unwrap_or(0);
-        if current_len > 80 {
-            out[idx]["content"] = json!("[Earlier tool result trimmed to fit local context]");
+        if out[idx].get("role").and_then(Value::as_str) == Some("tool") {
+            let current_len = out[idx]["content"].as_str().map(str::len).unwrap_or(0);
+            if current_len > 80 {
+                out[idx]["content"] = json!("[Earlier tool result trimmed to fit local context]");
+            }
         }
     }
     if estimate_messages_tokens(&out) <= budget {
         return Ok(out);
     }
 
-    // Pass 2: drop oldest unprotected turns (assistant + its following tool results together).
+    // Pass 2: drop oldest unprotected turns BEFORE the current round (keeping opening brief,
+    // system messages, latest real user request, and the entire current round).
     let mut i = 0;
     while i < out.len() && estimate_messages_tokens(&out) > budget {
-        let cur_latest_user = out
-            .iter()
-            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user") && !is_image_user_message(m))
-            .or_else(|| out.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")));
+        let cur_latest_user = find_latest_real_user(&out);
+        let cur_round_start = find_current_round_start(&out, cur_latest_user);
+        if i >= cur_round_start {
+            break;
+        }
         let protected = i == 0
             || out[i].get("role").and_then(Value::as_str) == Some("system")
             || cur_latest_user == Some(i);
@@ -1697,7 +1819,7 @@ pub(crate) fn fit_messages_to_context(
         let role = out[i].get("role").and_then(Value::as_str).unwrap_or("");
         if role == "assistant" {
             let mut end = i + 1;
-            while end < out.len() && out[end].get("role").and_then(Value::as_str) == Some("tool") {
+            while end < cur_round_start && out[end].get("role").and_then(Value::as_str) == Some("tool") {
                 end += 1;
             }
             out.drain(i..end);
@@ -1705,12 +1827,31 @@ pub(crate) fn fit_messages_to_context(
             out.remove(i);
         }
     }
+    if estimate_messages_tokens(&out) <= budget {
+        return Ok(out);
+    }
 
-    let _ = is_protected;
+    // Pass 3: if still over budget, shorten (never blank or drop) very long tool results
+    // in the current round so the model still sees what just happened.
+    let cur_latest_user = find_latest_real_user(&out);
+    let cur_round_start = find_current_round_start(&out, cur_latest_user);
+    for idx in cur_round_start..out.len() {
+        if estimate_messages_tokens(&out) <= budget {
+            return Ok(out);
+        }
+        if out[idx].get("role").and_then(Value::as_str) == Some("tool")
+            && let Some(text) = out[idx]["content"].as_str()
+            && text.len() > 600
+        {
+            let head: String = text.chars().take(500).collect();
+            out[idx]["content"] = json!(format!("{head}\n...[tool output shortened to fit local context]"));
+        }
+    }
+
     let final_est = estimate_messages_tokens(&out);
     if final_est > budget {
         bail!(
-            "This prompt is too large for `{model_name}`'s local context (~{final_est} tokens, limit {max_ctx_tokens}). Start a shorter conversation or switch to a larger model."
+            "This prompt is too large for `{model_name}`'s local context (~{final_est} tokens + {reserve_tokens} reserved, limit {max_ctx_tokens}). Start a shorter conversation or switch to a larger model."
         );
     }
     Ok(out)
@@ -1884,6 +2025,34 @@ fn format_ureq_error(provider: &str, err: ureq::Error) -> anyhow::Error {
     }
 }
 
+/// Read an Ollama `/api/chat` NDJSON stream to completion. Fails on read error or if the
+/// stream terminates without a `done: true` chunk (so partial/timed-out streams never succeed).
+fn read_ollama_ndjson_stream<R: BufRead>(
+    reader: R,
+    provider_name: &str,
+    events: &mpsc::Sender<HarnessEvent>,
+) -> Result<StreamTurn> {
+    let mut turn = StreamTurn::default();
+    let mut call_seq = 0usize;
+    let mut saw_done = false;
+    for line_res in reader.lines() {
+        let line = line_res.with_context(|| format!("{provider_name} stream read interrupted"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else { continue };
+        if apply_ollama_chat_chunk(&chunk, &mut turn, &mut call_seq, events)? {
+            saw_done = true;
+            break;
+        }
+    }
+    if !saw_done {
+        bail!("{provider_name} stream ended before finishing (missing done chunk)");
+    }
+    Ok(turn)
+}
+
 fn stream_one_round_blocking(
     profile: &NativeProviderProfile,
     api_key: Option<&str>,
@@ -1893,12 +2062,14 @@ fn stream_one_round_blocking(
     num_ctx: Option<u64>,
     events: &mpsc::Sender<HarnessEvent>,
 ) -> Result<StreamTurn> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .build();
-
     if profile.kind == NativeProviderKind::OpenAiCompat && is_ollama_profile(profile) {
+        // Use an idle read timeout (not a hard total-turn timeout) so a 32k prompt on a laptop GPU
+        // can finish prefill + streaming without cutting off mid-answer.
+        let ollama_agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(300))
+            .timeout_write(Duration::from_secs(60))
+            .build();
         let root = ollama_root_url(&profile.base_url);
         let url = format!("{root}/api/chat");
         let ollama_msgs = openai_messages_to_ollama(messages);
@@ -1913,7 +2084,7 @@ fn stream_one_round_blocking(
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.to_vec());
         }
-        let mut req = agent.post(&url).set("Content-Type", "application/json");
+        let mut req = ollama_agent.post(&url).set("Content-Type", "application/json");
         if let Some(key) = api_key {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
@@ -1921,28 +2092,21 @@ fn stream_one_round_blocking(
             req = req.set(k, v);
         }
         let resp = req.send_json(&body).map_err(|e| format_ureq_error(&profile.name, e))?;
-        let mut turn = StreamTurn::default();
-        let mut call_seq = 0usize;
-        let reader = BufReader::new(resp.into_reader());
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else { continue };
-            if apply_ollama_chat_chunk(&chunk, &mut turn, &mut call_seq, events)? {
-                break;
-            }
-        }
-        return Ok(turn);
+        return read_ollama_ndjson_stream(BufReader::new(resp.into_reader()), &profile.name, events);
     }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .build();
+    let clean_messages: Vec<Value> = messages.iter().map(strip_internal_keys).collect();
 
     match profile.kind {
         NativeProviderKind::OpenAiCompat => {
             let url = format!("{}/chat/completions", profile.base_url.trim_end_matches('/'));
             let mut body = json!({
                 "model": model,
-                "messages": messages,
+                "messages": clean_messages,
                 "stream": true,
                 "stream_options": { "include_usage": true },
                 "max_tokens": DEFAULT_MAX_TOKENS,
@@ -2189,12 +2353,33 @@ impl NativeSession {
             let mut denied: u32 = 0;
             let mut requests: u32 = 0;
 
-            let active_tools = if self.supports_tools == Some(false) {
+            let raw_tools = if self.supports_tools == Some(false) {
                 Vec::new()
             } else {
                 self.tools.clone()
             };
-            let tools_tokens = estimate_value_tokens(&Value::Array(active_tools.clone()));
+            let (active_tools, tools_tokens) = if let Some(ctx) = self.num_ctx {
+                // Leave room for the prompt + output; drop lower-priority tools if schemas exceed budget.
+                let min_msg_room = LOCAL_MIN_PROMPT_TOKENS.min(ctx / 2);
+                let max_tool_budget = ctx.saturating_sub(LOCAL_OUTPUT_RESERVE_TOKENS + min_msg_room);
+                let (kept, dropped, used) = select_tools_for_context(&raw_tools, max_tool_budget);
+                if !dropped.is_empty() {
+                    let _ = events
+                        .send(HarnessEvent::Thought {
+                            text: format!(
+                                "Omitted {} lower-priority tool(s) ({}) to fit `{}`'s {ctx}-token local context.",
+                                dropped.len(),
+                                dropped.join(", "),
+                                self.model
+                            ),
+                        })
+                        .await;
+                }
+                (kept, used)
+            } else {
+                let used = estimate_value_tokens(&Value::Array(raw_tools.clone()));
+                (raw_tools, used)
+            };
 
             for _round in 0..MAX_ROUNDS {
                 requests += 1;
@@ -2203,7 +2388,8 @@ impl NativeSession {
                 let model = self.model.clone();
                 let num_ctx = self.num_ctx;
                 let msgs = if let Some(ctx) = num_ctx {
-                    let reserve = (tools_tokens + 1024).min(ctx / 2);
+                    // Reserve the true tool schema size + output reserve (never capped to hide overflow).
+                    let reserve = tools_tokens.saturating_add(LOCAL_OUTPUT_RESERVE_TOKENS);
                     fit_messages_to_context(&self.messages, ctx, reserve, &model)?
                 } else {
                     self.messages.clone()
@@ -2338,8 +2524,9 @@ impl NativeSession {
                 }
                 if !round_images.is_empty() {
                     let can_see = self.supports_vision != Some(false);
-                    if let Some(img_msg) = attach_round_images(&mut self.messages, round_images, can_see) {
-                        append_session_message(&self.sessions_dir, &self.session_id, &img_msg);
+                    if let Some((_img_msg, disk_note)) = attach_round_images(&mut self.messages, round_images, can_see) {
+                        // Persist only the text note to disk, never base64 screenshots.
+                        append_session_message(&self.sessions_dir, &self.session_id, &disk_note);
                     }
                 }
             }
@@ -2872,5 +3059,130 @@ mod tests {
         let huge = vec![json!({ "role": "user", "content": "z".repeat(10_000) })];
         let err = fit_messages_to_context(&huge, 500, 100, "qwen3.5:4b").unwrap_err().to_string();
         assert!(err.contains("too large") && err.contains("qwen3.5:4b"));
+    }
+
+    #[test]
+    fn tool_selection_drops_low_priority_tools_first_and_reports_true_size() {
+        let big_desc = "d".repeat(600);
+        let tools = vec![
+            json!({ "type": "function", "function": { "name": "extra_mcp_tool", "description": big_desc, "parameters": {} } }),
+            json!({ "type": "function", "function": { "name": "computer_screen", "description": big_desc, "parameters": {} } }),
+            json!({ "type": "function", "function": { "name": "read_file", "description": big_desc, "parameters": {} } }),
+        ];
+        // Budget enough for ~2 tools (~220 tokens each), not all 3.
+        let (kept, dropped, used) = select_tools_for_context(&tools, 500);
+        let kept_names: Vec<&str> = kept
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(kept_names.contains(&"computer_screen"));
+        assert!(kept_names.contains(&"read_file"));
+        assert_eq!(dropped, vec!["extra_mcp_tool".to_string()]);
+        assert!(used > 0 && used <= 500);
+    }
+
+    #[test]
+    fn synthetic_user_notes_never_steal_protection_from_real_request_or_drop_current_round() {
+        let old_turn = "o".repeat(1200);
+        let old_tool = "t".repeat(1800);
+        let current_tool_head = "IMPORTANT_CURRENT_RESULT_HEAD_12345";
+        let current_tool = format!("{current_tool_head}{}", "r".repeat(2400));
+        let mut msgs = vec![
+            json!({ "role": "user", "content": "SYSTEM BRIEF" }),
+            json!({ "role": "user", "content": old_turn }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "old1", "type": "function", "function": { "name": "old_tool", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "old1", "content": old_tool }),
+            json!({ "role": "user", "content": "REAL PERSON REQUEST MUST STAY" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "cur1", "type": "function", "function": { "name": "computer_screen", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "cur1", "content": current_tool }),
+        ];
+        // Append synthetic no-vision note (role=user, _tm_synthetic=true).
+        let (_in_mem, disk_note) =
+            attach_round_images(&mut msgs, vec![("image/jpeg".into(), "BASE64DATA".into())], false).unwrap();
+        assert!(!disk_note.to_string().contains("BASE64DATA"));
+
+        let fitted = fit_messages_to_context(&msgs, 650, 50, "qwen3.5:4b").unwrap();
+        // Real person request must still be present!
+        assert!(
+            fitted.iter().any(|m| m["content"] == "REAL PERSON REQUEST MUST STAY"),
+            "real user request must never be dropped in favour of synthetic note"
+        );
+        // Current round assistant tool_call and its tool result must be preserved (shortened, not blanked or dropped)!
+        assert!(
+            fitted.iter().any(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "cur1"),
+            "current round assistant call must stay"
+        );
+        let cur_tool_msg = fitted
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "cur1")
+            .expect("current round tool result must stay");
+        let cur_text = cur_tool_msg["content"].as_str().unwrap();
+        assert!(cur_text.starts_with(current_tool_head), "current tool result must keep its head: {cur_text}");
+    }
+
+    #[test]
+    fn disk_persistence_never_writes_base64_and_resume_strips_legacy_images() {
+        let mut msgs = vec![json!({ "role": "user", "content": "brief" })];
+        let (_in_mem, disk_note) =
+            attach_round_images(&mut msgs, vec![("image/jpeg".into(), "HUGE_BASE64_PAYLOAD".into())], true).unwrap();
+        assert!(!disk_note.to_string().contains("HUGE_BASE64_PAYLOAD"));
+
+        let dir = std::env::temp_dir().join(format!("tm-nat-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sid = "legacy-img-sess";
+        append_session_message(
+            &dir,
+            sid,
+            &json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "screenshot" },
+                    { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,OLD_B64" } }
+                ]
+            }),
+        );
+        let loaded = load_session_messages(&dir, sid);
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].to_string().contains("OLD_B64"));
+        assert!(is_synthetic_user_message(&loaded[0]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ollama_stream_requires_done_chunk_and_fails_on_read_error() {
+        let (tx, _rx) = mpsc::channel(16);
+        // Truncated stream (partial text, no done:true) must fail.
+        let truncated = "{\"model\":\"qwen3.5:4b\",\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\n";
+        let err = read_ollama_ndjson_stream(std::io::Cursor::new(truncated), "Ollama", &tx)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("done"), "missing done chunk must error: {err}");
+
+        // Mid-stream read error must fail, never return partial text as Ok.
+        struct FailAfterFirst {
+            sent: bool,
+        }
+        impl std::io::Read for FailAfterFirst {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let line = b"{\"message\":{\"content\":\"hi\"},\"done\":false}\n";
+                    buf[..line.len()].copy_from_slice(line);
+                    return Ok(line.len());
+                }
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "idle read timeout"))
+            }
+        }
+        let err2 = read_ollama_ndjson_stream(BufReader::new(FailAfterFirst { sent: false }), "Ollama", &tx)
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("interrupted"), "read error must propagate: {err2}");
+
+        // Complete stream with done:true succeeds.
+        let ok_stream = "{\"message\":{\"content\":\"hello\"},\"done\":false}\n{\"done\":true,\"prompt_eval_count\":10,\"eval_count\":2}\n";
+        let turn = read_ollama_ndjson_stream(std::io::Cursor::new(ok_stream), "Ollama", &tx).unwrap();
+        assert_eq!(turn.text, "hello");
+        assert_eq!(turn.usage.input, 10);
+        assert_eq!(turn.usage.output, 2);
     }
 }

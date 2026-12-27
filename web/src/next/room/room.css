@@ -327,3 +327,8 @@ button.tm-checked:hover { color: var(--ink); }
   .tm-wait-row { flex-wrap: wrap; row-gap: 4px; }
   .tm-wait-action { min-height: 36px; }
 }
+
+/* Under the island the head is nowhere near the desktop window's own buttons. */
+@media (max-width: 1080px) {
+  :root[data-own-window] .tm-room-layout:not(.has-window) .tm-room-head-inner { padding-right: 24px; }
+}

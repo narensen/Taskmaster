@@ -108,7 +108,7 @@ export class Character {
     }
     if (solid.ring) {
       const ring = new Mesh(hoop, tone("light"));
-      ring.rotation.set(1.28, 0.42, 0);
+      ring.rotation.set(-1.2, 0.3, 0);
       ring.scale.z = 1.5;
       ring.castShadow = true;
       this.sides.add(ring);

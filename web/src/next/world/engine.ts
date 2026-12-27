@@ -425,10 +425,10 @@ class World {
     const at = place?.at ?? slot(0);
     const talk = this.mode === "talk";
     const wide = talk ? 3.6 : 6.1;
-    const tall = talk ? 5 : 5.4;
+    const tall = talk ? 5.5 : 5.4;
     const dist = Math.max(wide / (2 * t * aspect), tall / (2 * t), 6);
     const lift = talk ? 0.13 : 0.3;
-    aim.set(at.x + (talk ? -0.35 : 0), at.y + (talk ? 0.62 : 0.45), at.z);
+    aim.set(at.x + (talk ? -0.35 : 0), at.y + (talk ? 0.52 : 0.45), at.z);
     eye.set(aim.x + Math.sin(this.orbit) * dist * Math.cos(lift), aim.y + dist * Math.sin(lift), aim.z + Math.cos(this.orbit) * dist * Math.cos(lift));
   }
 

@@ -39,6 +39,13 @@ function fromLch(L: number, C: number, h: number): string {
   return `#${out.join("")}`;
 }
 
+/** After dark every colour leans towards indigo, so a warm bot gets dusk and not brown. */
+function night(L: number, C: number, h: number): string {
+  const x = Math.cos(h) * C + Math.cos(4.95) * L * 0.1;
+  const y = Math.sin(h) * C + Math.sin(4.95) * L * 0.1;
+  return fromLch(L, Math.hypot(x, y), Math.atan2(y, x));
+}
+
 const cache = new Map<string, Sky>();
 
 export function skyFor(accent: string, theme: "light" | "dark"): Sky {
@@ -50,7 +57,7 @@ export function skyFor(accent: string, theme: "light" | "dark"): Sky {
   const sky =
     theme === "light"
       ? { top: fromLch(0.875, 0.062 * k, h), low: fromLch(0.945, 0.034 * k, h), paper: fromLch(0.988, 0.006 * k, h) }
-      : { top: fromLch(0.17, 0.022 * k, h), low: fromLch(0.31, 0.05 * k, h), paper: fromLch(0.205, 0.012 * k, h) };
+      : { top: night(0.17, 0.016 * k, h), low: night(0.31, 0.044 * k, h), paper: fromLch(0.205, 0.012 * k, h) };
   cache.set(key, sky);
   return sky;
 }

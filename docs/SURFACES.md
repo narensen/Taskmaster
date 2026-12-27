@@ -139,6 +139,7 @@ Pick a theme from the top bar or under **Settings → Appearance**; the choice p
 Voice is opt-in. Talk to a bot from the web app, the desktop app, the floating **Orb**, or the phone.
 
 - **Local speech.** A resident local speech worker listens with Cohere Transcribe 2 Nano and speaks with Kokoro. `faster-whisper` takes over when Nano is not installed or cannot run, then browser and cloud speech.
+- **Talking while it works.** The microphone stays open during Talk. Speaking over a bot stops its voice. While its work runs, what you say is answered at once, passed to the work, or kept as the next turn. A small Ollama chat model decides and answers; without one, questions are answered from the job's live state and the rest goes to the work.
 - **Wake word.** An optional local wake word works across Orb, the composers, bot chat, and mobile.
 - **Phone and computer.** A phone sends what you say to your paired computer to be written down, and plays the bot's voice from it. Away from home the recording travels through your own Supabase project and is cleared there once it has been read. If the computer cannot listen, the phone uses its own speech recognition and only text is sent.
 

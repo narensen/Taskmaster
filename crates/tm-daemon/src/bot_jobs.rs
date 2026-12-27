@@ -44,7 +44,7 @@ pub struct Aside {
 pub struct SteerNote {
     pub ts: u64,
     pub text: String,
-    /// "queued" | "delivered" | "restarted" | "resumed"
+    /// "queued" | "delivered" | "restarted" | "resumed" | "later" (waits for this job to end) | "next" (is the turn after it)
     #[serde(default)]
     pub state: String,
 }
@@ -387,6 +387,57 @@ pub fn ask_prompt(task: &str, question: &str, view: &JobView<'_>, job: &JobState
     )
 }
 
+/// Who the bot is while someone talks to it and its worker goes on.
+pub fn talk_system(bot: &str) -> String {
+    format!(
+        "You are {bot}, in a live spoken conversation with the user. In the background you are also busy with a task on their computer. \
+         Talk like a warm, quick-witted friend: answer what was just said in one or two short natural sentences, as spoken, with no markdown. \
+         It may have nothing to do with the task; then don't bring the task up. \
+         When asked about the task, use only the facts below; if they don't tell, say you can't tell yet. \
+         If you don't know something, say so. Never say that you will do, check, send or change anything, or that you did something the facts don't show."
+    )
+}
+
+/// What the bot knows while it talks: its work, and the last things said.
+pub fn talk_facts(task: &str, view: &JobView<'_>, job: &JobState, recent_actions: &[String], before: Option<(&str, &str)>) -> String {
+    let clip = |text: &str, n: usize| text.chars().take(n).collect::<String>();
+    let list = |items: Vec<String>| if items.is_empty() { "- none yet".to_string() } else { items.join("\n") };
+    let later: Vec<String> = job.steers.iter().filter(|n| n.state == "later").map(|n| clip(&n.text, 160)).collect();
+    let mut said: Vec<(u64, String)> = job.asides.iter().map(|a| (a.ts, format!("User: {}\nYou: {}", clip(&a.question, 300), clip(&a.answer, 300)))).collect();
+    said.extend(job.steers.iter().map(|n| (n.ts, {
+        let state = if n.state == "later" { "Okay, right after this. (Not started yet)" } else { "Okay, I passed that on. (The task includes this now)" };
+        format!("User: {}\nYou: {state}", clip(&n.text, 300))
+    })));
+    said.sort_by_key(|(ts, _)| *ts);
+    let mut talk: Vec<String> = before.iter().map(|(asked, reply)| format!("User: {}\nYou: {}", clip(asked, 300), clip(reply, 500))).collect();
+    talk.push(format!("User: {}\nYou: On it.", clip(task, 600)));
+    talk.extend(said.iter().rev().take(6).rev().map(|(_, t)| t.clone()));
+    format!(
+        "Task: {}\nStatus: {}\nCheckpoints:\n{}\nRecent actions:\n{}\nAsked for after this task, not started: {}\n\nThe conversation so far:\n{}",
+        clip(task, 600),
+        status_line(view),
+        list(job.milestones.iter().rev().take(8).rev().map(|m| format!("- {}", m.text)).collect()),
+        list(recent_actions.iter().map(|a| format!("- {}", clip(a, 160))).collect()),
+        if later.is_empty() { "nothing".to_string() } else { later.join("; ") },
+        talk.join("\n"),
+    )
+}
+
+/// The talking side has no hands, so a sentence that promises something is left out.
+pub fn without_promises(reply: &str) -> String {
+    const PROMISES: [&str; 6] = ["i'll ", "i will ", "let me ", "i'm going to ", "i can do that", "give me a "];
+    const HARMLESS: [&str; 4] = ["i'll be ", "let me know", "i will be ", "let me think"];
+    let mut kept = String::new();
+    for sentence in reply.split_inclusive(['.', '!', '?']) {
+        let low = sentence.to_lowercase().replace('’', "'");
+        if PROMISES.iter().any(|p| low.contains(p)) && !HARMLESS.iter().any(|h| low.contains(h)) {
+            continue;
+        }
+        kept.push_str(sentence);
+    }
+    kept.trim().to_string()
+}
+
 /// Append queued steers to an MCP tool result so the worker reads them on its next step.
 pub fn inject_steers(result: &mut Value, steers: &[String]) {
     if steers.is_empty() {
@@ -409,6 +460,20 @@ pub fn inject_steers(result: &mut Value, steers: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bot_that_talks_never_promises_what_nobody_will_do() {
+        assert_eq!(without_promises("Rust is a fine first language. I'll look up a course for you."), "Rust is a fine first language.");
+        assert_eq!(without_promises("Let me know how it goes!"), "Let me know how it goes!");
+        assert_eq!(without_promises("I’ll send it now."), "");
+        let mut job = JobState::default();
+        job.push_aside(Aside { ts: 5, question: "do you like jazz".into(), answer: "I do.".into(), source: String::new() });
+        job.steers.push(SteerNote { ts: 3, text: "with breakfast".into(), state: "delivered".into() });
+        let view = JobView { status: "running", elapsed_secs: 5, action_count: 0, handoff_reason: None, error: None, last_step: None, screen_info: None, limit_reset: None };
+        let facts = talk_facts("Find a hotel", &view, &job, &[], Some(("hi", "Hello!")));
+        let at = |t: &str| facts.find(t).unwrap_or_else(|| panic!("{t} is missing: {facts}"));
+        assert!(at("Hello!") < at("On it.") && at("On it.") < at("with breakfast") && at("with breakfast") < at("jazz"));
+    }
 
     #[test]
     fn milestones_are_deduped_capped_and_cleaned() {

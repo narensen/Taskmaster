@@ -1639,6 +1639,30 @@ pub(crate) async fn steer_computer_session(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct TalkComputerSessionBody {
+    text: String,
+}
+
+/// Talk to a bot while it works: answered at once, passed to the worker, or kept for after.
+pub(crate) async fn talk_computer_session(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<TalkComputerSessionBody>,
+) -> Reply {
+    let said = body.text.trim();
+    if said.is_empty() || said.len() > 8000 {
+        return Err(fail(StatusCode::BAD_REQUEST, "Say something shorter."));
+    }
+    let (kind, say) = app
+        .computer_team
+        .talk(&id, said)
+        .await
+        .ok_or_else(|| fail(StatusCode::CONFLICT, "This job isn't running any more."))?;
+    app.supabase.wake_sync();
+    ok(json!({ "kind": kind, "say": say }))
+}
+
+#[derive(Deserialize)]
 pub(super) struct ComputerLogsQuery {
     #[serde(default)]
     limit: Option<usize>,

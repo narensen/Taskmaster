@@ -36,7 +36,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use iroh::address_lookup::AddrFilter;
 use iroh::endpoint::{Connection, QuicTransportConfig, presets};
-use iroh::{Endpoint, SecretKey, TransportAddr};
+use iroh::{Endpoint, RelayUrl, SecretKey, TransportAddr};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -145,6 +145,7 @@ pub struct PhoneLink {
     endpoint: Endpoint,
     door: Arc<Door>,
     task: tokio::task::JoinHandle<()>,
+    steering: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PhoneLink {
@@ -178,7 +179,8 @@ impl PhoneLink {
         }
         let door = Arc::new(Door::default());
         let task = tokio::spawn(accept(endpoint.clone(), door.clone(), router, identify, offered));
-        Ok(PhoneLink { endpoint, door, task })
+        let steering = (!local_only).then(|| tokio::spawn(steer(endpoint.clone())));
+        Ok(PhoneLink { endpoint, door, task, steering })
     }
 
     /// What a phone needs to find this computer. None of it opens anything by itself.
@@ -219,6 +221,9 @@ impl PhoneLink {
     }
 
     pub async fn close(&self) {
+        if let Some(steering) = &self.steering {
+            steering.abort();
+        }
         self.endpoint.close().await;
         self.task.abort();
     }
@@ -268,6 +273,86 @@ async fn bind(key: &SecretKey, port: u16, local_only: bool) -> anyhow::Result<En
         .bind()
         .await
         .context("the phone connection could not be opened")
+}
+
+/// Keeps this computer at the relay nearest to it.
+///
+/// iroh times its relays over UDP and takes the fastest that answers. From some networks the nearest one
+/// does not answer that, although it works, and a phone far away would talk by way of another continent.
+/// So the relays are timed here too, the way they are used: four short connections when the network
+/// changed, else once an hour. When iroh chose one much too far it is left with the nearest alone, for it
+/// goes back to the far one otherwise. The others return when the nearest is gone.
+async fn steer(endpoint: Endpoint) {
+    let all = iroh::defaults::prod::default_relay_map();
+    let relays: Vec<RelayUrl> = all.urls();
+    loop {
+        endpoint.online().await;
+        // The relays that tell this computer its own address have answered by then.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let times = futures_util::future::join_all(relays.iter().map(|url| async move { (url.clone(), time_to(url).await) })).await;
+        let times: HashMap<RelayUrl, Duration> = times.into_iter().filter_map(|(url, time)| Some((url, time?))).collect();
+        let here = endpoint.addr();
+        let nearest = here.relay_urls().next().and_then(|home| nearer(home, &times));
+        // The address the far relays saw. It stays good without them where the router keeps the port as it is.
+        let port = endpoint.bound_sockets().iter().find(|a| a.is_ipv4()).map(SocketAddr::port);
+        let seen = here.ip_addrs().copied().find(|a| nearest.is_some() && Some(a.port()) == port && is_public(a.ip()));
+        if let Some(nearest) = &nearest {
+            for url in relays.iter().filter(|url| *url != nearest) {
+                endpoint.remove_relay(url).await;
+            }
+            if let Some(seen) = seen {
+                endpoint.add_external_addr(seen).await;
+            }
+        }
+        let own = || endpoint.addr().ip_addrs().map(SocketAddr::ip).filter(|ip| !is_public(*ip)).collect::<HashSet<_>>();
+        let was = own();
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let online = tokio::time::timeout(Duration::from_secs(5), endpoint.online()).await.is_ok();
+            if endpoint.is_closed() || !online || own() != was {
+                break;
+            }
+        }
+        if endpoint.is_closed() {
+            return;
+        }
+        if nearest.is_some() {
+            if let Some(seen) = seen {
+                endpoint.remove_external_addr(&seen).await;
+            }
+            for url in &relays {
+                if let Some(config) = all.get(url) {
+                    endpoint.insert_relay(url.clone(), config).await;
+                }
+            }
+        }
+    }
+}
+
+/// A connection to the relay's own port, as one there and back.
+async fn time_to(relay: &RelayUrl) -> Option<Duration> {
+    let host = relay.host_str()?.trim_end_matches('.').to_string();
+    let limit = Duration::from_secs(3);
+    let at = tokio::time::timeout(limit, tokio::net::lookup_host((host, 443))).await.ok()?.ok()?.next()?;
+    let start = Instant::now();
+    tokio::time::timeout(limit, tokio::net::TcpStream::connect(at)).await.ok()?.ok()?;
+    Some(start.elapsed())
+}
+
+/// The nearest relay, when the chosen one is at least twice as far.
+fn nearer(home: &RelayUrl, times: &HashMap<RelayUrl, Duration>) -> Option<RelayUrl> {
+    let (nearest, best) = times.iter().min_by_key(|(_, time)| **time)?;
+    (home != nearest && times.get(home).is_none_or(|now| *now >= *best * 2)).then(|| nearest.clone())
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let shared = v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]);
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || shared)
+        }
+        IpAddr::V6(_) => false,
+    }
 }
 
 async fn accept(endpoint: Endpoint, door: Arc<Door>, router: Router, identify: Identify, offered: Offered) {
@@ -393,6 +478,20 @@ async fn pair(gate: &Gate, request: Request, next: Next) -> Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_far_relay_is_left_for_the_nearest_but_a_near_enough_one_is_kept() {
+        let url = |name: &str| -> super::RelayUrl { format!("https://{name}.example.").parse().unwrap() };
+        let times = [("asia", 45), ("west", 230), ("east", 280), ("near", 70)]
+            .map(|(name, ms)| (url(name), std::time::Duration::from_millis(ms)))
+            .into_iter()
+            .collect();
+        assert_eq!(super::nearer(&url("west"), &times), Some(url("asia")));
+        assert_eq!(super::nearer(&url("asia"), &times), None);
+        assert_eq!(super::nearer(&url("near"), &times), None, "no steering over a small difference");
+        assert_eq!(super::nearer(&url("gone"), &times), Some(url("asia")), "a relay that does not answer is no home");
+        assert_eq!(super::nearer(&url("west"), &std::collections::HashMap::new()), None);
+    }
+
     use super::*;
     use crate::api::{Server, ServerOptions};
     use crate::auth::PairingAuth;

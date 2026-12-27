@@ -862,6 +862,51 @@ test("Connections: empty and error states with Retry recovery", async ({ openFix
   await expect(page.getByTestId("section-empty")).toContainText("Nothing connected yet.");
 });
 
+test("Devices: turning on access from anywhere gives the phone its own link, and a browser never gets it", async ({
+  openFixture,
+  page,
+}) => {
+  const view = (on: boolean, phones = 0) => ({
+    version: "3.0.0", bind: "127.0.0.1:8737", only_this_computer: true, network_mode: "local",
+    routes: [{ kind: "this-computer", address: "127.0.0.1:8737", url: "http://127.0.0.1:8737/" }],
+    anywhere: { available: true, on, far: on, phones },
+    tailscale: { running: false, ip: null, dns: null }, mcp_url: "http://127.0.0.1:8737/mcp", project: "/tmp/demo-project", kinds: ["phone", "browser"],
+  });
+  await mockSettingsApi(page, { connect: view(false) });
+  const asked: boolean[] = [];
+  await page.route("**/api/connect/anywhere", (route) => {
+    const { on } = route.request().postDataJSON() as { on: boolean };
+    asked.push(on);
+    return route.fulfill({ json: view(on) });
+  });
+  const own = "taskmaster://pair#link=" + "ab".repeat(32) + "&relay=https%3A%2F%2Frelay.example&near=192.168.1.42%3A44154&code=PAIR-7842";
+  await page.route("**/api/pairing", (route) => route.fulfill({ json: {
+    code: "PAIR-7842", label: "Phone", kind: "phone", expires_at: new Date(Date.now() + 600_000).toISOString(),
+    links: [
+      { kind: "anywhere", address: "any network", url: own },
+      { kind: "this-computer", address: "127.0.0.1:8737", url: "http://127.0.0.1:8737/pair#code=PAIR-7842" },
+    ],
+  } }));
+  await openFixture("/settings/devices");
+  const toggle = page.getByRole("switch", { name: "Reach this computer from anywhere" });
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("anywhere-row")).toContainText("Ready. Create a pairing link");
+  await page.getByTestId("pair-create-btn").click();
+  await expect(page.getByTestId("pair-offer-url")).toHaveText(own);
+  await expect(page.getByTestId("pair-offer")).toContainText("Scan it with the Taskmaster app");
+  if (process.env.TM_SHOT) await page.screenshot({ path: process.env.TM_SHOT });
+
+  await page.getByRole("radio", { name: "Browser", exact: true }).click();
+  await page.getByTestId("pair-create-btn").click();
+  await expect(page.getByTestId("pair-offer-url")).toHaveText("http://127.0.0.1:8737/pair#code=PAIR-7842");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByTestId("pair-offer")).toHaveCount(0);
+  expect(asked).toEqual([true, false]);
+});
+
 test("Devices: pairs with QR and code, removes paired device with in-place confirm, and handles empty/error", async ({
   openFixture,
   page,

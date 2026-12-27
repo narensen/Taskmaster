@@ -7,6 +7,7 @@ export {
   detectLidCloseFailover,
   ensureSupabaseSession,
   isTailscaleHost,
+  learnRoad,
   normalizeBaseUrl,
   parsePairingUri,
   probeMachineTier,

@@ -40,6 +40,7 @@ const ROUTE_NAME: Record<ConnectRoute["kind"], string> = {
   tailscale: "Tailscale",
   public: "Public HTTPS",
   network: "Network",
+  anywhere: "Any network",
 };
 
 function isLoopback(value: string): boolean {

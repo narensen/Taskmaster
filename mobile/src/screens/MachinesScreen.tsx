@@ -9,6 +9,7 @@ import type {
   ProjectSummary,
 } from "../types";
 import type { TaskmasterClient } from "../transport/client";
+import { isRoad } from "../transport/road";
 
 interface MachinesScreenProps {
   theme: ThemePalette;
@@ -113,7 +114,7 @@ export function MachinesScreen({
                 <Text style={[styles.monoMuted, { color: theme.muted }]}>{tierBadge(m)}</Text>
               </View>
               <Text style={[styles.endpoint, { color: theme.muted }]} numberOfLines={1}>
-                {m.activeEndpoint || m.tailscaleUrl || m.directUrl || m.supabaseUrl || "No endpoint"}
+                {(isRoad(m.activeEndpoint) ? (m.way === "relay" ? "Through a relay that can't read it" : m.way ? "Straight to this phone" : "Works on any network") : m.activeEndpoint) || m.tailscaleUrl || m.directUrl || m.supabaseUrl || "No endpoint"}
               </Text>
             </Pressable>
             <View style={styles.cardFooter}>

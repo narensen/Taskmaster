@@ -2,6 +2,13 @@ export type MachineRole = "laptop" | "oracle-vm" | "vmware" | "workstation";
 
 export type TransportTier = "direct" | "realtime" | "relay" | "offline";
 
+/** Where a computer can be found by its key: its relay for far away, its addresses for the same network. */
+export interface PhoneRoad {
+  id: string;
+  relay?: string;
+  near: string[];
+}
+
 export interface MachineProfile {
   id: string;
   name: string;
@@ -10,6 +17,12 @@ export interface MachineProfile {
   directUrl?: string;
   /** Tailscale IPv4/MagicDNS URL, e.g. http://100.80.12.4:8737 */
   tailscaleUrl?: string;
+  /** The phone's own road to this computer, from any network. */
+  road?: PhoneRoad;
+  /** How that road went when it was last looked at. */
+  way?: "straight" | "relay";
+  /** The name the cloud knows this computer by, when it came with a link for the phone's own road. */
+  cloudId?: string;
   /** Bearer token minted via POST /api/pair */
   token?: string;
   /** Optional Supabase Cloud Relay settings for Tier 2/3 when outside LAN/Tailscale */

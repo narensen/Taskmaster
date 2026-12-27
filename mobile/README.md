@@ -32,6 +32,7 @@ Update the phone and daemon together. Older phones omit the intervention and cli
 
 - **3-Tier Smart Auto-Connect (`src/transport/client.ts`):**
   1. **Tier 1 · Direct LAN / Tailscale (`<25ms`):** Concurrently probes LAN & Tailscale (`100.64.0.0/10` / `*.ts.net`) `/api/health`, then connects over direct HTTP + incremental SSE with `X-Taskmaster-Project` multi-project scoping.
+     - **Own road, from any network:** turn on **Settings → Devices → Reach this computer from anywhere** on the computer, then scan a new link once. The phone finds the computer by its key (iroh): straight on the same Wi-Fi, straight or through a relay that can't read it from far away. Requests reach it through a door on the phone, `127.0.0.1` (`Roads.kt`, `src/transport/road.ts`). A phone paired over LAN or Tailscale learns this road by itself.
   2. **Tier 2 · Supabase Realtime:** Subscribes to live `tm_runs` / `tm_interactions` updates over Phoenix WebSockets when away from LAN/Tailscale.
   3. **Tier 3 · Durable Cloud Command Queue:** Dispatches actions (`run.create`, `run.approve`, `run.note`, `approval.decide`, `files.tree`, `files.read`, `run.diff`, `preview.*`, `voice.transcribe`) through `tm_commands` with per-command `project` scoping.
 - **Laptop ↔ Oracle ARM64 VM Switcher (`src/store/machines.ts`, `src/screens/MachinesScreen.tsx`):**

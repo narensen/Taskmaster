@@ -14,7 +14,13 @@ android {
   }
 }
 
+// iroh is compiled with a newer Kotlin than Expo's. Its classes are plain enough to be read all the same.
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+  compilerOptions.freeCompilerArgs.add("-Xskip-metadata-version-check")
+}
+
 dependencies {
+  implementation "computer.iroh:iroh-android:2.0.0"
   implementation "com.squareup.okhttp3:okhttp:4.9.2"
   implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1"
 }

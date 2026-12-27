@@ -29,7 +29,7 @@ import "./style.css";
 
 const tabs = { Bots: Bot, Inbox: InboxIcon, History: HistoryIcon, Routines: Clock3 };
 type Tab = keyof typeof tabs;
-type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route?: "direct" | "cloud"; /** From the last visit. The computer has not answered yet. */ old?: boolean };
+type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route?: "direct" | "cloud"; way?: "straight" | "relay"; /** From the last visit. The computer has not answered yet. */ old?: boolean };
 const message = (e: unknown) => (e instanceof Error ? e.message : "Connection failed.");
 
 /** Follow the phone's light or dark setting. */
@@ -517,7 +517,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
         {!inChat && (
           <header className="cloud-top">
             <Connections
-              client={client} profile={profile} name={name} project={snap?.project} state={state} status={status} online={online} route={snap?.route}
+              client={client} profile={profile} name={name} project={snap?.project} state={state} status={status} online={online} route={snap?.route} way={snap?.way}
               alerts={() => (host ? native("alerts") : void togglePush(client).then(setNotice, (e) => setNotice(message(e))))}
               persona={() => (host?.nativeVoice || host?.hosts.find((h) => h.id === host?.active)?.direct ? native("persona") : setCalling(true))}
               leave={host ? undefined : () => {

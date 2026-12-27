@@ -1423,7 +1423,7 @@ export type DeviceKind = "browser" | "phone" | "desktop" | "machine" | "agent";
 
 /** One way to reach the daemon: this computer, the local network, the tailnet. */
 export interface ConnectRoute {
-  kind: "this-computer" | "local-network" | "tailscale" | "public" | "network";
+  kind: "this-computer" | "local-network" | "tailscale" | "public" | "network" | "anywhere";
   address: string;
   /** Ends in `/`. */
   url: string;
@@ -1443,6 +1443,8 @@ export interface ConnectView {
   owner_username?: string | null;
   active_sessions?: number;
   routes: ConnectRoute[];
+  /** The phones' own road, which works from any network. `far` once a relay was found for it. */
+  anywhere?: { available: boolean; on: boolean; far: boolean; phones: number };
   tailscale: { running: boolean; ip: string | null; dns: string | null };
   mcp_url: string;
   project: string;
@@ -2546,6 +2548,7 @@ export const api = {
   pair: (code: string, label?: string, kind?: DeviceKind) => call<{ token: string }>("POST", "/api/pair", { code, label: label ?? "", kind: kind ?? "" }),
   connect: () => call<ConnectView>("GET", "/api/connect"),
   setConnectNetwork: (mode: "local" | "lan" | "tailscale") => call<ConnectView>("POST", "/api/connect/network", { mode }),
+  setAnywhere: (on: boolean) => call<ConnectView>("POST", "/api/connect/anywhere", { on }),
   createPairing: (body: { label?: string; kind?: DeviceKind; ttl_secs?: number }) => call<PairingOffer>("POST", "/api/pairing", body),
   devices: () => call<{ devices: Device[] }>("GET", "/api/devices").then((r) => r.devices),
   renameDevice: (id: string, label: string) => call<{ ok: boolean }>("POST", `/api/devices/${enc(id)}/rename`, { label }),

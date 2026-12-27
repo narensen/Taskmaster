@@ -1,10 +1,13 @@
 import { toByteArray } from "base64-js";
-import type { MachineProfile, MachineRole, TransportTier } from "../types";
+import { openRoad, readRoad, roadBase, roadEndpoint } from "../transport/road";
+import type { MachineProfile, MachineRole, PhoneRoad, TransportTier } from "../types";
 
 export interface ParsedPairingPayload {
   alternate?: { url: string; code: string };
   directUrl?: string;
   tailscaleUrl?: string;
+  road?: PhoneRoad;
+  cloudId?: string;
   code?: string;
   token?: string;
   name?: string;
@@ -212,9 +215,12 @@ export function parsePairingUri(raw: string): ParsedPairingPayload | null {
       directUrl = undefined;
     }
 
+    const road = readRoad(params.get("link"), params.get("relay"), params.get("near"));
     return {
       directUrl,
       tailscaleUrl,
+      road,
+      cloudId: road && params.get("machine") ? params.get("machine")! : undefined,
       code,
       token,
       name,
@@ -430,6 +436,48 @@ export async function probeDirectEndpoint(
   }
 }
 
+/** The longest a phone waits to be let through from another network before the cloud is used meanwhile. */
+const ROAD_MS = 9000;
+const ROAD_BESIDE_CLOUD_MS = 2500;
+
+/** Whether the phone's own road leads to the computer now. The way keeps being looked for after this gives up. */
+export async function probeRoad(
+  road: PhoneRoad | undefined,
+  timeoutMs = ROAD_MS,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ endpoint: string; latencyMs: number } | null> {
+  const base = await openRoad(road);
+  const found = base ? await probeDirectEndpoint(base, timeoutMs, fetchImpl) : null;
+  return found && road ? { endpoint: roadEndpoint(road), latencyMs: found.latencyMs } : null;
+}
+
+/**
+ * Asks a computer that was reached where else it can be found, so the phone still finds it after either
+ * has moved to another network. `null` when the person turned that off there, nothing when it did not say.
+ */
+export async function learnRoad(
+  machine: MachineProfile,
+  endpoint: string | undefined,
+  fetchImpl: typeof fetch = fetch
+): Promise<PhoneRoad | null | undefined> {
+  const base = roadBase(endpoint) ?? (endpoint && /^https?:/.test(endpoint) ? endpoint : undefined);
+  if (!base || !machine.token) return undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await fetchImpl(`${base}/api/connect`, { headers: { Authorization: `Bearer ${machine.token}` }, signal: controller.signal });
+    if (!res.ok) return undefined;
+    const { anywhere } = (await res.json()) as { anywhere?: { on?: boolean; address?: { id?: string; relay?: string; near?: string[] } | null } };
+    if (!anywhere) return undefined;
+    if (!anywhere.on) return null;
+    return readRoad(anywhere.address?.id, anywhere.address?.relay, anywhere.address?.near);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Build Supabase PostgREST headers compatible with both legacy JWT anon keys and `sb_publishable_*` keys. */
 export function supabaseAuthHeaders(
   anonKey: string,
@@ -458,8 +506,10 @@ export async function probeMachineTier(
   // The straight road is the faster one and carries more, so it wins when both are open. Both are tried at once.
   const direct = Promise.all(candidates.map((url) => probeDirectEndpoint(url, 1800, fetchImpl)))
     .then((found) => found.filter((r): r is { endpoint: string; latencyMs: number } => r !== null).sort((a, b) => a.latencyMs - b.latencyMs)[0]);
-  if (machine.token && candidates.length) {
-    const near = await direct;
+  const cloud = Boolean(machine.supabaseUrl && machine.supabaseAnonKey && machine.supabaseMachineId);
+  const own = machine.road ? probeRoad(machine.road, cloud ? ROAD_BESIDE_CLOUD_MS : ROAD_MS, fetchImpl) : Promise.resolve(null);
+  if (machine.token && (candidates.length || machine.road)) {
+    const near = (await direct) ?? (await own);
     if (near) return { tier: "direct", activeEndpoint: near.endpoint, latencyMs: near.latencyMs, online: true };
   }
   if (machine.supabaseUrl && machine.supabaseAnonKey && machine.supabaseMachineId) {
@@ -495,7 +545,7 @@ export async function probeMachineTier(
     }
   }
 
-  const fastest = await direct;
+  const fastest = (await direct) ?? (await own);
   if (fastest) {
     return { tier: "direct", activeEndpoint: fastest.endpoint, latencyMs: fastest.latencyMs, online: true };
   }
@@ -565,6 +615,7 @@ export function scanOffer(raw: string): ParsedPairingPayload | null {
     } catch { /* Standalone JSON offers have no URL fragment. */ }
     return { ...offer, alternate, directUrl: undefined, tailscaleUrl: undefined };
   }
+  if (offer.road && /^taskmaster:\/\/pair#/i.test(raw)) return { ...offer, directUrl: undefined, tailscaleUrl: undefined };
   if (!/^https?:\/\/[^/?#@]+\/pair#code=[^&]+$/i.test(raw)) return null;
   return offer;
 }

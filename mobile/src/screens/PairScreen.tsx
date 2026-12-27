@@ -13,7 +13,7 @@ import { Pressable, Text, TextInput } from "../components/UI";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { scanOffer } from "../store/machineLogic";
 import type { ThemePalette } from "../theme";
-import type { MachineProfile, MachineRole } from "../types";
+import type { MachineProfile, MachineRole, PhoneRoad } from "../types";
 import { normalizeBaseUrl, parsePairingUri, redactPairingInput } from "../store/machines";
 import { Assistant } from "./Assistant";
 import { TaskmasterClient } from "../transport/client";
@@ -45,6 +45,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
   const [relayAccount, setRelayAccount] = useState("");
   const emailRef = useRef("");
   const passwordRef = useRef("");
+  const [road, setRoad] = useState<{ road: PhoneRoad; cloudId?: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -92,7 +93,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         id: `m-${Date.now().toString(36)}`,
         name: offer.name || (base ? new URL(base).hostname : "Computer"),
         role: offer.role || "laptop", tier: "offline", online: false,
-        directUrl: offer.directUrl, tailscaleUrl: offer.tailscaleUrl,
+        directUrl: offer.directUrl, tailscaleUrl: offer.tailscaleUrl, road: offer.road, cloudId: offer.cloudId,
         supabaseUrl: offer.supabaseUrl, supabaseAnonKey: offer.supabaseAnonKey,
         supabaseMachineId: offer.supabaseMachineId,
       });
@@ -134,6 +135,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
     if (parsed.directUrl) setDirectUrl(parsed.directUrl);
     if (parsed.tailscaleUrl) setTailscaleUrl(parsed.tailscaleUrl);
     if (parsed.code) setCode(parsed.code);
+    setRoad(parsed.road && { road: parsed.road, cloudId: parsed.cloudId });
     if (parsed.token) setToken(parsed.token);
     if (parsed.supabaseUrl) setSupabaseUrl(parsed.supabaseUrl);
     if (parsed.supabaseAnonKey) setSupabaseAnonKey(parsed.supabaseAnonKey);
@@ -161,8 +163,8 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
     const hasSupabase = Boolean(
       supabaseUrl.trim() && supabaseAnonKey.trim() && supabaseMachineId.trim()
     );
-    if (!cleanDirect && !cleanTailscale && !hasSupabase) {
-      setError("Enter a LAN/Tailscale URL, paste a pairing link, or configure Supabase Cloud Relay.");
+    if (!cleanDirect && !cleanTailscale && !hasSupabase && !road) {
+      setError("Paste a pairing link, or enter an address of your computer.");
       return;
     }
 
@@ -174,6 +176,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         role,
         directUrl: cleanDirect,
         tailscaleUrl: cleanTailscale,
+        ...road,
         token: token.trim() || undefined,
         supabaseUrl: supabaseUrl.trim() ? normalizeBaseUrl(supabaseUrl) : undefined,
         supabaseAnonKey: supabaseAnonKey.trim() || undefined,
@@ -192,7 +195,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
           label: "Taskmaster Mobile",
         });
         passwordRef.current = "";
-      } else if (!draft.token && code.trim() && (cleanDirect || cleanTailscale)) {
+      } else if (!draft.token && code.trim() && (cleanDirect || cleanTailscale || road)) {
         await client.pairWithCode(code.trim(), "Taskmaster Mobile");
       }
       const probed = await client.refreshTier();

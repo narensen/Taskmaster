@@ -15,6 +15,10 @@ export type Launch =
   | { kind: "open"; bot: string; talk: boolean };
 
 export interface TaskmasterLocalVoiceInterface {
+  /** Opens the door to a computer and gives its port on this phone. */
+  openRoad?(id: string, relay: string | null, near: string[]): Promise<number>;
+  /** How that computer is reached now: straight, or through a relay. Nothing while it is not connected. */
+  roadState?(id: string): Promise<{ straight: boolean; ms: number } | null>;
   takeLaunch?(): Promise<Launch | null>;
   setShortcuts?(bots: { id: string; name: string }[]): Promise<void>;
   addListener(event: "onLaunch", fn: () => void): { remove(): void };

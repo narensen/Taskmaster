@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Bot } from "../../api";
 import { normalizeBotId, selectBotRailStatus } from "../store/selectors";
 import { useAppearance } from "../store/appearance";
@@ -15,6 +15,9 @@ import { subscribeWorld, worldFailed, worldRuns } from "./support";
 import "./world.css";
 
 const NO_MARKS: DayMark[] = [];
+
+/** Set once the 3D code is here, so the next stage has the world in its first frame. */
+let loaded: typeof import("./engine") | null = null;
 
 /** Tells the world what one bot is doing. Renders nothing, and wakes only when that bot changes. */
 const Pulse = memo(function Pulse({ id, world }: { id: string; world: World }) {
@@ -101,20 +104,21 @@ export const WorldStage = memo(function WorldStage({
   const [world, setWorld] = useState<World | null>(null);
   const labels = useRef(new Map<string, HTMLElement>());
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!runs) return;
     let live = true;
     let mine: World | null = null;
     const el = host.current;
-    void import("./engine")
-      .then(({ theWorld }) => {
-        if (!live || !el) return;
-        mine = theWorld();
-        mine.attach(el);
-        setWorld(mine);
-        onWorld?.(mine);
-      })
-      .catch(worldFailed);
+    const take = (engine: typeof import("./engine")) => {
+      loaded = engine;
+      if (!live || !el) return;
+      mine = engine.theWorld();
+      mine.attach(el);
+      setWorld(mine);
+      onWorld?.(mine);
+    };
+    if (loaded) take(loaded);
+    else void import("./engine").then(take).catch(worldFailed);
     return () => {
       live = false;
       if (el) mine?.detach(el);

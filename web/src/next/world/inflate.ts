@@ -33,11 +33,25 @@ function draw(ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D,
   }
 }
 
+let scratchCanvas: HTMLCanvasElement | null = null;
+let scratchCtx: CanvasRenderingContext2D | null = null;
+
 function sheet(w: number, h: number) {
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  return canvas.getContext("2d", { willReadFrequently: true })!;
+  if (!scratchCanvas || !scratchCtx) {
+    scratchCanvas = document.createElement("canvas");
+    scratchCanvas.width = w;
+    scratchCanvas.height = h;
+    scratchCtx = scratchCanvas.getContext("2d", { willReadFrequently: true })!;
+    return scratchCtx;
+  }
+  if (scratchCanvas.width !== w || scratchCanvas.height !== h) {
+    scratchCanvas.width = w;
+    scratchCanvas.height = h;
+  } else {
+    scratchCtx.setTransform(1, 0, 0, 1, 0, 0);
+    scratchCtx.clearRect(0, 0, w, h);
+  }
+  return scratchCtx;
 }
 
 function bounds(part: Part) {
@@ -74,29 +88,41 @@ export function inflate(part: Part, ground: Surface | null): { geometry: BufferG
   draw(ctx, part);
   const px = ctx.getImageData(0, 0, nx * S, ny * S).data;
   const cover = new Float32Array(n);
-  for (let y = 0; y < ny * S; y++) for (let x = 0; x < nx * S; x++) {
-    cover[((y / S) | 0) * nx + ((x / S) | 0)]! += px[(y * nx * S + x) * 4 + 3]! / (255 * S * S);
+  const stride = nx * S;
+  const inv = 1 / (255 * S * S);
+  for (let y = 0; y < ny * S; y++) {
+    const rowOut = (y >> 2) * nx;
+    const rowIn = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const a = px[(rowIn + x) * 4 + 3]!;
+      if (a) cover[rowOut + (x >> 2)]! += a * inv;
+    }
   }
   const inside = (i: number) => cover[i]! >= 0.5;
   /** Where the outline crosses from an inside cell to an outside one. */
   const cross = (i: number, j: number) => Math.min(1, Math.max(0.12, (cover[i]! - 0.5) / (cover[i]! - cover[j]! || 1)));
 
-  const cells: number[] = [];
+  const cellsRaw: number[] = [];
   const pull = new Float32Array(n);
   const around = [1, -1, nx, -nx];
   for (let y = 1; y < ny - 1; y++) for (let x = 1; x < nx - 1; x++) {
     const i = y * nx + x;
     if (!inside(i)) continue;
-    cells.push(i);
+    cellsRaw.push(i);
     for (const d of around) pull[i]! += inside(i + d) ? 1 : 1 / cross(i, i + d);
   }
+  const cells = Int32Array.from(cellsRaw);
+  const cellCount = cells.length;
   const h = new Float32Array(n);
   const source = 2 * cell * cell;
   const omega = 2 / (1 + Math.sin(Math.PI / Math.max(12, Math.min(nx, ny))));
+  const keep = 1 - omega;
+  const invPull = new Float32Array(cellCount);
+  for (let k = 0; k < cellCount; k++) invPull[k] = omega / pull[cells[k]!]!;
   for (let round = 0; round < ROUNDS; round++) {
-    for (const i of cells) {
-      const next = (h[i + 1]! + h[i - 1]! + h[i + nx]! + h[i - nx]! + source) / pull[i]!;
-      h[i]! += omega * (next - h[i]!);
+    for (let k = 0; k < cellCount; k++) {
+      const i = cells[k]!;
+      h[i] = keep * h[i]! + invPull[k]! * (h[i + 1]! + h[i - 1]! + h[i + nx]! + h[i - nx]! + source);
     }
   }
 

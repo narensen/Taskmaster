@@ -152,6 +152,11 @@ export class Confetti {
   private readonly start = new Vector3();
   private readonly speed: Vector3[] = [];
   private readonly spin: Vector3[] = [];
+  private readonly m = new Matrix4();
+  private readonly q = new Quaternion();
+  private readonly p = new Vector3();
+  private readonly s = new Vector3();
+  private readonly axis = new Vector3();
   private at = -10;
   private static readonly N = 46;
 
@@ -183,11 +188,7 @@ export class Confetti {
     this.mesh.visible = t >= 0 && t <= 2.2;
     // Thrown, but still waiting for the bot to leave the ground.
     if (!this.mesh.visible) return t < 0;
-    const m = new Matrix4();
-    const q = new Quaternion();
-    const p = new Vector3();
-    const s = new Vector3();
-    const axis = new Vector3();
+    const { m, q, p, s, axis } = this;
     // Paper slows down in the air: the way it goes is dragged towards a slow fall.
     const k = (1 - Math.exp(-2.6 * t)) / 2.6;
     for (let i = 0; i < Confetti.N; i++) {

@@ -45,7 +45,7 @@
 .tm-talk-ground { position: relative; display: grid; justify-items: center; }
 /* The bot in person. The button over it keeps the name, the focus ring and the tap. */
 .tm-talk-ground .tm-world { position: absolute; inset: 0; pointer-events: none; }
-.tm-talk-ground .tm-world-canvas { top: -50vh; height: calc(100% + 100vh); }
+.tm-talk-ground .tm-world-canvas { top: calc(50% - 52vh); height: 104vh; }
 :is(.tm-talk-heard, .tm-talk-foot) { position: relative; z-index: 1; }
 .tm-talk-ground .tm-world-flat { display: none; }
 .tm-talk.is-live .tm-talk-ground { width: 100%; height: clamp(260px, 54vh, 640px); align-items: center; }

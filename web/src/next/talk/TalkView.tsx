@@ -70,9 +70,12 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   const mouthRef = useRef<HTMLSpanElement>(null);
   const world = useRef<World | null>(null);
   const [live, setLive] = useState(false);
+  const liveRef = useRef(false);
   const onWorld = useCallback((w: World | null) => {
     world.current = w;
-    setLive(w !== null);
+    const isLive = w !== null;
+    liveRef.current = isLive;
+    setLive(isLive);
   }, []);
   const wave = useRef<SVGPathElement>(null);
   const level = useRef(0);
@@ -181,7 +184,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       onLevel: (n) => {
         level.current = n;
         world.current?.setLevel(n > LEVEL_EPSILON ? Math.min(1, n) : 0);
-        if (n > LEVEL_EPSILON) wakeAnim.current?.();
+        if (!liveRef.current && n > LEVEL_EPSILON) wakeAnim.current?.();
       },
       onTranscript: (text) => void heardRef.current(text),
       onError: (message) => setProblem(message),
@@ -278,10 +281,15 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     }
   }, [mood]);
 
-  // The wave, the bounce and the mouth follow the voice. Nothing runs in silence or in a hidden window.
+  // The wave, the bounce and the mouth follow the voice in 2D mode. When 3D is live, the 2D mark and wave are hidden.
   useEffect(() => {
+    if (live) {
+      wakeAnim.current = null;
+      return;
+    }
     let frame = 0;
     let eased = 0;
+    let reduced = isMotionReduced();
 
     const resetVisuals = () => {
       wave.current?.setAttribute("d", FLAT);
@@ -298,7 +306,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
 
     const tick = (t: number) => {
       frame = 0;
-      if (document.hidden) {
+      if (document.hidden || liveRef.current) {
         eased = 0;
         resetVisuals();
         return;
@@ -309,7 +317,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
         resetVisuals();
         return;
       }
-      if (!isMotionReduced()) wave.current?.setAttribute("d", wavePath(t, eased));
+      if (!reduced) wave.current?.setAttribute("d", wavePath(t, eased));
       const curMood = moodRef.current;
       if (markRef.current) {
         if (curMood === "listening") {
@@ -327,7 +335,8 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     };
 
     const start = () => {
-      if (frame || document.hidden) return;
+      if (frame || document.hidden || liveRef.current) return;
+      reduced = isMotionReduced();
       frame = requestAnimationFrame(tick);
     };
 
@@ -346,7 +355,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       document.removeEventListener("visibilitychange", onVisibility);
       stop();
     };
-  }, []);
+  }, [live]);
   const step = status === "running" ? session?.steps[session.steps.length - 1] : undefined;
   const doing = step ? humanizeStep(step.tool, step.summary) : "Thinking";
   const line = needs

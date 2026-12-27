@@ -2,6 +2,7 @@ import {
   CapsuleGeometry, Color, Group, Mesh, MeshPhysicalMaterial, MeshStandardMaterial, SphereGeometry, TorusGeometry,
   type BufferGeometry,
 } from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { BotMoodState, BotShape } from "../store/types";
 import { CHARACTERS } from "../ui/characters";
 import { inflate, type Surface } from "./inflate";
@@ -38,7 +39,7 @@ function blueprint(shape: BotShape): Blueprint {
   if (hit) return hit;
   const layers: Surface[] = [];
   const top: Surface = (x, y) => layers.reduce((z, s) => Math.max(z, s(x, y)), -Infinity);
-  const parts = [...SOLIDS[shape].parts, ...face(shape)].map((part) => {
+  const rawParts = [...SOLIDS[shape].parts, ...face(shape)].map((part) => {
     const { geometry, surface } = inflate(part, top);
     if (part.on) {
       const below = [...layers];
@@ -46,6 +47,28 @@ function blueprint(shape: BotShape): Blueprint {
     } else layers.push(surface);
     return { geometry, tone: part.tone, moves: part.moves };
   });
+  // Losslessly merge static parts that share the same animation pivot and material tone to cut WebGL draw calls.
+  const parts: Blueprint["parts"] = [];
+  const buckets = new Map<string, { tone: Tone; moves?: "top" | "side" | "lids"; geos: BufferGeometry[] }>();
+  for (const p of rawParts) {
+    if (p.tone === "smile") {
+      parts.push(p);
+      continue;
+    }
+    const key = `${p.moves ?? ""}|${p.tone}`;
+    const b = buckets.get(key);
+    if (b) b.geos.push(p.geometry);
+    else buckets.set(key, { tone: p.tone, moves: p.moves, geos: [p.geometry] });
+  }
+  for (const b of buckets.values()) {
+    if (b.geos.length === 1) {
+      parts.push({ geometry: b.geos[0]!, tone: b.tone, moves: b.moves });
+    } else {
+      const merged = mergeGeometries(b.geos, false)!;
+      for (const g of b.geos) g.dispose();
+      parts.push({ geometry: merged, tone: b.tone, moves: b.moves });
+    }
+  }
   const { eyes, mouth } = CHARACTERS[shape];
   const x = eyes.x ?? 24;
   const made = {
@@ -63,6 +86,13 @@ export const prepare = (shape: BotShape) => void blueprint(shape);
 const ball = new SphereGeometry(1, 28, 20);
 const pill = new CapsuleGeometry(0.5, 0.9, 10, 24);
 const hoop = new TorusGeometry(22, 1.7, 16, 96);
+const glintPair = (() => {
+  const specs = [[0.17, 0.44, 0.42, 0.17], [-0.16, -0.32, 0.45, 0.085]] as const;
+  const geos = specs.map(([x, y, z, s]) => ball.clone().scale(s, s * 1.12, s).translate(x, y, z));
+  const merged = mergeGeometries(geos, false)!;
+  for (const g of geos) g.dispose();
+  return merged;
+})();
 
 export class Character {
   /** Feet on the ground, facing the camera. */
@@ -176,12 +206,7 @@ export class Character {
       eye.position.x = side * eyes.gap;
       eye.scale.set(2.6 * eyes.scale, this.eyeHeight, 1.3 * eyes.scale);
       if (!glow) {
-        for (const [x, y, z, s] of [[0.17, 0.44, 0.42, 0.17], [-0.16, -0.32, 0.45, 0.085]] as const) {
-          const g = new Mesh(ball, glint);
-          g.position.set(x, y, z);
-          g.scale.set(s, s * 1.12, s);
-          eye.add(g);
-        }
+        eye.add(new Mesh(glintPair, glint));
       }
       // On a dark body the eyes need whites to be seen at all.
       if (dim && shape !== "hex") {

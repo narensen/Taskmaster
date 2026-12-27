@@ -658,6 +658,7 @@ export function RoomView({
             <Composer
               botId={botId}
               botName={botName}
+              afk={Boolean(bot?.afk)}
               runningSessionId={statusInfo.runningSessionId}
               inputRef={composerRef}
               fillDraftRef={fillDraftRef}

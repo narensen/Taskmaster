@@ -34,6 +34,8 @@ def outside():
     if not a.cpu and Path("/proc/driver/nvidia/version").exists() and os.environ.get("WEBKIT_DISABLE_DMABUF_RENDERER") not in ("1", "true"):
         env.setdefault("WEBKIT_FORCE_DMABUF_RENDERER", "1")
         env.setdefault("GDK_GL", "always")
+    # The desktop app sets the same three: see CALM_COLLECTOR in desktop/src-tauri/src/main.rs.
+    for k, v in (("JSC_gcMaxHeapSize", "536870912"), ("JSC_collectionTimerMaxPercentCPU", "0.005"), ("JSC_numberOfGCMarkers", "3")): env.setdefault(k, v)
     if not a.cap60:
         subprocess.run(["cc", "-shared", "-fPIC", "-o", home + "/vblank.so", str(HERE / "vblank.c"), "-ldl"], check=True)
         env["TM_FPS_HZ"] = str(a.hz)
@@ -71,12 +73,20 @@ def inside():
             except OSError: pass
         return total / tick
 
+    def peak():
+        """The most memory the page's process has held, in MB."""
+        for p in Path("/proc").glob("[0-9]*"):
+            try:
+                if "WebKitWebProces" in (p / "stat").read_text() and (p / "environ").read_bytes().find(os.environ["HOME"].encode()) >= 0:
+                    return int(next(l for l in (p / "status").read_text().splitlines() if l.startswith("VmHWM")).split()[1]) // 1024
+            except (OSError, StopIteration): pass
+
     def heard(_, msg):
         m = json.loads(msg.get_js_value().to_string())
         if "mark" in m: cpu["at"] = (used(), time.time()); return
         if "scene" in m:
             u, t = cpu["at"]; m["cpu"] = round(100 * (used() - u) / (time.time() - t)); out["scenes"][m.pop("scene")] = m; return
-        if m.get("done"): code[0] = 1 if "error" in out else 0; Gtk.main_quit(); return
+        if m.get("done"): out["peak_mb"] = peak(); code[0] = 1 if "error" in out else 0; Gtk.main_quit(); return
         out.update(m)
 
     ucm.connect("script-message-received::bench", heard)

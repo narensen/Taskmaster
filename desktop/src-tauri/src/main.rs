@@ -1036,6 +1036,17 @@ fn preferred_port() -> u16 {
         .unwrap_or(PREFERRED_PORT)
 }
 
+/// WebKitGTK counts every picture of the 3D world as tens of megabytes of new memory, though it allocates
+/// none, and so it cleaned up fifty times a second, stopping the page for about a millisecond each time.
+/// These let it wait for half a gigabyte of counted memory or a share of 0.5% of the time, whichever comes
+/// first, so real leftovers are still gone within a second. `bench/fps` runs with the same three.
+#[cfg(target_os = "linux")]
+const CALM_COLLECTOR: [(&str, &str); 3] = [
+    ("JSC_gcMaxHeapSize", "536870912"),
+    ("JSC_collectionTimerMaxPercentCPU", "0.005"),
+    ("JSC_numberOfGCMarkers", "3"),
+];
+
 fn main() {
     let start_hidden = std::env::args().any(|arg| arg == "--hidden");
     let start_talking = std::env::args().any(|arg| arg == "--talk");
@@ -1069,6 +1080,11 @@ fn main() {
             let has_nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
             if has_nvidia && std::env::var_os("WEBKIT_SKIA_GPU_PAINTING_THREADS").is_none() {
                 std::env::set_var("WEBKIT_SKIA_GPU_PAINTING_THREADS", "0");
+            }
+            for (name, value) in CALM_COLLECTOR {
+                if std::env::var_os(name).is_none() {
+                    std::env::set_var(name, value);
+                }
             }
             let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
             let gdk_backend = std::env::var("GDK_BACKEND").ok();

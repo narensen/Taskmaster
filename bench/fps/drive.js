@@ -20,6 +20,8 @@
     return { fps: Math.round(gaps.length / (ms / 1000)), p50: at(0.5), p95: at(0.95), p99: at(0.99), worst: at(1), slow: gaps.filter((g) => g > 17).length };
   }
   const scene = async (name, ms, each) => { report({ mark: name }); const r = await frames(ms, each); report({ scene: name, ...r }); };
+  // A hand on the wheel: the world holds still for that, but not for a page that scrolls by itself.
+  const wheel = (box, top) => { box.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: top - box.scrollTop })); box.scrollTop = top; };
   const type = (box, text) => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(box, text);
     box.dispatchEvent(new Event("input", { bubbles: true }));
@@ -43,8 +45,12 @@
   };
   try {
     report({ first_paint_ms: Math.round(performance.getEntriesByType("paint").find((p) => p.name === "first-contentful-paint")?.startTime ?? 0) });
-    await until(() => document.querySelectorAll('[data-testid="bot-reply"]').length >= 12);
+    await until(() => document.querySelectorAll('[data-testid="bot-reply"]').length >= 2);
+    // Painted, not only put together.
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     report({ ready_ms: Math.round(performance.now()) });
+    await until(() => $(".tm-world-canvas.is-warm") || $(".tm-world-flat"));
+    report({ world_ms: Math.round(performance.now()) });
     await sleep(1200);
     await scene("idle", 3000);
     // The camera flies to another island every 1.1 s.
@@ -61,7 +67,7 @@
     for (let i = 0; i < 4; i++) { $(".tm-older-row button")?.click(); await sleep(500); }
     report({ turns: document.querySelectorAll(".tm-turn").length, nodes: document.querySelectorAll("*").length });
     const span = box.scrollHeight - box.clientHeight;
-    await scene("scroll", 4000, (t) => { box.scrollTop = span * (0.5 + 0.5 * Math.cos(t / 900)); });
+    await scene("scroll", 4000, (t) => { wheel(box, span * (0.5 + 0.5 * Math.cos(t / 900))); });
     const area = $("textarea");
     area.focus();
     const waits = [];
@@ -82,7 +88,7 @@
     await until(() => document.querySelector(".tm-turn.is-active"));
     await sleep(1500);
     await scene("stream", 5000);
-    await scene("stream+scroll", 3000, (t) => { box.scrollTop = box.scrollHeight - box.clientHeight - 600 * (1 + Math.sin(t / 300)); });
+    await scene("stream+scroll", 3000, (t) => { wheel(box, box.scrollHeight - box.clientHeight - 600 * (1 + Math.sin(t / 300))); });
     const hops = [];
     for (const [path, want] of [["/needs", "needs-page"], ["/promises", "promises-page"], ["/settings/engines", "settings-page"], ["/bot/scout-bot", "bot-room"], ["/", "bot-room"]].concat([["/needs", "needs-page"], ["/", "bot-room"]])) {
       const from = performance.now();

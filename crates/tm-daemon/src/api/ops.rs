@@ -1541,10 +1541,10 @@ pub(super) async fn computer_virtual_login(Json(body): Json<VirtualLoginBody>) -
 
 #[derive(Deserialize)]
 pub(crate) struct ResumeComputerSessionBody {
-    handoff_id: Option<String>,
-    note: Option<String>,
-    harness: Option<String>,
-    model: Option<String>,
+    pub(crate) handoff_id: Option<String>,
+    pub(crate) note: Option<String>,
+    pub(crate) harness: Option<String>,
+    pub(crate) model: Option<String>,
 }
 
 pub(crate) async fn resume_computer_session(

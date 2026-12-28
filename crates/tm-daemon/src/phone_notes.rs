@@ -31,6 +31,18 @@ pub struct PhoneNote {
     pub question: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// Whose words these are, for the face beside them.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub bot: String,
+    /// Its name, for a phone that rings.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub who: String,
+    /// What the work was, in a few words.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub about: String,
+    /// The job to talk about when a phone that takes calls rings for this.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub call: String,
 }
 
 pub struct Feed {
@@ -62,6 +74,10 @@ impl Feed {
         note.id = now_ms().max(*self.last.borrow() + 1);
         note.title = crate::secrets::redact_text(&note.title).chars().take(100).collect();
         note.body = crate::secrets::redact_text(&note.body).chars().take(600).collect();
+        note.about = crate::secrets::redact_text(&note.about).chars().take(80).collect();
+        if note.bot.is_empty() {
+            note.bot = note.path.split_once("?bot=").map(|(_, rest)| rest.split('&').next().unwrap_or_default().to_string()).unwrap_or_default();
+        }
         let id = note.id;
         if notes.len() == KEEP {
             notes.pop_front();

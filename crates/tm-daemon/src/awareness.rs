@@ -497,6 +497,7 @@ pub async fn deliver_notify_me(
     raw_title: Option<&str>,
     raw_message: &str,
     user_requested: bool,
+    call: bool,
     comp_cfg: &ComputerSettings,
     clock: &WallClock,
     limiter: &Mutex<NotifyRateLimiter>,
@@ -544,10 +545,12 @@ pub async fn deliver_notify_me(
     let app_phone = crate::phone_notes::feed().followed();
     crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
         kind: "done".into(),
-        title: format!("{}: {clean_title}", sanitize_data(bot_name, 32)),
+        title: if raw_title.is_some() { format!("{}: {clean_title}", sanitize_data(bot_name, 32)) } else { clean_title.clone() },
         body: clean_msg.clone(),
         path: route.clone(),
         tag: format!("ping-{session_id}"),
+        who: sanitize_data(bot_name, 32),
+        call: if call { session_id.to_string() } else { String::new() },
         ..Default::default()
     });
 
@@ -658,6 +661,10 @@ impl Extension for AwarenessTools {
                         "user_requested": {
                             "type": "boolean",
                             "description": "Set true only when the person explicitly asked for this ping right now (bypasses quiet hours)."
+                        },
+                        "call": {
+                            "type": "boolean",
+                            "description": "Ring their phone and say the message out loud, then talk with them. Only when they asked to be called, as in \"call me when it's done\". A phone that takes no calls shows the message instead. A question you ask with request_human_intervention rings by itself."
                         }
                     }
                 }
@@ -689,6 +696,7 @@ impl Extension for AwarenessTools {
                 };
                 let title = args.get("title").and_then(Value::as_str);
                 let user_requested = args.get("user_requested").and_then(Value::as_bool).unwrap_or(false);
+                let call = args.get("call").and_then(Value::as_bool).unwrap_or(false);
                 let comp_cfg = crate::computer_team::load_computer_settings();
                 let clock = crate::scheduler::local_clock_now();
                 let push_store = crate::push::default_path().and_then(|p| Push::open(p).ok());
@@ -699,6 +707,7 @@ impl Extension for AwarenessTools {
                     title,
                     message,
                     user_requested,
+                    call,
                     &comp_cfg,
                     &clock,
                     global_rate_limiter(),
@@ -875,7 +884,7 @@ mod tests {
 
         // 1. Quiet hours suppresses unrequested ping.
         let res_quiet = rt.block_on(deliver_notify_me(
-            "pa", "Taskmaster", "comp-1", Some("Update"), "Build finished.", false, &cfg, &quiet, &limiter, None,
+            "pa", "Taskmaster", "comp-1", Some("Update"), "Build finished.", false, false, &cfg, &quiet, &limiter, None,
         ));
         assert_eq!(res_quiet["delivered"], false);
         assert_eq!(res_quiet["suppressed_reason"], "quiet_hours");
@@ -892,7 +901,7 @@ mod tests {
                 },
                 || {
                     rt.block_on(deliver_notify_me(
-                        "pa", "Taskmaster", "comp-1", Some("Ping"), "**Ready** to review.", true, &cfg, &quiet, &limiter, None,
+                        "pa", "Taskmaster", "comp-1", Some("Ping"), "**Ready** to review.", true, false, &cfg, &quiet, &limiter, None,
                     ))
                 },
             )
@@ -905,7 +914,7 @@ mod tests {
 
         // 3. Immediate second ping within 15s is rate limited.
         let res_rl = rt.block_on(deliver_notify_me(
-            "pa", "Taskmaster", "comp-1", Some("Ping 2"), "Again.", true, &cfg, &quiet, &limiter, None,
+            "pa", "Taskmaster", "comp-1", Some("Ping 2"), "Again.", true, false, &cfg, &quiet, &limiter, None,
         ));
         assert_eq!(res_rl["delivered"], false);
         assert_eq!(res_rl["suppressed_reason"], "rate_limited");
@@ -948,7 +957,7 @@ mod tests {
         let push = Push::open(&push_path).unwrap();
         push.set_ntfy(true, Some(&format!("http://{addr}"))).unwrap();
         let res_phone = deliver_notify_me(
-            "pa", "Taskmaster", "comp-2", Some("Done"), "Your file is ready.", false, &cfg, &day, &limiter, Some(&push),
+            "pa", "Taskmaster", "comp-2", Some("Done"), "Your file is ready.", false, true, &cfg, &day, &limiter, Some(&push),
         )
         .await;
         assert_eq!(res_phone["delivered"], true);

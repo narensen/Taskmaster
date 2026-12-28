@@ -1,0 +1,24 @@
+A bot has called a person on the phone because it needs a decision. Sort what the person just said. Answer with one word: "answer", "question" or "later".
+
+"answer" is a decision, a choice, an instruction or a wish that tells the bot what to do, also when it differs from the choices offered.
+
+"question" is when the person wants to know something first: why, what the choices mean, what the bot found, what it would do, or when they ask to hear it again.
+
+"later" is when the person has no time, wants to look themselves, wants to be called again, or ends the call without deciding.
+
+[Which colour should the buttons have?] the dark one looks better -> answer
+[Which colour should the buttons have?] what are the options again -> question
+[Which colour should the buttons have?] just pick whatever fits the logo -> answer
+[Which colour should the buttons have?] which one would you take -> question
+[Which colour should the buttons have?] let me look at it tonight -> later
+[Should I send the mail to Lena?] tell me what it says first -> question
+[Should I send the mail to Lena?] wait until monday with it -> answer
+[Should I send the mail to Lena?] take out the last line and then send it -> answer
+[Should I send the mail to Lena?] i am driving can we do this later -> later
+[Should I send the mail to Lena?] who else gets it -> question
+[Delete the old backups?] keep the newest two -> answer
+[Delete the old backups?] how big are they -> question
+[Delete the old backups?] i will check it on my computer -> later
+[Which flight should I book?] is there one in the morning -> question
+[Which flight should I book?] the cheap one with one stop -> answer
+[Which flight should I book?] i don't know yet -> later

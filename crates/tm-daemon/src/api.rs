@@ -136,6 +136,7 @@
 //! GET  /api/runs/{id}/tour        graph-backed Change-Stack Tour, blast-radius graph, taint & supply-chain badges
 //! POST /api/runs/{id}/hunk        accept or revert a single diff hunk in ReviewLens 2.0
 //! POST /api/runs/{id}/pr/stack    push multi-phase/layer run as chained stacked PRs
+//! POST /api/phone/call            one turn of a phone call with a bot
 //! GET  /api/phone/notes           ?after=&wait= what a paired phone should notify about (held open)
 //! GET  /api/phone/app             updates for the paired phone app (page, apk)
 //! POST /api/file                  safe inline file edit inside the project root
@@ -218,6 +219,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 
 pub(crate) mod alerts;
+pub(crate) mod calls;
 pub(crate) mod duplex;
 pub(crate) mod auth_api;
 pub(crate) mod connect;
@@ -1099,6 +1101,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/devices", get(connect::devices))
         .route("/api/phone/app", get(phone_app::overview))
         .route("/api/phone/notes", get(alerts::phone_notes))
+        .route("/api/phone/call", post(calls::call).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)))
         .route("/api/phone/app/page", get(phone_app::page))
         .route("/api/phone/app/apk", get(phone_app::apk))
         .route("/api/devices/agent", post(connect::mint_agent))
@@ -2187,8 +2190,8 @@ impl App {
                         == Some(tm_core::Event::Cancelled);
                     if !cancelled && !app.is_active(&id) {
                         app.send_completion(crate::push::Note {
-                            title: "Taskmaster".into(),
-                            body: format!("Run {id} {}.", if replayed.phase == RunPhase::Done { "finished" } else { "failed" }),
+                            title: if replayed.phase == RunPhase::Done { "A coding run is done".into() } else { "A coding run couldn’t finish".into() },
+                            body: format!("Run {id}. Open it to see the result."),
                             path: format!("/runs/{id}"),
                             tag: format!("run-{id}"),
                         });

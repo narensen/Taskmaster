@@ -415,7 +415,7 @@ fn local_says_talk_blocking(task: &str, preferred: &str) -> bool {
 }
 
 /// One word from the local model for messages that end with something to sort. None when it is slow or missing.
-fn local_label_blocking(messages: Vec<Value>, preferred: &str) -> Option<String> {
+pub(crate) fn local_label_blocking(messages: Vec<Value>, preferred: &str) -> Option<String> {
     let model = resolve_fast_ollama_model_blocking(preferred).filter(|m| trusted_local(m))?;
     let _gpu = reserve_chat_gpu(&LOCAL_GPU, &CHAT_REQUESTED);
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(4)).build();
@@ -502,7 +502,7 @@ pub enum SaidMidRun {
     Later,
 }
 
-fn is_question(said: &str) -> bool {
+pub(crate) fn is_question(said: &str) -> bool {
     let first = said.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
     matches!(first.as_str(), "what" | "how" | "why" | "who" | "where" | "when" | "which")
 }
@@ -530,7 +530,7 @@ fn sort_said_blocking(task: &str, said: &str, cfg: &ComputerSettings) -> SaidMid
 
 /// The instruction, then each "message -> label" line of the file as a turn already answered.
 /// Examples given as turns sort far better than the same examples written in the instruction.
-fn triage_messages(file: &str, task: &str) -> Vec<Value> {
+pub(crate) fn triage_messages(file: &str, task: &str) -> Vec<Value> {
     let system: Vec<&str> = file.lines().filter(|l| !l.contains(" -> ")).collect();
     let mut messages = vec![json!({ "role": "system", "content": system.join("\n").trim() })];
     for (said, kind) in file.lines().filter_map(|l| l.split_once(" -> ")) {
@@ -901,6 +901,26 @@ pub struct HumanHandoff {
     pub instructions: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+}
+
+impl HumanHandoff {
+    /// Whether a word from a phone settles it. A payment, a sign-in or a secret never is, on a lock screen or in a call.
+    pub fn by_phone(&self) -> bool {
+        !matches!(self.category.as_str(), "secret" | "payment" | "login" | "captcha" | "blocked")
+    }
+
+    /// What it wants from the person, after the bot's name.
+    fn wants(&self) -> &'static str {
+        match self.category.as_str() {
+            "secret" => " needs a password or key",
+            "payment" => " needs you for a payment",
+            "login" => " needs you to sign in",
+            "captcha" => " is stuck at a check for robots",
+            "blocked" => " needs your hands on the computer",
+            "confirmation" | "confirm_target" => " wants your OK",
+            _ => " has a question",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3260,22 +3280,31 @@ impl ComputerTeamManager {
         ev.seq = Some(ts as usize);
         self.emit_stream(ev);
         self.persist_history();
-        self.phone_note(session_id, "said", String::new(), text, None);
+        self.phone_note(session_id, "said", "", text, None);
     }
 
-    fn phone_note(&self, session_id: &str, kind: &str, does: String, body: &str, asks: Option<&HumanHandoff>) {
-        let Some((bot_id, bot_name)) = self.sessions.lock().unwrap().get(session_id).map(|s| (s.bot_id.clone(), s.bot_name.clone())) else { return };
-        // A payment, a sign-in or a secret is never settled from a lock screen.
-        let quick = asks.filter(|h| !matches!(h.category.as_str(), "secret" | "payment" | "login" | "captcha" | "blocked"));
+    fn phone_note(&self, session_id: &str, kind: &str, does: &str, body: &str, asks: Option<&HumanHandoff>) {
+        let Some((bot_id, bot_name, about)) = self.sessions.lock().unwrap().get(session_id).map(|s| {
+            (s.bot_id.clone(), s.bot_name.clone(), crate::notify::clean_task_title(s.title.as_deref().unwrap_or(&s.task)))
+        }) else { return };
+        let quick = asks.filter(|h| h.by_phone());
+        // A phone rings for a question, but not at night.
+        let rings = asks.is_some() && {
+            let now = crate::scheduler::local_clock_now();
+            !crate::watch_engine::in_quiet_hours(Some(&load_computer_settings().checkin_quiet), now.hour, now.min)
+        };
         crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
             kind: kind.into(),
             title: format!("{bot_name}{does}"),
+            who: bot_name,
             body: body.to_string(),
             path: format!("/?bot={bot_id}&turn={session_id}"),
             tag: if kind == "said" { format!("said-{session_id}") } else { format!("bot-{session_id}") },
             session: quick.map(|_| session_id.to_string()).unwrap_or_default(),
             question: quick.map(|h| h.id.clone()).unwrap_or_default(),
             options: quick.map(|h| h.options.iter().filter(|_| h.options.len() <= 3).cloned().collect()).unwrap_or_default(),
+            about,
+            call: if rings { session_id.to_string() } else { String::new() },
             ..Default::default()
         });
     }
@@ -3317,9 +3346,18 @@ impl ComputerTeamManager {
             let about = match (ho.category.as_str(), is_password) {
                 (_, true) => "A command needs your password.".to_string(),
                 ("secret", _) => format!("It needs {}.", ho.reason),
-                _ => [ho.reason.as_str(), ho.instructions.as_str()].join("\n").trim().to_string(),
+                _ => {
+                    let mut lines = vec![crate::notify::plain_text(&ho.reason), crate::notify::trim_readable(&crate::notify::plain_text(&ho.instructions), 300)];
+                    lines.dedup();
+                    // Three fit as buttons. More are at least there to read.
+                    if ho.options.len() > 3 {
+                        lines.push(ho.options.join(" · "));
+                    }
+                    lines.retain(|l| !l.is_empty());
+                    lines.join("\n")
+                }
             };
-            self.phone_note(session_id, "needs", " needs you".into(), &about, Some(&ho));
+            self.phone_note(session_id, "needs", ho.wants(), &about, Some(&ho));
             let mut ev = ComputerStreamEvent::of(session_id, "handoff");
             ev.status = Some("needs_human".into());
             ev.handoff = Some(ho);
@@ -7592,12 +7630,12 @@ impl ComputerTeamManager {
             return;
         }
         let (kind, does, text) = match snap.status.as_str() {
-            "done" if snap.job.goal.as_ref().is_some_and(|g| !g.met) => ("failed", " could not reach the goal", &snap.final_reply),
+            "done" if snap.job.goal.as_ref().is_some_and(|g| !g.met) => ("failed", " couldn’t reach the goal", &snap.final_reply),
             "done" => ("done", " is done", &snap.final_reply),
-            "failed" => ("failed", " could not finish", snap.error.as_ref().unwrap_or(&snap.final_reply)),
+            "failed" => ("failed", " couldn’t finish", snap.error.as_ref().unwrap_or(&snap.final_reply)),
             _ => return,
         };
-        self.phone_note(&snap.id, kind, does.into(), &crate::notify::first_sentence(text, 400), None);
+        self.phone_note(&snap.id, kind, does, &crate::notify::trim_readable(&crate::notify::plain_text(text), 420), None);
     }
 
     /// Emit at most one honest, plain-text alert for a non-inline session completion or wait.

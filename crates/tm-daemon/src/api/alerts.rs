@@ -84,7 +84,9 @@ impl App {
                     path: format!("/runs/{run_id}"),
                     tag: format!("run-{run_id}"),
                 };
-                onto_feed(&note, "needs");
+                // On the person's own phone the words can say which run and what for.
+                let own = Note { title: format!("A coding run wants to use {tool}"), body: if reason.is_empty() { "It waits for your OK.".into() } else { reason.into() }, ..note.clone() };
+                onto_feed(&own, "needs", app.run_about(&run_id));
                 let base = super::connect::phone_base(&app).await;
                 let sent = push.send(&note, &base).await;
                 for err in sent.errors {
@@ -186,7 +188,7 @@ pub(super) async fn phone_notes(State(app): State<Arc<App>>, Query(q): Query<Not
 }
 
 /// Everything but a bot's own job, which goes to the feed with its real words.
-fn onto_feed(note: &Note, kind: &str) {
+fn onto_feed(note: &Note, kind: &str, about: String) {
     if !note.tag.starts_with("bot-") {
         crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
             kind: kind.into(),
@@ -194,6 +196,7 @@ fn onto_feed(note: &Note, kind: &str) {
             body: note.body.clone(),
             path: note.path.clone(),
             tag: note.tag.clone(),
+            about,
             ..Default::default()
         });
     }
@@ -226,8 +229,14 @@ pub(crate) async fn phone(State(app): State<Arc<App>>, Json(body): Json<Value>) 
 }
 
 impl App {
+    /// What a coding run was asked for, in a few words.
+    fn run_about(&self, id: &str) -> String {
+        self.records().request(id).ok().flatten().and_then(|r| r.prompt).map(|p| crate::notify::clean_task_title(&p)).unwrap_or_default()
+    }
+
     pub(super) fn send_completion(self: &Arc<Self>, note: Note) {
-        onto_feed(&note, "done");
+        let run = note.path.strip_prefix("/runs/").map(|id| self.run_about(id)).unwrap_or_default();
+        onto_feed(&note, "done", run);
         let Some(push) = self.push.clone().filter(|p| p.has_targets()) else { return };
         let app = self.clone();
         tokio::spawn(async move {
@@ -285,7 +294,7 @@ fn completions(previous: &mut Option<Snapshot>, snapshot: &Value) -> Vec<Note> {
         }) {
             let title: String = row["title"].as_str().unwrap_or("Run").chars().take(100).collect();
             notes.push(Note {
-                title: format!("T3 Code · {status}"),
+                title: if status == "failed" { "T3 Code couldn’t finish".into() } else { "T3 Code is done".into() },
                 body: title,
                 path: "/".into(),
                 tag: format!("t3-{id}"),
@@ -304,7 +313,7 @@ fn t3_completion_is_once_per_run() {
     assert!(completions(&mut previous, &snapshot("a","completed")).is_empty());
     assert!(completions(&mut previous, &snapshot("b","running")).is_empty());
     let notes = completions(&mut previous, &snapshot("b","completed"));
-    assert_eq!(notes[0].title, "T3 Code · completed");
+    assert_eq!(notes[0].title, "T3 Code is done");
     assert!(completions(&mut previous, &snapshot("b","completed")).is_empty());
     assert_eq!(completions(&mut previous, &snapshot("c","failed"))[0].body, "Fix login");
 }

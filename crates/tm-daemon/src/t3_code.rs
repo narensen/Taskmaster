@@ -216,6 +216,7 @@ pub fn save_config(endpoint: Option<&str>, authorization: Option<&str>) -> Resul
             cfg.authorization = Some(format!("Bearer {auth}"));
         }
     }
+    drop_cached_client(None);
     persist_config(&discover_tools(cfg)?)?;
     Ok(status(None))
 }
@@ -364,6 +365,7 @@ pub fn sync_mcp_capabilities() -> Result<T3CodeConfig> {
             Ok(verified)
         }
         Err(error) => {
+            drop_cached_client(Some(&ClientKey::from_config(&current)));
             // A failed recheck invalidates the tool list, but keep the configured
             // credential so a transient outage does not require another login.
             if !current.cached_tools.is_empty() || current.last_synced_at.is_some() {
@@ -384,9 +386,12 @@ fn discover_tools(mut cfg: T3CodeConfig) -> Result<T3CodeConfig> {
         cfg.t3_app_version = live_app_version;
     }
 
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(6)).build();
-    let (session, init) = initialize(&agent, &cfg)?;
-    let (_, list) = rpc(&agent, &cfg, Some(&session), 2, "tools/list", json!({}))?;
+    let timeout = Duration::from_secs(6);
+    let key = ClientKey::from_config(&cfg);
+    let agent = new_agent();
+    let (session, init) = initialize(&agent, &cfg, timeout)?;
+    let (_, list) = rpc(&agent, &cfg, Some(&session), "tools/list", &json!({}), timeout)?;
+    store_client(key, agent, session.clone());
     cfg.protocol_version = Some(session.version);
     cfg.mcp_server_version = init["serverInfo"]["version"].as_str().map(str::to_owned);
     let tools_arr = list["tools"].as_array().context("Missing T3 Code tool list")?;
@@ -531,9 +536,75 @@ fn parse_mcp_http_response(body: &str) -> Result<Value> {
     last_json.context("could not parse T3 Code MCP response as JSON or SSE")
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ClientKey {
+    endpoint: String,
+    authorization: Option<String>,
+}
+
+impl ClientKey {
+    fn from_config(cfg: &T3CodeConfig) -> Self {
+        Self {
+            endpoint: cfg.endpoint.clone(),
+            authorization: cfg.authorization.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Session {
     id: Option<String>,
     version: String,
+}
+
+#[derive(Clone)]
+struct CachedClient {
+    key: ClientKey,
+    agent: ureq::Agent,
+    session: Session,
+}
+
+static CLIENT_CACHE: std::sync::Mutex<Vec<CachedClient>> = std::sync::Mutex::new(Vec::new());
+static NEXT_RPC_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn next_rpc_id() -> u32 {
+    NEXT_RPC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1)
+}
+
+fn new_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).build()
+}
+
+fn cached_client(key: &ClientKey) -> Option<(ureq::Agent, Session)> {
+    let cache = CLIENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.iter().find(|c| c.key == *key).map(|c| (c.agent.clone(), c.session.clone()))
+}
+
+fn store_client(key: ClientKey, agent: ureq::Agent, session: Session) {
+    let mut cache = CLIENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|c| c.key.endpoint != key.endpoint);
+    if cache.len() >= 16 {
+        cache.remove(0);
+    }
+    cache.push(CachedClient { key, agent, session });
+}
+
+fn invalidate_session(key: &ClientKey, stale_id: &str) {
+    let mut cache = CLIENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|c| !(c.key == *key && c.session.id.as_deref() == Some(stale_id)));
+}
+
+fn drop_cached_client(key: Option<&ClientKey>) {
+    let mut cache = CLIENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match key {
+        Some(k) => cache.retain(|c| c.key.endpoint != k.endpoint),
+        None => cache.clear(),
+    }
+}
+
+enum RpcError {
+    SessionRejected(u16),
+    Other(anyhow::Error),
 }
 
 fn transport_error(error: ureq::Error) -> anyhow::Error {
@@ -572,8 +643,9 @@ fn transport_error(error: ureq::Error) -> anyhow::Error {
     }
 }
 
-fn request(agent: &ureq::Agent, cfg: &T3CodeConfig, session: Option<&Session>) -> ureq::Request {
+fn request(agent: &ureq::Agent, cfg: &T3CodeConfig, session: Option<&Session>, timeout: Duration) -> ureq::Request {
     let mut req = agent.post(&cfg.endpoint)
+        .timeout(timeout)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream");
     if let Some(auth) = cfg.authorization.as_deref() {
@@ -588,36 +660,67 @@ fn request(agent: &ureq::Agent, cfg: &T3CodeConfig, session: Option<&Session>) -
     req
 }
 
-fn rpc(agent: &ureq::Agent, cfg: &T3CodeConfig, session: Option<&Session>, id: u32, method: &str, params: Value)
-    -> Result<(Option<String>, Value)>
-{
-    let response = request(agent, cfg, session).send_json(json!({
-        "jsonrpc": "2.0", "id": id, "method": method, "params": params
-    })).map_err(transport_error)?;
-    if !(200..300).contains(&response.status()) { bail!("Unexpected MCP redirect."); }
+fn rpc_inner(
+    agent: &ureq::Agent,
+    cfg: &T3CodeConfig,
+    session: Option<&Session>,
+    method: &str,
+    params: &Value,
+    timeout: Duration,
+) -> std::result::Result<(Option<String>, Value), RpcError> {
+    let id = next_rpc_id();
+    let has_session_id = session.and_then(|s| s.id.as_deref()).is_some();
+    let response = request(agent, cfg, session, timeout)
+        .send_json(json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params
+        }))
+        .map_err(|err| match err {
+            ureq::Error::Status(code @ (400 | 404), _) if has_session_id => RpcError::SessionRejected(code),
+            other => RpcError::Other(transport_error(other)),
+        })?;
+    if !(200..300).contains(&response.status()) {
+        return Err(RpcError::Other(anyhow::anyhow!("Unexpected MCP redirect.")));
+    }
     let next = response.header("mcp-session-id").map(str::to_owned);
-    let mut val = parse_mcp_http_response(&response.into_string()?)?;
+    let body = response.into_string().map_err(|e| RpcError::Other(e.into()))?;
+    let mut val = parse_mcp_http_response(&body).map_err(RpcError::Other)?;
     if val["jsonrpc"] != "2.0" || val["id"] != id || !val["result"].is_object() || val.get("error").is_some() {
         let why = val["error"]["message"].as_str().map(|m| format!(" It said: {}", crate::secrets::redact_text(m).chars().take(300).collect::<String>()));
-        bail!("T3 Code returned an invalid or failed MCP response.{}", why.unwrap_or_default());
+        return Err(RpcError::Other(anyhow::anyhow!("T3 Code returned an invalid or failed MCP response.{}", why.unwrap_or_default())));
     }
     Ok((next, val["result"].take()))
 }
 
-fn initialize(agent: &ureq::Agent, cfg: &T3CodeConfig) -> Result<(Session, Value)> {
-    let (sid, init) = rpc(agent, cfg, None, 1, "initialize", json!({
+fn rpc(
+    agent: &ureq::Agent,
+    cfg: &T3CodeConfig,
+    session: Option<&Session>,
+    method: &str,
+    params: &Value,
+    timeout: Duration,
+) -> Result<(Option<String>, Value)> {
+    rpc_inner(agent, cfg, session, method, params, timeout).map_err(|err| match err {
+        RpcError::SessionRejected(code) => anyhow::anyhow!("T3 Code returned HTTP {code}. Check T3 Code and try again."),
+        RpcError::Other(e) => e,
+    })
+}
+
+fn initialize(agent: &ureq::Agent, cfg: &T3CodeConfig, timeout: Duration) -> Result<(Session, Value)> {
+    let (sid, init) = rpc(agent, cfg, None, "initialize", &json!({
         "protocolVersion": "2025-06-18", "capabilities": {},
         "clientInfo": { "name": "taskmaster", "version": T3_CONNECTOR_VERSION }
-    }))?;
+    }), timeout)?;
     let version = init["protocolVersion"].as_str().unwrap_or_default();
     if !matches!(version, "2025-03-26" | "2025-06-18" | "2025-11-25") {
         bail!("Unsupported MCP protocol version.");
     }
     let session = Session { id: sid, version: version.into() };
-    let response = request(agent, cfg, Some(&session)).send_json(json!({
+    let response = request(agent, cfg, Some(&session), timeout).send_json(json!({
         "jsonrpc": "2.0", "method": "notifications/initialized"
     })).map_err(|_| anyhow::anyhow!("Could not finish MCP initialization."))?;
     if !(200..300).contains(&response.status()) { bail!("Unexpected MCP redirect."); }
+    // Drain the body so ureq can return the keep-alive socket to its pool.
+    let _ = response.into_string();
     Ok((session, init))
 }
 
@@ -636,11 +739,39 @@ fn call_with_config_timeout(
     timeout: Duration,
 ) -> Result<Value> {
     parse_host_port(&cfg.endpoint).context("Invalid MCP endpoint")?;
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout(timeout).build();
-    let (session, _) = initialize(&agent, cfg)?;
-    let (_, result) = rpc(&agent, cfg, Some(&session), 2, "tools/call", json!({ "name": name, "arguments": arguments }))?;
+    let key = ClientKey::from_config(cfg);
+    let params = json!({ "name": name, "arguments": arguments });
+
+    let (agent, session, reused) = match cached_client(&key) {
+        Some((agent, session)) => (agent, session, true),
+        None => {
+            let agent = new_agent();
+            let (session, _) = initialize(&agent, cfg, timeout)?;
+            store_client(key.clone(), agent.clone(), session.clone());
+            (agent, session, false)
+        }
+    };
+
+    let result = match rpc_inner(&agent, cfg, Some(&session), "tools/call", &params, timeout) {
+        Ok((_, res)) => res,
+        // Only a cached session rejected by the server (HTTP 400/404 to its session id)
+        // re-initializes and resends once; timeouts and transport failures never resend.
+        Err(RpcError::SessionRejected(_)) if reused => {
+            if let Some(stale_id) = session.id.as_deref() {
+                invalidate_session(&key, stale_id);
+            }
+            let (fresh, _) = initialize(&agent, cfg, timeout)?;
+            store_client(key, agent.clone(), fresh.clone());
+            rpc(&agent, cfg, Some(&fresh), "tools/call", &params, timeout)?.1
+        }
+        Err(RpcError::SessionRejected(code)) => {
+            bail!("T3 Code returned HTTP {code}. Check T3 Code and try again.");
+        }
+        Err(RpcError::Other(e)) => return Err(e),
+    };
+
     if result["isError"] == true || result["ok"] == false {
-        let said = extract_mcp_payload(&result);
+        let said = into_mcp_payload(result);
         let why = said["message"].as_str().map(|m| crate::secrets::redact_text(m).chars().take(300).collect::<String>());
         return Err(Refused { code: said["code"].as_str().unwrap_or_default().to_string(), why }.into());
     }
@@ -670,17 +801,33 @@ pub(crate) fn is_gone(err: &anyhow::Error) -> bool {
     err.downcast_ref::<Refused>().is_some_and(|r| r.code == "thread_not_found")
 }
 
-fn extract_mcp_payload(raw: &Value) -> Value {
-    let text_blob = raw
+fn into_mcp_payload(mut raw: Value) -> Value {
+    if let Some(structured) = raw.as_object_mut().and_then(|o| o.remove("structuredContent")) {
+        return structured;
+    }
+    if let Some(parsed) = raw
         .get("content")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .and_then(|c| c.get("text"))
         .and_then(Value::as_str)
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    raw.get("structuredContent")
-        .cloned()
-        .or(text_blob)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        return parsed;
+    }
+    raw
+}
+
+fn extract_mcp_payload(raw: &Value) -> Value {
+    if let Some(structured) = raw.get("structuredContent") {
+        return structured.clone();
+    }
+    raw.get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .unwrap_or_else(|| raw.clone())
 }
 
@@ -713,7 +860,7 @@ fn t3_projects(cfg: &T3CodeConfig, environment_id: Option<&str>) -> Result<Vec<T
             args["environmentId"] = json!(env_id);
         }
         let raw = read_tool_with_config(cfg, "t3_project_list", args)?;
-        let inner = extract_mcp_payload(&raw);
+        let inner = into_mcp_payload(raw);
         let list = inner
             .get("projects")
             .or_else(|| inner.get("items"))
@@ -807,7 +954,7 @@ fn new_folder(named: &str, environment_id: Option<&str>) -> Option<T3Project> {
 
 fn add_project(cfg: &T3CodeConfig, folder: &T3Project) -> Result<String> {
     let raw = call_with_config(cfg, "t3_project_create", json!({ "title": folder.name, "workspaceRoot": folder.path }))?;
-    let inner = extract_mcp_payload(&raw);
+    let inner = into_mcp_payload(raw);
     ["/projectId", "/id", "/project/id", "/project/projectId"]
         .iter()
         .find_map(|p| inner.pointer(p).and_then(Value::as_str))
@@ -825,7 +972,7 @@ fn model_selection(cfg: &T3CodeConfig, wish: Option<&str>, effort: Option<&str>,
     if let Some(env) = environment_id.filter(|s| !s.trim().is_empty()) {
         args["environmentId"] = json!(env);
     }
-    let used = read_tool_with_config(cfg, "t3_thread_list", args).map(|raw| extract_mcp_payload(&raw)).unwrap_or_default();
+    let used = read_tool_with_config(cfg, "t3_thread_list", args).map(into_mcp_payload).unwrap_or_default();
     let threads = used["threads"].as_array().map(Vec::as_slice).unwrap_or_default();
     let of = |t: &Value| Some(json!({ "instanceId": t["providerInstanceId"].as_str()?, "model": t["model"].as_str()? }));
     let fits = |t: &&Value| wish.as_deref().is_none_or(|w| t["model"] == w);
@@ -834,7 +981,7 @@ fn model_selection(cfg: &T3CodeConfig, wish: Option<&str>, effort: Option<&str>,
     if effort.is_none() && (known.is_some() || wish.is_none()) {
         return Ok(known);
     }
-    let Ok(all) = read_tool_with_config(cfg, "orchestrator_capabilities", json!({})).map(|raw| extract_mcp_payload(&raw)) else {
+    let Ok(all) = read_tool_with_config(cfg, "orchestrator_capabilities", json!({})).map(into_mcp_payload) else {
         return Ok(known.or_else(|| wish.map(|w| json!({ "model": w }))));
     };
     let offers: Vec<(&Value, &Value)> = all["providers"].as_array().into_iter().flatten()
@@ -954,7 +1101,7 @@ fn resolve_most_recent_t3_project_id(
         args["environmentId"] = json!(env_id);
     }
     if let Ok(raw) = read_tool_with_config(cfg, "t3_thread_list", args) {
-        let inner = extract_mcp_payload(&raw);
+        let inner = into_mcp_payload(raw);
         if let Some(items) = inner
             .get("threads")
             .or_else(|| inner.get("items"))
@@ -983,7 +1130,7 @@ fn resolve_most_recent_t3_project_id(
         pargs["environmentId"] = json!(env_id);
     }
     if let Ok(raw) = read_tool_with_config(cfg, "t3_project_list", pargs) {
-        let inner = extract_mcp_payload(&raw);
+        let inner = into_mcp_payload(raw);
         if let Some(list) = inner
             .get("projects")
             .or_else(|| inner.get("items"))
@@ -1406,14 +1553,7 @@ pub fn list_threads(
         read_tool("t3_thread_list", args)?
     };
 
-    let text_blob = raw
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("text"))
-        .and_then(Value::as_str)
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let inner = raw.get("structuredContent").or(text_blob.as_ref()).unwrap_or(&raw);
+    let inner = into_mcp_payload(raw);
     if inner["ok"] == false { bail!("T3 Code declined the coding request."); }
     let items = inner
         .get("threads")
@@ -1490,7 +1630,7 @@ pub(crate) fn thread_title(thread_id: &str, environment_id: Option<&str>) -> Opt
     if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
         args["environmentId"] = json!(env_id);
     }
-    let got = extract_mcp_payload(&read_tool("t3_thread_read", args).ok()?);
+    let got = into_mcp_payload(read_tool("t3_thread_read", args).ok()?);
     got.pointer("/thread/title").and_then(Value::as_str).map(|t| t.chars().take(120).collect())
 }
 
@@ -1524,7 +1664,7 @@ pub(crate) fn probe_thread_with_config(
             };
         }
     };
-    let inner = extract_mcp_payload(&raw);
+    let inner = into_mcp_payload(raw);
     let thread = inner.get("thread").unwrap_or(&inner);
     let state = thread
         .get("status")
@@ -2372,5 +2512,303 @@ mod tests {
 
         h401.abort();
         hto.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_is_reused_and_keyed_by_endpoint_and_authorization() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let inits = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (inits_s, calls_s) = (Arc::clone(&inits), Arc::clone(&calls));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = Router::new().route("/mcp", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let (inits, calls) = (Arc::clone(&inits_s), Arc::clone(&calls_s));
+            async move {
+                let method = body["method"].as_str().unwrap_or("");
+                let sid = match method {
+                    "initialize" => {
+                        let n = inits.fetch_add(1, Ordering::SeqCst) + 1;
+                        format!("sess-{n}")
+                    }
+                    "tools/call" => {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+                    }
+                    _ => headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string(),
+                };
+                let result = match method {
+                    "initialize" => json!({ "protocolVersion": "2025-06-18" }),
+                    "notifications/initialized" => json!({}),
+                    "tools/call" => json!({ "sid": sid }),
+                    _ => json!({}),
+                };
+                ([("mcp-session-id", sid)], Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result })))
+            }
+        }));
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        let cfg_a = T3CodeConfig {
+            endpoint: endpoint.clone(),
+            authorization: Some("Bearer tok-1".into()),
+            ..Default::default()
+        };
+        let cfg_b = T3CodeConfig {
+            endpoint,
+            authorization: Some("Bearer tok-2".into()),
+            ..Default::default()
+        };
+
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                let res = call_with_config(&cfg_a, "t3_thread_list", json!({})).unwrap();
+                assert_eq!(res["sid"], "sess-1");
+            }
+            assert_eq!(inits.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+            // Different authorization for the same endpoint must not reuse sess-1 and drops it.
+            let res_b = call_with_config(&cfg_b, "t3_thread_list", json!({})).unwrap();
+            assert_eq!(res_b["sid"], "sess-2");
+            assert_eq!(inits.load(Ordering::SeqCst), 2);
+
+            // Going back to tok-1 re-initializes because tok-2 replaced that endpoint's entry.
+            let res_a2 = call_with_config(&cfg_a, "t3_thread_list", json!({})).unwrap();
+            assert_eq!(res_a2["sid"], "sess-3");
+            assert_eq!(inits.load(Ordering::SeqCst), 3);
+        })
+        .await
+        .unwrap();
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lost_session_reinitializes_and_resends_once() {
+        use axum::{Json, Router, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::post};
+        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+
+        let valid_sid: Arc<Mutex<String>> = Arc::new(Mutex::new("sess-1".into()));
+        let reject_status: Arc<Mutex<StatusCode>> = Arc::new(Mutex::new(StatusCode::NOT_FOUND));
+        let inits = Arc::new(AtomicUsize::new(0));
+        let tool_attempts = Arc::new(AtomicUsize::new(0));
+
+        let (sid_s, rej_s, inits_s, attempts_s) = (
+            Arc::clone(&valid_sid),
+            Arc::clone(&reject_status),
+            Arc::clone(&inits),
+            Arc::clone(&tool_attempts),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = Router::new().route("/mcp", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let (valid_sid, reject_status, inits, attempts) = (
+                Arc::clone(&sid_s),
+                Arc::clone(&rej_s),
+                Arc::clone(&inits_s),
+                Arc::clone(&attempts_s),
+            );
+            async move {
+                let method = body["method"].as_str().unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let n = inits.fetch_add(1, Ordering::SeqCst) + 1;
+                        let sid = format!("sess-{n}");
+                        *valid_sid.lock().unwrap() = sid.clone();
+                        (
+                            StatusCode::OK,
+                            [("mcp-session-id", sid)],
+                            Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": { "protocolVersion": "2025-06-18" } })),
+                        ).into_response()
+                    }
+                    "notifications/initialized" => {
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": {} })),
+                        ).into_response()
+                    }
+                    "tools/call" => {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        let got = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+                        let expected = valid_sid.lock().unwrap().clone();
+                        if got != expected {
+                            return (*reject_status.lock().unwrap()).into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            [("mcp-session-id", expected)],
+                            Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": { "ok": true, "sid": got } })),
+                        ).into_response()
+                    }
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        }));
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let cfg = T3CodeConfig { endpoint, ..Default::default() };
+
+        tokio::task::spawn_blocking(move || {
+            // 1. Initial call creates sess-1.
+            let r1 = call_with_config(&cfg, "t3_thread_list", json!({})).unwrap();
+            assert_eq!(r1["sid"], "sess-1");
+            assert_eq!(inits.load(Ordering::SeqCst), 1);
+
+            // 2. Server forgets sess-1 and returns 404 -> one re-init + one resend -> succeeds on sess-2.
+            *valid_sid.lock().unwrap() = "gone".into();
+            *reject_status.lock().unwrap() = StatusCode::NOT_FOUND;
+            let r2 = call_with_config(&cfg, "t3_thread_list", json!({})).unwrap();
+            assert_eq!(r2["sid"], "sess-2");
+            assert_eq!(inits.load(Ordering::SeqCst), 2);
+            assert_eq!(tool_attempts.load(Ordering::SeqCst), 3);
+
+            // 3. Server forgets sess-2 and returns 400 -> one re-init + one resend -> succeeds on sess-3.
+            *valid_sid.lock().unwrap() = "gone".into();
+            *reject_status.lock().unwrap() = StatusCode::BAD_REQUEST;
+            let r3 = call_with_config(&cfg, "t3_thread_list", json!({})).unwrap();
+            assert_eq!(r3["sid"], "sess-3");
+            assert_eq!(inits.load(Ordering::SeqCst), 3);
+            assert_eq!(tool_attempts.load(Ordering::SeqCst), 5);
+        })
+        .await
+        .unwrap();
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_threads_calling_at_once_do_not_block_each_other() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let inits = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let both_arrived = Arc::new(tokio::sync::Notify::new());
+
+        let (inits_s, in_flight_s, max_s, notify_s) = (
+            Arc::clone(&inits),
+            Arc::clone(&in_flight),
+            Arc::clone(&max_in_flight),
+            Arc::clone(&both_arrived),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = Router::new().route("/mcp", post(move |Json(body): Json<Value>| {
+            let (inits, in_flight, max_in_flight, notify) = (
+                Arc::clone(&inits_s),
+                Arc::clone(&in_flight_s),
+                Arc::clone(&max_s),
+                Arc::clone(&notify_s),
+            );
+            async move {
+                let method = body["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "initialize" => {
+                        inits.fetch_add(1, Ordering::SeqCst);
+                        json!({ "protocolVersion": "2025-06-18" })
+                    }
+                    "notifications/initialized" => json!({}),
+                    "tools/call" => {
+                        let name = body["params"]["name"].as_str().unwrap_or("");
+                        if name == "parallel_call" {
+                            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                            if cur >= 2 {
+                                notify.notify_waiters();
+                            } else {
+                                let _ = tokio::time::timeout(Duration::from_secs(2), notify.notified()).await;
+                            }
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        json!({ "ok": true, "who": body["params"]["arguments"]["who"] })
+                    }
+                    _ => json!({}),
+                };
+                ([("mcp-session-id", "shared-sess")], Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result })))
+            }
+        }));
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let cfg = T3CodeConfig { endpoint, ..Default::default() };
+
+        tokio::task::spawn_blocking(move || {
+            // Warm up session once.
+            call_with_config(&cfg, "warmup", json!({})).unwrap();
+            assert_eq!(inits.load(Ordering::SeqCst), 1);
+
+            let (c1, c2) = (cfg.clone(), cfg.clone());
+            let t1 = std::thread::spawn(move || call_with_config(&c1, "parallel_call", json!({ "who": 1 })));
+            let t2 = std::thread::spawn(move || call_with_config(&c2, "parallel_call", json!({ "who": 2 })));
+            assert_eq!(t1.join().unwrap().unwrap()["who"], 1);
+            assert_eq!(t2.join().unwrap().unwrap()["who"], 2);
+            assert_eq!(max_in_flight.load(Ordering::SeqCst), 2, "both requests must overlap on the server");
+            assert_eq!(inits.load(Ordering::SeqCst), 1, "both threads reuse the same session");
+        })
+        .await
+        .unwrap();
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timeout_never_resends_mutating_call() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+
+        let inits = Arc::new(AtomicUsize::new(0));
+        let received: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (inits_s, received_s) = (Arc::clone(&inits), Arc::clone(&received));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = Router::new().route("/mcp", post(move |Json(body): Json<Value>| {
+            let (inits, received) = (Arc::clone(&inits_s), Arc::clone(&received_s));
+            async move {
+                let method = body["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "initialize" => {
+                        inits.fetch_add(1, Ordering::SeqCst);
+                        json!({ "protocolVersion": "2025-06-18" })
+                    }
+                    "notifications/initialized" => json!({}),
+                    "tools/call" => {
+                        let name = body["params"]["name"].as_str().unwrap_or("").to_string();
+                        if name != "t3_thread_list" {
+                            received.lock().unwrap().push(name);
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        json!({ "ok": true })
+                    }
+                    _ => json!({}),
+                };
+                ([("mcp-session-id", "sess-mut")], Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result })))
+            }
+        }));
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let cfg = T3CodeConfig { endpoint, ..Default::default() };
+
+        tokio::task::spawn_blocking(move || {
+            // Establish cached session first.
+            call_with_config(&cfg, "t3_thread_list", json!({})).unwrap();
+            assert_eq!(inits.load(Ordering::SeqCst), 1);
+
+            for (tool, args) in [
+                ("t3_thread_send", json!({ "threadId": "th-1", "message": "hi" })),
+                ("t3_thread_launch", json!({ "title": "t", "message": "hi" })),
+                ("t3_pending_request", json!({ "action": "respond", "threadId": "th-1", "requestId": "r-1", "answers": {} })),
+                ("t3_thread_interrupt", json!({ "threadId": "th-1" })),
+            ] {
+                let err = call_with_config_timeout(&cfg, tool, args, Duration::from_millis(60)).unwrap_err();
+                assert_eq!(classify_error(&err), T3ErrorKind::TimedOut, "{tool}: {err:#}");
+            }
+            assert_eq!(
+                *received.lock().unwrap(),
+                vec!["t3_thread_send", "t3_thread_launch", "t3_pending_request", "t3_thread_interrupt"],
+                "each timed-out mutating call must be delivered at most once"
+            );
+            assert_eq!(inits.load(Ordering::SeqCst), 1, "timeouts must not trigger re-initialize");
+        })
+        .await
+        .unwrap();
+        handle.abort();
     }
 }

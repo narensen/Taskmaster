@@ -135,7 +135,7 @@ fn with_env(mut args: Value, env: Option<&str>) -> Value {
 }
 
 fn ask(cfg: &T3CodeConfig, tool: &str, args: Value, env: Option<&str>) -> Result<Value> {
-    read_tool_with_config(cfg, tool, with_env(args, env)).map(|raw| extract_mcp_payload(&raw))
+    read_tool_with_config(cfg, tool, with_env(args, env)).map(into_mcp_payload)
 }
 
 fn cut(said: &str, max: usize) -> String {
@@ -482,7 +482,7 @@ impl Extension for T3CodeTools {
                 ("t3_code_status", _) => sync_mcp_capabilities().and_then(|cfg| overview(&cfg)),
                 ("t3_code_threads", _) => find(&load_config(), &args),
                 ("t3_code_read", _) => read(&load_config(), &args),
-                ("t3_code_environments", _) => list_environments().map(|raw| extract_mcp_payload(&raw)),
+                ("t3_code_environments", _) => list_environments().map(into_mcp_payload),
                 _ => return None,
             })
         })

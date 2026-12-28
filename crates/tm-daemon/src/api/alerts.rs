@@ -176,11 +176,16 @@ pub(super) struct NotesQuery {
     after: u64,
     #[serde(default)]
     wait: u64,
+    /// "on" or "off", from an app that can ring.
+    calls: Option<String>,
 }
 
 /// `GET /api/phone/notes`: held open until something happens.
 pub(super) async fn phone_notes(State(app): State<Arc<App>>, Query(q): Query<NotesQuery>) -> Reply {
     let feed = crate::phone_notes::feed();
+    if let Some(calls) = &q.calls {
+        feed.takes_calls(calls == "on");
+    }
     let (last, notes) = feed.after(q.after, std::time::Duration::from_secs(q.wait)).await;
     // Work goes on, so a phone does well to hold the line. Otherwise it saves its battery and asks now and then.
     let busy = feed.coding.load(std::sync::atomic::Ordering::Relaxed) || app.computer_team.list().iter().any(|s| s.status == "running");

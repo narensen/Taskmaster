@@ -49,6 +49,8 @@ pub struct Feed {
     notes: Mutex<VecDeque<PhoneNote>>,
     last: watch::Sender<u64>,
     asked: Mutex<Option<std::time::Instant>>,
+    /// What each phone that asks said about calls, and when. A phone from before calls says nothing.
+    rings: Mutex<Option<(std::time::Instant, bool)>>,
     /// A coding thread is at work.
     pub coding: std::sync::atomic::AtomicBool,
 }
@@ -59,7 +61,7 @@ fn now_ms() -> u64 {
 
 impl Default for Feed {
     fn default() -> Self {
-        Self { notes: Mutex::default(), last: watch::channel(now_ms()).0, asked: Mutex::default(), coding: Default::default() }
+        Self { notes: Mutex::default(), last: watch::channel(now_ms()).0, asked: Mutex::default(), rings: Mutex::default(), coding: Default::default() }
     }
 }
 
@@ -95,6 +97,26 @@ impl Feed {
     /// A phone is listening, or was a moment ago.
     pub fn followed(&self) -> bool {
         self.asked.lock().unwrap().is_some_and(|at| at.elapsed() < Duration::from_secs(20 * 60))
+    }
+
+    /// A phone that rings counts over one that does not, for as long as it keeps asking.
+    pub fn takes_calls(&self, on: bool) {
+        let mut rings = self.rings.lock().unwrap();
+        let other = rings.is_some_and(|(at, on)| on && at.elapsed() < Duration::from_secs(4 * 60));
+        if on || !other {
+            *rings = Some((std::time::Instant::now(), on));
+        }
+    }
+
+    /// What becomes of a call now, for the bot that wants to make one.
+    pub fn call_state(&self) -> &'static str {
+        const AGAIN: Duration = Duration::from_secs(20 * 60);
+        match *self.rings.lock().unwrap() {
+            _ if !self.followed() => "not_ringing: no phone with the Taskmaster app is listening. They open the app and switch on Connections > Notifications.",
+            Some((at, true)) if at.elapsed() < AGAIN => "ringing: the phone takes calls. It may take up to two minutes when it sleeps.",
+            Some((at, false)) if at.elapsed() < AGAIN => "not_ringing: calls are off on the phone. They switch them on in the phone app under Connections > Notifications > Bots may call me. The message was shown instead.",
+            _ => "not_ringing: the app on the phone is too old for calls. They update it to 2.15.1 or newer, then switch on Bots may call me. The message was shown instead.",
+        }
     }
 
     /// At most [`KEEP`] notes are read once when something happens, for each phone that waits.
@@ -137,6 +159,19 @@ mod tests {
         let (_, rest) = feed.after(got.last().unwrap().id, Duration::from_millis(10)).await;
         assert!(rest.iter().all(|n| n.id > got.last().unwrap().id));
         assert!(first > start);
+    }
+
+    #[tokio::test]
+    async fn a_bot_learns_whether_the_phone_will_ring() {
+        let feed = Feed::default();
+        assert!(feed.call_state().contains("no phone"));
+        feed.after(0, Duration::ZERO).await;
+        assert!(feed.call_state().contains("too old"));
+        feed.takes_calls(false);
+        assert!(feed.call_state().contains("calls are off"));
+        feed.takes_calls(true);
+        feed.takes_calls(false);
+        assert!(feed.call_state().starts_with("ringing"), "another phone still rings");
     }
 
     #[tokio::test]

@@ -604,6 +604,7 @@ pub async fn deliver_notify_me(
             "channels": channels,
             "errors": errors,
             "setup_hint": setup_hint,
+            "call": if call { json!(crate::phone_notes::feed().call_state()) } else { Value::Null },
         },
     })
 }
@@ -665,7 +666,7 @@ impl Extension for AwarenessTools {
                         },
                         "call": {
                             "type": "boolean",
-                            "description": "Ring their phone and say the message out loud, then talk with them. Only when they asked to be called, as in \"call me when it's done\". A phone that takes no calls shows the message instead. A question you ask with request_human_intervention rings by itself."
+                            "description": "Ring their phone and say the message out loud, then talk with them. Only when they asked to be called, as in \"call me when it's done\". A phone that takes no calls shows the message instead: read `phone.call` in the result, and tell them exactly that. Never say it rings when it says not_ringing. A question you ask with request_human_intervention rings by itself."
                         }
                     }
                 }

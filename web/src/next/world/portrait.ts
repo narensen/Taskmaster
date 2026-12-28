@@ -4,9 +4,13 @@ import { getSharedStage, isWorldBusy } from "./busy";
 import { Character } from "./character";
 import { REEL_FRAMES, type PortraitPose, type ReelKind } from "./portraits";
 import { compileGently } from "./gently";
+import { LIGHT } from "./quality";
 import { roomLight } from "./roomLight";
 
-const PX = 112;
+/** A phone packs three dots into one, and shows the bots larger than a list on a computer does. */
+const PX = LIGHT ? 264 : 112;
+/** For the screen of a call, where the bot is most of the picture. */
+export const LARGE = 640;
 /** One picture of a reel. The view is half as wide again as a still, so a jump stays inside it. */
 const CELL = 120;
 const AT_ONCE = 2;
@@ -172,26 +176,31 @@ export class Studio {
     }
   }
 
-  async shoot(shape: BotShape, color: string, pose: PortraitPose): Promise<string | null> {
+  async shoot(shape: BotShape, color: string, pose: PortraitPose, large = false): Promise<string | null> {
     const c = new Character(shape, color);
     c.setState(pose, 0);
-    for (let i = 0; i < 40; i++) c.update(1, 0.05, -0.55, 0, 0);
+    let big: WebGLRenderTarget | undefined;
+    // On the call screen it looks at the person.
+    for (let i = 0; i < 40; i++) c.update(1, 0.05, large ? -0.12 : -0.55, 0, 0);
     this.scene.add(c.root);
     try {
-      const rt = (this.stillRT ??= makeTarget(PX, PX));
-      const buf = (this.stillBuf ??= new Uint8Array(PX * PX * 4));
+      const px = large ? LARGE : PX;
+      // A large one is rare, so its memory goes back right after it.
+      const rt = large ? (big = makeTarget(px, px)) : (this.stillRT ??= makeTarget(px, px));
+      const buf = large ? new Uint8Array(px * px * 4) : (this.stillBuf ??= new Uint8Array(px * px * 4));
       await this.compile(this.camera, rt, shape);
       for (let go = 0; go < 4; go++) {
         if (go) await new Promise((r) => setTimeout(r, 120));
         const taken = this.withTarget(rt, () => {
           this.gl.clear();
           this.gl.render(this.scene, this.camera);
-          return readBack(this.gl, rt, PX, PX, buf, `${shape}|${color}`);
+          return readBack(this.gl, rt, px, px, buf, `${shape}|${color}`);
         });
-        if (taken) return canvasOf(upright(buf, PX, PX)).toDataURL("image/png");
+        if (taken) return canvasOf(upright(buf, px, px)).toDataURL("image/png");
       }
       return null;
     } finally {
+      big?.dispose();
       this.scene.remove(c.root);
       c.dispose();
     }

@@ -13,10 +13,12 @@ export type ReelKind = "hello" | "glance" | "work" | "wait" | "done";
 export const REEL_FRAMES = 32;
 
 /** Cached stills so repeat visits skip creating a second WebGL context. Raise the number when a character changes its looks. */
-const SHELF = "taskmaster.stills.2";
+const SHELF = LIGHT ? "taskmaster.stills.phone.3" : "taskmaster.stills.2";
 const STUDIO_IDLE_CLOSE_MS = 4000;
+/** Taken for the call screen of a phone and handed over at once, so these are not kept. */
+const BIG = "|rest|large";
 const ready = new Map<string, string>(shelf());
-const wanted = new Map<string, [BotShape, string, PortraitPose]>();
+const wanted = new Map<string, [BotShape, string, PortraitPose, large?: boolean]>();
 const reels = new Map<string, string>();
 const reelsWanted = new Map<string, [BotShape, string, ReelKind]>();
 const listeners = new Set<() => void>();
@@ -37,7 +39,9 @@ function shelf(): [string, string][] {
 
 function shelve() {
   try {
-    localStorage.setItem(SHELF, JSON.stringify([...ready].slice(-24)));
+    // The small blurry ones of an older app.
+    if (LIGHT) localStorage.removeItem("taskmaster.stills.2");
+    localStorage.setItem(SHELF, JSON.stringify([...ready].filter(([key]) => !key.endsWith(BIG)).slice(-24)));
   } catch {
     // They are taken again next time.
   }
@@ -158,19 +162,20 @@ export function usePortrait(shape: BotShape, color: string, state: BotMoodState,
   return skip ? null : url;
 }
 
-/** The still of a bot at rest, once it has been taken. It is asked for if nobody has yet. Nothing where 3D does not run, or not within `ms`. */
+/** The large still of a bot at rest, for the phone's call screen. Nothing where 3D does not run, or not within `ms`. */
 export function takePortrait(shape: BotShape, color: string, ms: number): Promise<string | null> {
-  const key = `${shape}|${color}|rest`;
+  const key = `${shape}|${color}${BIG}`;
   if (!ready.has(key) && !worldRuns()) return Promise.resolve(null);
   return new Promise((resolve) => {
     const look = () => {
       const still = ready.get(key);
       if (!still && !given.has(key)) return false;
+      ready.delete(key);
       resolve(still ?? null);
       return true;
     };
     if (look()) return;
-    if (!wanted.has(key)) wanted.set(key, [shape, color, "rest"]);
+    if (!wanted.has(key)) wanted.set(key, [shape, color, "rest", true]);
     if (!shooting) window.setTimeout(() => void shootAll(), LIGHT ? 1800 : 350);
     const stop = subscribe(() => { if (look()) end(); });
     const timer = window.setTimeout(() => { end(); resolve(null); }, ms);

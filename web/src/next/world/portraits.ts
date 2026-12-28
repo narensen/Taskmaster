@@ -1,8 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { BotMoodState, BotShape } from "../store/types";
 import { isWorldBusy } from "./busy";
-import { hasBlueprint } from "./character";
-import { prepareBlueprintAsync } from "./meshPool";
 import type { Studio } from "./portrait";
 import { LIGHT } from "./quality";
 import { worldRuns } from "./support";
@@ -92,7 +90,10 @@ async function shootAll() {
       reelsWanted.clear();
       return;
     }
-    const [{ Studio }] = await Promise.all([import("./portrait"), import("./roomLight").then((m) => m.fetchRoomLight())]);
+    // Only here: imported at the top, they would bring the whole 3D library into the first load of every page.
+    const [{ Studio }, { hasBlueprint }, { prepareBlueprintAsync }] = await Promise.all([
+      import("./portrait"), import("./character"), import("./meshPool"), import("./roomLight").then((m) => m.fetchRoomLight()),
+    ]);
     studio ??= new Studio();
     while (wanted.size) {
       await waitForCalm();

@@ -322,7 +322,10 @@ export class NextStore extends StoreCore {
 
   /** Shown at once; put back when the computer did not take it. */
   async setAfk(botId: string, on: boolean): Promise<void> {
-    const put = (afk: boolean) => this.setState((prev) => ({ ...prev, bots: prev.bots.map((b) => (b.id === botId ? { ...b, afk } : b)) }));
+    const put = (afk: boolean) => {
+      this.botsChanged();
+      this.setState((prev) => ({ ...prev, bots: prev.bots.map((b) => (b.id === botId ? { ...b, afk } : b)) }));
+    };
     put(on);
     try {
       await api.setAfk(botId, on);

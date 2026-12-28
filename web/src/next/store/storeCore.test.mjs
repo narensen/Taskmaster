@@ -510,3 +510,20 @@ test("the ends of the other chats are read ahead in one request, and never one b
   await store.readAhead();
   assert.equal(server.batchRequests, before + 1, "nothing is asked for twice");
 });
+
+test("a look at the bots that began before a press does not undo it", async () => {
+  server.bots = [{ id: "a", name: "A", afk: false }];
+  await open("a");
+  let release;
+  // Read while AFK was still off, and slow to arrive.
+  server.hold = { path: "/api/bots", until: new Promise((r) => (release = r)) };
+  const early = store.refreshBots();
+  await sleep(10);
+  server.hold = null;
+  server.bots = [{ id: "a", name: "A", afk: true }];
+  await store.setAfk("a", true);
+  assert.equal(store.getState().bots[0].afk, true);
+  release();
+  await early;
+  assert.equal(store.getState().bots[0].afk, true, "the older answer is left out");
+});

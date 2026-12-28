@@ -771,8 +771,22 @@ export class StoreCore {
     }
   }
 
+  /** Counts every look at the list of bots and every change made here, in the order they began. */
+  private botsTurn = 0;
+  private botsShown = 0;
+  /** A change made here counts at once: a look that began before it does not know it, and is left out. */
+  protected botsChanged() {
+    this.botsShown = ++this.botsTurn;
+  }
+  private botsAreNew(turn: number): boolean {
+    if (turn < this.botsShown && this.state.bots.length > 0) return false;
+    this.botsShown = Math.max(turn, this.botsShown);
+    return true;
+  }
+
   async bootstrap() {
     this.setState({ loading: true, error: null });
+    const turn = ++this.botsTurn;
     try {
       const [botsRes, sessRes, inboxRes, routinesRes, capsRes, waitsRes] = await Promise.all([
         api.bots(),
@@ -786,13 +800,14 @@ export class StoreCore {
       if (waitsRes.etag !== null) this.waitsEtag = waitsRes.etag;
       const heardSessions = this.heard(sessRes.sessions);
       const nextDefaultBot = botsRes.default_bot_id || DEFAULT_BOT_ID;
+      const botsAreNew = this.botsAreNew(turn);
       this.setState((prev) => ({
         ...prev,
         ready: true,
         loading: false,
         error: null,
         reconnecting: false,
-        bots: reconcileByKey(prev.bots, botsRes.bots, idKey),
+        bots: botsAreNew ? reconcileByKey(prev.bots, botsRes.bots, idKey) : prev.bots,
         avatars: reconcileByKey(prev.avatars, botsRes.avatars, idKey),
         capabilities: reconcileByKey(prev.capabilities, botsRes.capabilities, idKey),
         defaultBotId: nextDefaultBot,
@@ -892,7 +907,9 @@ export class StoreCore {
   }
 
   async refreshBots() {
+    const turn = ++this.botsTurn;
     const res = await api.bots();
+    if (!this.botsAreNew(turn)) return;
     const nextDefaultBot = res.default_bot_id || DEFAULT_BOT_ID;
     this.setState((prev) => {
       const bots = reconcileByKey(prev.bots, res.bots, idKey);

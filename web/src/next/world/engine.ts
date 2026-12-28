@@ -11,7 +11,7 @@ import { Character } from "./character";
 import { DESK, ISLAND_R, buildIsland, type Built } from "./island";
 import { buildIslandAsync, buildsAside, prepareBlueprintAsync } from "./meshPool";
 import { skyFor } from "./sky";
-import { LIGHT, restEvery } from "./quality";
+import { LIGHT, RefreshClock, restEvery } from "./quality";
 import { roomLight } from "./roomLight";
 import { compileGently } from "./gently";
 import { markWorldLive, takeBootWebGL } from "./support";
@@ -1021,7 +1021,7 @@ class World {
 
   private readonly frame = (at: number) => {
     this.raf = 0;
-    this.clockIn(at);
+    this.clock.at(at);
     if (!this.host || this.away || document.hidden) return this.rest();
     const gap = this.last ? at - this.last : 16;
     this.last = at;
@@ -1038,12 +1038,12 @@ class World {
       return;
     }
     // A still picture shows each pose already reached.
-    this.paint(this.still ? 10 : dt, fast);
+    this.paint(this.still ? 10 : dt, fast || this.voiced);
     if (this.still) return void (this.last = 0);
-    if (fast) {
+    if (fast || this.voiced) {
       this.gauge(gap);
-      this.raf = requestAnimationFrame(this.frame);
-      return;
+      // A voice moves the bot at every refresh, unless something else has the graphics card.
+      return this.after(fast || !this.clock.late ? 1 : restEvery(this.clock.refresh, true, true));
     }
     let busy = false;
     for (const [id, st] of this.states) {
@@ -1053,7 +1053,7 @@ class World {
       }
     }
     // On desktop the world lives for as long as it can be seen, also beside the app someone works in.
-    if (!LIGHT) return this.after(restEvery(this.refresh, document.hasFocus() && performance.now() - this.followedAt > 400));
+    if (!LIGHT) return this.after(restEvery(this.clock.refresh, document.hasFocus() && performance.now() - this.followedAt > 400, this.clock.late));
     const calm = performance.now() - this.lastInput > CALM_AFTER_MS;
     if (calm && !busy && this.mode !== "talk") return void (this.last = 0);
     this.last = 0;
@@ -1063,19 +1063,12 @@ class World {
   /** Draws again at the nth refresh from now. */
   private after(n: number) {
     this.raf = requestAnimationFrame(n <= 1 ? this.frame : (at) => {
-      this.clockIn(at);
+      this.clock.at(at);
       this.after(n - 1);
     });
   }
 
-  /** Milliseconds between two refreshes of this screen, learned from the frames themselves. */
-  private refresh = 16.7;
-  private tick = 0;
-  private clockIn(at: number) {
-    const gap = at - this.tick;
-    this.tick = at;
-    if (gap > 2 && gap < 40) this.refresh += (gap - this.refresh) * (gap < this.refresh ? 0.1 : 0.01);
-  }
+  private readonly clock = new RefreshClock();
 
   private readonly nowEye = new Vector3();
   private readonly nowAim = new Vector3();
@@ -1086,6 +1079,8 @@ class World {
     return this.mode === "room" ? (this.near.has(id) && !this.places.get(id)?.hop) || (this.flight < 0.4 && this.keep.has(id)) : this.flight < 0.2 && this.keep.has(id);
   }
 
+  /** Somebody speaks, and the bot in front moves with it. */
+  private voiced = false;
   /** Moves everything on by `dt`. True while something needs every frame. */
   private step(dt: number): boolean {
     let fast = false;
@@ -1158,7 +1153,7 @@ class World {
     // Over the island the view follows the hand at once. Over the text it follows at the pace of breathing, so the text comes first.
     if (!this.still && this.near3d && Math.abs(this.wantX - this.lookX) + Math.abs(this.wantY - this.lookY) > 0.02) fast = true;
     this.heard += (this.level - this.heard) * (1 - Math.exp(-dt * 18));
-    if (this.level > 0.01 || this.heard > 0.01) fast = true;
+    this.voiced = this.level > 0.01 || this.heard > 0.01;
     for (const place of this.places.values()) if (place.grow < 1 && place.group.visible) fast = true;
     return fast;
   }

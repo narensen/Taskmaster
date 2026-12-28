@@ -46,7 +46,7 @@ interface Place {
   show: number;
 }
 
-/** Breathing and drifting run at about 45 frames a second under the hand and 30 away from it. Flights, drags and hops use every frame. */
+/** On a phone, breathing and drifting run at about 45 frames a second under the hand and 30 away from it, and rest after a while. */
 const AMBIENT_MS = 24;
 const AMBIENT_AWAY_MS = 33;
 const CALM_AFTER_MS = 45_000;
@@ -1024,13 +1024,14 @@ class World {
         break;
       }
     }
-    const calm = !document.hasFocus() || performance.now() - this.lastInput > CALM_AFTER_MS;
-    if (calm && !busy && this.mode !== "talk") return void (this.last = 0);
-    // On desktop, keep ambient 3D animation synced to the monitor's native refresh rate while active.
+    // On desktop the world lives for as long as it can be seen, also beside the app someone works in.
+    // There it draws every second refresh, so that app keeps most of the graphics card.
     if (!LIGHT) {
-      this.raf = requestAnimationFrame(this.frame);
+      this.raf = requestAnimationFrame(document.hasFocus() ? this.frame : () => { this.raf = requestAnimationFrame(this.frame); });
       return;
     }
+    const calm = performance.now() - this.lastInput > CALM_AFTER_MS;
+    if (calm && !busy && this.mode !== "talk") return void (this.last = 0);
     this.last = 0;
     this.timer = window.setTimeout(() => { this.timer = 0; this.wake(); }, (this.near3d || this.mode !== "room" ? AMBIENT_MS : AMBIENT_AWAY_MS) - 8);
   };

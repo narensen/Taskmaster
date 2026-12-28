@@ -624,9 +624,15 @@ fn call_with_config_timeout(
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(timeout).build();
     let (session, _) = initialize(&agent, cfg)?;
     let (_, result) = rpc(&agent, cfg, Some(&session), 2, "tools/call", json!({ "name": name, "arguments": arguments }))?;
-    if result["isError"] == true || result["ok"] == false { bail!("T3 Code rejected the requested tool call."); }
+    if result["isError"] == true || result["ok"] == false {
+        let why = extract_mcp_payload(&result)["message"].as_str().map(|m| crate::secrets::redact_text(m).chars().take(300).collect::<String>());
+        bail!("{REJECTED}{}", why.map(|w| format!(" It said: {w}")).unwrap_or_default());
+    }
     Ok(result)
 }
+
+/// T3 Code answered, and the answer was no. Nothing was started.
+const REJECTED: &str = "T3 Code rejected the requested tool call.";
 
 fn extract_mcp_payload(raw: &Value) -> Value {
     let text_blob = raw
@@ -728,7 +734,15 @@ fn target_project_with_config(
     default_project: Option<&Path>,
 ) -> Result<T3Project> {
     let id = match project.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(named) => return pick_project(&t3_projects(cfg, environment_id)?, named),
+        Some(named) => {
+            let projects = t3_projects(cfg, environment_id)?;
+            return pick_project(&projects, named).or_else(|err| {
+                new_folder(named, environment_id).with_context(|| {
+                    let known = projects.iter().take(12).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+                    format!("{err:#} T3 Code has: {known}. The full path of a folder on this computer adds it as a new one.")
+                })
+            });
+        }
         None => resolve_most_recent_t3_project_id(cfg, environment_id),
     };
     let projects = t3_projects(cfg, environment_id)?;
@@ -739,6 +753,55 @@ fn target_project_with_config(
         .and_then(Path::to_str)
         .and_then(|p| pick_project(&projects, p).ok())
         .context("Say which T3 Code project this belongs to.")
+}
+
+/// A folder on this computer that T3 Code does not know yet. Never a whole home or system folder.
+fn new_folder(named: &str, environment_id: Option<&str>) -> Option<T3Project> {
+    if environment_id.is_some_and(|e| !e.trim().is_empty()) {
+        return None;
+    }
+    let path = Path::new(named.trim().trim_end_matches('/'));
+    let home = crate::computer_platform::home_dir();
+    if !path.is_absolute() || !path.is_dir() || path.components().count() < 4 || home.starts_with(path) {
+        return None;
+    }
+    let name = path.file_name()?.to_str().filter(|n| !n.starts_with('.'))?.to_string();
+    Some(T3Project { id: String::new(), name, path: path.to_str()?.to_string() })
+}
+
+fn add_project(cfg: &T3CodeConfig, folder: &T3Project) -> Result<String> {
+    let raw = call_with_config(cfg, "t3_project_create", json!({ "title": folder.name, "workspaceRoot": folder.path }))?;
+    let inner = extract_mcp_payload(&raw);
+    ["/projectId", "/id", "/project/id", "/project/projectId"]
+        .iter()
+        .find_map(|p| inner.pointer(p).and_then(Value::as_str))
+        .map(str::to_string)
+        .map_or_else(|| resolve_t3_project_id_with_config(cfg, &folder.path, None), Ok)
+}
+
+/// The model of a new thread. T3 Code wants one named when the project has no default, so without a wish
+/// it is the one last used there, or last used anywhere. At most two reads per launch.
+fn model_selection(cfg: &T3CodeConfig, wish: Option<&str>, project: Option<&str>, environment_id: Option<&str>) -> Option<Value> {
+    let wish = wish.map(str::trim).filter(|m| !m.is_empty());
+    let mut args = json!({ "limit": 30, "allProjects": true });
+    if let Some(env) = environment_id.filter(|s| !s.trim().is_empty()) {
+        args["environmentId"] = json!(env);
+    }
+    let used = read_tool_with_config(cfg, "t3_thread_list", args).map(|raw| extract_mcp_payload(&raw)).unwrap_or_default();
+    let threads = used["threads"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let of = |t: &Value| Some(json!({ "instanceId": t["providerInstanceId"].as_str()?, "model": t["model"].as_str()? }));
+    let fits = |t: &&Value| wish.is_none_or(|w| t["model"] == w);
+    let here = threads.iter().filter(fits).filter(|t| project.is_some() && t["projectId"].as_str() == project).find_map(of);
+    here.or_else(|| threads.iter().filter(fits).find_map(of)).or_else(|| {
+        let wish = wish?;
+        let raw = read_tool_with_config(cfg, "orchestrator_capabilities", json!({})).ok()?;
+        let all = extract_mcp_payload(&raw);
+        let owner = all["providers"].as_array()?.iter().find(|p| p["models"].as_array().is_some_and(|m| m.iter().any(|m| m["id"] == wish)));
+        Some(match owner.and_then(|p| p["providerInstanceId"].as_str()) {
+            Some(instance) => json!({ "instanceId": instance, "model": wish }),
+            None => json!({ "model": wish }),
+        })
+    })
 }
 
 /// Match a T3 Code project by id or exact path, then exact name, then unique partial name.
@@ -1096,7 +1159,13 @@ pub(crate) fn dispatch_prompt_with_config(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(resolve_t3_project_id_with_config(cfg, proj, req.environment_id.as_deref())?)
+        Some(match new_folder(proj, req.environment_id.as_deref()) {
+            Some(folder) => match t3_projects(cfg, None)?.into_iter().find(|p| p.path == folder.path) {
+                Some(known) => known.id,
+                None => add_project(cfg, &folder)?,
+            },
+            None => resolve_t3_project_id_with_config(cfg, proj, req.environment_id.as_deref())?,
+        })
     } else {
         // Default to the most recently used T3 project if the person named none.
         resolve_most_recent_t3_project_id(cfg, req.environment_id.as_deref()).or_else(|| {
@@ -1118,8 +1187,8 @@ pub(crate) fn dispatch_prompt_with_config(
     if let Some(env_id) = req.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
         launch_args["environmentId"] = json!(env_id);
     }
-    if let Some(model) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
-        launch_args["modelSelection"] = json!({ "model": model });
+    if let Some(selection) = model_selection(cfg, req.model.as_deref(), resolved_pid.as_deref(), req.environment_id.as_deref()) {
+        launch_args["modelSelection"] = selection;
     }
 
     let launch_started_unix = unix_now_secs();
@@ -1139,7 +1208,7 @@ pub(crate) fn dispatch_prompt_with_config(
             None => anyhow::anyhow!("T3 Code returned no thread id for the launch."),
         },
         Err(e) => {
-            if matches!(classify_error(&e), T3ErrorKind::NotAuthorized | T3ErrorKind::NotRunning) {
+            if e.to_string().starts_with(REJECTED) || matches!(classify_error(&e), T3ErrorKind::NotAuthorized | T3ErrorKind::NotRunning) {
                 return Err(e);
             }
             e
@@ -1651,7 +1720,7 @@ impl Extension for T3CodeTools {
                         "goal": { "type": "string", "description": "Clear coding task, follow-up, or bug fix for T3 Code" },
                         "thread_id": { "type": "string", "description": "Optional existing T3 Code thread ID (from `t3_code_threads`) to continue working inside that selected thread" },
                         "send_mode": { "type": "string", "enum": ["auto", "queue", "steer", "restart"], "description": "How to deliver into an existing thread when `thread_id` is set (default `auto`)" },
-                        "project_path": { "type": "string", "description": "Absolute path to the target git repo (defaults to active project)" },
+                        "project_path": { "type": "string", "description": "Absolute path of the folder the work belongs in. A folder T3 Code does not know yet is added as a new project. Without it the last used project is taken, so always name it when the work is about another one" },
                         "context": { "type": "string", "description": "Extra background, constraints, or user requirements" },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Optional list of relevant file paths" },
                         "workspace_strategy": { "type": "string", "description": "Optional T3 Code workspace strategy (e.g. worktree)" },
@@ -1945,6 +2014,75 @@ mod tests {
         assert_eq!(res.thread_id.as_deref(), Some("th-recovered-1"));
         assert_eq!(res.link.as_deref(), Some("t3://thread/th-recovered-1"));
         assert!(res.note.as_deref().unwrap_or("").contains("Confirmed started"));
+    }
+
+    #[tokio::test]
+    async fn a_new_thread_names_a_model_opens_an_unknown_folder_and_says_why_it_was_refused() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen = Arc::clone(&calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = Router::new().route("/mcp", post(move |Json(body): Json<Value>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let text = |v: Value| json!({ "content": [{ "type": "text", "text": v.to_string() }] });
+                let (name, args) = (body["params"]["name"].as_str().unwrap_or("").to_string(), body["params"]["arguments"].clone());
+                let result = match name.as_str() {
+                    "" => json!({ "protocolVersion": "2025-06-18" }),
+                    "t3_project_list" => text(json!({ "projects": [{ "id": "p-1", "title": "Taskmaster", "workspaceRoot": "/home/user/Taskmaster" }] })),
+                    "t3_project_create" => text(json!({ "project": { "id": "p-new" } })),
+                    "t3_thread_list" => text(json!({ "threads": [
+                        { "threadId": "a", "projectId": "p-9", "providerInstanceId": "claudeAgent", "model": "claude-opus-5-6" },
+                        { "threadId": "b", "projectId": "p-1", "providerInstanceId": "antigravity", "model": "gemini-4-neon" },
+                    ] })),
+                    "t3_thread_launch" if args["title"] == "Refused" => {
+                        let mut out = text(json!({ "message": "That model is not offered." }));
+                        out["isError"] = json!(true);
+                        out
+                    }
+                    "t3_thread_launch" => text(json!({ "threadId": "th-1" })),
+                    other => panic!("{other}"),
+                };
+                if !name.is_empty() {
+                    seen.lock().unwrap().push((name, args));
+                }
+                Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }))
+            }
+        }));
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let folder = std::env::temp_dir().join(format!("tm-t3-{}/games/kurogane", crate::secret::random_hex(4).unwrap()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let at = folder.to_str().unwrap().to_string();
+        let go = |project: &str, title: &str, model: Option<&str>| {
+            let cached_tools = ["t3_thread_launch", "t3_thread_list", "t3_project_list", "t3_project_create"].map(String::from).to_vec();
+            let cfg = T3CodeConfig { endpoint: endpoint.clone(), cached_tools, ..Default::default() };
+            let req = T3PromptRequest {
+                goal: "Go".into(), thread_id: None, send_mode: None, project_path: Some(project.into()), context: None, files: vec![],
+                workspace_strategy: None, environment_id: None, model: model.map(Into::into), title: Some(title.into()),
+            };
+            tokio::task::spawn_blocking(move || dispatch_prompt_with_config(&cfg, &req, None, Duration::from_secs(5), 3, Duration::from_secs(5)))
+        };
+        let last = || calls.lock().unwrap().last().unwrap().1.clone();
+
+        go("Taskmaster", "Known", None).await.unwrap().unwrap();
+        assert_eq!(last()["modelSelection"], json!({ "instanceId": "antigravity", "model": "gemini-4-neon" }), "the one last used there");
+        go("Taskmaster", "Wish", Some("claude-opus-5-6")).await.unwrap().unwrap();
+        assert_eq!(last()["modelSelection"]["instanceId"], "claudeAgent");
+
+        go(&at, "New", None).await.unwrap().unwrap();
+        assert_eq!(last()["projectId"], "p-new");
+        assert!(calls.lock().unwrap().iter().any(|(n, a)| n == "t3_project_create" && a["workspaceRoot"] == at.as_str()));
+        assert!(go("/nowhere/at/all", "None", None).await.unwrap().is_err());
+
+        let began = std::time::Instant::now();
+        let err = go("Taskmaster", "Refused", None).await.unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("That model is not offered."), "{err:#}");
+        assert!(began.elapsed() < Duration::from_secs(4), "a plain no is not looked for again");
+        handle.abort();
+        let _ = std::fs::remove_dir_all(folder.parent().unwrap().parent().unwrap());
     }
 
     #[tokio::test]

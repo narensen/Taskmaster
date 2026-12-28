@@ -479,6 +479,10 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         if !title.is_empty() {
             existing.title = title;
         }
+        // The job that asked last is the one the answer is for.
+        if !req.session_id.trim().is_empty() {
+            existing.session_id = req.session_id.trim().to_string();
+        }
         if link.is_some() {
             existing.link = link;
         }
@@ -921,6 +925,36 @@ fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
     // The work it was asked for is still going: the answer belongs there, not beside it.
     if report.kind == "bot_job" && ended && app.computer_team.tell_running_job(&report.session_id, &report.target_id) {
         return;
+    }
+    if report.kind != "bot_job" && app.computer_team.tell_waiting_job(&report.session_id, &report.message) {
+        // The bot may be able to answer it. If not, only the person can, so they hear of it too.
+        if report.status == "needs_you" {
+            let route = format!("/?bot={}&turn={}", report.bot_id, report.session_id);
+            crate::notify::notify_once(Some(&app.project()), &report.notify_kind, &report.title, &report.short_detail, Some(&route), true);
+        }
+        return;
+    }
+    // The job had to end with its goal open, and this is what it was missing.
+    if ended && app.computer_team.goal_left_open(&report.session_id, &report.bot_id) {
+        let bot = crate::bots::BotStore::global().resolve_or_default(Some(&report.bot_id));
+        let task = format!("{}\n\nThis is what you were waiting for. The goal from before is still open: look at the result, and go on until all of it is done.", report.message);
+        let started = app.computer_team.start_for_bot_from(
+            crate::computer_team::Origin::promise(report.title.clone()).while_away(true),
+            task,
+            crate::computer_team::resolve_default_harness(&app.project(), Some(bot.harness.as_str()).filter(|h| !h.trim().is_empty())),
+            Some(bot.model.clone()).filter(|m| !m.trim().is_empty()),
+            Some(report.session_id.clone()),
+            Vec::new(),
+            app.project(),
+            app.live(),
+            app.records(),
+            0,
+            Some(bot.id),
+        );
+        match started {
+            Ok(_) => return,
+            Err(err) => crate::log::note(&format!("waits: could not go on with {}: {err:#}", report.session_id)),
+        }
     }
     let posted = (report.kind == "bot_job" && ended)
         .then(|| app.computer_team.post_peer_reply(&report.bot_id, &report.session_id, &report.target_id, now_unix))

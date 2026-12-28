@@ -144,6 +144,8 @@ pub const RULES: &str = "\n\nAFK MODE IS ON. The person is away and wants this f
 - Do not ask. Make the sensible choice, prefer what can be undone, and say at the end what you chose. Sending, publishing, installing, changing settings and storing project secrets in GitHub or Vercel are all fine when the goal needs them.\n\
 - Delete only what the request asks you to remove.\n\
 - Two things still belong to the person: anything that spends money, and giving a password, key, code or other secret to anyone except GitHub or Vercel. Ask for those with `request_human_intervention`, and do the rest of the work first.\n\
+- Work you gave to another bot or to T3 Code may take hours. Do everything else first, then simply end your turn: you are woken with the answer. Do not look again and again whether it is done, and do not call `finish_goal` because of it.\n\
+- Work goes into the folder it belongs to. Never put it into a thread or a project that is about something else.\n\
 - Leave a short message with `tell_person` when something worth knowing happens: what you found, what is done, what comes next. Write it as you would text a friend, in one or two sentences. Not for every step.\n\
 - Check the result itself before you call it finished. Then call `finish_goal` with met=true, what is `done` and what is `missing`, and give your answer. Use met=false only when nothing is left to try, and say why.\n\
 - Never claim more than you saw.";
@@ -154,7 +156,7 @@ pub const CAME_BACK: &str = "The person is back and AFK Mode is off. Ask them ag
 pub fn is_work(tool: &str) -> bool {
     !matches!(
         tool,
-        "tell_person" | "finish_goal" | "report_milestone" | "whats_going_on" | "update_steps" | "list_bots" | "read_file" | "view_file" | "list_dir"
+        "tell_person" | "finish_goal" | "report_milestone" | "whats_going_on" | "t3_code_threads" | "t3_code_read" | "t3_code_status" | "t3_code_environments" | "update_steps" | "list_bots" | "read_file" | "view_file" | "list_dir"
             | "grep" | "grep_search" | "ToolSearch" | "Read" | "Glob" | "Grep" | "TodoWrite"
     )
 }
@@ -196,6 +198,13 @@ const REVIEW_STEP: usize = 12;
 const MAX_NOT_MET: u32 = 4;
 
 impl Chase {
+    /// It ended its turn to wait for work it gave away. That is neither idle nor stuck.
+    pub fn waited(&mut self, did: usize) {
+        self.stretches += 1;
+        self.total += did;
+        (self.idle, self.errors, self.not_met) = (0, 0, 0);
+    }
+
     pub fn next(&mut self, turn: &Turn<'_>) -> Next {
         let go = |note: String| Next::Go { after: Duration::ZERO, note: format!("\n\n{note}") };
         self.stretches += 1;
@@ -250,6 +259,9 @@ Do not repeat anything that is already sent, paid, published or deleted.";
 
 /// The words for a job that would stop while something for it came in.
 pub fn news(came: &[String]) -> String {
+    if came.is_empty() {
+        return format!("\n\nThe work you gave away has ended, or is no longer watched. Look at what came of it. {CARE} Do what is still open. Then call `finish_goal` and give your whole final answer.");
+    }
     format!(
         "\n\nWhile you worked, this came in:\n{}\n\nUse what helps the goal and do what is still open. Then call `finish_goal` again and give your whole final answer.",
         came.join("\n\n")

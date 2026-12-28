@@ -304,10 +304,18 @@
 
 /* The bar only shows how far it is; the sentence above it says so in words. */
 .tm-update-progress {
+  appearance: none;
   width: 100%;
-  height: 6px;
-  accent-color: var(--accent);
+  height: 4px;
+  border: 0;
+  border-radius: 2px;
+  background: var(--rule);
+  overflow: hidden;
 }
+.tm-update-progress::-webkit-progress-bar { background: var(--rule); }
+.tm-update-progress::-webkit-progress-value { background: var(--ink); }
+.tm-update-progress::-moz-progress-bar { background: var(--ink); }
+.tm-update-progress:indeterminate::-moz-progress-bar { background: transparent; }
 
 .tm-setting-meta {
   margin: 4px 0 0;

@@ -235,7 +235,7 @@ pub fn person_asks_for_host_screen(task: &str) -> bool {
     words.iter().enumerate().any(|(i, noun)| {
         let (seen, moved) = match *noun {
             "screen" | "chrome" | "browser" | "monitor" => (true, true),
-            "desktop" | "laptop" | "computer" => (false, true),
+            "desktop" | "laptop" | "computer" | "pc" => (false, true),
             _ => return false,
         };
         let mut start = i;
@@ -243,6 +243,10 @@ pub fn person_asks_for_host_screen(task: &str) -> bool {
         while start > 0 && any(words.get(start - 1), &["own", "real", "actual", "personal", "signed-in", "host", "laptop", "desktop", "main", "google"]) {
             start -= 1;
             own |= any(words.get(start), &["own", "real", "actual", "personal", "signed-in", "host"]);
+        }
+        // "my local pc" is still "my pc", but "the local browser" is nobody's in particular.
+        if start > 1 && words[start - 1] == "local" && words[start - 2] == "my" {
+            start -= 1;
         }
         let mine = start > 0 && words[start - 1] == "my";
         let the = start > 0 && words[start - 1] == "the";
@@ -253,11 +257,15 @@ pub fn person_asks_for_host_screen(task: &str) -> bool {
         if !mine && !own {
             return false;
         }
-        if any(words.get(i + 1), &["extension", "extensions", "plugin", "app", "game", "project", "code", "recording", "recorder", "time", "size"]) {
+        if any(words.get(i + 1), &["extension", "extensions", "plugin", "app", "game", "project", "code", "recording", "recorder", "time", "size", "file", "files", "folder", "folders"]) {
             return false;
         }
         let before = start.checked_sub(1).and_then(|n| words.get(n));
-        let asked = any(before, &["use", "using", "control", "controlling"])
+        let taken = |w: Option<&&str>| any(w, &["use", "using", "control", "controlling", "access", "accessing"]);
+        // "access to my pc", "control of my laptop".
+        let linked = any(before, &["to", "of", "over"]) && taken(start.checked_sub(2).and_then(|n| words.get(n)));
+        let asked = taken(before)
+            || linked
             || (seen && any(before, &["on", "in", "inside", "with", "via", "through", "at", "see"]))
             || (moved && own && any(before, &["on", "in", "inside", "with", "via", "through"]));
         let refused = words[start.saturating_sub(4)..start]
@@ -2269,13 +2277,15 @@ mod tests {
         for yes in [
             "use my screen", "Open it on my screen please", "do this in my Chrome", "reply in my own browser", "use my real desktop",
             "What's on my screen?", "check gmail using my signed-in Chrome", "use my laptop", "do it on the real screen", "in my browser, open the PR",
+            "Please do computer access my pc", "can you access my local pc?", "take control of my computer", "do you have access to my PC",
         ] {
             assert!(person_asks_for_host_screen(yes), "{yes}");
         }
         for no in [
             "save the file to my desktop", "my browser is slow, find out why", "don't use my screen", "Do this without using my chrome", "find a new screen for my laptop",
             "fix the bug in my browser extension", "what is the best computer for my mother", "never open it on my screen", "read the screen", "send my desktop wallpaper",
-            "check my mail", "zip the folder on my desktop",
+            "check my mail", "zip the folder on my desktop", "access my desktop folder", "my pc is slow", "don't access my pc", "find a monitor for my pc",
+            "test it in the local browser",
         ] {
             assert!(!person_asks_for_host_screen(no), "{no}");
         }

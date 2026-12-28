@@ -1486,7 +1486,7 @@ pub(super) async fn delete_computer_session(
 
 pub(super) async fn computer_wayland_connect(State(app): State<Arc<App>>) -> Reply {
     require_computer_use_enabled(&app)?;
-    let status = tokio::task::spawn_blocking(crate::wayland_input::connect)
+    let status = tokio::task::spawn_blocking(|| crate::wayland_input::connect(90))
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
@@ -4941,6 +4941,10 @@ pub(super) async fn os_snapshot(
     State(app): State<Arc<App>>,
     body: Option<Json<OsSnapshotBody>>,
 ) -> Reply {
+    // On Wayland this is the screencast approved for computer control, so it follows that switch.
+    if crate::wayland_input::is_wayland() {
+        require_computer_use_enabled(&app)?;
+    }
     let req = body.map(|b| b.0).unwrap_or_default();
     let mode = req.mode.unwrap_or_else(|| "screen".into());
     let snap = crate::desktop_capture::capture_os_snapshot(

@@ -7189,7 +7189,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
     // Static environment description (no volatile tab count so prefix stays byte-identical).
     let mode_block = if p.computer_desktop_enabled {
         if p.has_virtual {
-            "\n\nENVIRONMENT: Isolated 1920x1080 Virtual Computer (starts on first GUI/browser tool call; supports Virtual Chrome and Linux apps via `computer_act`).".to_string()
+            "\n\nENVIRONMENT: Isolated Virtual Computer, not the person's screen (starts on first GUI/browser call; Virtual Chrome and Linux apps via `computer_act`).".to_string()
         } else if p.ext_ready {
             "\n\nENVIRONMENT: Host Desktop + Chrome Extension connected to user's signed-in Chrome. Use `browser_*` for web tabs (use `browser_upload(path=...)` for uploads instead of OS file pickers; press `Esc` if one opens), and `computer_*` only for native apps.".to_string()
         } else if p.cdp_up {

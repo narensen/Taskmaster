@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const HELPER_SCRIPT: &str = r#"
-import dbus, json, os, shutil, subprocess, sys, time
+import dbus, json, os, shutil, subprocess, sys, time, uuid
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
@@ -30,12 +30,37 @@ _gst_inited = False
 
 TOKEN_PATH = os.environ.get('TM_WAYLAND_TOKEN_PATH', '')
 
+# The dialog only counts while it is open, so it is opened when the person says they are there.
+NEEDS_APPROVAL = (
+    "The person has not allowed Taskmaster to see and control this screen yet. No dialog is open, so there is nothing "
+    "for them to approve until you open it: 1. call `request_human_intervention(category='blocked')` asking them to say when they are at this "
+    "computer; 2. right after they answer, call `computer_screen(ask_permission=true)`. GNOME then shows a Remote Desktop "
+    "dialog for 45 seconds: they click their display card, turn on Allow Remote Interaction, and click Share."
+)
+APP_ID = 'Taskmaster'
+_registered = False
+
+def register_app():
+    """GNOME keeps a grant for one app, and guesses the app from how the process was started. Say it, so
+    a grant holds whether Taskmaster came from its icon, a terminal or a service. Must be this
+    connection's first call to the portal. Older portals, or no launcher entry: keep the guess."""
+    global _registered
+    if _registered:
+        return
+    _registered = True
+    try:
+        portal = bus.get_object('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', introspect=False)
+        dbus.Interface(portal, 'org.freedesktop.host.portal.Registry').Register(APP_ID, dbus.Dictionary({}, signature='sv'))
+    except Exception as exc:
+        print(f'wayland: could not register as {APP_ID}: {exc}', file=sys.stderr)
+
 def ensure_portal():
     global rd, sc
     try:
         bus.start_service_by_name('org.freedesktop.portal.Desktop')
     except Exception:
         pass
+    register_app()
     portal = bus.get_object(
         'org.freedesktop.portal.Desktop',
         '/org/freedesktop/portal/desktop',
@@ -238,10 +263,7 @@ def take_portal_screenshot(fmt='png', wait_ms=0):
             if not res.get('ok'):
                 return {'ok': False, 'error': res.get('error') or 'Wayland session is not connected'}
         else:
-            return {
-                'ok': False,
-                'error': 'Wayland screen capture requires one-time user approval (the GNOME portal flashes and plays a shutter without it). STOP retrying desktop tools (`computer_screen`, `click_text`, `find_text`) and immediately call `request_human_intervention(category="blocked", ...)` telling the user to approve Wayland permission once on /computer.',
-            }
+            return {'ok': False, 'error': NEEDS_APPROVAL}
     # Never minimize or shift the user's window automatically during screen capture.
     if os.environ.get('TASKMASTER_LOWER_OWN_CHAT') == '1':
         lower_own_chat()
@@ -786,9 +808,16 @@ def load_saved():
         obj = json.loads(t)
         if isinstance(obj, dict) and obj.get('kind') == 'restore_data' and isinstance(obj.get('data'), dict):
             return obj
+        if isinstance(obj, dict) and obj.get('kind') == 'restore_token':
+            t = str(obj.get('token') or '')
     except Exception:
         pass
-    return {'kind': 'restore_token', 'token': t}
+    # The portal refuses the whole session over a token that is not a UUID, so asking again is
+    # the only way out of a damaged file. Older versions saved the bare token.
+    try:
+        return {'kind': 'restore_token', 'token': str(uuid.UUID(t))}
+    except ValueError:
+        return None
 
 def save_saved(saved):
     if not TOKEN_PATH or not saved:
@@ -859,7 +888,8 @@ def close_portal_session(path):
     except Exception:
         pass
 
-def connect():
+def connect(wait_sec=45):
+    # A bot's tool call is given up after 60 seconds, so its dialog has to be answered before that.
     global session_handle, stream_id, stream_w, stream_h, cur_x, cur_y
     if session_handle is not None and stream_id is not None:
         return {'ok': True, 'connected': True, 'stream': int(stream_id), 'width': int(stream_w), 'height': int(stream_h)}
@@ -911,7 +941,7 @@ def connect():
     h_start = f'h_start_{tok_suffix}'
     code, res = call_portal(rd.Start, h_start, dbus.ObjectPath(sh), '', {
         'handle_token': dbus.String(h_start),
-    }, timeout_sec=90, watch_dialog=True)
+    }, timeout_sec=wait_sec, watch_dialog=True)
     if code != 0:
         close_portal_session(sh)
         if saved and TOKEN_PATH:
@@ -920,9 +950,9 @@ def connect():
             except Exception:
                 pass
         if code == -2:
-            return {'ok': False, 'error': 'The Remote Desktop dialog closed without a screen selected. Click Grant cursor again, click your display card, turn on "Allow Remote Interaction", then click Share.'}
+            return {'ok': False, 'error': 'The Remote Desktop dialog closed without a screen selected. Ask again, then click your display card, turn on "Allow Remote Interaction", then click Share.'}
         if code < 0:
-            return {'ok': False, 'error': 'Timed out waiting for the Remote Desktop dialog. Click Grant cursor again, click your display card, turn on "Allow Remote Interaction", then click Share.'}
+            return {'ok': False, 'error': 'Timed out waiting for the Remote Desktop dialog. Ask again, then click your display card, turn on "Allow Remote Interaction", then click Share.'}
         return {'ok': False, 'error': 'Remote Desktop permission was cancelled or denied in the system dialog.'}
 
     restore = res.get('restore_data')
@@ -933,6 +963,12 @@ def connect():
         new_tok = res.get('restore_token')
         if new_tok:
             save_saved({'kind': 'restore_token', 'token': str(new_tok)})
+        elif saved:
+            # The portal takes each token once, and gave no other: this one is spent.
+            try:
+                os.remove(TOKEN_PATH)
+            except OSError:
+                pass
 
     # Selecting a monitor is not enough on GNOME: the dialog's "Allow Remote
     # Interaction" switch defaults off, so Share can return devices=0 and the
@@ -940,13 +976,13 @@ def connect():
     devices = int(res.get('devices', 0) or 0)
     if (devices & 3) != 3:
         close_portal_session(sh)
-        return {'ok': False, 'error': 'Screen sharing started without remote control. Click Grant cursor again, click your display card, turn on "Allow Remote Interaction", then click Share.'}
+        return {'ok': False, 'error': 'Screen sharing started without remote control. Ask again, then click your display card, turn on "Allow Remote Interaction", then click Share.'}
 
     _pw_grabber.stop()
     streams = res.get('streams', [])
     if not streams:
         close_portal_session(sh)
-        return {'ok': False, 'error': 'Remote Desktop started with no monitor stream. Click Grant cursor again, click your display card, then click Share.'}
+        return {'ok': False, 'error': 'Remote Desktop started with no monitor stream. Ask again, then click your display card, then click Share.'}
     node_id, props = streams[0]
     size = props.get('size', (0, 0))
     session_handle = dbus.ObjectPath(sh)
@@ -1151,14 +1187,14 @@ def handle(req):
             'has_saved_token': load_saved() is not None,
         }
     if cmd == 'connect':
-        return connect()
+        return connect(int(req.get('wait_sec') or 45))
     if session_handle is None or stream_id is None:
         if load_saved() is not None:
             res = connect()
             if not res.get('ok'):
                 return res
         else:
-            return {'ok': False, 'error': 'Wayland Remote Desktop is not connected yet. STOP retrying desktop actions and call `request_human_intervention(category="blocked", ...)` so the user can approve "Grant Wayland cursor" on the /computer page once.'}
+            return {'ok': False, 'error': NEEDS_APPROVAL}
 
     sw = req.get('screen_w') or 0
     sh = req.get('screen_h') or 0
@@ -1471,11 +1507,12 @@ pub fn status() -> WaylandInputStatus {
     }
 }
 
-pub fn connect() -> Result<WaylandInputStatus> {
+/// Opens GNOME's dialog unless a saved permission makes it unnecessary, and waits `wait_sec` for it.
+pub fn connect(wait_sec: u32) -> Result<WaylandInputStatus> {
     if !is_wayland() {
         bail!("Not running in a Wayland session");
     }
-    let resp = send_req(json!({ "cmd": "connect" }))?;
+    let resp = send_req(json!({ "cmd": "connect", "wait_sec": wait_sec }))?;
     if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let msg = resp
             .get("error")
@@ -1639,5 +1676,51 @@ mod tests {
         assert!(HELPER_SCRIPT.contains("portal_dialog_visible"));
         assert!(HELPER_SCRIPT.contains("watch_dialog=True"));
         assert!(HELPER_SCRIPT.contains("click your display card"));
+    }
+
+    /// A saved permission that is read back wrong locks the person's screen away for good.
+    #[test]
+    fn the_saved_permission_is_read_back_as_it_was_given() {
+        let start = HELPER_SCRIPT.find("def load_saved():").unwrap();
+        let end = HELPER_SCRIPT.find("def restore_data_to_json").unwrap();
+        let script = format!(
+            r#"import json, os, sys, tempfile, uuid
+TOKEN_PATH = os.path.join(tempfile.mkdtemp(), 'token')
+{}
+def raw(text):
+    with open(TOKEN_PATH, 'w') as f:
+        f.write(text)
+    return load_saved()
+token = str(uuid.uuid4())
+want = {{'kind': 'restore_token', 'token': token}}
+save_saved(want)
+assert load_saved() == want, load_saved()
+assert raw(token + '\n') == want, 'older versions saved the bare token'
+data = {{'kind': 'restore_data', 'data': {{'version': 1}}}}
+save_saved(data)
+assert load_saved() == data
+for bad in ('', 'nonsense', '{{"kind":"restore_token"}}', '[1]'):
+    assert raw(bad) is None, bad
+os.remove(TOKEN_PATH)
+os.rmdir(os.path.dirname(TOKEN_PATH))
+"#,
+            &HELPER_SCRIPT[start..end]
+        );
+        let Ok(out) = std::process::Command::new("python3").args(["-c", &script]).output() else {
+            eprintln!("skipped: python3 is not installed");
+            return;
+        };
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A grant belongs to one app. Without a name it is lost whenever Taskmaster is started another way.
+    #[test]
+    fn the_portal_is_told_who_is_asking_before_anything_else() {
+        let ensure = &HELPER_SCRIPT[HELPER_SCRIPT.find("def ensure_portal():").unwrap()..];
+        assert!(ensure.find("register_app()").unwrap() < ensure.find("bus.get_object(").unwrap());
+        assert!(HELPER_SCRIPT.contains("APP_ID = 'Taskmaster'"), "the name of the launcher entry");
+        // A bot's tool call ends at 60 seconds. A dialog that outlives it is answered to nobody.
+        assert!(HELPER_SCRIPT.contains("def connect(wait_sec=45)"));
+        assert!(HELPER_SCRIPT.contains("computer_screen(ask_permission=true)"));
     }
 }

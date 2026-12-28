@@ -453,7 +453,7 @@ impl Evidence {
                     None => t.outbound |= !reads_only(arg("tool")),
                 }
             }
-            "handoff_to_bot" | "t3_code_prompt" | "meet_chat" | "meet_speak" => t.outbound = true,
+            "handoff_to_bot" | "t3_code_prompt" | "t3_code_start" | "t3_code_send" | "t3_code_answer" | "meet_chat" | "meet_speak" => t.outbound = true,
             "computer_act" | "dexter" | "dexter_act" => {
                 t.loose = true;
                 t.outbound |= desktop_leaves(args);

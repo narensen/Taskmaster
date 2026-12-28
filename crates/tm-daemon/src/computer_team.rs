@@ -4185,8 +4185,10 @@ impl ComputerTeamManager {
         let mut bot = bot;
         // Scope only this turn. A T3 request must not fall back to screen,
         // shell or browser control when the connector rejects access.
-        let t3_turn = bot.is_t3_assistant() || task.split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word.eq_ignore_ascii_case("t3") || word.eq_ignore_ascii_case("t3code"));
+        // Only a short request that is about T3 and nothing else: a long job that names it once still
+        // needs its hands.
+        let away = self.get(session_id).is_some_and(|s| s.job.afk);
+        let t3_turn = bot.is_t3_assistant() || !away && t3_only(&task);
         if t3_turn {
             bot.capabilities.retain(|cap| !matches!(cap.as_str(), "computer" | "browser" | "meet" | "team"));
         }
@@ -6003,69 +6005,73 @@ impl SteerAware {
                 return Some(mcp_err(&format!("The user took control and returned it. The pending action was skipped. Inspect the new screen before continuing. User note: {}", decision.note.unwrap_or_default())));
             }
         }
-        let is_t3_prompt = tm_dictionary::strip_dict_prefix(name) == "t3_code_prompt";
+        use crate::t3_code::bot_tools::{self as t3, Act};
+        let t3_act = t3::act(tm_dictionary::strip_dict_prefix(name), args);
         let mut send_args = args.clone();
-        if is_t3_prompt {
+        if let Some(act) = &t3_act {
             if grant.page != "main" {
                 return Some(mcp_err("Only the coordinating bot can send a T3 Code prompt."));
             }
-            let text_arg = |key: &str| {
-                args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-            };
+            let text_arg = |key: &str| t3::text(args, key);
+            let away = self.manager.get(&self.session_id).is_some_and(|s| s.job.afk && !s.wants_say());
+            let thread = text_arg("thread_id");
+            if matches!(act, Act::Stop) && away && !crate::waits::list_waits().iter().any(|w| w.kind == "t3_thread" && Some(&w.target_id) == thread.as_ref()) {
+                return Some(mcp_err("No bot gave that thread its work, so it is the person's own, and they are away. Leave it running and tell them."));
+            }
             // A new thread is approved for a named project, and launched in that same one.
-            let project_line = if text_arg("thread_id").is_some() {
-                String::new()
-            } else {
-                let (named, env_id) = (text_arg("project_path"), text_arg("environment_id"));
+            let place = if matches!(act, Act::Start) {
+                let (named, env_id) = (text_arg("project").or_else(|| text_arg("project_path")), text_arg("environment_id"));
                 let found = tokio::task::spawn_blocking(move || {
                     crate::t3_code::target_project(named.as_deref(), env_id.as_deref(), None)
                 })
                 .await;
                 match found {
                     Ok(Ok(project)) => {
+                        if let Some(all) = send_args.as_object_mut() {
+                            all.remove("project");
+                        }
                         send_args["project_path"] = json!(if project.path.is_empty() { &project.id } else { &project.path });
                         format!("Project: {}\n", project.name)
                     }
                     Ok(Err(err)) => return Some(mcp_err(&format!("{err:#}"))),
                     Err(err) => return Some(mcp_err(&err.to_string())),
                 }
+            } else {
+                let Some(id) = thread.clone() else {
+                    return Some(mcp_err("`thread_id` is required. Find it with `t3_code_threads`."));
+                };
+                let env_id = text_arg("environment_id");
+                let named = { let id = id.clone(); tokio::task::spawn_blocking(move || crate::t3_code::thread_title(&id, env_id.as_deref())).await };
+                format!("Thread: {}\n", named.ok().flatten().unwrap_or(id))
             };
-            let goal_raw = args.get("goal").and_then(Value::as_str).unwrap_or("").trim();
-            let title_label = args
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    args.get("thread_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|tid| format!("Continue thread {tid}"))
-                })
-                .unwrap_or_else(|| {
-                    goal_raw
-                        .lines()
-                        .next()
-                        .unwrap_or("New T3 Code thread")
-                        .chars()
-                        .take(72)
-                        .collect()
-                });
-            let prompt_preview: String = goal_raw.chars().take(600).collect();
-            let instructions = format!(
-                "{project_line}Title: {title_label}\nPrompt: {prompt_preview}"
-            );
-            let away = self.manager.get(&self.session_id).is_some_and(|s| s.job.afk && !s.wants_say());
-            let decision = if away && !crate::afk::holds_secret(goal_raw) {
-                self.manager.went_on(&self.session_id, "Started a coding request in T3 Code");
+            let words = match act {
+                Act::Start | Act::Send => text_arg("goal").or_else(|| text_arg("message")).unwrap_or_default(),
+                Act::Answer => text_arg("answer").unwrap_or_else(|| args["answers"].to_string()),
+                Act::Stop => text_arg("reason").unwrap_or_default(),
+            };
+            let title = if matches!(act, Act::Start) {
+                let title = text_arg("title").unwrap_or_else(|| words.lines().next().unwrap_or("New T3 Code thread").chars().take(72).collect());
+                let model = text_arg("model").map(|m| format!("Model: {m}\n")).unwrap_or_default();
+                format!("Title: {title}\n{model}")
+            } else {
+                String::new()
+            };
+            let (reason, label, done) = match act {
+                Act::Start | Act::Send => ("Allow this coding request to run in T3 Code?", "Prompt", "Started a coding request in T3 Code"),
+                Act::Answer => ("Send this answer to T3 Code?", "Answer", "Answered a question from T3 Code"),
+                Act::Stop => ("Stop the work of this T3 Code thread?", "Why", "Stopped a T3 Code thread"),
+            };
+            let shown: String = words.chars().take(600).collect();
+            let shown = if shown.is_empty() { shown } else { format!("{label}: {shown}") };
+            // Everything that goes out is looked at, not only the goal.
+            let decision = if away && !crate::afk::holds_secret(&args.to_string()) {
+                self.manager.went_on(&self.session_id, done);
                 HandoffDecision { resume: true, note: Some("Allow once".into()) }
             } else { self.manager.ask_person(&self.session_id, "main", HumanHandoffPrompt {
                 agent_name: "T3 Code".into(),
                 category: "confirmation".into(),
-                reason: "Allow this coding request to run in T3 Code?".into(),
-                instructions,
+                reason: reason.into(),
+                instructions: format!("{place}{title}{shown}"),
                 options: vec!["Allow once".into(), "Deny".into()],
             }).await };
             if !decision.resume || decision.note.as_deref() != Some("Allow once") {
@@ -6091,7 +6097,7 @@ impl SteerAware {
         {
             content.push(json!({ "type": "text", "text": note }));
         }
-        if is_t3_prompt
+        if let Some(act) = &t3_act
             && out.get("isError").and_then(Value::as_bool) != Some(true)
             && let Some(text) = out.pointer("/content/0/text").and_then(Value::as_str)
             && let Ok(parsed) = serde_json::from_str::<Value>(text)
@@ -6107,23 +6113,11 @@ impl SteerAware {
                 .get(&self.session_id)
                 .map(|s| s.bot_id)
                 .unwrap_or_else(|| crate::bots::DEFAULT_BOT_ID.to_string());
-            let title = args
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    args.get("goal")
-                        .and_then(Value::as_str)
-                        .unwrap_or(tid)
-                        .lines()
-                        .next()
-                        .unwrap_or(tid)
-                        .chars()
-                        .take(72)
-                        .collect()
-                });
+            let title = ["title", "goal", "message"]
+                .iter()
+                .find_map(|key| t3::text(args, key))
+                .and_then(|t| t.lines().next().map(|l| l.chars().take(72).collect::<String>()))
+                .unwrap_or_else(|| tid.to_string());
             let link = parsed
                 .get("link")
                 .and_then(Value::as_str)
@@ -6134,16 +6128,23 @@ impl SteerAware {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let _ = crate::waits::register_wait(crate::waits::NewWait {
-                bot_id,
-                session_id: self.session_id.clone(),
-                kind: "t3_thread".into(),
-                target_id: tid.to_string(),
-                environment_id: env_id,
-                title,
-                link,
-                deadline: None,
-            });
+            if matches!(act, Act::Stop) {
+                // Nobody waits for work that was called off.
+                for wait in crate::waits::list_waits().iter().filter(|w| w.kind == "t3_thread" && w.target_id == tid && w.is_open()) {
+                    let _ = crate::waits::cancel_wait(&wait.id);
+                }
+            } else {
+                let _ = crate::waits::register_wait(crate::waits::NewWait {
+                    bot_id,
+                    session_id: self.session_id.clone(),
+                    kind: "t3_thread".into(),
+                    target_id: tid.to_string(),
+                    environment_id: env_id,
+                    title,
+                    link,
+                    deadline: None,
+                });
+            }
         }
         if let Some((browser, gate)) = &self.guard {
             gate.evidence.note(tool, args, &out);
@@ -7239,7 +7240,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
     tools.push_str(custom_mcp_doc);
 
     let t3_code_doc = if p.t3_enabled {
-        "\n- T3 Code: use only `t3_code_*` MCP tools (never shell/creds/web; `t3_code_status` only for connection checks; if unauthorized direct user to Devices -> T3 Code MCP). Call `t3_code_prompt` directly (single approval card + auto-wait; omit `project_path` for last project). For \"tell me when X finishes\", use `computer_schedule(action='wait_for', kind='t3_thread')`. Format threads as `[title](link)` with plain status."
+        crate::t3_code::bot_tools::GUIDE
     } else {
         ""
     };
@@ -7635,6 +7636,11 @@ fn resolve_handoff_agent(mgr: &ComputerTeamManager, sid: &str, agent_page: &str)
     } else {
         ("worker".to_string(), "Specialist Agent".to_string())
     }
+}
+
+fn t3_only(task: &str) -> bool {
+    let words: Vec<&str> = task.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.len() <= 25 && words.iter().any(|w| w.eq_ignore_ascii_case("t3") || w.eq_ignore_ascii_case("t3code"))
 }
 
 pub(crate) fn normalize_tool_name(name: &str) -> &str {
@@ -8491,7 +8497,7 @@ fn goal_check(task: &str, steps: &[ComputerStep]) -> ComputerVerification {
 /// unfinished can be asked for again, a message that went out twice cannot be taken back.
 fn may_have_sent(task: &str, steps: &[ComputerStep], evidence: &crate::outcome::Evidence) -> bool {
     evidence.may_have_left()
-        || steps.iter().any(|step| normalize_tool_name(&step.tool) == "t3_code_prompt")
+        || steps.iter().any(|step| crate::t3_code::bot_tools::gives_work(normalize_tool_name(&step.tool)))
         || (requests_delivery(&task.to_ascii_lowercase()) && compute_verification(task, steps).action_count > 0)
 }
 
@@ -10443,14 +10449,55 @@ for line in sys.stdin:
             let (out, ()) = tokio::join!(biased;
                 wrapped.call(&grant, "t3_code_prompt", &args),
                 async {
-                    let handoff = manager.get("t3-confirm").unwrap().handoff.unwrap();
+                    let handoff = loop {
+                        match manager.get("t3-confirm").unwrap().handoff {
+                            Some(card) => break card,
+                            None => tokio::time::sleep(Duration::from_millis(5)).await,
+                        }
+                    };
                     assert!(handoff.instructions.contains("review fixture"));
                     assert!(manager.resume_handoff("t3-confirm", Some(choice.into())));
                 }
             );
             assert_eq!(out.unwrap().to_string().contains("dispatched"), choice == "Allow once");
         }
+        // Each tool that changes something asks; words, answers and a stop are shown for what they are.
+        for (tool, args, shown) in [
+            ("t3_code_send", json!({"thread_id": "th-1", "message": "review fixture"}), "review fixture"),
+            ("t3_code_answer", json!({"thread_id": "th-1", "answers": {"q": "Blue"}}), "Blue"),
+            ("t3_code_stop", json!({"thread_id": "th-1", "reason": "wrong folder"}), "wrong folder"),
+        ] {
+            let (out, ()) = tokio::join!(biased;
+                wrapped.call(&grant, tool, &args),
+                async {
+                    let handoff = loop {
+                        match manager.get("t3-confirm").unwrap().handoff {
+                            Some(card) => break card,
+                            None => tokio::time::sleep(Duration::from_millis(5)).await,
+                        }
+                    };
+                    assert!(handoff.instructions.contains(shown) && handoff.instructions.contains("Thread: th-1"), "{}", handoff.instructions);
+                    assert!(manager.resume_handoff("t3-confirm", Some("Deny".into())));
+                }
+            );
+            assert!(!out.unwrap().to_string().contains("dispatched"));
+        }
+        // Away: it may answer by itself, but never stop a thread that no bot gave work to.
+        manager.update_session("t3-confirm", |s| s.job.afk = true);
+        let path = std::env::temp_dir().join(format!("tm-t3-stop-{}.json", crate::secret::random_hex(4).unwrap()));
+        let theirs = crate::waits::with_test_waits_path(Some(path), || {
+            futures_util::FutureExt::now_or_never(wrapped.call(&grant, "t3_code_stop", &json!({"thread_id": "th-theirs"})))
+        });
+        assert!(theirs.flatten().unwrap().to_string().contains("Leave it running"));
+        assert!(wrapped.call(&grant, "t3_code_answer", &json!({"thread_id": "th-1", "answer": "Blue"})).await.unwrap().to_string().contains("dispatched"));
         worker.abort();
+    }
+
+    #[test]
+    fn a_long_job_that_names_t3_keeps_its_hands() {
+        assert!(t3_only("ask T3 what is running"));
+        assert!(!t3_only("open my browser"));
+        assert!(!t3_only(&format!("Build the game with T3 Code {}", "and check it in the browser ".repeat(6))));
     }
 
     #[tokio::test]

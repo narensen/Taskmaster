@@ -5,7 +5,10 @@
 //! threads via T3 Code's Streamable HTTP MCP endpoint (`http://127.0.0.1:3773/mcp`),
 //! read thread progress, and list linked remote environments (e.g. Oracle / VMware).
 
+pub(crate) mod bot_tools;
 pub mod oauth;
+
+pub use bot_tools::T3CodeTools;
 
 use std::error::Error as _;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -112,14 +115,15 @@ pub struct T3CodeStatus {
     pub projects: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct T3PromptRequest {
+    #[serde(alias = "message")]
     pub goal: String,
     #[serde(default)]
     pub thread_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "when")]
     pub send_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "project")]
     pub project_path: Option<String>,
     #[serde(default)]
     pub context: Option<String>,
@@ -133,6 +137,11 @@ pub struct T3PromptRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// A separate git worktree for the new thread.
+    #[serde(default)]
+    pub own_copy: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -464,7 +473,9 @@ pub fn status(current_project: Option<&Path>) -> T3CodeStatus {
 pub fn craft_t3_prompt(req: &T3PromptRequest, default_project: Option<&Path>) -> String {
     let mut lines = Vec::new();
     lines.push(req.goal.trim().to_string());
-    if let Some(proj) = req
+    // A thread that exists knows its own folder and rules; naming ours would send it elsewhere.
+    let goes_on = req.thread_id.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if !goes_on && let Some(proj) = req
         .project_path
         .as_deref()
         .map(str::trim)
@@ -485,8 +496,11 @@ pub fn craft_t3_prompt(req: &T3PromptRequest, default_project: Option<&Path>) ->
             .join("\n");
         lines.push(format!("\nRelevant files:\n{list}"));
     }
+    if goes_on {
+        return lines.join("\n");
+    }
     lines.push(
-        "\nExpectations:\n- Inspect the existing code before editing.\n- Keep changes minimal, clean, and well-tested.\n- Run typecheck/lint/tests for what you changed and summarize the diff."
+        "\nExpectations:\n- Inspect the existing code before editing.\n- Keep changes minimal, clean, and well-tested.\n- Run typecheck/lint/tests for what you changed and summarize the diff.\n- End with what is done, how you checked it, and what is missing."
             .to_string(),
     );
     lines.join("\n")
@@ -584,7 +598,8 @@ fn rpc(agent: &ureq::Agent, cfg: &T3CodeConfig, session: Option<&Session>, id: u
     let next = response.header("mcp-session-id").map(str::to_owned);
     let mut val = parse_mcp_http_response(&response.into_string()?)?;
     if val["jsonrpc"] != "2.0" || val["id"] != id || !val["result"].is_object() || val.get("error").is_some() {
-        bail!("T3 Code returned an invalid or failed MCP response.");
+        let why = val["error"]["message"].as_str().map(|m| format!(" It said: {}", crate::secrets::redact_text(m).chars().take(300).collect::<String>()));
+        bail!("T3 Code returned an invalid or failed MCP response.{}", why.unwrap_or_default());
     }
     Ok((next, val["result"].take()))
 }
@@ -625,14 +640,35 @@ fn call_with_config_timeout(
     let (session, _) = initialize(&agent, cfg)?;
     let (_, result) = rpc(&agent, cfg, Some(&session), 2, "tools/call", json!({ "name": name, "arguments": arguments }))?;
     if result["isError"] == true || result["ok"] == false {
-        let why = extract_mcp_payload(&result)["message"].as_str().map(|m| crate::secrets::redact_text(m).chars().take(300).collect::<String>());
-        bail!("{REJECTED}{}", why.map(|w| format!(" It said: {w}")).unwrap_or_default());
+        let said = extract_mcp_payload(&result);
+        let why = said["message"].as_str().map(|m| crate::secrets::redact_text(m).chars().take(300).collect::<String>());
+        return Err(Refused { code: said["code"].as_str().unwrap_or_default().to_string(), why }.into());
     }
     Ok(result)
 }
 
 /// T3 Code answered, and the answer was no. Nothing was started.
 const REJECTED: &str = "T3 Code rejected the requested tool call.";
+
+#[derive(Debug)]
+struct Refused {
+    code: String,
+    why: Option<String>,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(REJECTED)?;
+        self.why.as_ref().map_or(Ok(()), |why| write!(f, " It said: {why}"))
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// T3 Code answered that it has no such thread.
+pub(crate) fn is_gone(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Refused>().is_some_and(|r| r.code == "thread_not_found")
+}
 
 fn extract_mcp_payload(raw: &Value) -> Value {
     let text_blob = raw
@@ -780,9 +816,11 @@ fn add_project(cfg: &T3CodeConfig, folder: &T3Project) -> Result<String> {
 }
 
 /// The model of a new thread. T3 Code wants one named when the project has no default, so without a wish
-/// it is the one last used there, or last used anywhere. At most two reads per launch.
-fn model_selection(cfg: &T3CodeConfig, wish: Option<&str>, project: Option<&str>, environment_id: Option<&str>) -> Option<Value> {
-    let wish = wish.map(str::trim).filter(|m| !m.is_empty());
+/// it is the one last used there, or last used anywhere. A wish may be loose ("opus", "codex"). At most
+/// two reads per launch.
+fn model_selection(cfg: &T3CodeConfig, wish: Option<&str>, effort: Option<&str>, project: Option<&str>, environment_id: Option<&str>) -> Result<Option<Value>> {
+    let said = |s: Option<&str>| s.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+    let (wish, effort) = (said(wish), said(effort));
     let mut args = json!({ "limit": 30, "allProjects": true });
     if let Some(env) = environment_id.filter(|s| !s.trim().is_empty()) {
         args["environmentId"] = json!(env);
@@ -790,18 +828,54 @@ fn model_selection(cfg: &T3CodeConfig, wish: Option<&str>, project: Option<&str>
     let used = read_tool_with_config(cfg, "t3_thread_list", args).map(|raw| extract_mcp_payload(&raw)).unwrap_or_default();
     let threads = used["threads"].as_array().map(Vec::as_slice).unwrap_or_default();
     let of = |t: &Value| Some(json!({ "instanceId": t["providerInstanceId"].as_str()?, "model": t["model"].as_str()? }));
-    let fits = |t: &&Value| wish.is_none_or(|w| t["model"] == w);
+    let fits = |t: &&Value| wish.as_deref().is_none_or(|w| t["model"] == w);
     let here = threads.iter().filter(fits).filter(|t| project.is_some() && t["projectId"].as_str() == project).find_map(of);
-    here.or_else(|| threads.iter().filter(fits).find_map(of)).or_else(|| {
-        let wish = wish?;
-        let raw = read_tool_with_config(cfg, "orchestrator_capabilities", json!({})).ok()?;
-        let all = extract_mcp_payload(&raw);
-        let owner = all["providers"].as_array()?.iter().find(|p| p["models"].as_array().is_some_and(|m| m.iter().any(|m| m["id"] == wish)));
-        Some(match owner.and_then(|p| p["providerInstanceId"].as_str()) {
-            Some(instance) => json!({ "instanceId": instance, "model": wish }),
-            None => json!({ "model": wish }),
-        })
-    })
+    let known = here.or_else(|| threads.iter().filter(fits).find_map(of));
+    if effort.is_none() && (known.is_some() || wish.is_none()) {
+        return Ok(known);
+    }
+    let Ok(all) = read_tool_with_config(cfg, "orchestrator_capabilities", json!({})).map(|raw| extract_mcp_payload(&raw)) else {
+        return Ok(known.or_else(|| wish.map(|w| json!({ "model": w }))));
+    };
+    let offers: Vec<(&Value, &Value)> = all["providers"].as_array().into_iter().flatten()
+        .filter(|p| p["constraints"].as_array().is_none_or(Vec::is_empty))
+        .flat_map(|p| p["models"].as_array().into_iter().flatten().map(move |m| (p, m)))
+        .collect();
+    let words = |s: &str| s.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let found = match (&known, &wish) {
+        (Some(k), _) => offers.iter().find(|(p, m)| p["providerInstanceId"] == k["instanceId"] && m["id"] == k["model"]),
+        (None, Some(w)) => offers.iter().find(|(_, m)| m["id"] == w.as_str()).or_else(|| {
+            let want = words(w);
+            offers.iter().find(|(p, m)| {
+                let has = words(&format!("{} {} {} {}", m["id"].as_str().unwrap_or(""), m["label"].as_str().unwrap_or(""), p["displayName"].as_str().unwrap_or(""), p["providerInstanceId"].as_str().unwrap_or("")));
+                !want.is_empty() && want.iter().all(|w| has.contains(w))
+            })
+        }),
+        _ => None,
+    };
+    let Some((provider, model)) = found else {
+        if known.is_some() {
+            return Ok(known);
+        }
+        let some: Vec<&str> = offers.iter().filter_map(|(_, m)| m["id"].as_str()).take(10).collect();
+        // T3 Code lists only a part of its models, so an exact name it left out is still tried.
+        return match wish {
+            Some(w) if w.contains(['-', '/']) => Ok(Some(json!({ "model": w }))),
+            Some(w) => bail!("T3 Code has no model like `{w}`. It has: {}.", some.join(", ")),
+            None => Ok(None),
+        };
+    };
+    let mut out = json!({ "instanceId": provider["providerInstanceId"], "model": model["id"] });
+    if let Some(effort) = effort {
+        let level = effort.to_ascii_lowercase();
+        let option = model["options"].as_array().into_iter().flatten().find(|o| matches!(o["id"].as_str(), Some("effort" | "reasoningEffort")));
+        let values: Vec<&str> = option.and_then(|o| o["values"].as_array()).into_iter().flatten().filter_map(Value::as_str).collect();
+        if !values.contains(&level.as_str()) {
+            bail!("{} has no effort `{effort}`. {}", model["id"].as_str().unwrap_or("That model"), if values.is_empty() { "Leave `effort` out.".to_string() } else { format!("It has: {}.", values.join(", ")) });
+        }
+        out["options"] = json!({ option.and_then(|o| o["id"].as_str()).unwrap_or("effort"): level });
+    }
+    Ok(Some(out))
 }
 
 /// Match a T3 Code project by id or exact path, then exact name, then unique partial name.
@@ -1181,13 +1255,13 @@ pub(crate) fn dispatch_prompt_with_config(
     if has_idempotency {
         launch_args["clientRequestId"] = json!(client_request_id);
     }
-    if let Some(ws) = req.workspace_strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ws) = req.workspace_strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()).or(req.own_copy.then_some("worktree")) {
         launch_args["workspaceStrategy"] = json!({ "type": ws });
     }
     if let Some(env_id) = req.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
         launch_args["environmentId"] = json!(env_id);
     }
-    if let Some(selection) = model_selection(cfg, req.model.as_deref(), resolved_pid.as_deref(), req.environment_id.as_deref()) {
+    if let Some(selection) = model_selection(cfg, req.model.as_deref(), req.effort.as_deref(), resolved_pid.as_deref(), req.environment_id.as_deref())? {
         launch_args["modelSelection"] = selection;
     }
 
@@ -1407,6 +1481,19 @@ pub fn read_thread(thread_id: &str, environment_id: Option<&str>) -> Result<Valu
     read_tool("t3_thread_read", args)
 }
 
+/// The name the person knows a thread by, for the card that asks them about it.
+pub(crate) fn thread_title(thread_id: &str, environment_id: Option<&str>) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let mut args = json!({ "threadId": thread_id, "limit": 1, "maxCharsPerItem": 1 });
+    if let Some(env_id) = environment_id.filter(|s| !s.trim().is_empty()) {
+        args["environmentId"] = json!(env_id);
+    }
+    let got = extract_mcp_payload(&read_tool("t3_thread_read", args).ok()?);
+    got.pointer("/thread/title").and_then(Value::as_str).map(|t| t.chars().take(120).collect())
+}
+
 /// Probe a T3 Code thread once for the daemon wait loop.
 pub fn probe_thread(thread_id: &str, environment_id: Option<&str>) -> crate::waits::ProbeResult {
     probe_thread_with_config(&load_config(), thread_id, environment_id)
@@ -1423,6 +1510,14 @@ pub(crate) fn probe_thread_with_config(
     }
     let raw = match read_tool_with_config(cfg, "t3_thread_read", args) {
         Ok(v) => v,
+        // Deleted in T3 Code: it will never end, so whoever waits for it is told now.
+        Err(err) if is_gone(&err) => {
+            return crate::waits::ProbeResult::Failed {
+                state: "removed".into(),
+                last_message: Some("That thread was removed from T3 Code.".into()),
+                link: None,
+            };
+        }
         Err(err) => {
             return crate::waits::ProbeResult::Unreachable {
                 reason: format!("{err:#}"),
@@ -1673,141 +1768,6 @@ pub fn workspace_reply() -> Result<String> {
     Ok(reply)
 }
 
-/// Built-in MCP toolset giving Taskmaster Bots native T3 Code discovery, prompt crafting,
-/// thread launching, and remote environment (Oracle/VMware) listing.
-pub struct T3CodeTools {
-    default_project: PathBuf,
-}
-
-impl T3CodeTools {
-    pub fn new(default_project: PathBuf) -> Self {
-        Self { default_project }
-    }
-}
-
-#[async_trait::async_trait]
-impl Extension for T3CodeTools {
-    fn tools(&self, grant: &Grant) -> Vec<Value> {
-        if grant.page != "main" {
-            return Vec::new();
-        }
-        vec![
-            json!({
-                "name": "t3_code_status",
-                "description": "Check whether T3 Code is installed and its local MCP server is reachable, and list local git repositories.",
-                "inputSchema": { "type": "object", "properties": {} }
-            }),
-            json!({
-                "name": "t3_code_threads",
-                "description": "List or search previous T3 Code threads so you can inspect prior work or select an existing thread to continue via `t3_code_prompt(thread_id=...)`.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Optional search query to find matching previous threads" },
-                        "project_path": { "type": "string", "description": "Optional repo path to filter threads by project" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max threads to return (default 15)" },
-                        "environment_id": { "type": "string", "description": "Optional remote environment ID" }
-                    }
-                }
-            }),
-            json!({
-                "name": "t3_code_prompt",
-                "description": "Craft a clean engineering prompt and either continue a selected previous T3 Code thread (when `thread_id` is passed via `t3_thread_send`) OR launch a new coding thread (`t3_thread_launch`). Works from desktop, voice, and phone.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["goal"],
-                    "properties": {
-                        "goal": { "type": "string", "description": "Clear coding task, follow-up, or bug fix for T3 Code" },
-                        "thread_id": { "type": "string", "description": "Optional existing T3 Code thread ID (from `t3_code_threads`) to continue working inside that selected thread" },
-                        "send_mode": { "type": "string", "enum": ["auto", "queue", "steer", "restart"], "description": "How to deliver into an existing thread when `thread_id` is set (default `auto`)" },
-                        "project_path": { "type": "string", "description": "Absolute path of the folder the work belongs in. A folder T3 Code does not know yet is added as a new project. Without it the last used project is taken, so always name it when the work is about another one" },
-                        "context": { "type": "string", "description": "Extra background, constraints, or user requirements" },
-                        "files": { "type": "array", "items": { "type": "string" }, "description": "Optional list of relevant file paths" },
-                        "workspace_strategy": { "type": "string", "description": "Optional T3 Code workspace strategy (e.g. worktree)" },
-                        "environment_id": { "type": "string", "description": "Optional linked remote environment ID (e.g. Oracle/VMware host)" },
-                        "model": { "type": "string", "description": "Optional model override for the T3 Code thread" },
-                        "title": { "type": "string", "description": "Optional short title for a new T3 Code thread" }
-                    }
-                }
-            }),
-            json!({
-                "name": "t3_code_read",
-                "description": "Read the latest status and messages of a T3 Code thread by thread_id.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["thread_id"],
-                    "properties": {
-                        "thread_id": { "type": "string", "description": "T3 Code thread ID" },
-                        "environment_id": { "type": "string", "description": "Optional remote environment ID" }
-                    }
-                }
-            }),
-            json!({
-                "name": "t3_code_environments",
-                "description": "List linked T3 Code environments (local machine and remote Oracle/VMware/VPS hosts).",
-                "inputSchema": { "type": "object", "properties": {} }
-            }),
-        ]
-    }
-
-    async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
-        if grant.page != "main" { return None; }
-        let stripped = tm_dictionary::strip_dict_prefix(name);
-        let default_project = self.default_project.clone();
-        let args_owned = args.clone();
-        let res: Result<Value> = match stripped {
-            "t3_code_status" => tokio::task::spawn_blocking(move || {
-                sync_mcp_capabilities()?;
-                Ok(serde_json::to_value(status(Some(&default_project)))?)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))),
-            "t3_code_threads" => tokio::task::spawn_blocking(move || {
-                let query = args_owned.get("query").and_then(Value::as_str);
-                let proj = args_owned.get("project_path").and_then(Value::as_str);
-                let lim = args_owned.get("limit").and_then(Value::as_u64).unwrap_or(15) as u32;
-                let env_id = args_owned.get("environment_id").and_then(Value::as_str);
-                list_threads(proj, query, lim, env_id)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))),
-            "t3_code_prompt" => tokio::task::spawn_blocking(move || {
-                let req: T3PromptRequest = serde_json::from_value(args_owned)
-                    .context("invalid arguments for t3_code_prompt")?;
-                let out = dispatch_prompt(&req, Some(&default_project))?;
-                Ok(serde_json::to_value(out)?)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))),
-            "t3_code_read" => tokio::task::spawn_blocking(move || {
-                let tid = args_owned
-                    .get("thread_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .context("`thread_id` is required")?;
-                let env_id = args_owned.get("environment_id").and_then(Value::as_str);
-                read_thread(tid, env_id)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))),
-            "t3_code_environments" => tokio::task::spawn_blocking(list_environments)
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))),
-            _ => return None,
-        };
-        Some(match res {
-            Ok(val) => json!({
-                "content": [{ "type": "text", "text": val.to_string() }]
-            }),
-            Err(err) => json!({
-                "isError": true,
-                "content": [{ "type": "text", "text": format!("{err:#}") }]
-            }),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1861,7 +1821,7 @@ mod tests {
             workspace_strategy: None,
             environment_id: None,
             model: None,
-            title: None,
+            title: None, ..Default::default()
         };
         let prompt = craft_t3_prompt(&req, None);
         assert!(prompt.contains("Fix the OAuth redirect loop"));
@@ -1992,7 +1952,7 @@ mod tests {
             workspace_strategy: None,
             environment_id: None,
             model: None,
-            title: Some("Fix flaky test".into()),
+            title: Some("Fix flaky test".into()), ..Default::default()
         };
 
         let res = tokio::task::spawn_blocking(move || {
@@ -2061,7 +2021,7 @@ mod tests {
             let cfg = T3CodeConfig { endpoint: endpoint.clone(), cached_tools, ..Default::default() };
             let req = T3PromptRequest {
                 goal: "Go".into(), thread_id: None, send_mode: None, project_path: Some(project.into()), context: None, files: vec![],
-                workspace_strategy: None, environment_id: None, model: model.map(Into::into), title: Some(title.into()),
+                workspace_strategy: None, environment_id: None, model: model.map(Into::into), title: Some(title.into()), ..Default::default()
             };
             tokio::task::spawn_blocking(move || dispatch_prompt_with_config(&cfg, &req, None, Duration::from_secs(5), 3, Duration::from_secs(5)))
         };
@@ -2152,7 +2112,7 @@ mod tests {
             workspace_strategy: None,
             environment_id: None,
             model: None,
-            title: Some("Add metric".into()),
+            title: Some("Add metric".into()), ..Default::default()
         };
 
         // Case 1: clientRequestId supported -> retries once with the EXACT same key.

@@ -12,20 +12,20 @@ const bots = [
 /** The page as the Android app holds it. `answer` stands in for the computer and `calls` keeps what it was asked. */
 async function phone(page: Page, sessions: Row[], answer: Record<string, (...args: never[]) => unknown> = {}, reducedMotion: "reduce" | "no-preference" = "reduce", home = true, host: Row = {}) {
   const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
-  const calls: { action: string; args: unknown[] }[] = [];
+  const calls: { action: string; args: unknown[]; id?: number }[] = [];
   const state: { sessions: Row[]; online: boolean; down: boolean } = { sessions, online: true, down: false };
   await page.setViewportSize({ width: 390, height: 800 });
   await page.emulateMedia({ reducedMotion });
   await page.exposeFunction("fromPhone", async (raw: string) => {
     const { id, action, args } = JSON.parse(raw);
-    calls.push({ action, args });
+    calls.push({ action, args, id });
     if (!id) return;
     let value: unknown = null;
     let error: string | undefined;
     try {
       if (state.down) throw Error("Network request failed");
       value = action === "cloudWorkspace" ? { name: "Laptop", route: "direct", online: state.online, current: state.online, synced: Date.now(), seen: Date.now(), bots, sessions: state.sessions }
-        : answer[action] ? answer[action](...(args as never[])) : null;
+        : answer[action] ? await answer[action](...(args as never[])) : null;
     } catch (e) {
       error = (e as Error).message;
     }
@@ -46,7 +46,9 @@ async function phone(page: Page, sessions: Row[], answer: Record<string, (...arg
   const of = (action: string) => calls.filter((c) => c.action === action).map((c) => c.args);
   /** Asks the computer again, as coming back to the app does. */
   const again = () => page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
-  return { of, state, errors, again, open: () => page.getByRole("button", { name: /^Chat with Scout/ }).click() };
+  /** How far the files are, as the app tells it. */
+  const part = (n: number, much: number) => page.evaluate(([id, m]) => window.tmPart?.(id!, m!), [calls.filter((c) => c.action === "sendFile")[n]!.id!, much]);
+  return { of, state, errors, part, again, open: () => page.getByRole("button", { name: /^Chat with Scout/ }).click() };
 }
 const turn = (id: string, extra: Row = {}): Row => ({ id, bot_id: "tester", bot_name: "Scout", task: "Read the news from three papers", status: "done", created_at: now() - 60, step_count: 4, origin: "user", ...extra });
 
@@ -278,7 +280,7 @@ test("the islands stop drawing while the app is in the background", async ({ pag
   await expect(page.locator(".ph-stage canvas.is-warm")).toBeVisible({ timeout: 12000 });
   await drawsMore();
   // The stills for the list are taken once, on their own.
-  await page.waitForFunction(() => localStorage.getItem("taskmaster.stills.2"), null, { timeout: 15000 });
+  await page.waitForFunction(() => localStorage.getItem("taskmaster.stills.phone.3"), null, { timeout: 15000 });
   await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
   const was = await drawn();
   await page.waitForTimeout(700);
@@ -521,7 +523,10 @@ test("the phone gets each bot's face once, for notifications and calls", async (
   for (const f of faces) {
     expect(f.colour).toMatch(/^#[0-9a-f]{6}$/i);
     expect(f.picture).toMatch(/^data:image\/png;base64,.{800,}/);
-    expect((f.picture as string).length).toBeLessThan(400_000);
+    expect((f.picture as string).length).toBeLessThan(2_000_000);
+    // Sharp where it fills the call screen.
+    const [w, h] = [16, 20].map((at) => Buffer.from((f.picture as string).split(",")[1]!, "base64").readUInt32BE(at));
+    expect([w, h]).toEqual([640, 640]);
   }
   if (process.env.TM_SHOTS) for (const f of faces) writeFileSync(process.env.TM_SHOTS + "/face-" + f.bot + ".png", Buffer.from((f.picture as string).split(",")[1]!, "base64"));
   await page.reload();
@@ -555,4 +560,119 @@ test("the app can be asked for a new version, and shows how it arrives or why no
   await expect(page.getByText("Installing. The app closes when it’s done.")).toBeVisible();
   expect(p.of("installUpdate")).toHaveLength(1);
   expect(p.errors).toEqual([]);
+});
+
+const PHOTO = { name: "garden.png", mimeType: "image/png", buffer: Buffer.from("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", "base64") };
+const PAPER = { name: "plan.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4 plan") };
+
+test("files go to the computer side by side, show how far they are, and the words wait for them", async ({ page }) => {
+  const free: Record<string, (id: string | Error) => void> = {};
+  const p = await phone(page, [turn("one")], {
+    sendFile: (name: string) => new Promise((ok, no) => { free[name] = (id) => (typeof id === "string" ? ok({ id, title: name }) : no(id)); }),
+    startComputerSession: (req: Row) => turn("two", { task: req.task, status: "running", created_at: now() }),
+  }, "no-preference");
+  await p.open();
+  await page.locator(".ph-attach input").setInputFiles([PHOTO, PAPER]);
+  // Both are under way at once, and the slow one holds up nobody.
+  await expect.poll(() => p.of("sendFile").length).toBe(2);
+  const tiles = page.locator(".cloud-composer .ph-tile");
+  await expect(tiles).toHaveCount(2);
+  const names = p.of("sendFile").map((a) => String(a[0]));
+  await p.part(names.indexOf("garden.png"), 0.42);
+  await expect(page.getByRole("progressbar", { name: "Sending garden.png" })).toHaveAttribute("aria-valuenow", "42");
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: process.env.TM_SHOTS ? process.env.TM_SHOTS + "/files.png" : "test-results/files.png" });
+  await page.getByLabel("Task", { exact: true }).fill("Plan the garden");
+  await page.getByLabel("Send task").click();
+  await expect(page.locator(".is-sending")).toContainText("Plan the garden");
+  await expect(page.locator(".is-sending .ph-tile")).toHaveCount(2);
+  expect(p.of("startComputerSession")).toEqual([]);
+  free["garden.png"]!("doc-1");
+  await expect(page.locator(".is-sending .ph-tile[data-state=there]")).toHaveCount(1);
+  await page.screenshot({ path: process.env.TM_SHOTS ? process.env.TM_SHOTS + "/files-sending.png" : "test-results/files-sending.png" });
+  expect(p.of("startComputerSession")).toEqual([]);
+  free["plan.pdf"]!("doc-2");
+  await expect.poll(() => p.of("startComputerSession").length).toBe(1);
+  expect(p.of("startComputerSession")[0]![0]).toMatchObject({ task: "Plan the garden", attachments: ["doc-1", "doc-2"] });
+  await expect(page.locator(".ph-tile")).toHaveCount(0);
+  expect(p.errors).toEqual([]);
+});
+
+test("a file that is too big says so and is not offered again", async ({ page }) => {
+  const p = await phone(page, [turn("one")]);
+  await p.open();
+  await page.locator(".ph-attach input").setInputFiles([{ name: "film.pdf", mimeType: "application/pdf", buffer: Buffer.alloc(8 * 1024 * 1024 + 1) }]);
+  await expect(page.locator(".ph-files [role=alert]")).toContainText("over 8 MB");
+  await expect(page.locator(".ph-tile-name")).toHaveText("Too big");
+  await expect(page.getByRole("button", { name: "Send film.pdf again" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Remove film.pdf" }).click();
+  await expect(page.locator(".ph-tile")).toHaveCount(0);
+  expect(p.of("sendFile")).toEqual([]);
+});
+
+test("a file that could not be sent says so, keeps the words, and goes again on a tap", async ({ page }) => {
+  let broken = true;
+  const p = await phone(page, [turn("one")], {
+    sendFile: () => { if (broken) throw Error("The connection broke on the way. Try again."); return { id: "doc-9", title: "plan.pdf" }; },
+    startComputerSession: (req: Row) => turn("two", { task: req.task, status: "running", created_at: now() }),
+  });
+  await p.open();
+  await page.locator(".ph-attach input").setInputFiles([PAPER]);
+  await expect(page.locator(".ph-files [role=alert]")).toContainText("The connection broke");
+  await page.getByLabel("Task", { exact: true }).fill("Read this");
+  await page.getByLabel("Send task").click();
+  await expect(page.locator(".cloud-chat-error")).toContainText("One file didn’t get through");
+  await expect(page.getByLabel("Task", { exact: true })).toHaveValue("Read this");
+  await page.screenshot({ path: process.env.TM_SHOTS ? process.env.TM_SHOTS + "/files-failed.png" : "test-results/files-failed.png" });
+  expect(p.of("startComputerSession")).toEqual([]);
+  broken = false;
+  await page.getByRole("button", { name: "Send plan.pdf again" }).click();
+  await expect(page.locator(".ph-tile[data-state=there]")).toHaveCount(1);
+  await page.getByLabel("Send task").click();
+  await expect.poll(() => p.of("startComputerSession").length).toBe(1);
+  expect(p.of("startComputerSession")[0]![0]).toMatchObject({ task: "Read this", attachments: ["doc-9"] });
+  expect(p.errors).toEqual([]);
+});
+
+test("the app asks for all it needs as it opens, in one go, and not again after not now", async ({ page }) => {
+  let setup = ["notify", "mic", "calls", "screen", "battery", "maker"];
+  let ask = true;
+  const state = () => ({ on: true, said: true, calls: !setup.includes("calls"), allowed: true, battery: false, fullScreen: false, reach: true, maker: "Xiaomi", setup, ask });
+  const p = await phone(page, [turn("one")], {
+    noticeState: state,
+    setUp: (step: string) => {
+      if (step === "later" || step === "done") ask = false;
+      // The person refuses the battery the first time.
+      else if (step !== "battery" || p.of("setUp").filter((a) => a[0] === "battery").length > 1) setup = setup.filter((s) => s !== step);
+      return state();
+    },
+    tryCall: () => null,
+  }, "reduce", false);
+  const sheet = page.getByRole("dialog", { name: "Let your bots reach you" });
+  await expect(sheet).toBeVisible();
+  await expect(sheet.locator("li")).toHaveCount(6);
+  await page.screenshot({ path: process.env.TM_SHOTS ? process.env.TM_SHOTS + "/setup.png" : "test-results/setup.png" });
+  await sheet.getByRole("button", { name: "Allow all of it" }).click();
+  await expect(sheet.locator("li[data-state=missing]")).toContainText("Work in the background");
+  await expect(sheet.locator("li[data-state=done]")).toHaveCount(5);
+  expect(p.of("setUp").map((a) => a[0])).toEqual(["notify", "mic", "calls", "screen", "battery", "maker", "done"]);
+  await page.screenshot({ path: process.env.TM_SHOTS ? process.env.TM_SHOTS + "/setup-missing.png" : "test-results/setup-missing.png" });
+  await sheet.getByRole("button", { name: "Ask again" }).click();
+  await expect(page.getByRole("dialog", { name: "All set" })).toBeVisible();
+  await page.getByRole("button", { name: "Try a call" }).click();
+  expect(p.of("tryCall")).toHaveLength(1);
+  await page.screenshot({ path: process.env.TM_SHOTS ? process.env.TM_SHOTS + "/setup-done.png" : "test-results/setup-done.png" });
+  await page.getByRole("dialog").getByRole("button", { name: "Done" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await p.again();
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(p.errors).toEqual([]);
+});
+
+test("Talk opens with the bot in front, by its name", async ({ page }) => {
+  const p = await phone(page, [turn("one")]);
+  await p.open();
+  await page.getByRole("button", { name: "Talk to Scout" }).click();
+  await expect.poll(() => p.of("voice")).toEqual([["tester", "Scout"]]);
 });

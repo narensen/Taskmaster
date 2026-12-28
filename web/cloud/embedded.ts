@@ -42,6 +42,8 @@ declare global {
     /** What the phone wanted from the page before it could listen. */
     tmLeft?: { open?: OpenSessionRequest; share?: Gift };
     tmOpenSession?: (request: OpenSessionRequest) => void;
+    /** How much of a file has left the phone, from 0 to 1, by the number of its request. */
+    tmPart?: (id: number, part: number) => void;
     tmReceive?: (message: {
       id: number;
       value?: unknown;
@@ -67,16 +69,30 @@ window.tmReceive = ({ id, value, error }) => pending.get(id)?.(value, error);
 export function native(action: string, ...args: unknown[]) {
   window.ReactNativeWebView?.postMessage(JSON.stringify({ action, args }));
 }
+const parts = new Map<number, (part: number) => void>();
+window.tmPart = (id, part) => parts.get(id)?.(part);
 export function rpc<T = unknown>(action: string, ...args: unknown[]) {
+  return ask<T>(action, args);
+}
+/** `onPart` hears how far a file is. As long as it moves, it is not given up. */
+function ask<T>(action: string, args: unknown[], onPart?: (part: number) => void) {
   const id = ++serial;
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(Error("Computer timed out."));
-    }, 75000);
+    let timer: ReturnType<typeof setTimeout>;
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        pending.delete(id);
+        parts.delete(id);
+        reject(Error("Computer timed out."));
+      }, 75000);
+    };
+    wait();
+    if (onPart) parts.set(id, (part) => { wait(); onPart(part); });
     pending.set(id, (value, error) => {
       clearTimeout(timer);
       pending.delete(id);
+      parts.delete(id);
       if (error) reject(Error(error));
       else resolve(value as T);
     });
@@ -102,6 +118,7 @@ export function embeddedClient() {
           return { close() { pending.delete(id); native("stopDesktop", id); } };
         };
       }
+      if (name === "sendFile") return (file: string, data: string, onPart?: (part: number) => void) => ask("sendFile", [file, data], onPart);
       if (name === "subscribeBotMessages")
         return (
           bot: string,

@@ -459,7 +459,7 @@ test("embedded phone uses shared portraits, handles two routes and keeps project
   await page.mouse.up();
   await expect(page.locator(".ph-front-name")).toContainText("Helper");
   await page.getByRole("button", {name:"Talk", exact:true}).click();
-  await expect.poll(() => actions.includes("voice:helper")).toBeTruthy();
+  await expect.poll(() => actions.includes("voice:helper,Helper")).toBeTruthy();
   await expect(page.getByRole("button", {name:/PersonaPlex/})).toHaveCount(0);
   expect(await page.evaluate(() => document.body.scrollWidth <= innerWidth)).toBeTruthy();
   await page.getByRole("button",{name:"Connections · Laptop"}).click();

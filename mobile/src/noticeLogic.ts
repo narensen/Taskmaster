@@ -19,7 +19,49 @@ export interface NoticeState extends Wish {
   fullScreen?: boolean;
   /** At least one computer can be asked without the cloud. */
   reach: boolean;
+  /** The app may use the microphone. */
+  mic?: boolean;
+  /** Data Saver leaves this app its line. */
+  data?: boolean;
+  /** Who made the phone, when that maker keeps a list of its own of apps that may run. No app can read that list. */
+  maker?: string | null;
+  /** What is still missing before a bot can reach this phone at any time, in the order it is asked for. */
+  setup?: SetupStep[];
+  /** Whether to ask for it now, as the app opens. */
+  ask?: boolean;
 }
+
+export type SetupStep = "notify" | "mic" | "calls" | "screen" | "battery" | "data" | "maker";
+
+/** What the person has settled about the setup before. */
+export interface Settled {
+  /** They went through it once. From then on their own switches count. */
+  done?: boolean;
+  /** They said "not now" at this time. */
+  later?: number;
+  /** They have seen the maker's page. */
+  maker?: boolean;
+}
+
+export const LATER_MS = 20 * 3600_000;
+
+export function setupSteps(now: Omit<NoticeState, "setup" | "ask">, settled: Settled): SetupStep[] {
+  // Without a way to the computer nothing could come, and an older app cannot ring.
+  if (!now.reach || now.fullScreen === undefined || (settled.done && !now.on)) return [];
+  const calls = now.calls || !settled.done;
+  const missing: [SetupStep, boolean][] = [
+    ["notify", !now.allowed || !now.on],
+    ["mic", calls && now.mic === false],
+    ["calls", !now.calls && !settled.done],
+    ["screen", calls && !now.fullScreen],
+    ["battery", !now.battery],
+    ["data", now.data === false],
+    ["maker", Boolean(now.maker) && !settled.maker],
+  ];
+  return missing.flatMap(([step, open]) => (open ? [step] : []));
+}
+
+export const askNow = (steps: SetupStep[], settled: Settled, at: number) => steps.length > 0 && at - (settled.later ?? 0) > LATER_MS;
 
 export interface Followed {
   id: string;

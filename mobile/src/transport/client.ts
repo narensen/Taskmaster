@@ -1571,9 +1571,34 @@ export class TaskmasterClient {
   }
 
   /** Puts a file from the phone on the computer. Direct connections only: it would not fit the relay. */
-  async sendFile(name: string, dataBase64: string): Promise<{ id: string; title: string }> {
+  async sendFile(name: string, dataBase64: string, onPart?: (part: number) => void): Promise<{ id: string; title: string }> {
     if (!this.canDirect()) throw new Error("Sending files needs a direct connection to your computer.");
-    return this.directJson("/api/computer/files", { method: "POST", body: { name, data_base64: dataBase64 } });
+    const body = { name, data_base64: dataBase64 };
+    if (!onPart || typeof XMLHttpRequest === "undefined") return this.directJson("/api/computer/files", { method: "POST", body });
+    // `fetch` says nothing on the way, so nobody could tell a slow line from a dead one.
+    return new Promise((resolve, reject) => {
+      const send = new XMLHttpRequest();
+      let quiet: ReturnType<typeof setTimeout>;
+      const alive = () => {
+        clearTimeout(quiet);
+        quiet = setTimeout(() => send.abort(), 45_000);
+      };
+      const lost = () => { clearTimeout(quiet); reject(new Error("The connection broke on the way. Try again.")); };
+      send.open("POST", `${this.directBase()}/api/computer/files`);
+      for (const [key, value] of Object.entries(this.directHeaders())) send.setRequestHeader(key, value);
+      send.upload.onprogress = (e) => { alive(); if (e.total > 0) onPart(Math.min(1, e.loaded / e.total)); };
+      send.onerror = lost;
+      send.onabort = lost;
+      send.onload = () => {
+        clearTimeout(quiet);
+        let got: { id?: string; title?: string; error?: unknown } = {};
+        try { got = JSON.parse(send.responseText || "{}"); } catch { /* said below */ }
+        if (send.status >= 200 && send.status < 300 && got.id) resolve(got as { id: string; title: string });
+        else reject(new DaemonError(String(got.error || `Request failed (${send.status})`)));
+      };
+      alive();
+      send.send(JSON.stringify(body));
+    });
   }
 
   async cancelComputerSession(sessionId: string, options?: {singleAttempt?: boolean}): Promise<{ ok: boolean }> {

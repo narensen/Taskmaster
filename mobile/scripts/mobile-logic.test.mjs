@@ -2037,6 +2037,64 @@ test("calls stay off until the person turns them on, also for what an older app 
   assert.deepEqual(wishOf({ calls: true }), { on: true, said: true, calls: true });
 });
 
+test("the app asks for what is missing once, and then follows the person's own switches", async () => {
+  const { setupSteps, askNow, LATER_MS } = await import("../src/noticeLogic.ts");
+  const fresh = { on: true, said: true, calls: false, allowed: false, battery: false, fullScreen: false, reach: true, mic: false, data: false, maker: "Xiaomi" };
+  assert.deepEqual(setupSteps(fresh, {}), ["notify", "mic", "calls", "screen", "battery", "data", "maker"]);
+  const ready = { ...fresh, calls: true, allowed: true, battery: true, fullScreen: true, mic: true, data: true };
+  assert.deepEqual(setupSteps(ready, { maker: true }), []);
+  // Someone who switched calls off after the setup is not asked for them, nor for what only calls need.
+  assert.deepEqual(setupSteps({ ...ready, calls: false, fullScreen: false, mic: false }, { done: true, maker: true }), []);
+  assert.deepEqual(setupSteps({ ...ready, fullScreen: false }, { done: true, maker: true }), ["screen"]);
+  assert.deepEqual(setupSteps({ ...ready, on: false, allowed: false }, { done: true, maker: true }), []);
+  assert.deepEqual(setupSteps({ ...fresh, reach: false }, {}), []);
+  assert.deepEqual(setupSteps({ ...fresh, fullScreen: undefined }, {}), [], "an older app cannot ring");
+  assert.equal(askNow(["mic"], {}, 5e12), true);
+  assert.equal(askNow(["mic"], { later: 5e12 - 1000 }, 5e12), false);
+  assert.equal(askNow(["mic"], { later: 5e12 - LATER_MS - 1 }, 5e12), true);
+  assert.equal(askNow([], {}, 5e12), false);
+});
+
+test("a file tells how far it is, and a lost line is an error at once", async () => {
+  const machine = { id: "m", name: "PC", token: "t", tier: "direct", activeEndpoint: "http://127.0.0.1:9", online: true };
+  const before = globalThis.XMLHttpRequest;
+  let how = "ok";
+  const sent = [];
+  globalThis.XMLHttpRequest = class {
+    upload = {};
+    headers = {};
+    open(method, url) { sent.push([method, url, this.headers]); }
+    setRequestHeader(key, value) { this.headers[key] = value; }
+    abort() { this.onabort(); }
+    send(body) {
+      sent.push(JSON.parse(body));
+      queueMicrotask(() => {
+        this.upload.onprogress({ loaded: 5, total: 10 });
+        if (how === "lost") return this.onerror();
+        this.upload.onprogress({ loaded: 10, total: 10 });
+        this.status = how === "ok" ? 200 : 413;
+        this.responseText = how === "ok" ? '{"id":"doc-1","title":"a.txt"}' : '{"error":"Too big"}';
+        this.onload();
+      });
+    }
+  };
+  try {
+    const client = new TaskmasterClient(machine, async () => { throw new Error("not this way"); });
+    const parts = [];
+    assert.equal((await client.sendFile("a.txt", "eA==", (p) => parts.push(p))).id, "doc-1");
+    assert.deepEqual(parts, [0.5, 1]);
+    assert.deepEqual(sent[0].slice(0, 2), ["POST", "http://127.0.0.1:9/api/computer/files"]);
+    assert.equal(sent[0][2].Authorization, "Bearer t");
+    assert.deepEqual(sent[1], { name: "a.txt", data_base64: "eA==" });
+    how = "lost";
+    await assert.rejects(client.sendFile("a.txt", "eA==", () => {}), /connection broke/);
+    how = "big";
+    await assert.rejects(client.sendFile("a.txt", "eA==", () => {}), /Too big/);
+  } finally {
+    globalThis.XMLHttpRequest = before;
+  }
+});
+
 test("Talk speaks with the computer's voice and falls back to the phone's own", async () => {
   const { speakThroughDesk } = await import("../src/voice/deskTalk.ts");
   const text = "The first build is ready for you now. The second one still needs a decision from you.";

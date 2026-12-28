@@ -22,6 +22,7 @@ import { PersonaCall } from "./Persona";
 import { togglePush } from "./push";
 import { clientFor, forget, parseLink, restore } from "./session";
 import { readLogin, startLogin } from "./t3";
+import { Setup, useSetup } from "./Setup";
 import { Sheet } from "./Sheet";
 import { TaskVoice } from "./TaskVoice";
 import { useT3 } from "./useT3";
@@ -420,6 +421,9 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
     try { localStorage.setItem("tm.phone.front", id); } catch { /* this visit only */ }
   }, []);
 
+  const frontName = portrait(front).name;
+  const setup = useSetup();
+
   const list = useRef(sessions);
   list.current = sessions;
   /** With no session given: what needs the person or runs now, else what was last talked about. */
@@ -445,9 +449,9 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
   const took = useCallback(() => setGift(undefined), []);
   const talk = useCallback(() => {
     touch("tick");
-    if (host) native("voice", front);
+    if (host) native("voice", front, frontName);
     else setVoice(true);
-  }, [front]);
+  }, [front, frontName]);
 
   // Native screens (Computer, notifications) can open the owning bot at an
   // exact session without falling back to whichever task is newest.
@@ -627,6 +631,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
             ))}
           </Sheet>
         )}
+        {setup.state && !revoked && <Setup state={setup.state} bot={portrait(front)} close={setup.close} />}
         {creating && <NewBot client={client} online={online} close={() => setCreating(false)} created={(id) => { setCreating(false); refresh((n) => n + 1); openBot(id, ""); }} />}
       </main>
     </Air>

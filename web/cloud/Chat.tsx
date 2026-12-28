@@ -1,16 +1,16 @@
-import { ArrowDown, ArrowLeft, ArrowUp, AudioLines, Ellipsis, Monitor, Moon, Paperclip, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, AudioLines, Ellipsis, Monitor, Moon, Paperclip } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BotProvider, ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { handoffView } from "../../mobile/src/handoff";
 import { askedFor } from "../src/next/room/again";
+import { Tiles, useFiles, type Going } from "./Attach";
 import { host, native, type Gift } from "./embedded";
 import { Face, moodOf, type Portrait } from "./Face";
 import { touch } from "./feel";
 import { Handoff } from "./Handoff";
 import { lineOf, statusWord, waiting, type Act } from "./model";
 import type { Queued } from "./kept";
-import { packed } from "./photo";
 import { Plan } from "./Plan";
 import { DesktopWatch } from "./Screen";
 import { Sheet } from "./Sheet";
@@ -20,6 +20,12 @@ import { Turn, replyStore, type Said } from "./Turn";
 const SHOWN = 8;
 const newer = (e: unknown) => /unknown remote command|\(404\)|not found/i.test(e instanceof Error ? e.message : "");
 const over = (e: unknown) => /isn.t running/i.test(e instanceof Error ? e.message : "");
+
+/** Their names on the computer once all of them are there. Nothing when one could not be sent. */
+async function arrived(files: Going[]): Promise<string[] | undefined> {
+  const ids = await Promise.all(files.map((f) => f.done));
+  return ids.every((id): id is string => Boolean(id)) ? ids : undefined;
+}
 
 export function Chat({ bot, thread, client, act, online, busy, direct, back, fresh, started, talk, say, queued, queue, unqueue, resend, gift, took, opening = false }: {
   bot: Portrait;
@@ -49,8 +55,11 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState("");
   const [said, setSaid] = useState<Said[]>([]);
-  const [files, setFiles] = useState<{ id: string; name: string }[]>([]);
-  const [loadingFile, setLoadingFile] = useState(false);
+  const { files, setFiles, add, retry, drop, given, room } = useFiles(client);
+  /** Sent along with words that wait for them. */
+  const [along, setAlong] = useState<string[]>([]);
+  const beside = files.filter((f) => !along.includes(f.key));
+  const going = files.filter((f) => along.includes(f.key));
   const [sendError, setSendError] = useState("");
   const [watching, setWatching] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -94,10 +103,10 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
   useEffect(() => {
     if (!gift) return;
     setDraft((now) => [now, gift.text].filter(Boolean).join("\n\n"));
-    setFiles((now) => [...now, ...gift.files]);
+    given(gift.files);
     if (gift.problem) setSendError(gift.problem);
     took();
-  }, [gift, took]);
+  }, [gift, took, given]);
   const secret = last?.status === "needs_human" && last.handoff?.category === "secret";
   const handoff = lastHandoff && !lastHandoff.secret ? lastHandoff : undefined;
   useEffect(() => { if (secret) closeWatch(); }, [secret, closeWatch]);
@@ -135,7 +144,7 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
     [last, running, thread, bot.id],
   );
 
-  async function begin(text: string, attachments: { id: string }[] = []) {
+  async function begin(text: string, attachments: string[] = []) {
     setSending(text);
     const ok = await act(async () => {
       const s = await client.startComputerSession({
@@ -144,7 +153,7 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
         harness: harness || undefined,
         model: model || undefined,
         parent_session_id: last?.id,
-        attachments: attachments.length ? attachments.map((f) => f.id) : undefined,
+        attachments: attachments.length ? attachments : undefined,
       });
       if (s?.id) {
         started({
@@ -185,9 +194,13 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
   }
 
   async function send() {
-    const text = draft.trim() || (files.length ? "Have a look at this." : "");
-    if (!text || blocked || opening || sending || loadingFile) return;
-    if (files.length && (running || !online)) {
+    const text = draft.trim() || (beside.length ? "Have a look at this." : "");
+    if (!text || blocked || opening || sending) return;
+    if (beside.some((f) => f.problem)) {
+      setSendError("One file didn’t get through. Send it again or remove it, then send your words.");
+      return;
+    }
+    if (beside.length && (running || !online)) {
       setSendError(running ? "Files go with a new request. Send them when " + bot.name + " is done." : "Files need your computer. Your words can go now and wait for it.");
       return;
     }
@@ -200,35 +213,32 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
     if (disabled) return;
     setSendError("");
     setDraft("");
-    const mine = files;
-    setFiles([]);
-    const ok = running && last ? await tell(last.id, text) : await begin(text, mine);
-    if (ok) return;
+    const mine = beside.map((f) => f.key);
+    if (beside.length) {
+      // The words are in the chat already and go out with the last of the files.
+      setSending(text);
+      setAlong(mine);
+    }
+    const ids = await arrived(beside);
+    if (!ids) {
+      setSending("");
+      setAlong([]);
+      setDraft((now) => now || text);
+      setSendError("One file didn’t get through, so nothing was sent. Send it again or remove it.");
+      return;
+    }
+    const ok = running && last ? await tell(last.id, text) : await begin(text, ids);
+    setAlong([]);
+    if (ok) {
+      if (mine.length) setFiles((now) => now.filter((f) => !mine.includes(f.key)));
+      return;
+    }
     setDraft((now) => now || text);
-    setFiles((now) => (now.length ? now : mine));
     setSendError("Not sure that arrived. Your words are back below. Look at the chat before you send them again.");
   }
 
-  async function attach(list: FileList | null) {
-    const picked = [...(list ?? [])].slice(0, 4);
-    if (!picked.length) return;
-    setLoadingFile(true);
-    setSendError("");
-    try {
-      for (const file of picked) {
-        const { name, data } = await packed(file);
-        const doc = await client.sendFile(name, data);
-        setFiles((now) => [...now, { id: doc.id, name }]);
-      }
-    } catch (e) {
-      setSendError(e instanceof Error ? e.message : "Couldn’t send that file.");
-    } finally {
-      setLoadingFile(false);
-    }
-  }
-
   const shown = all ? thread : thread.slice(-SHOWN);
-  const ready = Boolean(draft.trim() || files.length);
+  const ready = Boolean(draft.trim() || beside.length);
   return (
     <section className="ph-chat" aria-label={"Chat with " + bot.name}>
       <header className="ph-chat-head">
@@ -283,6 +293,7 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
             )}
             {sending && (
               <article className="cloud-turn is-sending">
+                <Tiles files={going} />
                 <p className="cloud-msg-user">{sending}</p>
                 <p className="ph-aside ph-dots" aria-label="Sending"><i /><i /><i /></p>
               </article>
@@ -311,19 +322,12 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
           <p className="ph-afk" role="status">{running ? bot.name + " goes on until it’s done." : "Give " + bot.name + " a goal and leave."} It only asks about payments and secrets.</p>
         )}
         <form className="cloud-composer" data-afk={afk || undefined} onSubmit={(e) => { e.preventDefault(); void send(); }}>
-          {(files.length > 0 || loadingFile) && (
-            <div className="ph-files">
-              {files.map((f) => (
-                <span key={f.id}>{f.name}<button type="button" aria-label={"Remove " + f.name} onClick={() => setFiles((now) => now.filter((x) => x.id !== f.id))}><X size={14} /></button></span>
-              ))}
-              {loadingFile && <span role="status">Sending the file…</span>}
-            </div>
-          )}
+          <Tiles files={beside} retry={(key) => { setSendError(""); retry(key); }} drop={(key) => { setSendError(""); drop(key); }} />
           <button type="button" className="ph-round ph-moon" aria-label="AFK Mode" aria-pressed={afk} disabled={!online || opening} onClick={() => void switchAfk()}><Moon size={19} aria-hidden /></button>
           {canFile && (
             <label className="ph-round ph-attach" aria-label="Add a photo or file">
               <Paperclip size={19} aria-hidden />
-              <input type="file" multiple accept="image/*,application/pdf,text/*,.csv,.docx,.xlsx,.pptx" disabled={disabled || loadingFile} onChange={(e) => { void attach(e.target.files); e.target.value = ""; }} />
+              <input type="file" multiple accept="image/*,application/pdf,text/*,.csv,.docx,.xlsx,.pptx" disabled={disabled || room < 1} onChange={(e) => { setSendError(""); add(e.target.files, room); e.target.value = ""; }} />
             </label>
           )}
           <textarea
@@ -341,7 +345,7 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
             }}
           />
           {ready || !online ? (
-            <button type="submit" className="cloud-send" disabled={(online && disabled) || opening || blocked || !ready || loadingFile || Boolean(sending)} aria-label={!online ? "Send when your computer is back" : running ? "Send guidance" : "Send task"}><ArrowUp size={20} /></button>
+            <button type="submit" className="cloud-send" disabled={(online && disabled) || opening || blocked || !ready || Boolean(sending)} aria-label={!online ? "Send when your computer is back" : running ? "Send guidance" : "Send task"}><ArrowUp size={20} /></button>
           ) : (
             <button type="button" className="cloud-send is-talk" aria-label={"Talk to " + bot.name} disabled={disabled || blocked} onClick={talk}><AudioLines size={20} /></button>
           )}

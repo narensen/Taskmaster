@@ -23,6 +23,7 @@ use tm_dictionary::{Extension, Grant};
 const DEFAULT_T3_MCP_ENDPOINT: &str = "http://127.0.0.1:3773/mcp";
 pub const T3_CONNECTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_RETRY_PAUSE: Duration = Duration::from_millis(250);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(45);
 const LAUNCH_RECOVERY_ATTEMPTS: usize = 5;
@@ -796,6 +797,11 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// T3 Code answered, and the answer was no. Asking the same again gives the same.
+pub(crate) fn is_refused(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Refused>().is_some()
+}
+
 /// T3 Code answered that it has no such thread.
 pub(crate) fn is_gone(err: &anyhow::Error) -> bool {
     err.downcast_ref::<Refused>().is_some_and(|r| r.code == "thread_not_found")
@@ -831,12 +837,21 @@ fn extract_mcp_payload(raw: &Value) -> Value {
         .unwrap_or_else(|| raw.clone())
 }
 
+/// A read changes nothing, so one that got lost on the way is asked once more, on a new connection.
 fn read_tool_with_config(cfg: &T3CodeConfig, name: &str, args: Value) -> Result<Value> {
-    if cfg.cached_tools.iter().any(|n| n == "tool_call") && !cfg.cached_tools.iter().any(|n| n == name) {
-        call_with_config_timeout(cfg, "tool_call", json!({ "name": name, "arguments": args }), READ_TIMEOUT)
+    let (name, args) = if cfg.cached_tools.iter().any(|n| n == "tool_call") && !cfg.cached_tools.iter().any(|n| n == name) {
+        ("tool_call", json!({ "name": name, "arguments": args }))
     } else {
-        call_with_config_timeout(cfg, name, args, READ_TIMEOUT)
-    }
+        (name, args)
+    };
+    let first = match call_with_config_timeout(cfg, name, args.clone(), READ_TIMEOUT) {
+        Ok(done) => return Ok(done),
+        Err(err) if is_refused(&err) || matches!(classify_error(&err), T3ErrorKind::NotAuthorized) => return Err(err),
+        Err(err) => err,
+    };
+    drop_cached_client(Some(&ClientKey::from_config(cfg)));
+    std::thread::sleep(READ_RETRY_PAUSE);
+    call_with_config_timeout(cfg, name, args, READ_TIMEOUT).map_err(|again| if is_refused(&again) { again } else { first })
 }
 
 /// A project as T3 Code lists it. `title` is the name shown there.
@@ -1341,7 +1356,24 @@ pub(crate) fn dispatch_prompt_with_config(
         if let Some(env_id) = req.environment_id.as_deref().filter(|s| !s.trim().is_empty()) {
             send_args["environmentId"] = json!(env_id);
         }
-        let mcp_res = dispatch_once_with_timeout(cfg, "t3_thread_send", send_args, SEND_TIMEOUT);
+        let env = req.environment_id.as_deref();
+        let mut note = None;
+        let mut mcp_res = dispatch_once_with_timeout(cfg, "t3_thread_send", send_args.clone(), SEND_TIMEOUT);
+        // No answer is not a no. Look whether it is there; the same request id makes a second try safe.
+        if let Err(err) = &mcp_res
+            && !is_refused(err)
+            && !matches!(classify_error(err), T3ErrorKind::NotAuthorized)
+        {
+            if bot_tools::has_message(cfg, tid, env, &crafted_prompt) {
+                return Ok(T3PromptResult { ok: true, mode: "mcp_send".into(), crafted_prompt, thread_id: Some(tid.into()), link: None, raw: None, note: Some("The answer got lost, but the message is in the thread.".into()) });
+            }
+            if send_args.get("clientRequestId").is_some() {
+                drop_cached_client(Some(&ClientKey::from_config(cfg)));
+                std::thread::sleep(READ_RETRY_PAUSE);
+                mcp_res = dispatch_once_with_timeout(cfg, "t3_thread_send", send_args, SEND_TIMEOUT);
+                note = Some("Delivered at the second try.".to_string());
+            }
+        }
         match mcp_res {
             Ok(raw) if !raw.get("isError").and_then(Value::as_bool).unwrap_or(false) => {
                 let inner = extract_mcp_payload(&raw);
@@ -1356,12 +1388,12 @@ pub(crate) fn dispatch_prompt_with_config(
                     thread_id: Some(tid.to_string()),
                     link,
                     raw: Some(raw),
-                    note: None,
+                    note,
                 });
             }
             Ok(_) => bail!("T3 Code rejected the thread update."),
             Err(e) => {
-                if matches!(classify_error(&e), T3ErrorKind::NotAuthorized | T3ErrorKind::NotRunning) {
+                if is_refused(&e) || matches!(classify_error(&e), T3ErrorKind::NotAuthorized | T3ErrorKind::NotRunning) {
                     return Err(e);
                 }
                 return Err(e.context("Delivery unconfirmed. Check the thread before resending."));
@@ -1601,12 +1633,7 @@ pub fn list_threads(
 
 // Select one advertised transport. An auth failure must reach the bot unchanged.
 fn read_tool(name: &str, args: Value) -> Result<Value> {
-    let cfg = load_config();
-    if cfg.cached_tools.iter().any(|n| n == "tool_call") && !cfg.cached_tools.iter().any(|n| n == name) {
-        call_with_config(&cfg, "tool_call", json!({ "name": name, "arguments": args }))
-    } else {
-        call_with_config(&cfg, name, args)
-    }
+    read_tool_with_config(&load_config(), name, args)
 }
 
 pub fn list_environments() -> Result<Value> {
@@ -1634,9 +1661,67 @@ pub(crate) fn thread_title(thread_id: &str, environment_id: Option<&str>) -> Opt
     got.pointer("/thread/title").and_then(Value::as_str).map(|t| t.chars().take(120).collect())
 }
 
-/// Probe a T3 Code thread once for the daemon wait loop.
+/// Probe a T3 Code thread once for the daemon wait loop. When nobody answers, T3 Code may have
+/// restarted somewhere else, so it is looked for again before it counts as out of reach.
+/// At most once per look of a wait, which is every 20 to 120 seconds.
 pub fn probe_thread(thread_id: &str, environment_id: Option<&str>) -> crate::waits::ProbeResult {
-    probe_thread_with_config(&load_config(), thread_id, environment_id)
+    let seen = probe_thread_with_config(&load_config(), thread_id, environment_id);
+    if cfg!(test) || !matches!(seen, crate::waits::ProbeResult::Unreachable { .. }) {
+        return seen;
+    }
+    match sync_mcp_capabilities() {
+        Ok(cfg) => probe_thread_with_config(&cfg, thread_id, environment_id),
+        Err(_) => seen,
+    }
+}
+
+/// The thread someone wants to watch: its real id, title and link. What a bot gives may be a link,
+/// a title, or an id of something else, and a wait on that would never end.
+pub(crate) fn thread_to_watch(target: Option<&str>, words: Option<&str>, env: Option<&str>) -> Result<(String, String, Option<String>)> {
+    if cfg!(test) {
+        let id = target.context("No matching T3 Code thread found to wait on.")?;
+        return Ok((id.to_string(), String::new(), None));
+    }
+    thread_to_watch_with_config(&load_config(), target, words, env)
+}
+
+pub(crate) fn thread_to_watch_with_config(cfg: &T3CodeConfig, target: Option<&str>, words: Option<&str>, env: Option<&str>) -> Result<(String, String, Option<String>)> {
+    let with_env = |mut args: Value| {
+        if let Some(env) = env {
+            args["environmentId"] = json!(env);
+        }
+        args
+    };
+    let found = |thread: &Value| {
+        let id = thread["threadId"].as_str().or(thread["id"].as_str())?.to_string();
+        let title = thread["title"].as_str().unwrap_or_default().chars().take(120).collect();
+        Some((id, title, thread["link"].as_str().and_then(crate::waits::link_target)))
+    };
+    let given = target.map(|t| t.trim().trim_end_matches([')', '/']).rsplit('/').next().unwrap_or(t).to_string()).filter(|t| !t.is_empty());
+    if let Some(id) = &given {
+        match read_tool_with_config(cfg, "t3_thread_read", with_env(json!({ "threadId": id, "limit": 1, "maxCharsPerItem": 1 }))) {
+            Ok(got) => {
+                let got = into_mcp_payload(got);
+                return Ok(found(&got["thread"]).unwrap_or((id.clone(), String::new(), None)));
+            }
+            Err(err) if is_refused(&err) => {}
+            Err(err) => return Err(err.context("T3 Code does not answer right now, so the thread could not be checked. Try again in a moment.")),
+        }
+    }
+    let list = into_mcp_payload(read_tool_with_config(cfg, "t3_thread_list", with_env(json!({ "allProjects": true, "limit": 100 })))?);
+    let threads: Vec<&Value> = list["threads"].as_array().into_iter().flatten().filter(|t| t["relationshipToParent"] != "subagent").collect();
+    let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    for said in [words, target].into_iter().flatten().map(plain).filter(|s| s.len() > 2) {
+        let title = |t: &Value| plain(t["title"].as_str().unwrap_or_default());
+        let hit = threads.iter().find(|t| title(t) == said).or_else(|| threads.iter().find(|t| title(t).contains(&said)));
+        if let Some(hit) = hit.and_then(|t| found(t)) {
+            return Ok(hit);
+        }
+    }
+    let open: Vec<String> = threads.iter().filter(|t| bot_tools::state(t) == "working").take(5)
+        .filter_map(|t| Some(format!("`{}` {}", t["threadId"].as_str()?, t["title"].as_str().unwrap_or_default()))).collect();
+    let at_work = if open.is_empty() { "No thread is at work now.".to_string() } else { format!("At work now: {}.", open.join("; ")) };
+    bail!("T3 Code has no such thread, so nothing is watched. {at_work} Take the thread_id from `t3_code_threads`.")
 }
 
 pub(crate) fn probe_thread_with_config(
@@ -1650,11 +1735,11 @@ pub(crate) fn probe_thread_with_config(
     }
     let raw = match read_tool_with_config(cfg, "t3_thread_read", args) {
         Ok(v) => v,
-        // Deleted in T3 Code: it will never end, so whoever waits for it is told now.
-        Err(err) if is_gone(&err) => {
+        // Deleted, or never a thread: it will never end, so whoever waits for it is told now.
+        Err(err) if is_refused(&err) => {
             return crate::waits::ProbeResult::Failed {
                 state: "removed".into(),
-                last_message: Some("That thread was removed from T3 Code.".into()),
+                last_message: Some(if is_gone(&err) { "T3 Code has no such thread. It was removed, or it was the wrong id.".into() } else { format!("{err:#}") }),
                 link: None,
             };
         }
@@ -1692,7 +1777,7 @@ pub(crate) fn probe_thread_with_config(
     }
     match state.as_str() {
         // The turn ended, but the thread is watching something and will carry on by itself.
-        "completed" | "idle" | "waiting" if still_busy => crate::waits::ProbeResult::Running { state, link },
+        "completed" | "idle" | "waiting" if still_busy => crate::waits::ProbeResult::Running { state, last_message, link },
         "waiting" if asking.is_none() => crate::waits::ProbeResult::NeedsYou { state, last_message, link },
         "completed" | "done" | "finished" => crate::waits::ProbeResult::Finished {
             state,
@@ -1731,10 +1816,10 @@ pub(crate) fn probe_thread_with_config(
                     link,
                 }
             } else {
-                crate::waits::ProbeResult::Running { state, link }
+                crate::waits::ProbeResult::Running { state, last_message, link }
             }
         }
-        _ => crate::waits::ProbeResult::Running { state, link },
+        _ => crate::waits::ProbeResult::Running { state, last_message, link },
     }
 }
 

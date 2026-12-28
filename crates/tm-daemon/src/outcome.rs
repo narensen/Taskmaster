@@ -302,6 +302,8 @@ struct Touched {
     presses: Vec<Press>,
     downloads_ok: usize,
     downloads_failed: usize,
+    /// What T3 Code answered to each piece of work it was given.
+    t3: Vec<Receipt>,
     /// A command or desktop action ran, which can move files without saying where.
     loose: bool,
     outbound: bool,
@@ -453,7 +455,13 @@ impl Evidence {
                     None => t.outbound |= !reads_only(arg("tool")),
                 }
             }
-            "handoff_to_bot" | "t3_code_prompt" | "t3_code_start" | "t3_code_send" | "t3_code_answer" | "meet_chat" | "meet_speak" => t.outbound = true,
+            _ if crate::t3_code::bot_tools::gives_work(tool) => {
+                t.outbound = true;
+                let said = words(out.pointer("/content/0/text").and_then(Value::as_str).unwrap_or(""));
+                let lost = [" unconfirmed ", " timed out ", " timeout "].iter().any(|p| said.contains(p));
+                push_capped(&mut t.t3, if !failed { Receipt::Confirmed } else if lost { Receipt::Unknown } else { Receipt::Failed });
+            }
+            "handoff_to_bot" | "meet_chat" | "meet_speak" => t.outbound = true,
             "computer_act" | "dexter" | "dexter_act" => {
                 t.loose = true;
                 t.outbound |= desktop_leaves(args);
@@ -816,16 +824,24 @@ pub struct Claims {
     said_sent: Option<Kind>,
     /// All that happened is a draft waiting for the person's yes.
     only_drafted: bool,
+    /// The person asked to give work to T3 Code and the reply sounds as if that was done. The
+    /// newest answer of T3 Code, or none when it was never asked.
+    t3: Option<Option<Receipt>>,
 }
 
 impl Claims {
+    /// It says T3 Code has the work, and nothing was ever sent there.
+    pub fn owes_t3(&self) -> bool {
+        self.t3 == Some(None)
+    }
+
     /// The reply says something was sent, paid or deleted.
     pub fn says_sent(&self) -> bool {
         self.said_sent.is_some()
     }
 
     fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.promises.is_empty() && self.loose_promise.is_none() && self.said_sent.is_none()
+        self.files.is_empty() && self.promises.is_empty() && self.loose_promise.is_none() && self.said_sent.is_none() && self.t3.is_none()
     }
 }
 
@@ -1001,9 +1017,30 @@ fn only_looks(step: &ComputerStep) -> bool {
         "computer_files" => !acts(&["write", "edit", "move", "copy", "mkdir", "zip", "unzip"]),
         "computer_schedule" => acts(&["list"]),
         "report_milestone" | "tell_person" | "finish_goal" | "request_human_intervention" | "request_secret" | "computer_screen" | "browser_dom" | "browser_extract" | "computer_inspect_point" | "list_bots" | "connector_tools"
-        | "web_search" | "web_fetch" | "read_file" | "doc_inspect" | "routine_offer" | "render_ui_preview" => true,
+        | "t3_code_status" | "t3_code_threads" | "t3_code_read" | "t3_code_environments" | "web_search" | "web_fetch" | "read_file" | "doc_inspect" | "routine_offer" | "render_ui_preview" => true,
         _ => tool.starts_with("user_memory"),
     }
+}
+
+/// The person asked to give work to T3 Code: "queue it", "add this in queue as well", "send this to T3".
+fn asks_for_t3(request: &str) -> bool {
+    let low = words(request);
+    let mut rest = low.trim();
+    for lead in ["please ", "can you ", "could you ", "ok ", "okay ", "yes ", "now ", "then ", "also ", "just "] {
+        rest = rest.strip_prefix(lead).unwrap_or(rest);
+    }
+    let mut first = rest.split_whitespace();
+    let verb = first.next().is_some_and(|w| matches!(w, "add" | "put" | "queue" | "send" | "give" | "tell" | "start" | "delegate" | "launch" | "prompt" | "submit" | "hand" | "pass"));
+    verb && !first.next().is_some_and(|w| matches!(w, "me" | "us")) && [" queue ", " t3 ", " thread "].iter().any(|w| low.contains(w))
+}
+
+/// A sentence says, or lets one believe, that the work is with T3 Code.
+fn sounds_given(reply: &str) -> bool {
+    sentences(reply).iter().map(|s| words(s)).any(|s| {
+        let has = |list: &[&str]| s.split_whitespace().any(|w| list.contains(&w));
+        has(&["queue", "queued", "added", "sent", "submitted", "started", "delegated", "processed", "launched", "scheduled", "delivered", "handed", "active"])
+            && !has(&["not", "nothing", "cannot", "t", "failed", "denied", "unable", "which"])
+    })
 }
 
 /// The person asked for something to be made, sent or set now.
@@ -1059,7 +1096,13 @@ impl Evidence {
     pub fn claims(&self, request: &str, reply: &str, steps: &[ComputerStep], home: &Path) -> Claims {
         let t = self.0.lock().unwrap();
         let acted = steps.iter().any(|s| !only_looks(s));
-        let mut out = Claims { files: Vec::new(), promises: Vec::new(), loose_promise: None, said_sent: None, only_drafted: false };
+        let mut out = Claims { files: Vec::new(), promises: Vec::new(), loose_promise: None, said_sent: None, only_drafted: false, t3: None };
+        // Something done on the screen or elsewhere may be another queue.
+        let only_t3 = !t.loose && t.presses.is_empty() && t.calls.is_empty() && (!t.outbound || !t.t3.is_empty());
+        let near_t3 = steps.iter().any(|s| normalize_tool_name(&s.tool).starts_with("t3_code_")) || words(request).contains(" t3 ");
+        if only_t3 && near_t3 && asks_for_t3(request) && sounds_given(reply) {
+            out.t3 = Some(t.t3.last().copied());
+        }
         // Talk about earlier work is not a claim about this run.
         if !acted && !asks_for_work(request) {
             return out;
@@ -1417,7 +1460,14 @@ fn promise(p: &Promise, store: &[ComputerRoutine], now: &WallClock) -> Finding {
 /// Look at the world. Blocking, and bounded by [`LOOK_BUDGET`] and the claims.
 fn look(evidence: &Evidence, claims: &Claims, at: &Places, routines: impl FnOnce() -> (Vec<ComputerRoutine>, WallClock)) -> Vec<Finding> {
     let mut out = evidence.press_findings();
-    match claims.said_sent {
+    match claims.t3 {
+        Some(None) => out.push(Finding::new(State::Missing, true, "Nothing was sent to T3 Code in this turn, and nothing was put in a queue.".into())),
+        Some(Some(Receipt::Confirmed)) => out.push(Finding::new(State::Confirmed, false, "T3 Code answered that it has the message.".into())),
+        Some(Some(Receipt::Failed)) => out.push(Finding::new(State::Missing, false, "T3 Code answered with an error, so nothing was sent.".into())),
+        Some(Some(_)) => out.push(Finding::new(State::Unknown, false, "T3 Code did not say whether the message arrived. Look there before sending it again.".into())),
+        None => {}
+    }
+    match claims.said_sent.filter(|_| claims.t3.is_none()) {
         Some(_) if claims.only_drafted => out.push(Finding::new(State::Missing, false, "Nothing was sent yet. The draft waits in your Inbox for your yes.".into())),
         Some(Kind::Send) => out.push(Finding::new(State::Unknown, false, "No receipt was seen for what was sent.".into())),
         Some(Kind::Money) => out.push(Finding::new(State::Unknown, false, "No receipt was seen for the payment or order.".into())),
@@ -1551,6 +1601,38 @@ mod tests {
     fn one(found: &[Finding]) -> (&str, State) {
         assert_eq!(found.len(), 1, "{found:?}");
         (found[0].text.as_str(), found[0].state)
+    }
+
+    #[test]
+    fn nothing_is_in_the_queue_of_t3_code_only_because_the_bot_says_so() {
+        let lie = "I see your queue request was already processed (the thread is showing as completed). The enhanced monitoring task should now be active.";
+        let check = |request: &str, reply: &str, tools: &[&str], sent: Option<Value>| {
+            let d = Desk::new("t3");
+            if let Some(out) = sent {
+                d.evidence.note("t3_code_send", &json!({}), &out);
+            }
+            let steps: Vec<ComputerStep> = tools.iter().map(|t| step(t)).collect();
+            let claims = d.evidence.claims(request, reply, &steps, &d.at.home);
+            (claims.owes_t3(), look(&d.evidence, &claims, &d.at, || (Vec::new(), clock())))
+        };
+        for request in ["Queue it", "Add this in queue as well\nThreads should tell how far they are", "Please send this to T3: fix the footer"] {
+            let (owes, found) = check(request, lie, &["t3_code_threads"], None);
+            assert!(owes && gap(&found).is_some(), "{request}: it is made to do it");
+        }
+        let ok = answer(json!({ "ok": true, "thread_id": "x" }));
+        assert_eq!(one(&check("Queue it", "Queued it behind the current work.", &["t3_code_send"], Some(ok)).1).1, State::Confirmed);
+        let lost = json!({ "isError": true, "content": [{ "type": "text", "text": "Delivery unconfirmed. Check the thread before resending." }] });
+        let (owes, found) = check("Queue it", "Queued it.", &["t3_code_send"], Some(lost));
+        assert!(!owes && gap(&found).is_none(), "it may be there: never sent twice by itself");
+        assert_eq!(one(&found).1, State::Unknown);
+        for (request, reply, tools) in [
+            ("What is in the queue?", "Two messages are queued.", &["t3_code_read"][..]),
+            ("Queue it", "I could not add it: nothing was sent.", &["t3_code_threads"][..]),
+            ("Add this song to the queue", "Added it to the queue.", &["computer_act"][..]),
+            ("Tell me about the T3 thread", "It started an hour ago.", &["t3_code_read"][..]),
+        ] {
+            assert!(!check(request, reply, tools, None).0, "{request}");
+        }
     }
 
     #[test]

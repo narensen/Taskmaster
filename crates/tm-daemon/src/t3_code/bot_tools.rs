@@ -38,8 +38,14 @@ pub(crate) fn text(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+/// The person's own words under a question whether something may go to T3 Code.
+pub(crate) fn allows(said: &str) -> bool {
+    crate::commit_gate::is_yes(said, "Allow once")
+        || matches!(crate::commit_gate::words(said).trim(), "allow" | "allow it" | "queue it" | "yes queue it" | "queue" | "do it" | "yes do it" | "send" | "sure" | "yep" | "yeah")
+}
+
 /// Told to every bot that has these tools.
-pub(crate) const GUIDE: &str = "\n- T3 Code (a separate app where coding agents work in threads): only through `t3_code_*`, never by screen, shell or web. New piece of work: `t3_code_start` with the project it belongs to. More on work that exists: find it with `t3_code_threads`, then `t3_code_send`. Not sure of the project or model: `t3_code_status`. Work you start or send is watched for you: never poll it; do other work or end your turn, and its result comes to you. Then check that result with `t3_code_read` before you call it done. Another thread: `computer_schedule(action='wait_for', kind='t3_thread')`. Name threads as `[title](link)`. Not authorized: the person reconnects it in Devices -> T3 Code MCP.";
+pub(crate) const GUIDE: &str = "\n- T3 Code (a separate app where coding agents work in threads): only through `t3_code_*`, never by screen, shell or web. New piece of work: `t3_code_start` with the project it belongs to. More on work that exists: find it with `t3_code_threads`, then `t3_code_send`. Not sure of the project or model: `t3_code_status`. Work you start or send is watched for you: never poll it; do other work or end your turn, and its result comes to you. Then check that result with `t3_code_read` before you call it done. Another thread: `computer_schedule(action='wait_for', kind='t3_thread')`. What waits in a queue is in `queue` of `t3_code_read`: never guess it. Something is sent or queued only when `t3_code_send` or `t3_code_start` answered `ok` in this turn; if not, say so and call it. Name threads as `[title](link)`. Not authorized: the person reconnects it in Devices -> T3 Code MCP.";
 
 pub(crate) fn definitions(elsewhere: bool) -> Vec<Value> {
     let thread = json!({ "type": "string", "description": "The thread's id" });
@@ -61,7 +67,7 @@ pub(crate) fn definitions(elsewhere: bool) -> Vec<Value> {
         }),
         json!({
             "name": "t3_code_read",
-            "description": "Read one thread: its state, what it was last asked, its last answer, what it is doing now, and a question it is waiting on.",
+            "description": "Read one thread: its state, what it was last asked, its last answer, what it is doing now, the messages in its queue, and a question it is waiting on.",
             "inputSchema": { "type": "object", "required": ["thread_id"], "properties": {
                 "thread_id": thread,
                 "show": { "type": "string", "enum": ["answer", "messages", "steps"], "description": "answer (default): the last one in full. messages: the conversation. steps: each command and edit, one line each" },
@@ -297,6 +303,30 @@ fn plain_questions(request: &Value) -> Vec<Value> {
     })).collect()
 }
 
+/// The messages that wait in a thread, in the order they will run. `None` when T3 Code can't tell.
+fn queue(cfg: &T3CodeConfig, thread_id: &str, env: Option<&str>) -> Option<Vec<String>> {
+    if !cfg.cached_tools.iter().any(|t| t == "t3_queue" || t == "tool_call") {
+        return None;
+    }
+    let list = ask(cfg, "t3_queue", json!({ "action": "list", "threadId": thread_id }), env).ok()?;
+    Some(list["items"].as_array()?.iter().filter_map(|i| i["text"].as_str()).map(str::to_string).collect())
+}
+
+/// The start of a message, to know it again. T3 Code shortens what it lists.
+fn same_words(a: &str, b: &str) -> bool {
+    let start = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect::<String>();
+    !a.trim().is_empty() && start(a) == start(b)
+}
+
+/// The message is in the thread: in its queue, or among the last things it was asked.
+pub(crate) fn has_message(cfg: &T3CodeConfig, thread_id: &str, env: Option<&str>, message: &str) -> bool {
+    if queue(cfg, thread_id, env).is_some_and(|q| q.iter().any(|m| same_words(m, message))) {
+        return true;
+    }
+    ask(cfg, "t3_thread_read", json!({ "threadId": thread_id, "view": "messages", "limit": 10, "runLimit": 1, "maxCharsPerItem": 1_000 }), env)
+        .is_ok_and(|got| got["items"].as_array().into_iter().flatten().any(|i| i["type"] == "user_message" && i["text"].as_str().is_some_and(|t| same_words(t, message))))
+}
+
 pub(crate) fn read(cfg: &T3CodeConfig, args: &Value) -> Result<Value> {
     let id = text(args, "thread_id").context("`thread_id` is required. Find it with `t3_code_threads`.")?;
     let env = text(args, "environment_id");
@@ -322,6 +352,10 @@ pub(crate) fn read(cfg: &T3CodeConfig, args: &Value) -> Result<Value> {
         out["folder"] = json!(folder);
     }
     let stands = state(thread);
+    if let Some(waiting) = queue(cfg, &id, env) {
+        // Said even when it is empty, so nobody has to guess what is in it.
+        out["queue"] = if waiting.is_empty() { json!("empty") } else { json!(waiting.iter().map(|m| cut(m, 500)).collect::<Vec<_>>()) };
+    }
     if show == "answer" {
         if let Some(said) = last_words(&items, "user_message") {
             out["last_asked"] = json!(cut(&said, 400));
@@ -367,12 +401,15 @@ fn step_line(item: &Value) -> Option<Value> {
 }
 
 /// A thread was given work: what the bot needs to go on, and nothing of the text it just wrote.
-fn given(out: T3PromptResult, new: bool) -> Value {
+fn given(out: T3PromptResult, new: bool, place: Option<usize>) -> Value {
     json!({
         "ok": true,
         "thread_id": out.thread_id,
         "link": out.link,
-        "state": "working",
+        "state": match place {
+            Some(place) => format!("in the queue, number {place}. It runs when the work before it is done"),
+            None => "working".into(),
+        },
         "note": out.note,
         "next": format!("{} It is watched for you, and its result comes to you. Do not poll it: do other work, or end your turn and tell the person what runs.", if new { "Started." } else { "Delivered." }),
     })
@@ -380,7 +417,12 @@ fn given(out: T3PromptResult, new: bool) -> Value {
 
 pub(crate) fn give(req: &T3PromptRequest, default_project: &Path) -> Result<Value> {
     let new = req.thread_id.as_deref().is_none_or(|t| t.trim().is_empty());
-    dispatch_prompt(req, Some(default_project)).map(|out| given(out, new))
+    let out = dispatch_prompt(req, Some(default_project))?;
+    let place = (!new).then(|| {
+        let waiting = queue(&load_config(), out.thread_id.as_deref()?, req.environment_id.as_deref())?;
+        waiting.iter().rposition(|m| same_words(m, &out.crafted_prompt)).map(|at| at + 1)
+    }).flatten();
+    Ok(given(out, new, place))
 }
 
 /// The bot's words for each open question. A choice may be named by its label in any case.
@@ -625,8 +667,41 @@ mod tests {
 
         let out = go(json!({ "thread_id": "over", "message": "Now the sound", "when": "queue" })).await.unwrap();
         assert_eq!((&last()["message"], &last()["mode"]), (&json!("Now the sound"), &json!("queue")), "no folder of ours in a thread that has its own");
-        let told = given(out, false).to_string();
+        let told = given(out, false, None).to_string();
         assert!(told.contains("Delivered.") && !told.contains("Now the sound"));
+    }
+
+    #[tokio::test]
+    async fn the_queue_is_read_and_a_lost_answer_is_looked_up_before_a_second_try() {
+        fn t3(name: &str, args: &Value) -> Result<Value, &'static str> {
+            match name {
+                "t3_queue" => Ok(json!({ "items": [{ "queuedRunId": "r-65", "text": "Fix  the footer", "truncated": false }], "nextCursor": null })),
+                // It took the message, and its answer was unreadable.
+                "t3_thread_send" => Ok(json!({ "ok": false })),
+                "t3_thread_read" if args["threadId"] == "env-1" => Err("invalid_request"),
+                _ => world(name, args),
+            }
+        }
+        let (mut cfg, _) = stand_in(t3).await;
+        cfg.cached_tools.push("t3_queue".into());
+        let got = run(&cfg, |c| read(c, &json!({ "thread_id": "asks" }))).await.unwrap();
+        assert_eq!(got["queue"], json!(["Fix  the footer"]), "what waits is said in its own words");
+        assert!(run(&cfg, |c| has_message(c, "asks", None, "Fix the footer")).await);
+        assert!(run(&cfg, |c| has_message(c, "asks", None, "Make the boss")).await, "it already runs");
+        assert!(!run(&cfg, |c| has_message(c, "asks", None, "Something else")).await);
+
+        // The id of the computer is not a thread, and a wait on it would never end.
+        let err = run(&cfg, |c| thread_to_watch_with_config(c, Some("env-1"), None, None)).await.unwrap_err().to_string();
+        assert!(err.contains("nothing is watched") && err.contains("`busy`"), "{err}");
+        let hit = run(&cfg, |c| thread_to_watch_with_config(c, Some("env-1"), Some("thread over"), None)).await.unwrap();
+        assert_eq!((hit.0.as_str(), hit.1.as_str()), ("over", "Thread over"));
+        assert!(matches!(run(&cfg, |c| probe_thread_with_config(c, "env-1", None)).await, crate::waits::ProbeResult::Failed { .. }));
+    }
+
+    #[test]
+    fn a_typed_yes_is_a_yes_and_other_words_are_not() {
+        assert!(["Allow once", "Queue it", "yes, queue it", "ok"].iter().all(|s| allows(s)));
+        assert!(["Deny", "queue it after the footer", "no", ""].iter().all(|s| !allows(s)));
     }
 
     #[test]

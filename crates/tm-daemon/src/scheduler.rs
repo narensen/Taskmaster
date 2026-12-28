@@ -3974,24 +3974,14 @@ pub(crate) fn handle_computer_schedule_at(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            if target_id.is_none() && kind == "t3_thread" {
-                let found = crate::t3_code::list_threads(None, query, 10, env_id.as_deref())?;
-                let first = found
-                    .get("threads")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .context("No matching T3 Code thread found to wait on.")?;
-                target_id = first.get("id").and_then(Value::as_str).map(str::to_string);
-                if title.is_empty() {
-                    title = first
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
+            if kind == "t3_thread" {
+                // Checked now, while the bot can still correct it.
+                let (id, named, at) = crate::t3_code::thread_to_watch(target_id.as_deref(), query, env_id.as_deref())?;
+                target_id = Some(id);
+                if !named.is_empty() {
+                    title = named;
                 }
-                if link.is_none() {
-                    link = first.get("link").and_then(Value::as_str).map(str::to_string);
-                }
+                link = at.or(link);
             }
             let target_id = target_id.context("`target_id` (or a matching `query` for a T3 thread) is required for wait_for")?;
             let deadline_unix = if let Some(raw_dl) = args

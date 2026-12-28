@@ -21,6 +21,9 @@ pub const DEFAULT_DEADLINE_SECS: u64 = 24 * 3600;
 pub const INITIAL_POLL_SECS: u64 = 20;
 pub const MAX_POLL_SECS: u64 = 120;
 pub const UNREACHABLE_NOTIFY_SECS: u64 = 15 * 60;
+/// A thread that is watched says how far it is at most this often, and only when it has new words.
+pub const PROGRESS_SECS: u64 = 10 * 60;
+const PROGRESS: &str = "wait_progress";
 const LOOP_TICK_SECS: u64 = 5;
 const IDLE_TICK_SECS: u64 = 30;
 const MAX_OUTCOME_CHARS: usize = 260;
@@ -173,6 +176,12 @@ pub struct WaitEntry {
     /// new question is reported once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
+    /// When the chat last heard how far it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_at: Option<u64>,
+    /// The words it was told then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub told: String,
 }
 
 fn default_poll_secs() -> u64 {
@@ -239,6 +248,8 @@ pub struct NewWait {
 pub enum ProbeResult {
     Running {
         state: String,
+        /// The newest words of the work itself, for a line of progress.
+        last_message: Option<String>,
         link: Option<String>,
     },
     Finished {
@@ -630,6 +641,8 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         unreachable_since: None,
         unreachable_notified: false,
         asked: false,
+        told_at: None,
+        told: String::new(),
     };
     items.push(entry.clone());
     trim_waits(&mut items);
@@ -869,7 +882,7 @@ fn apply_probe_results_at(
                 .unwrap_or_else(|| other.to_string())
         };
         match result {
-            ProbeResult::Running { state, .. } => {
+            ProbeResult::Running { state, last_message, .. } => {
                 let state_changed = w.last_state != *state || w.status != "waiting";
                 w.status = "waiting".into();
                 w.last_state = state.clone();
@@ -880,6 +893,21 @@ fn apply_probe_results_at(
                     next_backoff_interval(w.check_interval_secs)
                 };
                 w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
+                if w.kind == "t3_thread" {
+                    // The first look only learns where it stands: those words are older than the wait.
+                    let now = last_message.as_deref().map(|m| shorten(m, MAX_OUTCOME_CHARS)).unwrap_or_default();
+                    if w.told_at.is_none() {
+                        w.told_at = Some(now_unix);
+                        w.told = now.clone();
+                    } else if !now.is_empty() && now != w.told {
+                        w.outcome = now.clone();
+                        if w.told_at.is_some_and(|at| now_unix.saturating_sub(at) >= PROGRESS_SECS) {
+                            w.told_at = Some(now_unix);
+                            w.told = now.clone();
+                            reports.push(report(w, PROGRESS, "is still at work", Some(&now)));
+                        }
+                    }
+                }
             }
             ProbeResult::Finished { state, last_message, .. } => {
                 w.status = "finished".into();
@@ -1121,7 +1149,7 @@ fn probe_coding_run(app: &crate::api::App, run_id: &str) -> ProbeResult {
                         link,
                     }
                 }
-                _ => ProbeResult::Running { state, link },
+                _ => ProbeResult::Running { state, last_message: None, link },
             };
         }
     }
@@ -1154,7 +1182,7 @@ fn probe_bot_job(app: &crate::api::App, session_id: &str) -> ProbeResult {
         },
         // A paused job with a time goes on by itself; one without waits for the person.
         "paused" if session.limit.as_ref().is_some_and(|l| l.retry_at_unix.is_some()) => {
-            ProbeResult::Running { state, link }
+            ProbeResult::Running { state, last_message: None, link }
         }
         "interrupted" => ProbeResult::NeedsYou { state, last_message: Some(session.final_reply.clone()), link },
         "needs_human" | "paused" => {
@@ -1169,7 +1197,7 @@ fn probe_bot_job(app: &crate::api::App, session_id: &str) -> ProbeResult {
                 link,
             }
         }
-        _ => ProbeResult::Running { state, link },
+        _ => ProbeResult::Running { state, last_message: None, link },
     }
 }
 
@@ -1184,6 +1212,13 @@ fn for_the_bot(report: &WaitReport) -> String {
 }
 
 fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
+    if report.notify_kind == PROGRESS {
+        // A quiet line in the chat. No sound for it, and no word into a job that is still going.
+        if app.computer_team.get(&report.session_id).is_none_or(|s| s.status != "running") {
+            app.computer_team.post_bot_message(Some(&report.bot_id), crate::computer_team::Origin::promise(report.title.clone()), report.message.clone(), now_unix);
+        }
+        return;
+    }
     // A bot that asked another bot gets the whole answer, with a card that leads to the other chat.
     let ended = matches!(report.status.as_str(), "finished" | "failed");
     // The work it was asked for is still going: the answer belongs there, not beside it.
@@ -1446,7 +1481,7 @@ mod tests {
         let path = temp_waits_file("asks");
         job_wait(&path, 1_000);
         let asks = |_: &TargetKey| ProbeResult::NeedsYou { state: "needs_human".into(), last_message: Some("Which table?".into()), link: None };
-        let runs = |_: &TargetKey| ProbeResult::Running { state: "running".into(), link: None };
+        let runs = |_: &TargetKey| ProbeResult::Running { state: "running".into(), last_message: None, link: None };
         let kinds = |r: Vec<WaitReport>| r.into_iter().map(|r| r.status).collect::<Vec<_>>();
         assert_eq!(kinds(tick_due_waits_at(&path, 1_005, asks).unwrap()), ["needs_you"]);
         assert!(tick_due_waits_at(&path, 1_010, asks).unwrap().is_empty());
@@ -1462,7 +1497,7 @@ mod tests {
     fn watching_a_running_job_does_not_rewrite_the_file_every_tick() {
         let path = temp_waits_file("quiet");
         job_wait(&path, 1_000);
-        let runs = |_: &TargetKey| ProbeResult::Running { state: "running".into(), link: None };
+        let runs = |_: &TargetKey| ProbeResult::Running { state: "running".into(), last_message: None, link: None };
         tick_due_waits_at(&path, 1_005, runs).unwrap();
         for at in (1_010..1_060).step_by(5) {
             tick_due_waits_at(&path, at, runs).unwrap();
@@ -1569,6 +1604,7 @@ mod tests {
 
         // Expire w_old at t=1060
         let reports = tick_due_waits_at(&path, 1_060, |_| ProbeResult::Running {
+            last_message: None,
             state: "running".into(),
             link: None,
         })
@@ -1691,6 +1727,8 @@ mod tests {
                 unreachable_since: None,
                 unreachable_notified: false,
                 asked: false,
+                told_at: None,
+                told: String::new(),
             });
             for i in 1..total {
                 items.push(WaitEntry {
@@ -1714,6 +1752,8 @@ mod tests {
                     unreachable_since: None,
                     unreachable_notified: false,
                     asked: false,
+                    told_at: None,
+                    told: String::new(),
                 });
             }
             {
@@ -1730,7 +1770,7 @@ mod tests {
                 let now = 1_005 + tick * 5;
                 let _ = tick_due_waits_at(&path, now, |_| {
                     probes += 1;
-                    ProbeResult::Running { state: "running".into(), link: None }
+                    ProbeResult::Running { state: "running".into(), last_message: None, link: None }
                 })
                 .unwrap();
             }
@@ -1889,5 +1929,27 @@ mod tests {
         );
         assert_eq!(got.len(), 3);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_watched_thread_tells_how_far_it_is_and_never_the_same_twice() {
+        let dir = std::env::temp_dir().join(format!("tm-waits-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.json");
+        let req = NewWait { bot_id: "t3".into(), session_id: "s".into(), kind: "t3_thread".into(), target_id: "th".into(), environment_id: None, title: "Boss".into(), link: None, deadline: None };
+        register_wait_at(&path, req, 1_000).unwrap();
+        let look = |now: u64, said: &str| {
+            let said = said.to_string();
+            tick_due_waits_at(&path, now, |_| ProbeResult::Running { state: "running".into(), last_message: Some(said.clone()), link: None }).unwrap()
+        };
+        assert!(look(1_100, "Old words").is_empty(), "words from before the wait are no news");
+        assert!(look(1_300, "Tests run").is_empty(), "not more than one line in ten minutes");
+        assert_eq!(list_waits_at(&path)[0].outcome, "Tests run", "the strip above the chat has it at once");
+        let told = look(1_800, "Tests pass");
+        assert_eq!((told.len(), told[0].notify_kind.as_str()), (1, PROGRESS));
+        assert!(told[0].message.contains("Tests pass"));
+        assert!(look(4_000, "Tests pass").is_empty());
+        assert!(list_waits_at(&path)[0].is_open());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

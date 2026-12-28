@@ -1270,6 +1270,8 @@ pub struct ComputerTeamManager {
     tasks_store: Option<Arc<crate::bot_cards::BotTasksStore>>,
     /// Steers waiting to ride along with the worker's next Taskmaster tool result.
     steer_inbox: Mutex<HashMap<String, Vec<String>>>,
+    /// Tool calls that have not answered yet, per session. Empty sessions are not kept.
+    in_tool: Mutex<HashMap<String, usize>>,
     /// Bot IDs already visited in a `handoff_to_bot` chain, keyed by session ID, to prevent loops.
     handoff_chains: Mutex<HashMap<String, Vec<String>>>,
     takeover: Mutex<HashMap<String, Instant>>,
@@ -1405,6 +1407,7 @@ impl ComputerTeamManager {
             recovery: crate::job_recovery::RecoveryState::new(),
             tasks_store: Some(Arc::clone(crate::bot_cards::BotTasksStore::global())),
             steer_inbox: Mutex::new(HashMap::new()),
+            in_tool: Mutex::new(HashMap::new()),
             handoff_chains: Mutex::new(HashMap::new()),
             takeover: Mutex::new(HashMap::new()),
             bot_alerts: broadcast::channel(64).0,
@@ -1475,6 +1478,7 @@ impl ComputerTeamManager {
             recovery: crate::job_recovery::RecoveryState::new(),
             tasks_store: None,
             steer_inbox: Mutex::new(HashMap::new()),
+            in_tool: Mutex::new(HashMap::new()),
             handoff_chains: Mutex::new(HashMap::new()),
             takeover: Mutex::new(HashMap::new()),
             bot_alerts: broadcast::channel(64).0,
@@ -2249,7 +2253,14 @@ impl ComputerTeamManager {
                     let mgr = Arc::clone(self);
                     let sid = id.to_string();
                     rt.spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(STEER_FALLBACK_SECS)).await;
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(STEER_FALLBACK_SECS)).await;
+                            // A tool that is at work, or a question to the person, brings the note
+                            // along when it ends. Stopping it halfway could lose what it was doing.
+                            if !mgr.in_a_tool(&sid) {
+                                break;
+                            }
+                        }
                         mgr.redirect_if_steer_undelivered(&sid, &prompt);
                     });
                 }
@@ -2257,6 +2268,11 @@ impl ComputerTeamManager {
             }
             _ => SteerOutcome::Rejected,
         }
+    }
+
+    /// One of the bot's Taskmaster tools has not answered yet.
+    fn in_a_tool(&self, id: &str) -> bool {
+        self.in_tool.lock().unwrap().contains_key(id)
     }
 
     /// Queued steers for `id`, marked delivered. Called after each Taskmaster tool call.
@@ -3700,7 +3716,8 @@ impl ComputerTeamManager {
                 let mut deduped = Vec::new();
                 let mut prev_s = String::new();
                 for st in prev.steps.iter().rev().take(6).rev() {
-                    let cur = format!("{}: {}", st.tool, st.summary);
+                    let cut_off = if st.result_received { "" } else { " (cut off: it is not known whether this happened. Look before you say so)" };
+                    let cur = format!("{}: {}{cut_off}", st.tool, st.summary);
                     if cur != prev_s {
                         deduped.push(cur.clone());
                         prev_s = cur;
@@ -5161,7 +5178,9 @@ impl ComputerTeamManager {
                 }
                 // Look at the result itself. Nothing was touched and nothing is claimed: nothing is read.
                 let claims = evidence.claims(&snapshot.task, &attempt_reply, &snapshot.steps, &places.home);
-                let says_sent = claims.says_sent();
+                let owes_t3 = claims.owes_t3();
+                // Nothing at all went to T3 Code, so nothing can go there twice.
+                let says_sent = claims.says_sent() && !owes_t3;
                 checking_browser.look_again().await;
                 findings = crate::outcome::check(evidence, claims, &mut owed, places.clone()).await;
                 apply_findings(&mut check, &findings, compute_verification(&snapshot.task, &snapshot.steps).verified);
@@ -5180,6 +5199,10 @@ impl ComputerTeamManager {
                     let trace = snapshot.steps.iter().rev().take(12).rev()
                         .map(|st| format!("{} ({})", normalize_tool_name(&st.tool), if st.ok && st.result_received { "returned" } else { "unconfirmed" }))
                         .collect::<Vec<_>>().join(", ");
+                    if let Some(gap) = gap.as_ref().filter(|_| owes_t3) {
+                        continuation = format!("\n\nContinue this same run. Your answer was checked and it is not true yet: {gap}\nThe person asked for it, so do it now: find the thread with `t3_code_threads` and send it with `t3_code_send` (`when: queue` if they said queue), in their own words. Their request may be in the turn before this one. Then say what the tool answered. If it cannot be done, say plainly that nothing was sent.");
+                        continue;
+                    }
                     if let Some(gap) = gap {
                         continuation = format!("\n\nContinue this same run. The result was checked and this is missing: {gap}\nLook at the current state first, then finish only that. Do not send, submit, pay for or delete anything. If the person changed it themselves, leave it. If it cannot be done, say plainly what is done and what is not. Then repeat your answer in full.");
                         continue;
@@ -5936,7 +5959,30 @@ impl Extension for SteerAware {
     /// Every tool call of the bot and its specialists comes through here, on a request of its own,
     /// so this is where a call learns which computer it works on.
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        let _at_work = InTool::new(&self.manager, &self.session_id);
         call_on_computer(self.target(), name, self.call_on_target(grant, name, args)).await
+    }
+}
+
+/// Counts one tool call while it runs, also when the call is dropped.
+struct InTool<'a>(&'a ComputerTeamManager, &'a str);
+
+impl<'a> InTool<'a> {
+    fn new(manager: &'a ComputerTeamManager, id: &'a str) -> Self {
+        *manager.in_tool.lock().unwrap().entry(id.to_string()).or_default() += 1;
+        Self(manager, id)
+    }
+}
+
+impl Drop for InTool<'_> {
+    fn drop(&mut self) {
+        let mut all = self.0.in_tool.lock().unwrap();
+        if let Some(n) = all.get_mut(self.1) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(self.1);
+            }
+        }
     }
 }
 
@@ -6080,8 +6126,12 @@ impl SteerAware {
                 instructions: format!("{place}{title}{shown}"),
                 options: vec!["Allow once".into(), "Deny".into()],
             }).await };
-            if !decision.resume || decision.note.as_deref() != Some("Allow once") {
-                return Some(mcp_err("T3 Code request denied. Do not retry."));
+            let said = decision.note.as_deref().unwrap_or_default().trim();
+            if !decision.resume || said.is_empty() || said.eq_ignore_ascii_case("deny") {
+                return Some(mcp_err("T3 Code request denied. Nothing was sent. Do not retry, and tell the person that nothing was sent."));
+            }
+            if !t3::allows(said) {
+                return Some(mcp_err(&format!("Nothing was sent. Instead of allowing it the person wrote: {said}\nDo what they say. If they want it sent, call this tool again.")));
             }
         }
         let mut press = None;
@@ -10099,6 +10149,17 @@ for line in sys.stdin:
         );
         assert_eq!(mgr.latest_session_id_for_bot("writer").as_deref(), Some("writer"));
         assert_eq!(mgr.latest_session_id_for_bot("missing"), None);
+    }
+
+    #[test]
+    fn a_tool_at_work_is_known_until_the_last_one_ends() {
+        let mgr = ComputerTeamManager::new_ephemeral();
+        let first = InTool::new(&mgr, "s-send");
+        let second = InTool::new(&mgr, "s-send");
+        drop(first);
+        assert!(mgr.in_a_tool("s-send") && !mgr.in_a_tool("s-other"), "a note does not stop a send halfway");
+        drop(second);
+        assert!(!mgr.in_a_tool("s-send"));
     }
 
     #[test]

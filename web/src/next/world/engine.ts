@@ -1314,6 +1314,7 @@ class World {
   private checks = 0;
   private checkAt = 0;
   private sound = 0;
+  private missed = 0;
   /** A graphics driver that is still starting up can leave the ground out, also a few seconds in. One pixel a second for eight seconds tells, and then it is built again. */
   private checkGround() {
     const place = this.places.get(this.focusId ?? "");
@@ -1324,9 +1325,14 @@ class World {
     gl.readPixels(Math.round((p.x * 0.5 + 0.5) * gl.drawingBufferWidth), Math.round((p.y * 0.5 + 0.5) * gl.drawingBufferHeight), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
     if (px[3]! > 200) {
       this.checkAt = this.time + 1;
+      this.missed = 0;
       if (++this.sound >= 8) this.checks = 4;
       return;
     }
+    // One picture without it happens while the driver settles, and building it again would start that anew.
+    this.checkAt = this.time + 0.2;
+    if (++this.missed < 3) return;
+    this.missed = 0;
     const go = ++this.checks;
     this.ground.customProgramCacheKey = () => `ground${go}`;
     this.ground.needsUpdate = true;

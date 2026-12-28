@@ -66,16 +66,27 @@ fn norm(text: &str) -> String {
     flat.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_yes(n: &str) -> bool {
-    matches!(
-        n,
-        "yes" | "yeah" | "yep" | "yup" | "sure" | "ok" | "okay" | "right" | "correct" | "exactly" | "go ahead" | "do it" | "yes please" | "yes do it"
-            | "yes go ahead" | "yes thats right" | "thats right" | "of course" | "confirm" | "yeah go ahead" | "yeah do it" | "yes right" | "yes sure" | "sounds good" | "please do"
-    )
+/// Every word is one of `known`, so nothing else was said along with it.
+fn only_of(n: &str, known: &[&str]) -> bool {
+    !n.is_empty() && n.split(' ').all(|w| known.contains(&w))
 }
 
+/// "Yes, that is right", "okay, go ahead with that". A "yes, but …" is not a yes.
+fn is_yes(n: &str) -> bool {
+    const SURE: [&str; 17] = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "right", "correct", "exactly", "perfect", "great", "good", "fine", "absolutely", "definitely", "confirm"];
+    const ALONG: [&str; 18] = ["that", "thats", "is", "it", "its", "this", "please", "go", "ahead", "with", "do", "of", "course", "sounds", "all", "very", "thanks", "just"];
+    let asks = n.starts_with("is ");
+    let clear = n.split(' ').any(|w| SURE.contains(&w)) || ["go ahead", "do it", "do that", "please do", "of course", "go with that", "go with it"].iter().any(|w| has_words(n, w));
+    clear && !asks && only_of(n, &[&SURE[..], &ALONG[..]].concat())
+}
+
+/// "No, that is wrong", "don't do that". A "no, that's right" is neither.
 fn is_no(n: &str) -> bool {
-    matches!(n, "no" | "nope" | "nah" | "no dont" | "dont" | "dont do it" | "no thanks" | "no thank you" | "not that" | "wrong" | "no thats wrong" | "thats wrong" | "no wait")
+    const NOT: [&str; 6] = ["no", "nope", "nah", "not", "dont", "wrong"];
+    const ALONG: [&str; 13] = ["that", "thats", "is", "it", "its", "this", "do", "please", "thanks", "thank", "you", "one", "the"];
+    let turned = has_words(n, "not") && has_words(n, "wrong");
+    let not_right = ["not right", "not correct", "isnt right"].iter().any(|w| n.ends_with(w)) && only_of(n, &["no", "that", "thats", "is", "isnt", "it", "its", "not", "right", "correct"]);
+    n == "no wait" || not_right || (!turned && !n.starts_with("is ") && n.split(' ').any(|w| NOT.contains(&w)) && only_of(n, &[&NOT[..], &ALONG[..]].concat()))
 }
 
 fn is_bye(n: &str) -> bool {
@@ -108,7 +119,9 @@ fn chosen(heard: &str, options: &[String]) -> Option<(usize, bool)> {
     if is_no(&said) && let Some(i) = only("no") {
         return Some((i, true));
     }
-    let short = said.split(' ').count() <= 6;
+    // "I would take the second one please" says no more than "the second".
+    let filler = ["i", "id", "ill", "im", "would", "will", "think", "guess", "like", "want", "take", "go", "going", "with", "for", "lets", "let", "us", "the", "one", "please", "um", "uh", "so", "well", "okay", "ok", "yes", "yeah", "to", "just"];
+    let short = said.split(' ').filter(|w| !filler.contains(w)).count() <= 3;
     let turned = |name: &str| ["not", "dont", "no", "never", "except", "instead", "but"].iter().any(|w| has_words(&said, w) && !has_words(name, w));
     let named: Vec<usize> = (0..names.len())
         .filter(|&i| has_words(&said, &names[i]))
@@ -281,6 +294,10 @@ async fn json_of(reply: Reply) -> Result<Value, super::ApiError> {
 
 /// `POST /api/phone/call`: one turn of a call.
 pub(super) async fn call(State(app): State<Arc<App>>, Json(body): Json<CallBody>) -> Reply {
+    if body.start {
+        // It still rings. The ears are ready by the time someone speaks.
+        crate::voice::warm_resident_background();
+    }
     if body.session.is_empty() {
         return try_out(&app, &body).await;
     }
@@ -435,6 +452,10 @@ mod tests {
         assert_eq!(chosen("I'd take dark teal", &greens), Some((1, true)));
         assert_eq!(chosen("the second one", &greens), Some((1, true)));
         assert_eq!(chosen("the last one please", &greens), Some((2, true)));
+        assert_eq!(chosen("I would take the second one, please.", &greens), Some((1, true)));
+        assert_eq!(chosen("I think I'd like to go with forest, please", &greens), Some((2, true)));
+        assert_eq!(chosen("forest for the header and something lighter below", &greens), Some((2, false)));
+        assert_eq!(chosen("the second page is broken since this morning", &greens), None);
         assert_eq!(chosen("not forest", &greens), Some((2, false)), "read back, never taken");
         assert_eq!(chosen("teal or forest", &greens), None);
         assert_eq!(chosen("the fourth", &greens), None);
@@ -443,6 +464,19 @@ mod tests {
         assert_eq!(chosen("Don't do it!", &yes_no), Some((1, true)));
         assert_eq!(chosen("yes but use the other account", &yes_no), Some((0, false)));
         assert_eq!(chosen("Don't send it", &list(&["Send it", "Don't send it"])), Some((1, true)));
+    }
+
+    #[test]
+    fn a_yes_and_a_no_are_heard_however_they_are_said() {
+        for yes in ["Yes, that is right.", "Yeah, go ahead with that.", "Okay, do it please.", "That’s right.", "Go ahead", "Sounds good.", "Of course.", "All right.", "Yes yes, perfect"] {
+            assert!(is_yes(&norm(yes)) && !is_no(&norm(yes)), "{yes}");
+        }
+        for no in ["No, that is wrong.", "No, don’t do that.", "Nope.", "Not that one.", "No, that’s not right.", "No thank you.", "That isn’t right."] {
+            assert!(is_no(&norm(no)) && !is_yes(&norm(no)), "{no}");
+        }
+        for open in ["Yes, but shorter.", "No, that’s right.", "Is that right?", "Not wrong.", "That.", "It is", "", "Yes, tomorrow.", "Okay wait"] {
+            assert!(!is_yes(&norm(open)) && !is_no(&norm(open)), "{open}");
+        }
     }
 
     #[test]

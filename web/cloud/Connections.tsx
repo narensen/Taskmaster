@@ -83,7 +83,7 @@ export function Connections({
         {state !== "live" && <small>{status}</small>}
         <ChevronDown size={15} aria-hidden />
       </button>
-      {notices && <Notices computer={name} older={alerts} close={() => setNotices(false)} />}
+      {notices && <Notices computer={name} bot={front} older={alerts} close={() => setNotices(false)} />}
       {open && (
         <Sheet title="Connections" close={() => setOpen(false)} className="ph-links">
           <section className="ph-link" data-state={state} aria-label={name + ". " + how}>

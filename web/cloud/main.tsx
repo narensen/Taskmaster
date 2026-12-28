@@ -1,3 +1,4 @@
+import { useFacesOnPhone } from "./faces";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { ChevronRight } from "lucide-react";
@@ -386,6 +387,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
     if (revoked) keep(KNOWN + profile.id, undefined);
     else if (snap?.bots) keep(KNOWN + profile.id, snap.bots.map(({ id, name, tagline, avatar, model_3d, colors }) => ({ id, name, tagline, avatar, model_3d, colors })));
   }, [snap?.bots, profile.id, revoked]);
+  useFacesOnPhone(bots);
   // The last chats, to read while the computer is away. Written when they change, at most every 5 s.
   const latestSnap = useRef(snap);
   latestSnap.current = snap;

@@ -144,7 +144,7 @@ function unregisterMark(el: HTMLElement) {
   cleanupRuntimeIfEmpty();
 }
 
-function eyeInk(hex: string): string {
+export function eyeInk(hex: string): string {
   const clean = hex.replace("#", "");
   if (/^[0-9a-fA-F]{6}$/.test(clean)) {
     const [r, g, b] = [0, 2, 4].map((i) => parseInt(clean.slice(i, i + 2), 16) / 255) as [number, number, number];

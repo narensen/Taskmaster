@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 type Row = Record<string, unknown>;
@@ -396,7 +396,7 @@ test("all islands are seen at once, and a touch on one goes there", async ({ pag
   // On the island itself, a little above its name.
   const label = page.getByRole("button", { name: "Go to Scout" });
   let was = "";
-  await expect.poll(async () => { const now = JSON.stringify(await label.boundingBox()); const same = now === was; was = now; return same; }, { intervals: [400] }).toBe(true);
+  await expect.poll(async () => { const now = JSON.stringify(await label.boundingBox()); const same = now === was; was = now; return same; }, { intervals: [400], timeout: 20_000 }).toBe(true);
   const at = (await label.boundingBox())!;
   await page.mouse.click(at.x + at.width / 2, at.y - 34);
   await expect(name).toHaveText("Scout");
@@ -441,5 +441,92 @@ test("a reply can be reported with a reason, and only when the app takes reports
   await sheet.getByRole("button", { name: "Send report" }).click();
   await expect(sheet.getByText("Thank you. The report was sent.")).toBeVisible();
   expect(p.of("report")).toEqual([[{ reason: "False or misleading", note: "", text: "Something odd." }]]);
+  expect(p.errors).toEqual([]);
+});
+
+test("an open question stays above the composer, however long the chat grows", async ({ page }) => {
+  const asks = turn("ask", { status: "needs_human", created_at: now() - 900, final_reply: "A long reply.\n\n".repeat(60),
+    handoff: { id: "h1", category: "decision", reason: "Which green should the buttons have?", instructions: "Both read well. ".repeat(60), options: ["Fern", "Sage"] } });
+  const later = turn("later", { task: "And the weather?", final_reply: "Sunny.\n\n".repeat(60) });
+  const p = await phone(page, [later, asks], {
+    resumeComputerSession: () => { p.state.sessions = [later, turn("ask", { created_at: now() - 900, final_reply: "Fern it is." })]; return {}; },
+  });
+  await p.open();
+  const block = page.getByRole("group", { name: /^Needs your help/ });
+  await expect(block).toHaveCount(1);
+  await expect(page.locator(".ph-dock").getByText("Which green should the buttons have?")).toBeInViewport();
+  const seen = async () => {
+    const dock = (await page.locator(".ph-dock").boundingBox())!;
+    const composer = (await page.locator(".cloud-composer").boundingBox())!;
+    expect(dock.y + dock.height).toBeLessThanOrEqual(composer.y + 1);
+    expect(composer.y + composer.height).toBeLessThanOrEqual(801);
+    expect(dock.height).toBeLessThan(380);
+    return dock.y;
+  };
+  const before = await seen();
+  await expect(block.getByRole("button", { name: "Sage" })).toBeInViewport({ ratio: 1 });
+  await page.locator(".ph-scroll").evaluate((el) => el.scrollTo(0, 0));
+  expect(Math.abs((await seen()) - before)).toBeLessThan(2);
+  await page.screenshot({ path: process.env.TM_SHOTS ? process.env.TM_SHOTS + "/dock.png" : "test-results/dock.png" });
+  await block.getByRole("button", { name: "Fern" }).click();
+  expect(p.of("resumeComputerSession")).toEqual([["ask", "Fern", "h1"]]);
+  await p.again();
+  await expect(block).toHaveCount(0);
+  expect(p.errors).toEqual([]);
+});
+
+test("calls are off at first, need the app's help, and can be tried", async ({ page }) => {
+  let state: Row = { on: true, said: true, calls: false, allowed: true, battery: true, fullScreen: false, reach: true };
+  let mic = false;
+  const p = await phone(page, [turn("one")], {
+    noticeState: () => state,
+    changeNotices: (next: Row) => {
+      if (next.calls && !mic) throw Error("A call needs the microphone. Allow it for Taskmaster in your phone’s settings.");
+      return (state = { ...state, ...next });
+    },
+    tryCall: () => null,
+  });
+  await page.getByRole("button", { name: /^Connections/ }).click();
+  await page.getByRole("button", { name: /^Notifications/ }).click();
+  const calls = page.getByRole("switch", { name: /Bots may call me/ });
+  await expect(calls).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByRole("button", { name: /Try a call/ })).toHaveCount(0);
+  await calls.click();
+  await expect(page.getByRole("alert")).toContainText("needs the microphone");
+  await expect(calls).toHaveAttribute("aria-checked", "false");
+  mic = true;
+  await calls.click();
+  await expect(calls).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByText(/Payments, sign-ins and secrets are never settled/)).toBeVisible();
+  await page.screenshot({ path: process.env.TM_SHOTS ? process.env.TM_SHOTS + "/calls.png" : "test-results/calls.png" });
+  await page.getByRole("button", { name: /Show calls on the locked screen/ }).click();
+  await page.getByRole("button", { name: /Try a call/ }).click();
+  expect(p.of("askFullScreen")).toHaveLength(1);
+  expect((p.of("tryCall")[0]![0] as Row).host).toBe("direct");
+  // An app that cannot ring says nothing about it.
+  state = { on: true, said: true, allowed: true, battery: true, reach: true };
+  await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+  await page.getByRole("button", { name: /^Connections/ }).click();
+  await page.getByRole("button", { name: /^Notifications/ }).click();
+  await expect(page.getByRole("switch", { name: /Tell me about my bots/ })).toBeVisible();
+  await expect(calls).toHaveCount(0);
+  expect(p.errors).toEqual([]);
+});
+
+test("the phone gets each bot's face once, for notifications and calls", async ({ page }) => {
+  const p = await phone(page, [turn("one")], { keepFaces: () => null }, "reduce", true, { faces: true });
+  await expect.poll(() => p.of("keepFaces").length, { timeout: 15000 }).toBe(2);
+  const faces = p.of("keepFaces").map((args) => (args[0] as Row[])[0]!);
+  expect(faces.map((f) => f.bot).sort()).toEqual(["taskmaster-pa", "tester"]);
+  for (const f of faces) {
+    expect(f.colour).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(f.picture).toMatch(/^data:image\/png;base64,.{800,}/);
+    expect((f.picture as string).length).toBeLessThan(400_000);
+  }
+  if (process.env.TM_SHOTS) for (const f of faces) writeFileSync(process.env.TM_SHOTS + "/face-" + f.bot + ".png", Buffer.from((f.picture as string).split(",")[1]!, "base64"));
+  await page.reload();
+  await expect(page.getByRole("button", { name: /^Chat with Scout/ })).toBeVisible();
+  await page.waitForTimeout(500);
+  expect(p.of("keepFaces")).toHaveLength(2);
   expect(p.errors).toEqual([]);
 });

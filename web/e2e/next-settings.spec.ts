@@ -1633,11 +1633,15 @@ test("Changing quick replies keeps an engine picked on the same page", async ({ 
   });
   // No sign-in status, so Codex offers its models.
   await page.route("**/api/setup*", (route) => route.fulfill({ json: {} }));
+  // The switch stays off on a machine with no local model, such as the one that runs CI.
+  await page.route("**/api/native-providers*", (route) =>
+    route.fulfill({ json: { providers: [{ id: "ollama", local_models: [{ id: "qwen3.5:4b", name: "qwen3.5:4b", default: true }] }] } }),
+  );
   await openFixture("/settings/engines");
   await page.getByTestId("engine-action-codex").click();
   await page.getByTestId("engine-model-form-codex").getByRole("button", { name: "Save" }).click();
   await expect.poll(() => stored.default_harness).toBe("codex");
-  await page.getByRole("switch").first().click();
+  await page.getByTestId("quick-replies-switch").click();
   await expect.poll(() => stored.fast_chat_enabled).toBe(true);
   expect(stored.default_harness).toBe("codex");
 });

@@ -191,7 +191,7 @@ export function MachinesScreen({
 
       {ready.length > 0 ? (
         <>
-          <Text accessibilityRole="header" style={[styles.sectionTitle, { color: theme.ink, marginTop: 10 }]}>Ready on this computer</Text>
+          <Text accessibilityRole="header" style={[styles.sectionTitle, { color: theme.ink, marginTop: 10 }]}>Agents and models</Text>
           <View style={[styles.listBox, { backgroundColor: theme.surface }]}>
             {ready.map((r) => (
               <View key={r.key} style={[styles.projectRow, { borderBottomColor: theme.line }]}>

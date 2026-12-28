@@ -236,7 +236,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         ) : null}
       </View>
 
-      {!scanning && ["Open Taskmaster on your computer.", "Go to Settings, then Devices, and create a pairing QR code.", "Scan it here."].map((step, i) => (
+      {!scanning && !manual && ["Open Taskmaster on your computer.", "Go to Settings, then Devices, and create a pairing QR code.", "Scan it here."].map((step, i) => (
         <View key={step} style={styles.step}>
           <View style={[styles.number, { backgroundColor: theme.accentSoft }]}>
             <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "700" }}>{i + 1}</Text>

@@ -95,6 +95,13 @@ while you are away. Coding runs are unchanged and open from Studio.
   on the same Wi-Fi, straight or through a relay that cannot read it from far away.
 - Share a link, text or photo to a bot from any app, and answer a question from the notification.
 - Notifications open the right chat, also when the app was closed, and include AFK notes.
+- **The Android app is in this release** as `Taskmaster-2.17.0-android.apk` (64-bit ARM phones, Android 7 or newer).
+- Talk is a call: the same screen and voice, and it goes on with the screen off. Ask for something and
+  the bot works on it while you keep talking. A lost connection picks up where it was.
+- Bots may call you when you ask for it, or when they need a decision. A payment, sign-in or password is never settled in a call.
+- Notifications show what the bot said, with the outcome on the first line, and lists stay lists.
+- When it opens, the app asks for everything calls need in one go. Files show how far they are.
+- With an app built by `scripts/android.sh`, Settings → Devices shows one code that installs it on a new phone and connects it.
 - An app built with your own key updates itself from your computer, on Wi-Fi or mobile data.
   The phone takes only what that key signed.
 - Chats stay readable and your words wait while the computer is away.

@@ -3197,12 +3197,17 @@ impl ComputerTeamManager {
 
     /// The other bots, T3 Code threads and coding runs this job gave work to and that are still at it.
     fn still_asked(&self, session_id: &str) -> Vec<String> {
-        crate::waits::list_waits()
+        crate::waits::open_waits_for_session(session_id)
             .into_iter()
-            .filter(|w| w.is_open() && w.session_id == session_id)
             // One that waits for the person would hold this job up for as long as they are away.
             .filter_map(|w| match w.kind.as_str() {
-                "bot_job" => self.get(&w.target_id).filter(|s| !matches!(s.status.as_str(), "needs_human" | "paused" | "interrupted")).map(|s| s.bot_name),
+                "bot_job" => self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&w.target_id)
+                    .filter(|s| !matches!(s.status.as_str(), "needs_human" | "paused" | "interrupted"))
+                    .map(|s| s.bot_name.clone()),
                 _ => (w.status != "needs_you").then(|| if w.kind == "t3_thread" { "T3 Code".into() } else { "the coding run".into() }),
             })
             .collect()
@@ -3212,8 +3217,8 @@ impl ComputerTeamManager {
     /// Looks every 3 seconds, only in a job that is about to end.
     async fn came_in(&self, session_id: &str) -> Vec<String> {
         let mut told = false;
+        let mut asked = self.still_asked(session_id);
         loop {
-            let asked = self.still_asked(session_id);
             let came = self.take_steers(session_id);
             if !came.is_empty() || asked.is_empty() {
                 return came;
@@ -3223,7 +3228,8 @@ impl ComputerTeamManager {
                 self.add_milestone(session_id, &format!("Waiting for {}", asked.join(" and ")), "progress");
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
-            if self.still_asked(session_id).is_empty() {
+            asked = self.still_asked(session_id);
+            if asked.is_empty() {
                 // The answer is written down a moment after the other bot has ended.
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -10203,6 +10209,12 @@ for line in sys.stdin:
             assert!(mgr.still_asked("s-game").is_empty());
             crate::waits::register_wait(wait("s-game")).unwrap();
             assert_eq!(mgr.still_asked("s-game"), ["T3 Code"]);
+            // Repeated polling while nothing changes must hit the stat cache (0 disk reads).
+            let reads_before = crate::waits::disk_reads_for_test();
+            for _ in 0..50 {
+                assert_eq!(mgr.still_asked("s-game"), ["T3 Code"]);
+            }
+            assert_eq!(crate::waits::disk_reads_for_test(), reads_before);
             // It asks something: the job hears of it instead of waiting on.
             let look = |r: crate::waits::ProbeResult| crate::waits::tick_due_waits_at(&path, unix_now() + 60, |_| match &r {
                 crate::waits::ProbeResult::NeedsYou { state, .. } => crate::waits::ProbeResult::NeedsYou { state: state.clone(), last_message: None, link: None },

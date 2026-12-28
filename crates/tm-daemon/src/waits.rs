@@ -4,7 +4,7 @@
 //! watches due targets without calling any LLM while waiting, deduplicates probes per unique
 //! target, persists state privately (0600), and reports outcomes exactly once across restarts.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -24,20 +24,30 @@ pub const UNREACHABLE_NOTIFY_SECS: u64 = 15 * 60;
 const LOOP_TICK_SECS: u64 = 5;
 const IDLE_TICK_SECS: u64 = 30;
 const MAX_OUTCOME_CHARS: usize = 260;
+const MAX_CONCURRENT_REMOTE_PROBES: usize = 8;
 
-type WaitsOpenMap = HashMap<PathBuf, (Option<FileStamp>, bool)>;
+struct CachedWaits {
+    stamp: Option<FileStamp>,
+    items: Arc<Vec<WaitEntry>>,
+    has_open: bool,
+    /// Earliest unix timestamp when any open wait becomes due (`Some(0)` if any local-state
+    /// `coding_run`/`bot_job` wait is open; `None` if no open waits exist).
+    earliest_due_at: Option<u64>,
+}
+
+type WaitsCacheMap = HashMap<PathBuf, CachedWaits>;
 
 static WAIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static WAITS_REV: AtomicU64 = AtomicU64::new(1);
 static WAITS_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
-static WAITS_OPEN_CACHE: OnceLock<Mutex<WaitsOpenMap>> = OnceLock::new();
+static WAITS_CACHE: OnceLock<Mutex<WaitsCacheMap>> = OnceLock::new();
 
 fn waits_wake() -> &'static tokio::sync::Notify {
     WAITS_WAKE.get_or_init(tokio::sync::Notify::new)
 }
 
-fn waits_open_cache() -> &'static Mutex<WaitsOpenMap> {
-    WAITS_OPEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn waits_cache() -> &'static Mutex<WaitsCacheMap> {
+    WAITS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -284,48 +294,140 @@ pub fn normalize_kind(raw: &str) -> Result<String> {
     }
 }
 
-fn read_waits_locked(path: &Path) -> Vec<WaitEntry> {
+#[cfg(test)]
+std::thread_local! {
+    static DISK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn disk_reads_for_test() -> usize {
+    DISK_READS.with(|c| c.get())
+}
+
+fn summarize_waits(items: &[WaitEntry]) -> (bool, Option<u64>) {
+    let mut has_open = false;
+    let mut earliest: Option<u64> = None;
+    for w in items {
+        if !w.is_open() {
+            continue;
+        }
+        has_open = true;
+        let due = if w.kind == "coding_run" || w.kind == "bot_job" {
+            0
+        } else {
+            w.next_check_at.min(w.deadline)
+        };
+        earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
+    }
+    (has_open, earliest)
+}
+
+fn store_cached_waits(
+    path: &Path,
+    mut items: Vec<WaitEntry>,
+    stamp: Option<FileStamp>,
+) -> Arc<Vec<WaitEntry>> {
+    sort_waits(&mut items);
+    let (has_open, earliest_due_at) = summarize_waits(&items);
+    let arc = Arc::new(items);
+    waits_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            path.to_path_buf(),
+            CachedWaits {
+                stamp,
+                items: Arc::clone(&arc),
+                has_open,
+                earliest_due_at,
+            },
+        );
+    arc
+}
+
+fn read_waits_from_disk(path: &Path) -> Vec<WaitEntry> {
+    #[cfg(test)]
+    DISK_READS.with(|c| c.set(c.get() + 1));
     crate::log::read_private(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Vec<WaitEntry>>(&bytes).ok())
         .unwrap_or_default()
 }
 
+fn read_waits_locked(path: &Path) -> Vec<WaitEntry> {
+    let Some(st) = file_stamp(path) else {
+        waits_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+        return Vec::new();
+    };
+    if let Some(cached) = waits_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        && cached.stamp == Some(st)
+    {
+        return (*cached.items).clone();
+    }
+    let items = read_waits_from_disk(path);
+    let arc = store_cached_waits(path, items, file_stamp(path));
+    (*arc).clone()
+}
+
 fn write_waits_locked(path: &Path, items: &[WaitEntry]) -> Result<()> {
     crate::log::write_private_json(path, &items)?;
     WAITS_REV.fetch_add(1, Ordering::Release);
-    let has_open = items.iter().any(WaitEntry::is_open);
-    let stamp = file_stamp(path);
-    waits_open_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf(), (stamp, has_open));
+    store_cached_waits(path, items.to_vec(), file_stamp(path));
     waits_wake().notify_one();
     Ok(())
+}
+
+/// O(1) stat-cached snapshot of `path` (sorted waits, `has_open`, `earliest_due_at`).
+/// Frequency × cardinality: wait-runner ticks + AFK `still_asked` polls × 1 waits file;
+/// steady-state reads are 1 `stat` with 0 disk reads, 0 JSON parses, and 0 `WAIT_LOCK`.
+fn cached_waits_fast(path: &Path) -> Option<(Arc<Vec<WaitEntry>>, bool, Option<u64>)> {
+    let st = file_stamp(path)?;
+    if let Some(cached) = waits_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        && cached.stamp == Some(st)
+    {
+        return Some((
+            Arc::clone(&cached.items),
+            cached.has_open,
+            cached.earliest_due_at,
+        ));
+    }
+    let _g = wait_lock().lock().unwrap();
+    let st = file_stamp(path)?;
+    if let Some(cached) = waits_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        && cached.stamp == Some(st)
+    {
+        return Some((
+            Arc::clone(&cached.items),
+            cached.has_open,
+            cached.earliest_due_at,
+        ));
+    }
+    let items = read_waits_from_disk(path);
+    let arc = store_cached_waits(path, items, file_stamp(path));
+    let (has_open, earliest_due_at) = summarize_waits(&arc);
+    Some((arc, has_open, earliest_due_at))
 }
 
 /// O(1) stat-cached check for whether `path` contains any open wait.
 /// Frequency × cardinality: wait-runner ticks × 1 waits file; avoids reading/parsing JSON when idle.
 pub(crate) fn has_open_waits_fast(path: &Path) -> bool {
-    let stamp = file_stamp(path);
-    let Some(st) = stamp else {
-        return false;
-    };
-    if let Some(&(cached_stamp, has_open)) = waits_open_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        && cached_stamp == Some(st)
-    {
-        return has_open;
-    }
-    let _g = wait_lock().lock().unwrap();
-    let has_open = read_waits_locked(path).iter().any(WaitEntry::is_open);
-    waits_open_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf(), (file_stamp(path), has_open));
-    has_open
+    cached_waits_fast(path).is_some_and(|(_, has_open, _)| has_open)
+}
+
+fn earliest_due_at_fast(path: &Path) -> Option<u64> {
+    cached_waits_fast(path).and_then(|(_, _, earliest)| earliest)
 }
 
 fn sort_waits(items: &mut [WaitEntry]) {
@@ -594,10 +696,27 @@ pub fn list_waits() -> Vec<WaitEntry> {
 }
 
 pub fn list_waits_at(path: &Path) -> Vec<WaitEntry> {
-    let _g = wait_lock().lock().unwrap();
-    let mut items = read_waits_locked(path);
-    sort_waits(&mut items);
+    cached_waits_fast(path)
+        .map(|(items, _, _)| (*items).clone())
+        .unwrap_or_default()
+}
+
+/// Stat-cached lookup of only the open waits belonging to `session_id` (avoids cloning closed waits).
+pub(crate) fn open_waits_for_session(session_id: &str) -> Vec<WaitEntry> {
+    let Ok(path) = waits_path() else {
+        return Vec::new();
+    };
+    let Some((items, has_open, _)) = cached_waits_fast(&path) else {
+        return Vec::new();
+    };
+    if !has_open {
+        return Vec::new();
+    }
     items
+        .iter()
+        .filter(|w| w.is_open() && w.session_id == session_id)
+        .cloned()
+        .collect()
 }
 
 /// Serialized `{ waits }` payload with an ETag, cached by revision and file stamp.
@@ -653,6 +772,184 @@ pub(crate) async fn api_delete_wait(
     Ok(axum::response::IntoResponse::into_response(axum::Json(json!({ "ok": true }))))
 }
 
+/// Phase 1: Expire past-deadline waits and collect unique due targets.
+fn collect_due_waits_at(path: &Path, now_unix: u64) -> Result<(Vec<TargetKey>, Vec<WaitReport>)> {
+    let Some(earliest) = earliest_due_at_fast(path) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    if now_unix < earliest {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut reports = Vec::new();
+    let _g = wait_lock().lock().unwrap();
+    let mut items = read_waits_locked(path);
+    let mut changed = false;
+    let mut keys = BTreeMap::<TargetKey, ()>::new();
+    for w in &mut items {
+        if !w.is_open() {
+            continue;
+        }
+        if now_unix >= w.deadline {
+            w.status = "expired".into();
+            w.last_checked_at = Some(now_unix);
+            w.outcome = "Expired without finishing.".into();
+            if w.reported_at.is_none() {
+                w.reported_at = Some(now_unix);
+                reports.push(report(w, "wait_expired", "is still not finished", Some("I stopped watching it.")));
+            }
+            changed = true;
+            continue;
+        }
+        let is_local_state = w.kind == "coding_run" || w.kind == "bot_job";
+        if is_local_state || now_unix >= w.next_check_at {
+            keys.insert(
+                TargetKey {
+                    kind: w.kind.clone(),
+                    target_id: w.target_id.clone(),
+                    environment_id: w.environment_id.clone(),
+                },
+                (),
+            );
+        }
+    }
+    if changed {
+        write_waits_locked(path, &items)?;
+    }
+    Ok((keys.into_keys().collect(), reports))
+}
+
+/// Phase 3: Apply probe results under lock and persist BEFORE returning reports.
+fn apply_probe_results_at(
+    path: &Path,
+    now_unix: u64,
+    probe_results: &HashMap<TargetKey, ProbeResult>,
+) -> Result<Vec<WaitReport>> {
+    let mut reports = Vec::new();
+    if probe_results.is_empty() {
+        return Ok(reports);
+    }
+    let _g = wait_lock().lock().unwrap();
+    let mut items = read_waits_locked(path);
+    let mut changed = false;
+    for w in &mut items {
+        if !w.is_open() {
+            continue;
+        }
+        let key = TargetKey {
+            kind: w.kind.clone(),
+            target_id: w.target_id.clone(),
+            environment_id: w.environment_id.clone(),
+        };
+        let Some(result) = probe_results.get(&key) else {
+            continue;
+        };
+        let before = w.clone();
+        w.last_checked_at = Some(now_unix);
+        if !matches!(result, ProbeResult::Unreachable { .. }) {
+            w.unreachable_since = None;
+            w.unreachable_notified = false;
+        }
+        if let ProbeResult::Running { link: Some(u), .. }
+        | ProbeResult::Finished { link: Some(u), .. }
+        | ProbeResult::Failed { link: Some(u), .. }
+        | ProbeResult::NeedsYou { link: Some(u), .. } = result
+        {
+            w.link = Some(u.clone());
+        }
+        let outcome = |said: &Option<String>, other: &str| {
+            said.as_deref()
+                .map(|m| shorten(m, MAX_OUTCOME_CHARS))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| other.to_string())
+        };
+        match result {
+            ProbeResult::Running { state, .. } => {
+                let state_changed = w.last_state != *state || w.status != "waiting";
+                w.status = "waiting".into();
+                w.last_state = state.clone();
+                w.asked = false;
+                w.check_interval_secs = if state_changed {
+                    INITIAL_POLL_SECS
+                } else {
+                    next_backoff_interval(w.check_interval_secs)
+                };
+                w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
+            }
+            ProbeResult::Finished { state, last_message, .. } => {
+                w.status = "finished".into();
+                w.last_state = state.clone();
+                w.outcome = outcome(last_message, state);
+                if w.reported_at.is_none() {
+                    w.reported_at = Some(now_unix);
+                    reports.push(report(w, "run_finished", "finished", last_message.as_deref()));
+                }
+            }
+            ProbeResult::Failed { state, last_message, .. } => {
+                w.status = "failed".into();
+                w.last_state = state.clone();
+                w.outcome = outcome(last_message, state);
+                if w.reported_at.is_none() {
+                    w.reported_at = Some(now_unix);
+                    let label = match state.as_str() {
+                        "interrupted" | "cancelled" | "stopped" | "rolled_back" => "stopped",
+                        "removed" => "is gone",
+                        _ => "failed",
+                    };
+                    reports.push(report(w, "promise_failed", label, last_message.as_deref()));
+                }
+            }
+            // Still watched: once the person has answered, the end of it is reported too.
+            ProbeResult::NeedsYou { state, last_message, .. } => {
+                w.status = "needs_you".into();
+                w.last_state = state.clone();
+                w.outcome = outcome(last_message, "Needs your input.");
+                w.check_interval_secs = next_backoff_interval(w.check_interval_secs);
+                w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
+                if !w.asked {
+                    w.asked = true;
+                    reports.push(report(w, "human_needed", "needs your input", last_message.as_deref()));
+                }
+            }
+            ProbeResult::Unreachable { reason } => {
+                w.status = "unreachable".into();
+                w.last_state = "unreachable".into();
+                w.outcome = shorten(reason, MAX_OUTCOME_CHARS);
+                let since = *w.unreachable_since.get_or_insert(now_unix);
+                w.check_interval_secs = next_backoff_interval(w.check_interval_secs);
+                w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
+                if !w.unreachable_notified
+                    && now_unix.saturating_sub(since) >= UNREACHABLE_NOTIFY_SECS
+                {
+                    w.unreachable_notified = true;
+                    reports.push(report(
+                        w,
+                        "wait_unreachable",
+                        "can't be reached",
+                        Some("I haven't been able to reach it for 15 minutes. I'm still watching and will tell you when it answers."),
+                    ));
+                }
+            }
+        }
+        // Daemon state is looked at every tick; the file is written only when something
+        // changed, or once a minute to keep "last checked" honest.
+        let same = WaitEntry {
+            last_checked_at: before.last_checked_at,
+            next_check_at: before.next_check_at,
+            check_interval_secs: before.check_interval_secs,
+            ..w.clone()
+        } == before;
+        if same && before.last_checked_at.is_some_and(|at| now_unix.saturating_sub(at) < 60) && w.kind != "t3_thread" {
+            *w = before;
+        } else {
+            changed = true;
+        }
+    }
+    if changed {
+        write_waits_locked(path, &items)?;
+    }
+    Ok(reports)
+}
+
 /// Evaluate all due waits at `path`, probing each unique due target at most once, persisting
 /// state transitions (including `reported_at`) BEFORE returning reports so restarts never duplicate.
 pub fn tick_due_waits_at<F>(
@@ -663,181 +960,125 @@ pub fn tick_due_waits_at<F>(
 where
     F: FnMut(&TargetKey) -> ProbeResult,
 {
-    // Phase 1: Under lock, expire past-deadline waits and collect unique due targets.
-    let mut reports = Vec::new();
-    let due_keys: Vec<TargetKey> = {
-        let _g = wait_lock().lock().unwrap();
-        let mut items = read_waits_locked(path);
-        let mut changed = false;
-        let mut keys = BTreeMap::<TargetKey, ()>::new();
-        for w in &mut items {
-            if !w.is_open() {
-                continue;
-            }
-            if now_unix >= w.deadline {
-                w.status = "expired".into();
-                w.last_checked_at = Some(now_unix);
-                w.outcome = "Expired without finishing.".into();
-                if w.reported_at.is_none() {
-                    w.reported_at = Some(now_unix);
-                    reports.push(report(w, "wait_expired", "is still not finished", Some("I stopped watching it.")));
-                }
-                changed = true;
-                continue;
-            }
-            let is_local_state = w.kind == "coding_run" || w.kind == "bot_job";
-            if is_local_state || now_unix >= w.next_check_at {
-                keys.insert(
-                    TargetKey {
-                        kind: w.kind.clone(),
-                        target_id: w.target_id.clone(),
-                        environment_id: w.environment_id.clone(),
-                    },
-                    (),
-                );
-            }
-        }
-        if changed {
-            write_waits_locked(path, &items)?;
-        }
-        keys.into_keys().collect()
-    };
-
+    let (due_keys, mut reports) = collect_due_waits_at(path, now_unix)?;
     if due_keys.is_empty() {
         return Ok(reports);
     }
-
     // Phase 2: Probe each unique target ONCE outside the store lock.
     let mut probe_results: HashMap<TargetKey, ProbeResult> = HashMap::with_capacity(due_keys.len());
     for key in due_keys {
         let res = probe(&key);
         probe_results.insert(key, res);
     }
+    reports.extend(apply_probe_results_at(path, now_unix, &probe_results)?);
+    Ok(reports)
+}
 
-    // Phase 3: Apply probe results under lock and persist BEFORE returning reports.
-    {
-        let _g = wait_lock().lock().unwrap();
-        let mut items = read_waits_locked(path);
-        let mut changed = false;
-        for w in &mut items {
-            if !w.is_open() {
-                continue;
+/// Dispatch due waits without letting a slow remote probe (e.g. a 15 s T3 Code timeout) delay
+/// local waits, other remote targets, or subsequent 5 s ticks. Deduplicates in-flight remote
+/// probes per `TargetKey` so a hanging target never piles up concurrent probes.
+async fn dispatch_due_waits_at<P, D>(
+    path: PathBuf,
+    now_unix: u64,
+    in_flight: Arc<Mutex<HashSet<TargetKey>>>,
+    remote_permits: Arc<tokio::sync::Semaphore>,
+    probe: Arc<P>,
+    deliver: Arc<D>,
+) where
+    P: Fn(&TargetKey) -> ProbeResult + Send + Sync + 'static,
+    D: Fn(&[WaitReport], u64) + Send + Sync + 'static,
+{
+    let Some(earliest) = earliest_due_at_fast(&path) else {
+        return;
+    };
+    if now_unix < earliest {
+        return;
+    }
+    let path_c = path.clone();
+    let Ok(Ok((due_keys, expired_reports))) =
+        tokio::task::spawn_blocking(move || collect_due_waits_at(&path_c, now_unix)).await
+    else {
+        return;
+    };
+    if !expired_reports.is_empty() {
+        deliver(&expired_reports, now_unix);
+    }
+    if due_keys.is_empty() {
+        return;
+    }
+    let (local_keys, remote_keys): (Vec<TargetKey>, Vec<TargetKey>) = due_keys
+        .into_iter()
+        .partition(|k| k.kind == "coding_run" || k.kind == "bot_job");
+
+    // Local-state waits are in-memory and fast: probe and deliver immediately before any remote I/O.
+    if !local_keys.is_empty() {
+        let path_c = path.clone();
+        let probe_c = Arc::clone(&probe);
+        let res = tokio::task::spawn_blocking(move || {
+            let mut results = HashMap::with_capacity(local_keys.len());
+            for key in local_keys {
+                let r = probe_c(&key);
+                results.insert(key, r);
             }
-            let key = TargetKey {
-                kind: w.kind.clone(),
-                target_id: w.target_id.clone(),
-                environment_id: w.environment_id.clone(),
-            };
-            let Some(result) = probe_results.get(&key) else {
-                continue;
-            };
-            let before = w.clone();
-            w.last_checked_at = Some(now_unix);
-            if !matches!(result, ProbeResult::Unreachable { .. }) {
-                w.unreachable_since = None;
-                w.unreachable_notified = false;
-            }
-            if let ProbeResult::Running { link: Some(u), .. }
-            | ProbeResult::Finished { link: Some(u), .. }
-            | ProbeResult::Failed { link: Some(u), .. }
-            | ProbeResult::NeedsYou { link: Some(u), .. } = result
-            {
-                w.link = Some(u.clone());
-            }
-            let outcome = |said: &Option<String>, other: &str| {
-                said.as_deref()
-                    .map(|m| shorten(m, MAX_OUTCOME_CHARS))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| other.to_string())
-            };
-            match result {
-                ProbeResult::Running { state, .. } => {
-                    let state_changed = w.last_state != *state || w.status != "waiting";
-                    w.status = "waiting".into();
-                    w.last_state = state.clone();
-                    w.asked = false;
-                    w.check_interval_secs = if state_changed {
-                        INITIAL_POLL_SECS
-                    } else {
-                        next_backoff_interval(w.check_interval_secs)
-                    };
-                    w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
-                }
-                ProbeResult::Finished { state, last_message, .. } => {
-                    w.status = "finished".into();
-                    w.last_state = state.clone();
-                    w.outcome = outcome(last_message, state);
-                    if w.reported_at.is_none() {
-                        w.reported_at = Some(now_unix);
-                        reports.push(report(w, "run_finished", "finished", last_message.as_deref()));
-                    }
-                }
-                ProbeResult::Failed { state, last_message, .. } => {
-                    w.status = "failed".into();
-                    w.last_state = state.clone();
-                    w.outcome = outcome(last_message, state);
-                    if w.reported_at.is_none() {
-                        w.reported_at = Some(now_unix);
-                        let label = match state.as_str() {
-                            "interrupted" | "cancelled" | "stopped" | "rolled_back" => "stopped",
-                            "removed" => "is gone",
-                            _ => "failed",
-                        };
-                        reports.push(report(w, "promise_failed", label, last_message.as_deref()));
-                    }
-                }
-                // Still watched: once the person has answered, the end of it is reported too.
-                ProbeResult::NeedsYou { state, last_message, .. } => {
-                    w.status = "needs_you".into();
-                    w.last_state = state.clone();
-                    w.outcome = outcome(last_message, "Needs your input.");
-                    w.check_interval_secs = next_backoff_interval(w.check_interval_secs);
-                    w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
-                    if !w.asked {
-                        w.asked = true;
-                        reports.push(report(w, "human_needed", "needs your input", last_message.as_deref()));
-                    }
-                }
-                ProbeResult::Unreachable { reason } => {
-                    w.status = "unreachable".into();
-                    w.last_state = "unreachable".into();
-                    w.outcome = shorten(reason, MAX_OUTCOME_CHARS);
-                    let since = *w.unreachable_since.get_or_insert(now_unix);
-                    w.check_interval_secs = next_backoff_interval(w.check_interval_secs);
-                    w.next_check_at = now_unix.saturating_add(w.check_interval_secs);
-                    if !w.unreachable_notified
-                        && now_unix.saturating_sub(since) >= UNREACHABLE_NOTIFY_SECS
-                    {
-                        w.unreachable_notified = true;
-                        reports.push(report(
-                            w,
-                            "wait_unreachable",
-                            "can't be reached",
-                            Some("I haven't been able to reach it for 15 minutes. I'm still watching and will tell you when it answers."),
-                        ));
-                    }
-                }
-            }
-            // Daemon state is looked at every tick; the file is written only when something
-            // changed, or once a minute to keep "last checked" honest.
-            let same = WaitEntry {
-                last_checked_at: before.last_checked_at,
-                next_check_at: before.next_check_at,
-                check_interval_secs: before.check_interval_secs,
-                ..w.clone()
-            } == before;
-            if same && before.last_checked_at.is_some_and(|at| now_unix.saturating_sub(at) < 60) && w.kind != "t3_thread" {
-                *w = before;
-            } else {
-                changed = true;
-            }
-        }
-        if changed {
-            write_waits_locked(path, &items)?;
+            apply_probe_results_at(&path_c, now_unix, &results)
+        })
+        .await;
+        if let Ok(Ok(reports)) = res
+            && !reports.is_empty()
+        {
+            deliver(&reports, now_unix);
         }
     }
 
-    Ok(reports)
+    // Remote waits (t3_thread) run concurrently in independent tasks so one slow target never
+    // blocks another target or the 5 s runner loop.
+    for key in remote_keys {
+        {
+            let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.insert(key.clone()) {
+                continue;
+            }
+        }
+        let Ok(permit) = remote_permits.clone().try_acquire_owned() else {
+            in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            continue;
+        };
+        let path_c = path.clone();
+        let in_flight_c = Arc::clone(&in_flight);
+        let probe_c = Arc::clone(&probe);
+        let deliver_c = Arc::clone(&deliver);
+        tokio::spawn(async move {
+            struct InFlightGuard {
+                set: Arc<Mutex<HashSet<TargetKey>>>,
+                key: Option<TargetKey>,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    if let Some(k) = self.key.take() {
+                        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
+                    }
+                }
+            }
+            let _permit = permit;
+            let _guard = InFlightGuard {
+                set: in_flight_c,
+                key: Some(key.clone()),
+            };
+            let key_for_probe = key.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let result = probe_c(&key_for_probe);
+                let mut map = HashMap::with_capacity(1);
+                map.insert(key_for_probe, result);
+                apply_probe_results_at(&path_c, now_unix, &map)
+            })
+            .await;
+            if let Ok(Ok(reports)) = res
+                && !reports.is_empty()
+            {
+                deliver_c(&reports, now_unix);
+            }
+        });
+    }
 }
 
 fn probe_coding_run(app: &crate::api::App, run_id: &str) -> ProbeResult {
@@ -1002,6 +1243,8 @@ fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
 /// 1 probe per unique due target.
 pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
     tokio::spawn(async move {
+        let in_flight: Arc<Mutex<HashSet<TargetKey>>> = Arc::new(Mutex::new(HashSet::new()));
+        let remote_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REMOTE_PROBES));
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(4)) => {}
             _ = waits_wake().notified() => {}
@@ -1012,27 +1255,32 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
             if let Ok(path) = waits_path() {
                 has_open = has_open_waits_fast(&path);
                 if has_open {
-                    let app_c = Arc::clone(&app);
                     let now_unix = unix_now();
-                    let path_c = path.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        tick_due_waits_at(&path_c, now_unix, |key| match key.kind.as_str() {
-                            "coding_run" => probe_coding_run(&app_c, &key.target_id),
-                            "bot_job" => probe_bot_job(&app_c, &key.target_id),
-                            "t3_thread" => {
-                                crate::t3_code::probe_thread(&key.target_id, key.environment_id.as_deref())
-                            }
+                    let app_probe = Arc::clone(&app);
+                    let app_deliver = Arc::clone(&app);
+                    dispatch_due_waits_at(
+                        path.clone(),
+                        now_unix,
+                        Arc::clone(&in_flight),
+                        Arc::clone(&remote_permits),
+                        Arc::new(move |key: &TargetKey| match key.kind.as_str() {
+                            "coding_run" => probe_coding_run(&app_probe, &key.target_id),
+                            "bot_job" => probe_bot_job(&app_probe, &key.target_id),
+                            "t3_thread" => crate::t3_code::probe_thread(
+                                &key.target_id,
+                                key.environment_id.as_deref(),
+                            ),
                             _ => ProbeResult::Unreachable {
                                 reason: format!("Unknown wait kind `{}`", key.kind),
                             },
-                        })
-                    })
+                        }),
+                        Arc::new(move |reports: &[WaitReport], ts: u64| {
+                            for report in reports {
+                                deliver_report(&app_deliver, report, ts);
+                            }
+                        }),
+                    )
                     .await;
-                    if let Ok(Ok(reports)) = res {
-                        for report in &reports {
-                            deliver_report(&app, report, now_unix);
-                        }
-                    }
                     has_open = has_open_waits_fast(&path);
                 }
             }
@@ -1387,6 +1635,233 @@ mod tests {
             assert!(delete_or_cancel_wait(&w.id).unwrap());
         });
         assert!(!has_open_waits_fast(&path));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn measure_waits_idle_polling_and_list_cost() {
+        for total in [1usize, 10, 50] {
+            let path = temp_waits_file(&format!("perf-{total}"));
+            let mut items = Vec::with_capacity(total);
+            // 1 open t3_thread wait at steady-state 120s backoff, due at t=1120
+            items.push(WaitEntry {
+                id: "wait-open".into(),
+                bot_id: "chad".into(),
+                session_id: "sess-afk".into(),
+                kind: "t3_thread".into(),
+                target_id: "th-open".into(),
+                environment_id: None,
+                title: "Open T3 Code thread".into(),
+                created_at: 1_000,
+                last_checked_at: Some(1_000),
+                last_state: "running".into(),
+                deadline: 100_000,
+                status: "waiting".into(),
+                outcome: String::new(),
+                link: Some("https://app.t3.codes/threads/th-open".into()),
+                reported_at: None,
+                next_check_at: 1_120,
+                check_interval_secs: MAX_POLL_SECS,
+                unreachable_since: None,
+                unreachable_notified: false,
+                asked: false,
+            });
+            for i in 1..total {
+                items.push(WaitEntry {
+                    id: format!("wait-closed-{i}"),
+                    bot_id: "chad".into(),
+                    session_id: format!("sess-{i}"),
+                    kind: "t3_thread".into(),
+                    target_id: format!("th-{i}"),
+                    environment_id: None,
+                    title: format!("Closed thread {i} with a typical descriptive title"),
+                    created_at: 500 + i as u64,
+                    last_checked_at: Some(600 + i as u64),
+                    last_state: "completed".into(),
+                    deadline: 90_000,
+                    status: "finished".into(),
+                    outcome: "All tests passed and changes committed cleanly.".into(),
+                    link: Some(format!("https://app.t3.codes/threads/th-{i}")),
+                    reported_at: Some(600 + i as u64),
+                    next_check_at: 600 + i as u64,
+                    check_interval_secs: MAX_POLL_SECS,
+                    unreachable_since: None,
+                    unreachable_notified: false,
+                    asked: false,
+                });
+            }
+            {
+                let _g = wait_lock().lock().unwrap();
+                write_waits_locked(&path, &items).unwrap();
+            }
+            let file_bytes = std::fs::metadata(&path).unwrap().len();
+
+            // Simulate 1 hour of 5s ticks (720 ticks) where open wait is at 120s backoff (30 probes)
+            let reads_before = disk_reads_for_test();
+            let t0 = std::time::Instant::now();
+            let mut probes = 0usize;
+            for tick in 0..720u64 {
+                let now = 1_005 + tick * 5;
+                let _ = tick_due_waits_at(&path, now, |_| {
+                    probes += 1;
+                    ProbeResult::Running { state: "running".into(), link: None }
+                })
+                .unwrap();
+            }
+            let tick_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let tick_reads = disk_reads_for_test() - reads_before;
+
+            // Simulate 1 hour of AFK still_asked polling (2400 calls/hr before, 1200 after)
+            let reads_before_list = disk_reads_for_test();
+            let t1 = std::time::Instant::now();
+            for _ in 0..2400 {
+                let _ = list_waits_at(&path);
+            }
+            let list_ms = t1.elapsed().as_secs_f64() * 1e3;
+            let list_reads = disk_reads_for_test() - reads_before_list;
+
+            eprintln!(
+                "N={total:2} ({file_bytes:5} B) | 720 ticks: {tick_ms:6.2} ms, {tick_reads:4} disk_reads, {probes:2} probes | 2400 list_waits: {list_ms:6.2} ms, {list_reads:4} disk_reads"
+            );
+            assert_eq!(probes, 30, "all 30 due probes over 1h must still run");
+            assert_eq!(tick_reads, 0, "cached ticks must not re-read unchanged waits file from disk");
+            assert_eq!(list_reads, 0, "cached list_waits must not re-read unchanged waits file from disk");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_remote_probe_does_not_delay_fast_wait_or_double_probe() {
+        let path = temp_waits_file("concurrent-probe");
+        register_wait_at(
+            &path,
+            NewWait {
+                bot_id: "chad".into(),
+                session_id: "s-slow".into(),
+                kind: "t3_thread".into(),
+                target_id: "th-hang".into(),
+                environment_id: None,
+                title: "Hanging T3 thread".into(),
+                link: None,
+                deadline: None,
+            },
+            1_000,
+        )
+        .unwrap();
+        register_wait_at(
+            &path,
+            NewWait {
+                bot_id: "chad".into(),
+                session_id: "s-fast-t3".into(),
+                kind: "t3_thread".into(),
+                target_id: "th-fast".into(),
+                environment_id: None,
+                title: "Fast T3 thread".into(),
+                link: None,
+                deadline: None,
+            },
+            1_000,
+        )
+        .unwrap();
+        register_wait_at(
+            &path,
+            NewWait {
+                bot_id: "chad".into(),
+                session_id: "s-local".into(),
+                kind: "bot_job".into(),
+                target_id: "job-fast".into(),
+                environment_id: None,
+                title: "Fast bot job".into(),
+                link: None,
+                deadline: None,
+            },
+            1_000,
+        )
+        .unwrap();
+
+        let in_flight: Arc<Mutex<HashSet<TargetKey>>> = Arc::new(Mutex::new(HashSet::new()));
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REMOTE_PROBES));
+        let slow_calls = Arc::new(AtomicUsize::new(0));
+        let delivered: Arc<Mutex<Vec<(String, Duration)>>> = Arc::new(Mutex::new(Vec::new()));
+        let started = std::time::Instant::now();
+
+        let slow_calls_c = Arc::clone(&slow_calls);
+        let probe = Arc::new(move |key: &TargetKey| match key.target_id.as_str() {
+            "th-hang" => {
+                slow_calls_c.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                ProbeResult::Finished {
+                    state: "completed".into(),
+                    last_message: Some("Slow finished".into()),
+                    link: None,
+                }
+            }
+            "th-fast" | "job-fast" => ProbeResult::Finished {
+                state: "completed".into(),
+                last_message: Some("Fast finished".into()),
+                link: None,
+            },
+            other => panic!("unexpected target {other}"),
+        });
+
+        let delivered_c = Arc::clone(&delivered);
+        let deliver = Arc::new(move |reports: &[WaitReport], _ts: u64| {
+            let elapsed = started.elapsed();
+            let mut guard = delivered_c.lock().unwrap();
+            for r in reports {
+                guard.push((r.target_id.clone(), elapsed));
+            }
+        });
+
+        // Tick 1: all 3 targets are due at t=1030.
+        dispatch_due_waits_at(
+            path.clone(),
+            1_030,
+            Arc::clone(&in_flight),
+            Arc::clone(&permits),
+            Arc::clone(&probe),
+            Arc::clone(&deliver),
+        )
+        .await;
+
+        // Wait briefly for the fast remote probe task to complete, well before the 300ms slow probe.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        {
+            let got = delivered.lock().unwrap();
+            assert!(
+                got.iter().any(|(id, t)| id == "job-fast" && *t < Duration::from_millis(150)),
+                "fast local wait must not be delayed by slow remote probe: {got:?}"
+            );
+            assert!(
+                got.iter().any(|(id, t)| id == "th-fast" && *t < Duration::from_millis(150)),
+                "fast remote wait must not be delayed by slow remote probe: {got:?}"
+            );
+        }
+
+        // Tick 2 while `th-hang` is still in flight: must NOT start a second probe for `th-hang`.
+        dispatch_due_waits_at(
+            path.clone(),
+            1_035,
+            Arc::clone(&in_flight),
+            Arc::clone(&permits),
+            Arc::clone(&probe),
+            Arc::clone(&deliver),
+        )
+        .await;
+        assert_eq!(
+            slow_calls.load(Ordering::SeqCst),
+            1,
+            "in-flight slow target must not be probed again on the next tick"
+        );
+
+        // Wait for the slow probe to finish; its report must never be dropped.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let got = delivered.lock().unwrap();
+        assert!(
+            got.iter().any(|(id, _)| id == "th-hang"),
+            "slow target report must still be delivered: {got:?}"
+        );
+        assert_eq!(got.len(), 3);
         let _ = std::fs::remove_file(&path);
     }
 }

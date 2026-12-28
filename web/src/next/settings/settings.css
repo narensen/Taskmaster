@@ -649,6 +649,25 @@
   height: auto;
 }
 
+.tm-pair-qr.is-over {
+  opacity: 0.25;
+}
+
+.tm-get-steps {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 20px;
+  font-size: 14px;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.tm-get-steps li::marker {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .tm-pair-side {
   flex: 1 1 220px;
   min-width: 0;

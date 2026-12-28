@@ -76,6 +76,8 @@ All of it is also there in words, for screen readers and for anyone who turns th
 
 The Android app has the same bots, chats, Talk and approvals. Share a link, text or a photo to a bot from any app. Notifications come straight from your computer when a bot needs you, is done, or has something to say, and a question can be answered from the notification. Switch on **Bots may call me** and a bot with a question rings your phone: pick up, talk it over, decide. You talk and it works at the same time: ask for something and it starts, keeps chatting, and tells you when it’s done. Talk is the same call the other way round, and goes on with the screen off. A payment, sign-in or password is never settled in a call. Built with your own key, the app gets its updates from your computer, on Wi-Fi or mobile data.
 
+To put the app on a phone, open **Settings → Devices → Get the Android app** and scan the code with the phone's camera: your computer hands out the app, and the same page connects it. This needs an app built with `scripts/android.sh` and a phone on the same Wi-Fi or Tailscale.
+
 Turn on **Settings → Devices → Reach this computer from anywhere** and scan the code once. The phone then finds your computer by its key, over an encrypted [iroh](https://iroh.computer) connection:
 
 - **Same Wi-Fi:** straight across, with nothing in between.

@@ -4,7 +4,13 @@
 //! GET /api/phone/app        what is on offer: {page?, app?}
 //! GET /api/phone/app/page   the phone's screens, signed by the person who builds the app
 //! GET /api/phone/app/apk    the whole app
+//! GET /get                  for a phone without the app: scan, install, connect
+//! GET /get/taskmaster.apk   the same app, without signing in
 //! ```
+//!
+//! `/get` is open to whoever can reach this computer, because a phone without the app has no token yet. It
+//! gives away the app and nothing else: pairing still takes the one-time code, which the page reads from
+//! behind the `#`, so it is never sent here.
 //!
 //! `scripts/phone-page.sh` and `scripts/android.sh` put the files in `$XDG_DATA_HOME/taskmaster/phone`.
 //! The daemon only hands them out. The phone checks the signature against the key that signed the app it
@@ -50,6 +56,26 @@ pub async fn overview() -> Json<Value> {
     })
 }
 
+/// The page behind the QR code for a new phone.
+pub async fn get_page() -> Response {
+    let app = match shelf() {
+        Some(dir) => offer(&dir).await["app"].take(),
+        None => Value::Null,
+    };
+    let Some(page) = get_html(&app) else { return fail(StatusCode::NOT_FOUND, "no phone app here").into_response() };
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")], page).into_response()
+}
+
+fn get_html(app: &Value) -> Option<String> {
+    let version: String = app["version"].as_str()?.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')).take(20).collect();
+    let size = app["size"].as_u64()?.div_ceil(1_000_000).to_string();
+    Some(include_str!("../get.html").replace("__VERSION__", &version).replace("__SIZE__", &size))
+}
+
+pub async fn icon() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "max-age=3600")], include_bytes!("../get-icon.png").as_slice())
+}
+
 pub async fn page() -> Response {
     send("page.json", "application/json").await
 }
@@ -86,6 +112,13 @@ async fn send(name: &str, kind: &'static str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_phone_gets_a_page_only_when_there_is_an_app() {
+        assert!(get_html(&Value::Null).is_none());
+        let page = get_html(&json!({ "version": "2.17.0<b>", "size": 53_877_780 })).unwrap();
+        assert!(page.contains("2.17.0b · 54 MB") && page.contains("Taskmaster-2.17.0b.apk") && !page.contains("__"));
+    }
 
     #[tokio::test]
     async fn only_what_is_really_there_is_offered() {

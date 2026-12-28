@@ -99,6 +99,14 @@ A lost connection shows "Reconnecting" and the same sentence is sent again with 
 
 The phone tells the computer what became of a ring (`rang=<id>:rings|busy|late|off`), and `notify_me` waits up to twelve seconds for that, so a bot never says it rings when it doesn't.
 
+## Installing by scanning
+
+`GET /get` on the computer is a small page for a phone without the app (`crates/tm-daemon/src/get.html`). It hands out the APK that `scripts/android.sh` left in `~/.local/share/taskmaster/phone`, then opens the installed app with `taskmaster://pair#…`. Page and APK need no sign-in, because a new phone has no token yet; pairing still takes the one-time code, which stays behind the `#` and is never sent with a request. The app asks for one tap on Connect, so a link on some website cannot pair a phone by itself.
+
+## Notifications
+
+A notification shows what the bot said: the outcome on the first line, the rest with its lists when it is opened (`notify::phone_text`). The task is beside the app's name. A locked phone that hides private content shows only who has news. The small icon is `tm_note.xml`; the round picture is the bot's head and shoulders (`Faces.round`).
+
 ## Setting up
 
 On opening, the app asks one after the other for whatever is missing: notifications, microphone, ringing on the locked screen, running with the battery saver on, and the maker's own autostart page where there is one (`Setup.tsx`, `setupSteps` in `noticeLogic.ts`, `Background.kt`). What was put off is asked again after 20 hours. With calls on and the battery exempt, the phone wakes every three minutes to look for a call when Android has cut the line, else every ten.

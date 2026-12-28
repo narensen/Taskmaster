@@ -139,6 +139,8 @@
 //! POST /api/phone/call            one turn of a phone call with a bot
 //! GET  /api/phone/notes           ?after=&wait= what a paired phone should notify about (held open)
 //! GET  /api/phone/app             updates for the paired phone app (page, apk)
+//! GET  /get                       the page a phone without the app opens by scanning: install, then pair
+//! GET  /get/taskmaster.apk        the app itself, for anyone who can reach this computer
 //! POST /api/file                  safe inline file edit inside the project root
 //! GET  /api/file/raw              serve raw bytes + MIME for images, PDFs, Office docs, audio/video, fonts
 //! GET  /api/git/status            detailed working-tree status (staged/unstaged/untracked/conflicted)
@@ -1137,6 +1139,9 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/docs/{id}/download", get(ops::download_computer_doc))
         .route("/api/computer/triggers/{token}", post(ops::fire_computer_webhook))
         .route("/api/workflows/{id}/webhook", post(ops::webhook_workflow))
+        .route("/get", get(phone_app::get_page))
+        .route("/get/taskmaster.apk", get(phone_app::apk))
+        .route("/get/icon.png", get(phone_app::icon))
         .route("/api/health", get(health))
         .route("/api/pair", post(pair))
         .route("/api/auth/status", get(auth_api::status))
@@ -2193,7 +2198,7 @@ impl App {
                     if !cancelled && !app.is_active(&id) {
                         app.send_completion(crate::push::Note {
                             title: if replayed.phase == RunPhase::Done { "A coding run is done".into() } else { "A coding run couldn’t finish".into() },
-                            body: format!("Run {id}. Open it to see the result."),
+                            body: "Open it to see the result.".into(),
                             path: format!("/runs/{id}"),
                             tag: format!("run-{id}"),
                         });

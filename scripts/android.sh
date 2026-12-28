@@ -33,6 +33,8 @@ rsync -a --delete --exclude /node_modules --exclude /android --exclude /.expo --
   cd android
   # Metro keeps the old screens otherwise.
   rm -rf "${TMPDIR:-/tmp}/metro-cache"
+  # In a build from nothing the native part looks for these before Gradle has made them.
+  nice -n 10 ./gradlew generateCodegenArtifactsFromSchema --max-workers=6 -q
   TM_PHONE_PAGE_BUILT=1 nice -n 10 ./gradlew assembleRelease -PreactNativeArchitectures="${ANDROID_ABIS:-arm64-v8a}" --max-workers=6
   ./gradlew --stop >/dev/null
 )

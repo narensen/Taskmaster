@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f1140">
+<meta name="robots" content="noindex">
+<title>Taskmaster for Android</title>
+<link rel="icon" href="/get/icon.png">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  html { background: #8b2452; color-scheme: dark; -webkit-text-size-adjust: 100%; }
+  body {
+    min-height: 100dvh; display: grid; align-content: center; justify-items: center; gap: 28px;
+    padding: max(32px, env(safe-area-inset-top)) 24px max(32px, env(safe-area-inset-bottom));
+    background: linear-gradient(#1f1140, #4b1a5a 46%, #8b2452);
+    color: #fff4e6; font: 17px/1.5 system-ui, sans-serif; -webkit-tap-highlight-color: transparent;
+  }
+  img { width: min(46vw, 184px); aspect-ratio: 1; border-radius: 27%; box-shadow: 0 24px 60px rgba(0, 0, 0, .45); animation: rise .6s cubic-bezier(.2, .9, .3, 1.1) both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(28px) scale(.92); } }
+  header { text-align: center; }
+  h1 { font-size: 30px; line-height: 1.15; letter-spacing: -.02em; text-wrap: balance; }
+  header p { margin-top: 6px; color: #f3cfc4; }
+  ol { width: min(100%, 380px); display: grid; gap: 14px; padding: 0; list-style: none; }
+  li p { margin: 8px 6px 0; color: #f3cfc4; font-size: 15px; line-height: 1.4; text-wrap: pretty; }
+  a {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 60px; padding: 0 24px; border-radius: 30px;
+    background: #ffe9c4; color: #35102f; font-size: 18px; font-weight: 700; text-decoration: none; transition: transform 140ms ease-out;
+  }
+  a small { font-size: 14px; font-weight: 500; }
+  a:active { transform: scale(.97); }
+  a:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+  a.later { background: rgba(255, 244, 230, .14); color: #fff4e6; }
+  [hidden] { display: none !important; }
+  @media (prefers-reduced-motion: reduce) { img { animation: none; } a { transition: none; } }
+</style>
+</head>
+<body>
+<img src="/get/icon.png" alt="">
+<header>
+  <h1>Taskmaster for Android</h1>
+  <p id="lead">Your bots, straight from your computer.</p>
+</header>
+<ol>
+  <li id="install">
+    <a id="get" href="/get/taskmaster.apk" download="Taskmaster-__VERSION__.apk">Install the app <small>__VERSION__ · __SIZE__ MB</small></a>
+    <p id="how">Your browser may warn about any app that isn’t from a store. This one comes from your own computer.</p>
+  </li>
+  <li id="connect" hidden>
+    <a id="open" class="later" href="#">Connect to this computer</a>
+    <p>Tap this once the app is installed. The code works for ten minutes.</p>
+  </li>
+</ol>
+<script>
+  // The code stays behind the #, so it is never part of a request.
+  const code = new URLSearchParams(location.hash.slice(1)).get("code") || "";
+  const get = document.getElementById("get"), open = document.getElementById("open");
+  if (/^[A-Za-z0-9-]{4,40}$/.test(code)) {
+    open.href = "taskmaster://pair#url=" + encodeURIComponent(location.origin) + "&code=" + encodeURIComponent(code);
+    document.getElementById("connect").hidden = false;
+  }
+  if (!/Android/i.test(navigator.userAgent)) {
+    document.getElementById("lead").textContent = "Open this page on an Android phone to install it.";
+  }
+  get.addEventListener("click", () => {
+    document.getElementById("how").textContent = "If the browser warns you, tap Download anyway. Then tap Open, and allow it to install apps when Android asks.";
+    get.classList.add("later");
+    open.classList.remove("later");
+  });
+</script>
+</body>
+</html>

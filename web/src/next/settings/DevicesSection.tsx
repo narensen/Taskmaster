@@ -11,6 +11,7 @@ import {
 import { QrCode } from "../../components/QrCode";
 import { ago } from "../../format";
 import { store } from "../store/clientStore";
+import { PhoneAppCode } from "./PhoneAppCode";
 import {
   CopyAction,
   InlineConfirm,
@@ -333,6 +334,8 @@ export function DevicesSection() {
   return (
     <div className="tm-settings-section-body" data-testid="settings-devices">
       {error && <SectionError message={error} onRetry={() => void load(true)} />}
+
+      <PhoneAppCode view={connectView} busy={netBusy !== null} onLan={() => void switchNetwork("lan")} />
 
       <SettingSubsection
         title="Pair a phone or browser"

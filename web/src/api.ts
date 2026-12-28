@@ -2548,6 +2548,8 @@ export const api = {
   setConnectNetwork: (mode: "local" | "lan" | "tailscale") => call<ConnectView>("POST", "/api/connect/network", { mode }),
   setAnywhere: (on: boolean) => call<ConnectView>("POST", "/api/connect/anywhere", { on }),
   createPairing: (body: { label?: string; kind?: DeviceKind; ttl_secs?: number }) => call<PairingOffer>("POST", "/api/pairing", body),
+  /** The Android app this computer can hand out, if it has one. */
+  phoneApp: () => call<{ app?: { version: string; code: number; size: number } }>("GET", "/api/phone/app").then((r) => r.app ?? null),
   devices: () => call<{ devices: Device[] }>("GET", "/api/devices").then((r) => r.devices),
   renameDevice: (id: string, label: string) => call<{ ok: boolean }>("POST", `/api/devices/${enc(id)}/rename`, { label }),
   setDeviceScopes: (id: string, scopes: string[]) =>

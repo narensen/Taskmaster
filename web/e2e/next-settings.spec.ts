@@ -907,6 +907,28 @@ test("Devices: turning on access from anywhere gives the phone its own link, and
   expect(asked).toEqual([true, false]);
 });
 
+test("Devices: one code installs the phone app and then connects it", async ({ page, openFixture }) => {
+  await mockSettingsApi(page, { connect: {
+    version: "3.0.0", bind: "0.0.0.0:8737", only_this_computer: false, network_mode: "lan",
+    routes: [
+      { kind: "this-computer", address: "127.0.0.1:8737", url: "http://127.0.0.1:8737/" },
+      { kind: "local-network", address: "192.168.1.42:8737", url: "http://192.168.1.42:8737/" },
+    ],
+    tailscale: { running: false, ip: null, dns: null }, mcp_url: "http://127.0.0.1:8737/mcp", project: "/tmp/demo-project", kinds: ["phone", "browser"],
+  } });
+  let app: object = {};
+  await page.route("**/api/phone/app", (route) => route.fulfill({ json: app }));
+  await openFixture("/settings/devices");
+  await expect(page.getByTestId("pair-form")).toBeVisible();
+  await expect(page.getByTestId("get-app-btn"), "nothing to hand out").toHaveCount(0);
+  app = { app: { code: 18, version: "2.17.0", size: 53_877_780 } };
+  await page.reload();
+  await page.getByTestId("get-app-btn").click();
+  await expect(page.getByTestId("get-app-url")).toHaveText("http://192.168.1.42:8737/get#code=PAIR-7842");
+  await expect(page.getByTestId("get-app")).toContainText("Version 2.17.0 · 54 MB");
+  if (process.env.TM_SHOT) await page.screenshot({ path: process.env.TM_SHOT });
+});
+
 test("Devices: pairs with QR and code, removes paired device with in-place confirm, and handles empty/error", async ({
   openFixture,
   page,

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const HELPER_SCRIPT: &str = r#"
-import dbus, json, os, shutil, subprocess, sys, time
+import dbus, json, os, shutil, subprocess, sys, time, uuid
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
@@ -786,9 +786,16 @@ def load_saved():
         obj = json.loads(t)
         if isinstance(obj, dict) and obj.get('kind') == 'restore_data' and isinstance(obj.get('data'), dict):
             return obj
+        if isinstance(obj, dict) and obj.get('kind') == 'restore_token':
+            t = str(obj.get('token') or '')
     except Exception:
         pass
-    return {'kind': 'restore_token', 'token': t}
+    # The portal refuses the whole session over a token that is not a UUID, so asking again is
+    # the only way out of a damaged file. Older versions saved the bare token.
+    try:
+        return {'kind': 'restore_token', 'token': str(uuid.UUID(t))}
+    except ValueError:
+        return None
 
 def save_saved(saved):
     if not TOKEN_PATH or not saved:
@@ -1639,5 +1646,40 @@ mod tests {
         assert!(HELPER_SCRIPT.contains("portal_dialog_visible"));
         assert!(HELPER_SCRIPT.contains("watch_dialog=True"));
         assert!(HELPER_SCRIPT.contains("click your display card"));
+    }
+
+    /// A saved permission that is read back wrong locks the person's screen away for good.
+    #[test]
+    fn the_saved_permission_is_read_back_as_it_was_given() {
+        let start = HELPER_SCRIPT.find("def load_saved():").unwrap();
+        let end = HELPER_SCRIPT.find("def restore_data_to_json").unwrap();
+        let script = format!(
+            r#"import json, os, sys, tempfile, uuid
+TOKEN_PATH = os.path.join(tempfile.mkdtemp(), 'token')
+{}
+def raw(text):
+    with open(TOKEN_PATH, 'w') as f:
+        f.write(text)
+    return load_saved()
+token = str(uuid.uuid4())
+want = {{'kind': 'restore_token', 'token': token}}
+save_saved(want)
+assert load_saved() == want, load_saved()
+assert raw(token + '\n') == want, 'older versions saved the bare token'
+data = {{'kind': 'restore_data', 'data': {{'version': 1}}}}
+save_saved(data)
+assert load_saved() == data
+for bad in ('', 'nonsense', '{{"kind":"restore_token"}}', '[1]'):
+    assert raw(bad) is None, bad
+os.remove(TOKEN_PATH)
+os.rmdir(os.path.dirname(TOKEN_PATH))
+"#,
+            &HELPER_SCRIPT[start..end]
+        );
+        let Ok(out) = std::process::Command::new("python3").args(["-c", &script]).output() else {
+            eprintln!("skipped: python3 is not installed");
+            return;
+        };
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
 }

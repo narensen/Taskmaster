@@ -39,10 +39,10 @@ pub(crate) fn text(args: &Value, key: &str) -> Option<String> {
 }
 
 /// Told to every bot that has these tools.
-pub(crate) const GUIDE: &str = "\n- T3 Code (a separate app where coding agents work in threads): only through `t3_code_*`, never by screen, shell or web. New piece of work: `t3_code_start` with the project it belongs to. More on work that exists: find it with `t3_code_threads`, then `t3_code_send`. Not sure of the project or model: `t3_code_status`. Work you start or send is watched for you: never poll it; do other work or end your turn, and its result comes to you. Then check that result with `t3_code_read` before you call it done. Another thread: `computer_schedule(action='wait_for', kind='t3_thread')`. A thread that needs an answer: `t3_code_answer`. Name threads as `[title](link)`. Not authorized: the person reconnects it in Devices -> T3 Code MCP.";
+pub(crate) const GUIDE: &str = "\n- T3 Code (a separate app where coding agents work in threads): only through `t3_code_*`, never by screen, shell or web. New piece of work: `t3_code_start` with the project it belongs to. More on work that exists: find it with `t3_code_threads`, then `t3_code_send`. Not sure of the project or model: `t3_code_status`. Work you start or send is watched for you: never poll it; do other work or end your turn, and its result comes to you. Then check that result with `t3_code_read` before you call it done. Another thread: `computer_schedule(action='wait_for', kind='t3_thread')`. Name threads as `[title](link)`. Not authorized: the person reconnects it in Devices -> T3 Code MCP.";
 
 pub(crate) fn definitions(elsewhere: bool) -> Vec<Value> {
-    let thread = json!({ "type": "string", "description": "The thread's id, from `t3_code_threads` or from starting it" });
+    let thread = json!({ "type": "string", "description": "The thread's id" });
     let mut tools = vec![
         json!({
             "name": "t3_code_status",
@@ -51,7 +51,7 @@ pub(crate) fn definitions(elsewhere: bool) -> Vec<Value> {
         }),
         json!({
             "name": "t3_code_threads",
-            "description": "Find threads, newest first. Each has its id, title, project, state (working, needs an answer, done, failed, stopped, idle) and link.",
+            "description": "Find threads, newest first. Each has its id, title, project, state and link.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string", "description": "Words from the title or the conversation" },
                 "project": { "type": "string", "description": "Only this project: its name or folder" },
@@ -112,7 +112,7 @@ pub(crate) fn definitions(elsewhere: bool) -> Vec<Value> {
     // Without linked computers T3 Code has no such tool, and a bot that is offered one tries it.
     if elsewhere {
         for tool in &mut tools {
-            tool["inputSchema"]["properties"]["environment_id"] = json!({ "type": "string", "description": "Another linked computer, from `t3_code_environments`. Leave out for this one" });
+            tool["inputSchema"]["properties"]["environment_id"] = json!({ "type": "string", "description": "A linked computer; leave out for this one" });
         }
         tools.push(json!({
             "name": "t3_code_environments",

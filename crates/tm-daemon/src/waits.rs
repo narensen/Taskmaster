@@ -595,6 +595,8 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         if existing.status == "needs_you" {
             existing.status = "waiting".into();
             existing.asked = false;
+        }
+        if existing.kind == "t3_thread" {
             existing.check_interval_secs = INITIAL_POLL_SECS;
             existing.next_check_at = now_unix.saturating_add(INITIAL_POLL_SECS);
         }
@@ -843,6 +845,10 @@ fn apply_probe_results_at(
         let Some(result) = probe_results.get(&key) else {
             continue;
         };
+        // Given new work or an answer while this look was under way: what it saw is out of date.
+        if w.kind == "t3_thread" && w.next_check_at > now_unix {
+            continue;
+        }
         let before = w.clone();
         w.last_checked_at = Some(now_unix);
         if !matches!(result, ProbeResult::Unreachable { .. }) {
@@ -1635,6 +1641,26 @@ mod tests {
             assert!(delete_or_cancel_wait(&w.id).unwrap());
         });
         assert!(!has_open_waits_fast(&path));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_look_that_began_before_the_answer_does_not_count() {
+        let path = std::env::temp_dir().join(format!("tm-waits-late-{}.json", crate::secret::random_hex(4).unwrap()));
+        let wait = || NewWait {
+            bot_id: "taskmaster-pa".into(), session_id: "s".into(), kind: "t3_thread".into(), target_id: "th".into(),
+            environment_id: None, title: "Boss".into(), link: None, deadline: None,
+        };
+        register_wait_at(&path, wait(), 1_000).unwrap();
+        // The bot answers while the look at 1030 is still under way.
+        let late = tick_due_waits_at(&path, 1_030, |_| {
+            register_wait_at(&path, wait(), 1_031).unwrap();
+            ProbeResult::NeedsYou { state: "waiting".into(), last_message: None, link: None }
+        }).unwrap();
+        assert!(late.is_empty());
+        assert_eq!(list_waits_at(&path)[0].status, "waiting");
+        let done = tick_due_waits_at(&path, 1_060, |_| ProbeResult::Finished { state: "completed".into(), last_message: None, link: None }).unwrap();
+        assert_eq!(done.len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 

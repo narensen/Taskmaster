@@ -22,7 +22,7 @@ phone_key_make
 work="${XDG_CACHE_HOME:-$HOME/.cache}/taskmaster/android"
 mkdir -p "$work/mobile"
 node web/cloud/embed.mjs >/dev/null
-rsync -a --delete --exclude /node_modules --exclude /android --exclude /.expo mobile/ "$work/mobile/"
+rsync -a --delete --exclude /node_modules --exclude /android --exclude /.expo --exclude .cxx mobile/ "$work/mobile/"
 (
   cd "$work/mobile"
   if ! cmp -s package-lock.json node_modules/.taskmaster-lock; then

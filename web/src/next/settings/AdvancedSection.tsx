@@ -12,6 +12,7 @@ import {
   installUpdate,
   isDesktop,
   type AvailableUpdate,
+  type UpdateProgress,
 } from "../../desktop";
 import { APPROVAL_MODES } from "../../format";
 import { store } from "../store/clientStore";
@@ -24,6 +25,7 @@ import {
   SettingSwitch,
 } from "./sectionShared";
 import { filesAreHere } from "../ui/filesHere";
+import { sizeText } from "../ui/files";
 
 const FilePicker = lazy(() => import("../ui/FilePicker").then((m) => ({ default: m.FilePicker })));
 
@@ -56,6 +58,20 @@ function expiryText(secs: number): string {
   return secs === 60 ? "1 minute" : `${secs / 60} minutes`;
 }
 
+/** The reason behind a failure. The desktop app rejects with a plain string, the daemon with an Error. */
+function reason(err: unknown): string {
+  const text = (err instanceof Error ? err.message : typeof err === "string" ? err : "").trim();
+  return text ? ` ${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}` : "";
+}
+
+function installText(progress: UpdateProgress | null): string {
+  if (!progress?.downloaded) return "Starting the download…";
+  const { downloaded, total } = progress;
+  if (!total) return `Downloading: ${sizeText(downloaded)} so far.`;
+  if (downloaded >= total) return "Downloaded. Checking and installing…";
+  return `Downloading: ${sizeText(downloaded)} of ${sizeText(total)} (${Math.floor((downloaded / total) * 100)}%).`;
+}
+
 export function AdvancedSection() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -85,10 +101,11 @@ export function AdvancedSection() {
   const [drawingMode, setDrawingMode] = useState<DrawingModeInfo | null>(null);
   const [restartingWindow, setRestartingWindow] = useState(false);
   const [updateState, setUpdateState] = useState<
-    "idle" | "checking" | "latest" | "available" | "installing" | "done" | "error"
+    "idle" | "checking" | "latest" | "available" | "installing" | "done" | "check-failed" | "install-failed"
   >("idle");
   const [desktopUpdate, setDesktopUpdate] = useState<AvailableUpdate | null>(null);
   const [webUpdate, setWebUpdate] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateNote, setUpdateNote] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
 
@@ -271,29 +288,49 @@ export function AdvancedSection() {
         setWebUpdate(found);
         setUpdateState(found.update_available ? "available" : "latest");
       }
-    } catch {
-      setUpdateError("Couldn’t check for updates right now.");
-      setUpdateState("error");
+    } catch (err) {
+      setUpdateError(`Couldn’t check for updates.${reason(err)}`);
+      setUpdateState("check-failed");
     }
   };
 
   const applyUpdate = async () => {
     setUpdateState("installing");
     setUpdateError(null);
+    setUpdateProgress(null);
     try {
       if (desktop) {
-        await installUpdate();
+        await installUpdate(setUpdateProgress);
         setUpdateState("done");
       } else {
         const res = await api.applyUpdate();
         setUpdateNote(`Updated to ${res.updated_to}. Restart Taskmaster to finish applying.`);
         setUpdateState("done");
       }
-    } catch {
-      setUpdateError("Couldn’t install the update. Try again.");
-      setUpdateState("error");
+    } catch (err) {
+      setUpdateError(`Couldn’t install the update.${reason(err)}`);
+      setUpdateState("install-failed");
     }
   };
+
+  // The daemon downloads by itself in the browser version, so ask it how far it is: one small
+  // request at a time, twice a second, and only while an install runs.
+  useEffect(() => {
+    if (desktop || updateState !== "installing") return;
+    let stopped = false;
+    let timer = 0;
+    const poll = async () => {
+      const now = await api.updateProgress().catch(() => null);
+      if (stopped) return;
+      if (now) setUpdateProgress(now);
+      timer = window.setTimeout(() => void poll(), 500);
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [desktop, updateState]);
 
   const currentVersion = desktopVer || webUpdate?.current_version || settings?.version || null;
 
@@ -592,9 +629,10 @@ export function AdvancedSection() {
                         `Up to date${webUpdate?.latest_version ? ` (${webUpdate.latest_version})` : ""}.`}
                       {updateState === "available" &&
                         `Update available: ${desktopUpdate?.version ?? webUpdate?.latest_version ?? "newer release"}.`}
-                      {updateState === "installing" && "Installing update…"}
+                      {updateState === "installing" && installText(updateProgress)}
                       {updateState === "done" && (updateNote ?? "Update installed.")}
-                      {updateState === "error" && "Update check did not complete."}
+                      {updateState === "check-failed" && "The check did not finish."}
+                      {updateState === "install-failed" && "The update was not installed."}
                     </p>
                   </div>
                   <div className="tm-setting-actions">
@@ -619,6 +657,15 @@ export function AdvancedSection() {
                     </button>
                   </div>
                 </div>
+                {updateState === "installing" && (
+                  <progress
+                    className="tm-update-progress"
+                    aria-label="Update download"
+                    max={updateProgress?.total || undefined}
+                    value={updateProgress?.total ? updateProgress.downloaded : undefined}
+                    data-testid="advanced-update-progress"
+                  />
+                )}
                 {updateError && <SectionError message={updateError} onRetry={() => void runUpdateCheck()} />}
               </div>
             </div>

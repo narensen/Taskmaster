@@ -1035,6 +1035,110 @@ test("Memory: empty and error states with Retry recovery", async ({ openFixture,
   await expect(page.getByTestId("section-empty")).toContainText("Nothing remembered yet.");
 });
 
+const NEWER = {
+  repo: "narensen/Taskmaster",
+  current_version: "3.0.0",
+  latest_version: "3.1.0",
+  tag: "v3.1.0",
+  update_available: true,
+  prerelease: false,
+  release_url: "",
+  published_at: null,
+  notes: "",
+  asset_name: "taskmaster.tar.gz",
+  asset_url: "https://example.com/taskmaster.tar.gz",
+  sha256sums_url: null,
+};
+
+test("Advanced: an update shows its download progress, then the reason it failed", async ({ openFixture, page }) => {
+  await mockSettingsApi(page, { updateCheck: NEWER });
+  let progress: { downloaded: number; total: number | null } | null = { downloaded: 0, total: null };
+  let polls = 0;
+  await page.route("**/api/update/progress", (route) => {
+    polls += 1;
+    return route.fulfill({ json: { progress } });
+  });
+  let fail = () => {};
+  const failed = new Promise<void>((resolve) => (fail = resolve));
+  await page.route("**/api/update/apply", async (route) => {
+    await failed;
+    await route.fulfill({ status: 502, json: { error: "SHA-256 mismatch for `taskmaster.tar.gz`" } });
+  });
+  await openFixture("/settings/advanced");
+
+  const status = page.getByTestId("advanced-update-status");
+  const bar = page.getByTestId("advanced-update-progress");
+  await page.getByTestId("advanced-update-check").click();
+  await expect(page.getByText("Taskmaster 3.0.0", { exact: true })).toBeVisible();
+  await expect(status).toHaveText("Update available: 3.1.0.");
+  await expect(bar).toHaveCount(0);
+
+  await page.getByTestId("advanced-update-install").click();
+  await expect(status).toHaveText("Starting the download…");
+  progress = { downloaded: 12_000_000, total: 48_000_000 };
+  await expect(status).toHaveText("Downloading: 12 MB of 48 MB (25%).");
+  await expect(bar).toHaveJSProperty("position", 0.25);
+  progress = { downloaded: 48_000_000, total: 48_000_000 };
+  await expect(status).toHaveText("Downloaded. Checking and installing…");
+
+  fail();
+  await expect(status).toHaveText("The update was not installed.");
+  await expect(page.getByTestId("section-error")).toContainText(
+    "Couldn’t install the update. SHA-256 mismatch for `taskmaster.tar.gz`.",
+  );
+  await expect(bar).toHaveCount(0);
+  // Nothing keeps asking once the install is over.
+  const after = polls;
+  await page.waitForTimeout(1200);
+  expect(polls).toBe(after);
+});
+
+test("Advanced: a failed update check says why", async ({ openFixture, page }) => {
+  await mockSettingsApi(page, { updateCheck: "error" });
+  await openFixture("/settings/advanced");
+  await page.getByTestId("advanced-update-check").click();
+  await expect(page.getByTestId("section-error")).toContainText("Couldn’t check for updates. Update failed.");
+  await expect(page.getByTestId("advanced-update-check")).toBeEnabled();
+});
+
+test("Advanced: the desktop app reports its own download and its own errors", async ({ openFixture, page }) => {
+  await page.addInitScript(() => {
+    const w = window as unknown as Record<string, unknown>;
+    w.__TAURI__ = {
+      core: {
+        invoke: async (command: string) => {
+          if (command === "app_version") return "3.0.0";
+          if (command === "check_update") return { version: "3.1.0", current: "3.0.0", date: null, notes: null };
+          if (command === "install_update") return new Promise((_, reject) => (w.__failInstall = reject));
+          throw new Error(`unknown ${command}`);
+        },
+      },
+      event: {
+        listen: async (name: string, cb: unknown) => {
+          if (name === "update-progress") w.__progress = cb;
+          return () => delete w.__progress;
+        },
+      },
+    };
+  });
+  await mockSettingsApi(page);
+  await openFixture("/settings/advanced");
+  await page.getByTestId("advanced-update-check").click();
+  await page.getByTestId("advanced-update-install").click();
+  const status = page.getByTestId("advanced-update-status");
+  await expect(status).toHaveText("Starting the download…");
+  await page.evaluate(() =>
+    (window as unknown as { __progress: (e: unknown) => void }).__progress({
+      payload: { downloaded: 30_000_000, total: 60_000_000 },
+    }),
+  );
+  await expect(status).toHaveText("Downloading: 30 MB of 60 MB (50%).");
+  // The shell rejects with a plain string.
+  await page.evaluate(() => (window as unknown as { __failInstall: (e: string) => void }).__failInstall("signature mismatch"));
+  await expect(page.getByTestId("section-error")).toContainText("Couldn’t install the update. Signature mismatch.");
+  expect(await page.evaluate(() => "__progress" in window)).toBe(false);
+});
+
 test("Advanced: approvals, sandbox, export, logs, diagnostics, updates, and More in Studio link", async ({
   openFixture,
   page,

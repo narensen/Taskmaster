@@ -302,6 +302,13 @@
   overflow-wrap: break-word;
 }
 
+/* The bar only shows how far it is; the sentence above it says so in words. */
+.tm-update-progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+
 .tm-setting-meta {
   margin: 4px 0 0;
   font-size: var(--text-sm);

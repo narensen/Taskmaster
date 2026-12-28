@@ -215,7 +215,8 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
   const linked = Boolean(road || supabaseMachineId || directUrl || tailscaleUrl);
   const voice = assistant && <Assistant autoListen theme={theme} context={() => ""} close={() => setAssistant(undefined)} />;
   return (
-    <>
+    // Its own frame, so the voice screen on top gets shorter with it when the keyboard opens.
+    <View style={{ flex: 1 }}>
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.bg }}
       contentContainerStyle={styles.container}
@@ -444,7 +445,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       {privacy && <PrivacyScreen theme={theme} close={() => setPrivacy(false)} />}
     </ScrollView>
     {voice}
-    </>
+    </View>
   );
 }
 

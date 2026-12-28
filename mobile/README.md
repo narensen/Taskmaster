@@ -87,7 +87,11 @@ cd mobile && npm run test:logic
 
 Off until **Bots may call me** is switched on under Notifications. A note whose `call` is set then rings (`PhoneCall.kt`, `CallActivity.kt`) instead of showing a banner. The phone plays its own ringtone for 35 seconds and leaves a missed call after that. It does not ring during another call or for a note older than three minutes, and a question does not ring while the app is open. A call the person asked for does. The phone says with `calls=on|off` whether it rings, and `notify_me` passes that on to the bot.
 
-Each thing said goes to `POST /api/phone/call` on the paired computer, which turns it into text with Cohere Transcribe and answers with the next sentence (`crates/tm-daemon/src/api/calls.rs`). A clear choice settles the question. Anything else is read back and needs a yes. A payment, a sign-in, a secret or a blocked step is told and never settled there. The phone can be locked, so whoever picks up can answer.
+Two sides share a call (`crates/tm-daemon/src/api/calls.rs`). The talker is the small local model on the paired computer: it has no tools and answers in under a second. The worker is the bot itself: whatever the person asks for goes to it in their own words, on the engine it already uses, and it gets on with it while the talk goes on.
+
+Each thing said goes to `POST /api/phone/call`, which turns it into text with Cohere Transcribe and answers with the next sentence. A second request (`listen: true`) waits for the worker, so a result or a question of its own is spoken in the same call, as soon as nobody is in the middle of a sentence. While the worker is busy the call stays up through about three minutes of silence. Without the small model everything that was asked for goes to the worker, and it answers a little later.
+
+A choice settles a question, and free words do where a free answer was wanted. An approval needs a clear yes or no. A payment, a sign-in, a secret or a blocked step is told and never settled there. The phone can be locked, so whoever picks up can answer.
 
 Talk uses the same road (`DeskVoice.kt`) and falls back to Android's recognizer when the computer has no Cohere model or cannot be reached.
 

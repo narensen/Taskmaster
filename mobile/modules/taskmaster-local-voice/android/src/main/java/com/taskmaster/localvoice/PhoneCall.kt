@@ -22,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -32,6 +33,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal enum class Stage { RINGING, JOINING, SPEAKING, LISTENING, HEARING, THINKING, ENDED }
@@ -51,12 +55,16 @@ internal data class CallView(
 internal class PhoneCall(private val context: Context, val host: Followed, val note: JSONObject, private val scope: CoroutineScope) {
   private companion object {
     const val PATIENCE_MS = 9_000L
+    /** While the bot works both may be quiet for about three minutes. */
+    const val WORKING_SILENCES = 20
     val PLACES = AudioAttributes.USAGE_VOICE_COMMUNICATION
   }
 
   private sealed interface Said {
     class Sound(val wav: ByteArray) : Said
     class Words(val text: String) : Said
+    /** The bot at work has something to say. */
+    class News(val turn: JSONObject) : Said
     data object Nothing : Said
   }
 
@@ -67,6 +75,11 @@ internal class PhoneCall(private val context: Context, val host: Followed, val n
   private val mouth = Mouth(PLACES)
   private val spare = SpareVoice(context, PLACES)
   private val said = Channel<Said>(Channel.CONFLATED)
+  private val news = Channel<JSONObject>(Channel.UNLIMITED)
+  /** What the bot at work said, by its key: once is enough, whichever line brought it. */
+  private val told = LinkedHashSet<String>()
+  /** The bot is at something the person waits for, so a silence does not end the call. */
+  @Volatile private var working = false
   private val state = MutableStateFlow(CallView())
   val view: StateFlow<CallView> = state
   /** For the picture only: how loud the one who speaks is. */
@@ -96,7 +109,11 @@ internal class PhoneCall(private val context: Context, val host: Followed, val n
     talk = scope.launch {
       try {
         prepare()
-        converse()
+        coroutineScope {
+          val second = launch { follow() }
+          converse()
+          second.cancel()
+        }
       } catch (e: CancellationException) {
         throw e
       } catch (_: Exception) {
@@ -128,6 +145,41 @@ internal class PhoneCall(private val context: Context, val host: Followed, val n
     }).also { it.start() }
   }
 
+  /** Once per key. What has none is said anyway. */
+  private fun fresh(turn: JSONObject) = turn.optString("news").let { key -> key.isEmpty() || synchronized(told) { told.add(key) } }
+  private fun known() = synchronized(told) { JSONArray(told.toList()) }
+
+  /** The second line: it waits for the bot at work while the first one talks. One request at a time, held for 25 seconds. */
+  private suspend fun follow() {
+    opening.await().first.let(::fresh)
+    while (true) {
+      val got = try {
+        line.json(host, "/api/phone/call", JSONObject().put("session", session).put("listen", true).put("told", known()))
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        delay(3_000)
+        continue
+      }
+      // An older computer does not know this line.
+      if (!got.has("working") || got.optBoolean("end")) return
+      working = got.optBoolean("working")
+      if (got.optString("news").isNotEmpty() && fresh(got)) news.send(got)
+    }
+  }
+
+  /** The person's words, or news when nobody is in the middle of a sentence. */
+  @OptIn(ExperimentalCoroutinesApi::class)
+  private suspend fun next(): Said {
+    while (true) {
+      if (ears?.hearing != true) news.tryReceive().getOrNull()?.let { return Said.News(it) }
+      select<Said?> {
+        said.onReceive { it }
+        onTimeout(120) { null }
+      }?.let { return it }
+    }
+  }
+
   private suspend fun converse() {
     var (turn, sound) = opening.await()
     var silent = 0
@@ -135,36 +187,44 @@ internal class PhoneCall(private val context: Context, val host: Followed, val n
       val question = turn.optString("question")
       val pending = turn.optJSONObject("pending")
       if (turn.optBoolean("settled")) settled = true
+      if (turn.has("working")) working = turn.optBoolean("working")
       while (said.tryReceive().isSuccess) { /* words from before this turn */ }
-      state.update { it.copy(say = turn.optString("say"), options = turn.optJSONArray("options").strings()) }
+      state.update { it.copy(say = turn.optString("say").ifEmpty { it.say }, options = turn.optJSONArray("options").strings()) }
       val whole = say(turn.optString("say"), first = sound)
       sound = null
       if (turn.optBoolean("end")) return
       // Talked over by the person: the microphone already keeps what they say.
       if (whole || ears?.keeping != true) ears?.listen(PATIENCE_MS)
       state.update { it.copy(stage = Stage.LISTENING) }
-      val answer = said.receive()
+      val answer = next()
       ears?.rest()
       level = 0f
+      if (answer is Said.News) {
+        silent = 0
+        turn = answer.turn
+        continue
+      }
       if (answer is Said.Nothing) {
-        // With nothing left to decide, one silence says it all.
-        if (++silent == 2 || question.isEmpty()) {
-          say(if (question.isEmpty()) "I’ll let you go. Bye." else "I’ll leave the question in the chat for you. Bye.")
+        silent++
+        val patient = working && question.isEmpty()
+        if (silent >= if (patient) WORKING_SILENCES else 2) {
+          say(if (patient) "I’ll keep at it and tell you in the chat. Bye." else if (question.isEmpty()) "I’ll let you go. Bye." else "I’ll leave the question in the chat for you. Bye.")
           return
         }
-        turn = JSONObject().put("say", "Are you still there?").put("question", question).put("options", turn.optJSONArray("options")).apply { pending?.let { put("pending", it) } }
+        turn = JSONObject().put("say", if (patient) "" else "Are you still there?").put("question", question).put("options", turn.optJSONArray("options")).apply { pending?.let { put("pending", it) } }
         continue
       }
       silent = 0
       state.update { it.copy(stage = Stage.THINKING, heard = if (answer is Said.Words) answer.text else "") }
-      val body = JSONObject().put("session", session).put("question", question)
+      val body = JSONObject().put("session", session).put("question", question).put("told", known())
       pending?.let { body.put("pending", it) }
       when (answer) {
         is Said.Words -> body.put("text", answer.text)
         is Said.Sound -> body.put("audio_base64", Base64.encodeToString(answer.wav, Base64.NO_WRAP))
-        Said.Nothing -> {}
+        is Said.News, Said.Nothing -> {}
       }
       turn = line.json(host, "/api/phone/call", body, once = true)
+      fresh(turn)
       state.update { it.copy(heard = turn.optString("heard")) }
     }
   }

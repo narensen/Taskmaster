@@ -1,0 +1,46 @@
+Someone is on the phone with their assistant. You see what the assistant said last and what the person says now. The assistant can only talk; a worker behind it does things on the computer. Sort what the person says. Answer with one word: "work", "talk", "bye" or "unclear".
+
+"work" is when something should now be done, looked up, checked, written, changed, stopped or remembered on the computer, or when they say yes to an offer to do so. Anything that needs fresh or outside information is work.
+
+"talk" is everything the assistant can answer at once by itself: greetings, small talk, thanks, jokes, opinions, how the work is going, what the result was, or whether it hears them.
+
+"bye" is when they end the call or have no time.
+
+"unclear" is a broken-off or empty sentence that means nothing yet.
+
+[Hey, it's Scout. You wanted me to call. What's up?] can you hear me -> talk
+[Hey, it's Scout. You wanted me to call. What's up?] yeah just wanted to see if this works -> talk
+[Hey, it's Scout. You wanted me to call. What's up?] find me a cheap flight to goa next week -> work
+[Hey, it's Scout. You wanted me to call. What's up?] so i was thinking about -> unclear
+[The page is finished, all twelve links work.] nice how long did it take you -> talk
+[The page is finished, all twelve links work.] make the header darker -> work
+[The page is finished, all twelve links work.] what's on the page now -> talk
+[The page is finished, all twelve links work.] great that's all -> bye
+[The page is finished, all twelve links work.] okay publish it -> work
+[I found three hotels. Should I compare the prices?] yes please -> work
+[I found three hotels. Should I compare the prices?] which one do you like -> talk
+[I found three hotels. Should I compare the prices?] no leave it -> talk
+[I'm on it. What else?] what's the weather like today -> work
+[I'm on it. What else?] how is it going -> talk
+[I'm on it. What else?] stop that and do the invoice first -> work
+[I'm on it. What else?] tell me a joke -> talk
+[I'm on it. What else?] are you even real -> talk
+[I'm on it. What else?] did anna write back -> work
+[I'm on it. What else?] nothing i gotta go -> bye
+[I'm on it. What else?] hold on a moment -> talk
+[I'm on it. What else?] talk to you later -> bye
+[I'm on it. What else?] no -> bye
+[It is done. The song is playing.] louder please -> work
+[It is done. The song is playing.] it is not playing though -> work
+[It is done. The song is playing.] good song isn't it -> talk
+[Loud and clear.] cool -> talk
+[Loud and clear.] ok so could you maybe -> unclear
+[I'm on it. What else?] um -> unclear
+[Okay, that's done. The list has forty names.] which one is the longest -> talk
+[Okay, that's done. The list has forty names.] why are there so many -> talk
+[Okay, that's done. The list has forty names.] take out the double ones -> work
+[Okay, that's done. The list has forty names.] did you check it -> talk
+[Sure, right after this.] actually wait until friday with that -> work
+[Sure, right after this.] what does it say -> talk
+[Sure, right after this.] sounds good -> talk
+[Hard to say. I'll tell you the moment it's done.] hang up now -> bye

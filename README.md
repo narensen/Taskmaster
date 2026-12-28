@@ -74,7 +74,7 @@ All of it is also there in words, for screen readers and for anyone who turns th
   <img src=".github/readme/phone-inbox.webp" width="31%" alt="Phone: the inbox, where a bot asks before it runs a migration" />
 </p>
 
-The Android app has the same bots, chats, Talk and approvals. Share a link, text or a photo to a bot from any app. Notifications come straight from your computer when a bot needs you, is done, or has something to say, and a question can be answered from the notification. Switch on **Bots may call me** and a bot with a question rings your phone: pick up, talk it over, decide. A payment, sign-in or password is never settled in a call. Built with your own key, the app gets its updates from your computer, on Wi-Fi or mobile data.
+The Android app has the same bots, chats, Talk and approvals. Share a link, text or a photo to a bot from any app. Notifications come straight from your computer when a bot needs you, is done, or has something to say, and a question can be answered from the notification. Switch on **Bots may call me** and a bot with a question rings your phone: pick up, talk it over, decide. You talk and it works at the same time: ask for something and it starts, keeps chatting, and tells you when it’s done. A payment, sign-in or password is never settled in a call. Built with your own key, the app gets its updates from your computer, on Wi-Fi or mobile data.
 
 Turn on **Settings → Devices → Reach this computer from anywhere** and scan the code once. The phone then finds your computer by its key, over an encrypted [iroh](https://iroh.computer) connection:
 

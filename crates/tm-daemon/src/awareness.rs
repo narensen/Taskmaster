@@ -666,7 +666,7 @@ impl Extension for AwarenessTools {
                         },
                         "call": {
                             "type": "boolean",
-                            "description": "Ring their phone and say the message out loud, then talk with them. Only when they asked to be called, as in \"call me when it's done\". A phone that takes no calls shows the message instead: read `phone.call` in the result, and tell them exactly that. Never say it rings when it says not_ringing. A question you ask with request_human_intervention rings by itself."
+                            "description": "Ring their phone and say the message out loud, then talk with them. The call greets them and says who you are, so the message is only what you have to say: no hello, no name, no \"I am calling you\". With nothing to tell, write \"You wanted me to call.\" Only when they asked to be called, as in \"call me when it's done\". A phone that takes no calls shows the message instead: read `phone.call` in the result, and tell them exactly that. Never say it rings when it says not_ringing. A question you ask with request_human_intervention rings by itself."
                         }
                     }
                 }

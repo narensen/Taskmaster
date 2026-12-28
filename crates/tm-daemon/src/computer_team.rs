@@ -508,7 +508,7 @@ pub(crate) fn is_question(said: &str) -> bool {
 }
 
 /// Without a model nothing said may be lost, so all but a plain question goes to the worker.
-fn sort_said_blocking(task: &str, said: &str, cfg: &ComputerSettings) -> SaidMidRun {
+pub(crate) fn sort_said_blocking(task: &str, said: &str, cfg: &ComputerSettings) -> SaidMidRun {
     let low = said.to_lowercase().replace('’', "'");
     const AFTER: [&str; 9] = ["after that", "after this", "when you finish", "when you're done", "when you are done", "once you finish", "once you're done", "once you are done", "when that's done"];
     if AFTER.iter().any(|a| low.starts_with(a) || low.starts_with(&format!("and {a}"))) && !low.ends_with('?') {
@@ -754,10 +754,14 @@ pub(crate) async fn fast_local_ollama_chat(
     system_prompt: &str,
     user_prompt: &str,
     preferred_model: &str,
-    mut on_chunk: impl FnMut(&str, &str),
+    on_chunk: impl FnMut(&str, &str),
 ) -> Option<(String, String)> {
-    let sys = system_prompt.to_string();
-    let user = user_prompt.to_string();
+    let messages = vec![json!({ "role": "system", "content": system_prompt }), json!({ "role": "user", "content": user_prompt })];
+    fast_local_talk(messages, preferred_model, 768, on_chunk).await
+}
+
+/// The same with a whole conversation, for an answer of at most `most` tokens.
+pub(crate) async fn fast_local_talk(messages: Vec<Value>, preferred_model: &str, most: u32, mut on_chunk: impl FnMut(&str, &str)) -> Option<(String, String)> {
     let pref = preferred_model.to_string();
     let (tx, mut rx) = mpsc::channel::<(String, String)>(8);
     let worker = tokio::task::spawn_blocking(move || {
@@ -767,11 +771,8 @@ pub(crate) async fn fast_local_ollama_chat(
             .timeout(Duration::from_secs(60)).build();
         let payload = json!({
             "model": model, "stream": true, "think": false, "keep_alive": "10m",
-            "options": { "temperature": 0.4, "num_predict": 768, "num_ctx": 4096 },
-            "messages": [
-                { "role": "system", "content": sys },
-                { "role": "user", "content": user }
-            ]
+            "options": { "temperature": 0.4, "num_predict": most, "num_ctx": 4096 },
+            "messages": messages
         });
         let resp = agent.post(&format!("{}/api/chat", ollama_base_url())).send_json(payload).ok()?;
         let text = read_ollama_stream(std::io::BufReader::new(resp.into_reader()), |part| {
@@ -3056,8 +3057,45 @@ impl ComputerTeamManager {
         }
     }
 
+    /// The last piece of work that grew out of this one: its id, its status and the question it waits with.
+    /// Looks through every session, so a caller that waits asks a few times a second at most.
+    pub(crate) fn newest_after(&self, id: &str) -> Option<(String, String, Option<String>)> {
+        let sessions = self.sessions.lock().unwrap();
+        let mut now = sessions.get(id)?;
+        for _ in 0..50 {
+            match sessions.values().filter(|s| s.parent_session_id.as_deref() == Some(&now.id) && s.id != now.id).max_by_key(|s| s.created_at) {
+                Some(next) => now = next,
+                None => break,
+            }
+        }
+        Some((now.id.clone(), now.status.clone(), now.handoff.as_ref().map(|h| h.id.clone())))
+    }
+
+    /// What someone who only talks may say about this work.
+    pub(crate) fn notes_for_a_call(&self, id: &str) -> Option<String> {
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(id)?;
+        let clip = |text: &str, n: usize| text.chars().take(n).collect::<String>();
+        let mut notes = format!("The work: {}\nWhere it stands: {}\n", clip(&s.task, 500), compute_status_line(s));
+        for m in s.job.milestones.iter().rev().take(6).rev() {
+            notes += &format!("Done so far: {}\n", clip(&m.text, 160));
+        }
+        if s.status == "running" {
+            for step in s.steps.iter().rev().take(6).rev() {
+                notes += &format!("Did just now: {}\n", clip(&step.summary, 140));
+            }
+        }
+        for later in s.job.steers.iter().filter(|n| n.state == "later") {
+            notes += &format!("Comes after that, not started: {}\n", clip(&later.text, 160));
+        }
+        if s.status != "running" && !s.final_reply.trim().is_empty() {
+            notes += &format!("The result: {}\n", clip(&crate::notify::plain_text(&s.final_reply), 1600));
+        }
+        Some(notes)
+    }
+
     /// Something to do once this job has ended. False when it has ended already.
-    fn keep_for_later(&self, id: &str, said: &str) -> bool {
+    pub(crate) fn keep_for_later(&self, id: &str, said: &str) -> bool {
         let mut kept = false;
         self.update_session(id, |s| {
             if s.status == "running" {
@@ -3095,7 +3133,7 @@ impl ComputerTeamManager {
         }
     }
 
-    fn record_aside(&self, id: &str, question: &str, answer: String, source: &str) -> crate::bot_jobs::Aside {
+    pub(crate) fn record_aside(&self, id: &str, question: &str, answer: String, source: &str) -> crate::bot_jobs::Aside {
         let aside = crate::bot_jobs::Aside {
             ts: unix_now(),
             question: question.trim().chars().take(500).collect(),

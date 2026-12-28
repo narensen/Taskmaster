@@ -64,6 +64,9 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
       - run: cargo build -p tm-daemon --locked
       - run: cargo test -p tm-harness --locked --lib paths
+      # Windows builds need icon.ico, which is made from the one picture as in a release.
+      - shell: bash
+        run: npx --yes @tauri-apps/cli@2 icon assets/icon.png -o desktop/src-tauri/icons
       # The shell is bundled with the daemon under this name.
       - shell: bash
         run: |

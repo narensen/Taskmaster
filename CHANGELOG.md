@@ -3,6 +3,131 @@
 What changed in each release, for the people who use Taskmaster. The section for a version is
 also its GitHub release notes (`scripts/release-notes.sh` takes it from here).
 
+## 4.0.0
+
+Taskmaster 4 is a new app around the bots. The front end is rebuilt from scratch, every bot
+lives on its own 3D island, each bot gets a computer of its own, and a bot can now finish a job
+while you are away. Coding runs are unchanged and open from Studio.
+
+### Upgrading from 3.x
+
+- The app opens on the new bot-first home. The old screens are kept as Studio (Ctrl+K), and
+  old Settings links still land on the right page. Research, Knowledge, Swarm and Race are
+  reached from Studio.
+- To reach your computer from another network, turn on Settings → Devices → Reach this
+  computer from anywhere and scan the new code once. Wi-Fi, Tailscale and your own Supabase
+  project still work as before.
+- The computer screen, stream and action routes accept a `session_id` to pick a bot's own
+  computer. Without it they use the default computer, as before.
+- A phone app built with `scripts/android.sh` is signed with a key kept in
+  `~/.config/taskmaster-phone-key`. Keep a copy: without it, phones have to install the app by hand again.
+
+### Bots and their islands
+
+- A new bot-first app: the bots, then Needs you, then Promises, with Settings at the foot.
+- Each bot lives on its own 3D island with the conversation on a sheet beside it. The island
+  only shows what is true: working, waiting for you, asleep, today's jobs as lanterns, and the
+  time of day. All of it is also given in words, and the 3D can be turned off.
+- Every bot is redrawn as its own character, with four new ones, springy movement, dusk skies,
+  a sun and stars. The app opens on the robot waking up, and a cloud shows what a bot is thinking.
+- Right-click a bot for its settings. Studio is out of the bot list.
+- Finished work offers Do it again and Make it a routine.
+- A bot keeps what a correction taught it, shows the lesson where it was learned, and offers Forget.
+- Search every chat from the keyboard.
+
+### AFK Mode and long jobs
+
+- AFK Mode: press the moon in a chat, give a goal and leave. The bot decides for itself, writes
+  to you on the way, checks at the end whether the goal holds and goes on if it does not. It stops
+  only for a payment, a secret, or something you asked it to ask about.
+- Bot turns and tools no longer end because of a clock, a step count or a loop rule.
+- Jobs interrupted by a restart, a limit or a closed lid pick up again, or say plainly what
+  happened. A message that may already have been sent is not sent twice.
+- A question to you stays open until you answer it, and the answer continues the job.
+- Bots carry on one provider session and move to another engine when one fails.
+
+### Check-ins, promises and waits
+
+- Bots can write first: a morning catch-up, reminders and read-only follow-ups, with quiet
+  hours and a daily limit under Settings → Check-ins.
+- Promises lists what a bot has promised to do and who it is waiting for, with Stop waiting.
+- Durable waits survive restarts, report every question and the real end, and fail over on schedule.
+- Every reply shows what was checked under it. The result of a job is looked at directly,
+  without asking a model, and marked confirmed, missing or unclear.
+
+### Talk and voice
+
+- A Talk screen to speak with a bot, open from anywhere with a desktop key.
+- Keep talking while a bot speaks and works: it answers, passes it on to the job, or does it
+  next. Your voice is told apart from the bot's echo by the words.
+- Words show while they are spoken, and replies are read aloud without markup or gaps.
+- Listening uses Cohere Transcribe 2 Nano on your computer, and silence is kept off any paid service.
+- The microphone never stays on after Talk closes.
+
+### Computer use
+
+- Each bot works on its own hidden display, with its own Chrome profile and clipboard, while
+  you keep using your screen. Watch its window live, streamed off the hot path.
+- At most three bot computers run at once. An idle one stops after ten minutes, and leftovers
+  of a killed daemon are cleaned up.
+- A browser that dies comes back on the same page, and Chrome notices no longer take the keyboard.
+- The Chrome extension works on strict sites, in the right tab, once, and says when it is out of date.
+- Connected accounts and desktop apps are checked after a bot uses them.
+
+### Engines
+
+- Pick an engine, a model and a backup engine for each bot. A local bot never moves to a cloud
+  engine unless you choose a cloud backup.
+- Small talk is answered by a model on this computer, and everything else goes to the engine.
+- Ollama uses `/api/chat` with a set context size, context trimming and images.
+- Engines loads progressively and lists local servers. One hanging engine no longer holds up the list.
+
+### T3 Code
+
+- Clear T3 Code tools for bots: start, send, read, answer and stop.
+- AFK jobs wait for a T3 Code thread instead of repeating "not yet", and new threads name a model.
+- T3 Code launches from a single confirmation card, and Taskmaster says what to do when its sign-in ends.
+
+### Phone
+
+- The phone app is rebuilt around the bots' islands, with Talk, approvals and search across every chat.
+- The phone reaches its computer from any network over an encrypted iroh connection: straight
+  on the same Wi-Fi, straight or through a relay that cannot read it from far away.
+- Share a link, text or photo to a bot from any app, and answer a question from the notification.
+- Notifications open the right chat, also when the app was closed, and include AFK notes.
+- An app built with your own key updates itself from your computer, on Wi-Fi or mobile data.
+  The phone takes only what that key signed.
+- Chats stay readable and your words wait while the computer is away.
+
+### Desktop and Windows
+
+- Taskmaster works on Windows: plain paths, a home folder, project commands through Git's sh,
+  local time for routines, and one window. CI builds and tests it on Windows.
+- The desktop app keeps working in the background, with a single instance, autostart and restart backoff.
+- Window buttons sit in the header, the window moves by its whole top edge, and it comes back after a crash.
+- The desktop runs at the screen's own refresh rate, including high-refresh NVIDIA Wayland.
+- A new icon, installed in every size. `install.sh` also replaces the desktop app.
+
+### Safety and privacy
+
+- A bot asks before it sends, pays or deletes, whichever way it presses the button.
+- Secrets are redacted from history and logs, also while streaming. Private files are written 0600/0700.
+- Passwords stay out of saved history. Recordings and spoken replies are cleared from the relay once read.
+
+### Performance
+
+- The new app's first screen loads separately from the old screens, with lazy views and chunk recovery.
+- Streaming is batched, the markdown is parsed incrementally, and hidden panes and timers pause.
+- The daemon starts listening before its background loops, caches hot endpoints with ETag, and
+  stops idle wakeups. Bot prompts and tool schemas are shorter and cache-friendly.
+
+### Fixes
+
+- Fixed bot naming, duplicates, delete cascade, unread notifications and the echoed acknowledgement.
+- Fixed a heading that was still arriving freezing the window.
+- Fixed `pkill` never stopping anything, so bot computers really stop.
+- An outdated look at a T3 Code thread no longer undoes the answer it was just given.
+
 ## 3.0.0
 
 ### Bots

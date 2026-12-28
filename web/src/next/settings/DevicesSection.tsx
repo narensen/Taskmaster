@@ -248,6 +248,21 @@ export function DevicesSection() {
     [devices],
   );
 
+  // This device stays, or the person would sign themselves out in the middle.
+  const others = useMemo(() => pairedDevices.filter((d) => !d.current), [pairedDevices]);
+  const [askAll, setAskAll] = useState(false);
+  const [removingAll, setRemovingAll] = useState(false);
+  const removeAll = async () => {
+    setRemovingAll(true);
+    const done = await Promise.allSettled(others.map((d) => api.revokeDevice(d.id)));
+    const left = done.filter((r) => r.status === "rejected").length;
+    setRemovingAll(false);
+    setAskAll(false);
+    await load(true);
+    if (left) setError(`Couldn’t remove ${left} of ${others.length} devices. Try again.`);
+    else store.pushNotice(`${others.length} devices removed.`);
+  };
+
   const createPairing = async (e: FormEvent) => {
     e.preventDefault();
     setMakingOffer(true);
@@ -557,6 +572,18 @@ export function DevicesSection() {
             ))}
           </div>
         )}
+        {others.length > 1 && (askAll ? (
+          <InlineConfirm
+            prompt={`Remove ${others.length} devices? They are signed out right away. This device stays.`}
+            confirmLabel="Remove all"
+            busy={removingAll}
+            onConfirm={() => void removeAll()}
+            onCancel={() => setAskAll(false)}
+            testId="devices-remove-all-confirm"
+          />
+        ) : (
+          <button type="button" className="tm-btn-text is-danger" onClick={() => setAskAll(true)} data-testid="devices-remove-all">Remove all other devices</button>
+        ))}
       </SettingSubsection>
     </div>
   );

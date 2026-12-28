@@ -6,20 +6,35 @@ export const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches
 /** A light touch in the hand: "tick" for a choice, "sent" for something that left, "good" and "bad" for how it went. */
 export const touch = (kind: "tick" | "sent" | "good" | "bad") => native("haptic", kind);
 
-type Doc = Document & { startViewTransition?: (fn: () => void) => { finished: Promise<void> } };
+const GLIDE: KeyframeAnimationOptions = { duration: 380, easing: "cubic-bezier(0.32, 0.72, 0, 1)" };
 
-/** Changes the screen while this bot's face travels from where it is to where it will be. */
+/**
+ * Changes the screen while this bot's face travels from where it is to where it will be, and the paper with it.
+ * The real face is never hidden by a style that something must take away again: only a running animation covers it.
+ * The browser's own page transitions left faces blank in Android's web view.
+ */
 export function morph(botId: string, change: () => void) {
-  const doc = document as Doc;
-  if (!doc.startViewTransition || calm() || document.hidden) return change();
-  const name = (value: string) => {
-    const el = document.querySelector<HTMLElement>(`[data-face="${CSS.escape(botId)}"]`);
-    if (el) el.style.viewTransitionName = value;
-  };
-  name("ph-face");
-  void doc.startViewTransition(() => {
-    name("");
-    flushSync(change);
-    name("ph-face");
-  }).finished.catch(() => undefined).then(() => name(""));
+  if (calm() || document.hidden || typeof Element.prototype.animate !== "function") return change();
+  const face = () => document.querySelector<HTMLElement>(`[data-face="${CSS.escape(botId)}"]`);
+  const paper = () => document.querySelector<HTMLElement>(".ph-paper");
+  const was = face();
+  const from = was?.getBoundingClientRect();
+  const ghost = was?.cloneNode(true) as HTMLElement | undefined;
+  const paperFrom = paper()?.getBoundingClientRect().top;
+  flushSync(change);
+  const sheet = paper();
+  if (sheet && paperFrom !== undefined) {
+    const by = paperFrom - sheet.getBoundingClientRect().top;
+    if (Math.abs(by) > 1) sheet.animate([{ transform: `translateY(${by}px)` }, { transform: "none" }], GLIDE);
+  }
+  const now = face();
+  const to = now?.getBoundingClientRect();
+  if (!now || !ghost || !from?.width || !to?.width || from.bottom < 0 || from.top > innerHeight) return;
+  ghost.removeAttribute("data-face");
+  ghost.setAttribute("aria-hidden", "true");
+  Object.assign(ghost.style, { position: "fixed", zIndex: "20", left: `${from.left}px`, top: `${from.top}px`, margin: "0", pointerEvents: "none", transformOrigin: "0 0" });
+  (document.querySelector(".cloud") ?? document.body).append(ghost);
+  now.animate([{ opacity: 0 }, { opacity: 0 }], { duration: Number(GLIDE.duration) - 20 });
+  ghost.animate([{ transform: "none" }, { transform: `translate(${to.left - from.left}px, ${to.top - from.top}px) scale(${to.width / from.width})` }], { ...GLIDE, fill: "forwards" });
+  setTimeout(() => ghost.remove(), Number(GLIDE.duration));
 }

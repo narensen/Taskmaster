@@ -20,6 +20,8 @@ declare global {
     ReactNativeWebView?: { postMessage(message: string): void };
     tmHost?: {
       nativeVoice?: boolean;
+      /** The app can forget computers when the page asks. */
+      forgets?: boolean;
       active: string;
       hosts: Host[];
       /** Optional conversation to open at boot, exact session id preserved. */
@@ -79,7 +81,7 @@ export function embeddedClient() {
   return new Proxy({} as TaskmasterClient, {
     get(_, name) {
       if (name === "subscribeDesktop") {
-        return (frame: (value: ComputerScreenSnapshot) => void, stop: () => void) => {
+        return (frame: (value: ComputerScreenSnapshot) => void, stop: () => void, session?: string) => {
           const id = ++serial;
           pending.set(id, value => {
             if (value) frame(value as ComputerScreenSnapshot);
@@ -88,7 +90,7 @@ export function embeddedClient() {
               stop();
             }
           });
-          native("watchDesktop", id);
+          native("watchDesktop", id, session);
           return { close() { pending.delete(id); native("stopDesktop", id); } };
         };
       }

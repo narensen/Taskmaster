@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Bot, ChevronRight, Clock3, History as HistoryIcon, Inbox as InboxIcon } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import type { ApprovalItem, ComputerSessionSummary, MachineProfile, MobileRoutineSummary, RunSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { BotMark } from "../src/next/ui/BotMark";
 import { shortName } from "../src/next/room/again";
-import { skyFor } from "../src/next/world/sky";
+import { duskPaper, skyFor } from "../src/next/world/sky";
 import { Chat } from "./Chat";
 import { Connections } from "./Connections";
 import { embeddedClient, host, native, type Gift } from "./embedded";
 import { Face, lookOf, type Portrait } from "./Face";
 import { morph, touch } from "./feel";
 import { Home, NewBot, latestOf } from "./Home";
+import { HistoryPic, InboxPic, RoutinesPic } from "./Icons";
 import { useBack } from "./layers";
 import { History, Inbox, Routines } from "./Lists";
 import { keep, keepChats, lastChats, recall, useEnded, useQueue, useUnread } from "./kept";
@@ -27,8 +28,8 @@ import "../src/next/styles/tokens.css";
 import "../src/next/ui/ui.css";
 import "./style.css";
 
-const tabs = { Bots: Bot, Inbox: InboxIcon, History: HistoryIcon, Routines: Clock3 };
-type Tab = keyof typeof tabs;
+const tabs = ["Bots", "Inbox", "History", "Routines"] as const;
+type Tab = (typeof tabs)[number];
 type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route?: "direct" | "cloud"; way?: "straight" | "relay"; /** From the last visit. The computer has not answered yet. */ old?: boolean };
 const message = (e: unknown) => (e instanceof Error ? e.message : "Connection failed.");
 
@@ -49,7 +50,10 @@ function useDark() {
 /** The air of the bot in front: its sky, its paper and its key, on everything below. */
 function Air({ bot, dark, children }: { bot: Portrait | null; dark: boolean; children: ReactNode }) {
   const look = lookOf(bot);
-  const sky = skyFor(look.accent, dark ? "dark" : "light");
+  const sky = useMemo(() => {
+    const air = skyFor(look.accent, dark ? "dark" : "light");
+    return dark ? { ...air, paper: duskPaper(look.accent) } : air;
+  }, [look.accent, dark]);
   useEffect(() => {
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", sky.top);
     native("tint", sky.top, sky.paper);
@@ -522,7 +526,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
         {!inChat && (
           <header className="cloud-top">
             <Connections
-              client={client} profile={profile} name={name} project={snap?.project} state={state} status={status} online={online} route={snap?.route} way={snap?.way}
+              client={client} profile={profile} name={name} front={portrait(front)} project={snap?.project} state={state} status={status} online={online} route={snap?.route} way={snap?.way}
               alerts={() => (host ? native("alerts") : void togglePush(client).then(setNotice, (e) => setNotice(message(e))))}
               persona={() => (host?.nativeVoice || host?.hosts.find((h) => h.id === host?.active)?.direct ? native("persona") : setCalling(true))}
               leave={host ? undefined : () => {
@@ -572,7 +576,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
 
         {tab !== "Bots" && (
           <section className="ph-paper ph-page" key={tab}>
-            <h1>{tab}</h1>
+            <h1>{tab === "Inbox" ? <InboxPic size={36} /> : tab === "History" ? <HistoryPic size={36} /> : <RoutinesPic size={36} />}{tab}</h1>
             {!snap && !error && <p className="cloud-empty">Connecting to {name}…</p>}
             {snap && tab === "Inbox" && <Inbox needs={needsYou} approvals={approvals} face={portrait} open={openBot} act={act} client={client} online={online} busy={busy} t3={{ verified, words: signIn, connect: verified || t3 === "checking" || t3 === "unknown" || signingIn ? undefined : () => void connectT3() }} />}
             {snap && tab === "History" && (
@@ -586,29 +590,26 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
         )}
 
         {!inChat && (
-          <nav className="cloud-nav" aria-label="Screens">
-            {(Object.keys(tabs) as Tab[]).map((t) => {
-              const Icon = tabs[t];
-              return (
-                <button
-                  type="button"
-                  key={t}
-                  aria-current={t === tab ? "page" : undefined}
-                  onClick={() => {
-                    if (t !== tab) touch("tick");
-                    setTab(t);
-                    setChat(undefined);
-                    setNotice("");
-                  }}
-                >
-                  <span className="cloud-nav-icon">
-                    <Icon size={21} strokeWidth={t === tab ? 2.2 : 1.8} aria-hidden />
-                    {t === "Inbox" && inboxCount > 0 && <b aria-label={inboxCount + " waiting"}>{inboxCount}</b>}
-                  </span>
-                  {t}
-                </button>
-              );
-            })}
+          <nav className="cloud-nav" aria-label="Screens" style={{ "--at": tabs.indexOf(tab) } as CSSProperties}>
+            {tabs.map((t) => (
+              <button
+                type="button"
+                key={t}
+                aria-current={t === tab ? "page" : undefined}
+                onClick={() => {
+                  if (t !== tab) touch("tick");
+                  setTab(t);
+                  setChat(undefined);
+                  setNotice("");
+                }}
+              >
+                <span className="cloud-nav-icon">
+                  {t === "Bots" ? <Face bot={portrait(front)} size={34} /> : t === "Inbox" ? <InboxPic /> : t === "History" ? <HistoryPic /> : <RoutinesPic />}
+                  {t === "Inbox" && inboxCount > 0 && <b aria-label={inboxCount + " waiting"}>{inboxCount}</b>}
+                </span>
+                {t}
+              </button>
+            ))}
           </nav>
         )}
         {voice && <TaskVoice client={client} bot={portrait(front)} busyWith={sessions.find((s) => botOf(s) === front && s.status === "running")} close={() => setVoice(false)} />}

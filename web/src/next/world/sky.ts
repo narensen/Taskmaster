@@ -45,6 +45,12 @@ function night(L: number, C: number, h: number): string {
   return fromLch(L, C, Math.atan2(b, a));
 }
 
+/** Paper for a phone after dark: dusk in the bot's colour. Near-black paper made its bars look like holes. */
+export function duskPaper(accent: string): string {
+  const [, c, h] = toLch(accent);
+  return night(0.252, 0.044 * Math.min(1, c / 0.12), h);
+}
+
 const cache = new Map<string, Sky>();
 
 export function skyFor(accent: string, theme: "light" | "dark"): Sky {

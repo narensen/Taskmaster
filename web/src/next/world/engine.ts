@@ -79,6 +79,15 @@ function slot(i: number): Vector3 {
   return new Vector3(Math.cos(a) * d, Math.sin(i * 1.7) * 0.5, Math.sin(a) * d);
 }
 
+/** Seen from above on a tall screen the islands stand in two rows, so each is as large as the width allows. */
+function tallSlot(i: number, count: number): Vector3 {
+  if (count < 4) return new Vector3(Math.sin(i * 2.1) * 1.4, 0, i * 9);
+  const row = Math.floor(i / 2);
+  const gap = Math.min(12, Math.max(8.4, 34 / Math.ceil(count / 2)));
+  const alone = i === count - 1 && count % 2 === 1;
+  return new Vector3(alone ? 0 : i % 2 ? 4.1 : -4.1, Math.sin(i * 1.7) * 0.4, row * gap + (i % 2 && !alone ? 2.2 : 0));
+}
+
 class World {
   readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGLRenderer;
@@ -541,7 +550,7 @@ class World {
     const i = this.bots.findIndex((b) => b.id === id);
     const bot = this.bots[i];
     if (!bot) return;
-    const at = slot(i).add(this.origin);
+    const at = this.seat(i).add(this.origin);
     const group = new Group();
     group.position.copy(at);
     const built = this.ready.get(id)?.built ?? buildIsland(bot.shape, bot.accent, bot.id);
@@ -738,7 +747,7 @@ class World {
     const key = `${this.bots.length}|${aspect.toFixed(3)}`;
     if (key === this.fitKey) return;
     this.fitKey = key;
-    const all = this.bots.map((_, i) => slot(i).add(this.origin));
+    const all = this.bots.map((_, i) => this.seat(i).add(this.origin));
     const { mid } = this.whole;
     mid.set(0, 0, 0);
     for (const p of all) mid.addScaledVector(p, 1 / Math.max(1, all.length));
@@ -779,9 +788,10 @@ class World {
     if (!front) return;
     const i = this.bots.findIndex((b) => b.id === this.focusId);
     if (this.mode === "overview") {
-      this.origin.subVectors(front.at, slot(Math.max(0, i)));
+      this.origin.subVectors(front.at, this.seat(Math.max(0, i)));
       this.fitKey = "";
-      this.bots.forEach((b, k) => b.id !== this.focusId && this.send(b.id, slot(k).add(this.origin), true));
+      this.fitKey = "";
+      this.bots.forEach((b, k) => b.id !== this.focusId && this.send(b.id, this.seat(k).add(this.origin), true));
       return;
     }
     // Those next to it in the list, the earlier ones on the left.
@@ -815,6 +825,10 @@ class World {
       place.from.copy(place.at);
       place.move = 0;
     } else place.hop = true;
+  }
+
+  private seat(i: number): Vector3 {
+    return this.mode === "overview" && this.width < this.height * 0.8 ? tallSlot(i, this.bots.length) : slot(i);
   }
 
   private home() {
@@ -921,6 +935,23 @@ class World {
     this.orbitSpeed = -dx * 0.007 * 60;
     this.wake();
   };
+
+  /** Which island is at this point of the screen, for a page that reads the touches itself. */
+  at(e: MouseEvent): string | null {
+    return this.hit(e)?.id ?? null;
+  }
+
+  /** Turns the view with a finger. Null lets go, and it swings back. */
+  sway(by: number | null) {
+    this.orbitSpeed = 0;
+    if (by === null) {
+      if (!this.orbit) return;
+      this.orbit = 0;
+      if (this.still) this.jump();
+      else this.fly();
+    } else this.orbit = by;
+    this.wake();
+  }
 
   private readonly down = (e: PointerEvent) => {
     if (e.button !== 0) return;
@@ -1275,13 +1306,15 @@ class World {
       cloud.quaternion.copy(this.camera.quaternion);
     }
     this.gl.render(this.scene, this.camera);
-    if (this.checks < 4 && this.mode === "room" && this.flight >= 1) this.checkGround();
+    if (this.checks < 4 && now >= this.checkAt && this.mode === "room" && this.flight >= 1) this.checkGround();
     if (this.onLabels) this.label();
     if (this.onHead) this.head();
   }
 
   private checks = 0;
-  /** A graphics driver that is still starting up can leave the ground out. One pixel tells, and then it is built again. */
+  private checkAt = 0;
+  private sound = 0;
+  /** A graphics driver that is still starting up can leave the ground out, also a few seconds in. One pixel a second for eight seconds tells, and then it is built again. */
   private checkGround() {
     const place = this.places.get(this.focusId ?? "");
     if (!place || place.grow < 1) return;
@@ -1289,7 +1322,11 @@ class World {
     const gl = this.gl.getContext();
     const px = new Uint8Array(4);
     gl.readPixels(Math.round((p.x * 0.5 + 0.5) * gl.drawingBufferWidth), Math.round((p.y * 0.5 + 0.5) * gl.drawingBufferHeight), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-    if (px[3]! > 200) return void (this.checks = 4);
+    if (px[3]! > 200) {
+      this.checkAt = this.time + 1;
+      if (++this.sound >= 8) this.checks = 4;
+      return;
+    }
     const go = ++this.checks;
     this.ground.customProgramCacheKey = () => `ground${go}`;
     this.ground.needsUpdate = true;

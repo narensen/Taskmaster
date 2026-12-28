@@ -1,8 +1,11 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { AudioLines, ChevronRight, Plus, Search, X } from "lucide-react";
 import type { ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { Face, moodOf, type Portrait } from "./Face";
+import { touch } from "./feel";
+import { MapPic } from "./Icons";
+import { useBack } from "./layers";
 import { Sheet } from "./Sheet";
 import { Stage } from "./Stage";
 import { botOf, lineOf, shortAgo, waiting } from "./model";
@@ -33,14 +36,23 @@ export function Home({ bots, latest, unread, queued, front, dark, loading, pick,
   create: () => void;
 }) {
   const [query, setQuery] = useState<string | null>(null);
+  const [map, setMap] = useState(false);
+  useBack(map, () => setMap(false));
+  const choose = useCallback((id: string) => { pick(id); setMap(false); }, [pick]);
   const bot = bots.find((b) => b.id === front);
   const needle = query?.trim().toLowerCase();
   const shown = needle ? bots.filter((b) => b.name.toLowerCase().includes(needle)) : bots;
   return (
     <>
-      <section className="ph-front" aria-label="The bot in front">
-        <Stage bots={bots} botId={front} latest={latest} dark={dark} pick={pick} open={open} />
-        {bot && (
+      <section className="ph-front" aria-label={map ? "All islands" : "The bot in front"} data-map={map || undefined}>
+        <Stage bots={bots} botId={front} latest={latest} dark={dark} map={map} pick={choose} open={open} />
+        {bots.length > 1 && (
+          <button type="button" className="ph-map-key" aria-pressed={map} onClick={() => { touch("tick"); setMap(!map); }}>
+            {map ? <X size={17} aria-hidden /> : <MapPic size={24} />}{map ? "Close" : "All islands"}
+          </button>
+        )}
+        {map && <p className="ph-map-title"><strong>All islands</strong><span>{bots.length} bots. Tap one to go there.</span></p>}
+        {bot && !map && (
           <div className="ph-front-foot">
             <button type="button" className="ph-front-name" key={bot.id} onClick={() => open(bot.id)}>
               <strong>{bot.name}</strong>
@@ -53,7 +65,7 @@ export function Home({ bots, latest, unread, queued, front, dark, loading, pick,
           </div>
         )}
       </section>
-      <section className="ph-paper ph-list" aria-label="Your bots">
+      <section className="ph-paper ph-list" aria-label="Your bots" data-away={map || undefined} inert={map}>
         <header className="ph-list-head">
           {query === null ? <h1>Bots</h1> : (
             <input type="search" autoFocus aria-label="Search bots" placeholder="Search bots" value={query} onChange={(e) => setQuery(e.target.value)} />

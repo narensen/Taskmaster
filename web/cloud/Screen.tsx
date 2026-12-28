@@ -3,6 +3,7 @@ import { desktopPoint } from "../../mobile/src/desktopPreview";
 import type { ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { STALE_FRAME_NOTICE, freshFrameEligible, handoffReturnAction, handoffView, shouldResetHandoffInput } from "../../mobile/src/handoff";
+import { ComputerPic } from "./Icons";
 import type { Act } from "./model";
 
 type Shot = { mime: string; data?: string | null };
@@ -14,6 +15,16 @@ function pictureUrl({ mime, data }: Shot) {
   return URL.createObjectURL(new Blob([bytes], { type: mime }));
 }
 
+/** An error from the computer, said so a person can act on it. */
+function inWords(error: string): { title: string; text: string; calm?: boolean; raw?: string } {
+  if (error === STALE_FRAME_NOTICE) return { title: "Viewing stopped", text: error };
+  if (/computer is off/i.test(error)) return { title: "Its computer is asleep", text: "It wakes by itself as soon as the bot needs it. This view opens then.", calm: true };
+  if (/computer use is off|turned? it on/i.test(error)) return { title: "Computer use is off", text: "Turn it on in Taskmaster on your computer: Settings, then Computer." };
+  if (/unknown computer session/i.test(error)) return { title: "No computer here", text: "This chat hasn’t used a computer.", calm: true };
+  if (/timed? ?out|network|fetch|offline|unreachable/i.test(error)) return { title: "Can’t reach the screen", text: "Your computer didn’t answer. Trying again…" };
+  return { title: "Viewing stopped", text: "The screen isn’t there right now. Trying again…", raw: error };
+}
+
 export function DesktopWatch({ client, close, session, running, online, act, busy }: {
   client: TaskmasterClient; close: () => void; session?: ComputerSessionSummary; running: boolean; online: boolean; act: Act; busy: boolean;
 }) {
@@ -21,10 +32,11 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
   const active = view && !view.secret ? view : undefined;
   const scope = active?.scope ?? "";
   const canReturn = Boolean(active?.canReturn);
-  const [dexter, setDexter] = useState("Checking Dexter…");
   const [armed, setArmed] = useState(false);
   const [pending, setPending] = useState(false);
   const [typed, setTyped] = useState("");
+  /** Each bot works on a computer of its own. Without the chat, the page would show another one. */
+  const sessionId = session?.id;
   const previousScope = useRef(scope);
   useEffect(() => {
     if (shouldResetHandoffInput(previousScope.current, scope)) {
@@ -44,14 +56,6 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
   const [direct, setDirect] = useState(false);
   const [fast, setFast] = useState(false);
   const streaming = fast && !active;
-  useEffect(() => {
-    let active = true;
-    void client.getDexterStatus().then(status => {
-      if (active) setDexter(!status ? "Dexter unavailable" : status.running ? "Dexter running" :
-        status.installed ? "Dexter installed · idle" : "Dexter not installed");
-    });
-    return () => { active = false; };
-  }, [client]);
   const [frame, setFrame] = useState("");
   const [error, setError] = useState("");
   const frameRef = useRef("");
@@ -115,7 +119,7 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
     async function refresh() {
       try {
         const requested = Date.now();
-        const shot = await client.captureComputerScreen("desktop", screenHash);
+        const shot = await client.captureComputerScreen("desktop", screenHash, sessionId);
         if (stopped) return;
         if (shot.stale || shot.source === "chrome") throw Error(STALE_FRAME_NOTICE);
         setDirect(shot.direct === true);
@@ -156,7 +160,7 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
           frameScope.current = scope;
           showFrame(shot);
         }
-      }, () => { if (!stopped) setFast(false); });
+      }, () => { if (!stopped) setFast(false); }, sessionId);
     } else {
       void refresh();
     }
@@ -171,7 +175,7 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
       document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("pagehide", stop);
     };
-  }, [client, close, streaming, scope, showFrame]);
+  }, [client, close, streaming, scope, showFrame, sessionId]);
   function input(x: number, y: number, control?: string) {
     if (!session || !active || busy) return;
     const action = active;
@@ -196,7 +200,8 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
       }
     }, control ? "Control sent" : "Desktop clicked");
   }
-  const status = error ? "Viewing stopped" : streaming ? "Desktop · Streaming" : frame ? "Desktop · Auto-refresh" : "Connecting to desktop…";
+  const trouble = error ? inWords(error) : undefined;
+  const status = trouble ? trouble.title : streaming ? "Desktop · Streaming" : frame ? "Desktop · Auto-refresh" : "Connecting to desktop…";
   return <aside className="cloud-screen" aria-label="Computer desktop viewer">
     <div><span role="status">{status}</span>
       <button type="button" className="cloud-ghost" onClick={close}>Close screen</button>
@@ -204,7 +209,13 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
     {direct && !error && !active && <label><input type="checkbox" checked={fast}
       onChange={e => setFast(e.target.checked)} />
       Live stream · direct only</label>}
-    {error && <p role="alert">{error}</p>}
+    {trouble && (
+      <div className="ph-no-screen" data-calm={trouble.calm || undefined}>
+        <ComputerPic size={64} hue={265} awake={false} />
+        <p role={trouble.calm ? "status" : "alert"}>{trouble.text}</p>
+        {trouble.raw && <details><summary>What the computer said</summary><p>{trouble.raw}</p></details>}
+      </div>
+    )}
     {frame && <img alt="Computer desktop" src={frame} decoding="async" onLoad={(e) => release(e.currentTarget.currentSrc, frameRef.current)} draggable={false} style={{cursor: armed ? "crosshair" : "default"}}
       onClick={event => {
         if (!armed || !active || !session || busy) return;
@@ -215,7 +226,7 @@ export function DesktopWatch({ client, close, session, running, online, act, bus
           event.clientX - rect.left, event.clientY - rect.top);
         if (point) input(point.x, point.y);
       }} />}
-    <div><small>{dexter}</small>
+    <div>
       {active && frame && <button type="button" className="cloud-ghost" disabled={busy} aria-pressed={armed}
         onClick={() => setArmed(!armed)}>{armed ? "Tap desktop once · Cancel" : "Send one click"}</button>}
     </div>

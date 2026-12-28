@@ -10,7 +10,7 @@ const bots = [
 ];
 
 /** The page as the Android app holds it. `answer` stands in for the computer and `calls` keeps what it was asked. */
-async function phone(page: Page, sessions: Row[], answer: Record<string, (...args: never[]) => unknown> = {}, reducedMotion: "reduce" | "no-preference" = "reduce", home = true) {
+async function phone(page: Page, sessions: Row[], answer: Record<string, (...args: never[]) => unknown> = {}, reducedMotion: "reduce" | "no-preference" = "reduce", home = true, host: Row = {}) {
   const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
   const calls: { action: string; args: unknown[] }[] = [];
   const state: { sessions: Row[]; online: boolean; down: boolean } = { sessions, online: true, down: false };
@@ -39,7 +39,7 @@ async function phone(page: Page, sessions: Row[], answer: Record<string, (...arg
   page.on("console", (m) => { if (/Content Security Policy/.test(m.text())) errors.push(m.text()); });
   await page.route("https://taskmaster.invalid/", (r) => r.fulfill({
     contentType: "text/html",
-    body: html.replace("__TM_HOST__", () => JSON.stringify({ nativeVoice: true, active: "direct", hosts: [{ id: "direct", name: "Laptop", direct: true }] })),
+    body: html.replace("__TM_HOST__", () => JSON.stringify({ nativeVoice: true, active: "direct", hosts: [{ id: "direct", name: "Laptop", direct: true }], ...host })),
   }));
   await page.goto("https://taskmaster.invalid/");
   if (home) await expect(page.getByRole("button", { name: /^Chat with Scout/ })).toBeVisible();
@@ -364,5 +364,69 @@ test("a notification tapped before the page is ready still opens its chat", asyn
   const p = await phone(page, [turn("one", { final_reply: "All posted.", job: { milestones: [] } })], {}, "reduce", false);
   await expect(page.getByRole("region", { name: "Chat with Scout" })).toBeVisible();
   await expect(page.getByText("All posted.")).toBeVisible();
+  expect(p.errors).toEqual([]);
+});
+
+test("all islands are seen at once, and a touch on one goes there", async ({ page }) => {
+  test.setTimeout(45000);
+  await page.addInitScript(() => localStorage.setItem("taskmaster.next.world", "on"));
+  const p = await phone(page, [turn("one")], {}, "no-preference");
+  await expect(page.locator(".ph-stage canvas.is-warm")).toBeVisible({ timeout: 12000 });
+  const name = page.locator(".ph-front-name strong");
+  await expect(name).toHaveText("Taskmaster");
+  // An arrow and a swipe go to the next one.
+  await page.getByRole("button", { name: "The next island" }).click();
+  await expect(name).toHaveText("Scout");
+  const stage = (await page.locator(".ph-stage").boundingBox())!;
+  await page.mouse.move(stage.x + 120, stage.y + 90);
+  await page.mouse.down();
+  await page.mouse.move(stage.x + 300, stage.y + 92, { steps: 6 });
+  await page.mouse.up();
+  await expect(name).toHaveText("Taskmaster");
+  await page.getByRole("button", { name: "All islands" }).click();
+  await expect(page.getByRole("region", { name: "All islands" })).toBeVisible();
+  await expect(page.locator(".ph-map-names button")).toHaveCount(2);
+  // Every name stands inside the screen, and no two on the same place.
+  const boxes = async () => (await page.locator(".ph-map-names button").evaluateAll((els) => els.map((e) => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; })));
+  await expect.poll(async () => (await boxes()).every(([l, t, r, b]) => l! >= 0 && t! > 90 && r! <= 390 && b! <= 800)).toBe(true);
+  // Android's back closes it, and nothing else.
+  await page.evaluate(() => window.tmBack?.());
+  await expect(page.getByRole("region", { name: "The bot in front" })).toBeVisible();
+  await page.getByRole("button", { name: "All islands" }).click();
+  // On the island itself, a little above its name.
+  const label = page.getByRole("button", { name: "Go to Scout" });
+  let was = "";
+  await expect.poll(async () => { const now = JSON.stringify(await label.boundingBox()); const same = now === was; was = now; return same; }, { intervals: [400] }).toBe(true);
+  const at = (await label.boundingBox())!;
+  await page.mouse.click(at.x + at.width / 2, at.y - 34);
+  await expect(name).toHaveText("Scout");
+  await expect(page.getByRole("heading", { name: "Bots", level: 1 })).toBeVisible();
+  expect(p.errors).toEqual([]);
+});
+
+test("the screen that is shown is this bot's, and an error is said in plain words", async ({ page }) => {
+  let said = "This bot's computer is off. It starts when the bot needs it.";
+  const p = await phone(page, [turn("busy", { status: "running", job: { milestones: [] } })], {
+    captureComputerScreen: () => { throw Error(said); },
+  });
+  await p.open();
+  await page.getByLabel("Watch desktop").click();
+  await expect(page.getByText(/It wakes by itself as soon as the bot needs it/)).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(p.of("captureComputerScreen")[0]).toEqual(["desktop", null, "busy"]);
+  said = "grim: 3f2a-77 compositor doesn't support wlr-screencopy";
+  await expect(page.getByRole("alert")).toContainText("Trying again", { timeout: 9000 });
+  await expect(page.getByText(said)).toBeHidden();
+  await page.getByText("What the computer said").click();
+  await expect(page.getByText(said)).toBeVisible();
+  expect(p.errors).toEqual([]);
+});
+
+test("computers are removed from the phone one by one or all together", async ({ page }) => {
+  const p = await phone(page, [turn("one")], {}, "reduce", true, { forgets: true, hosts: [{ id: "direct", name: "Laptop", direct: true }, { id: "old", name: "Old laptop", cloud: true }] });
+  await page.getByRole("button", { name: /^Connections/ }).click();
+  await page.getByRole("button", { name: "Remove Old laptop" }).click();
+  await page.getByRole("button", { name: "Remove all 2 computers" }).click();
+  await expect.poll(() => p.of("forget")).toEqual([["old"], ["all"]]);
   expect(p.errors).toEqual([]);
 });

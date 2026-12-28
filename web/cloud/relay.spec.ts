@@ -253,7 +253,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
     } });
   });
   await page.getByRole("button", { name: /^Connections/ }).click();
-  await page.getByRole("button", { name: "Bot notifications" }).click();
+  await page.getByRole("button", { name: /^Notifications/ }).click();
   await expect(page.getByText("Bot notifications on")).toBeVisible();
   // History keeps earlier conversations out of the bots home. Inbox surfaces handoffs.
   await page.getByRole("button", { name: /Inbox$/ }).click();
@@ -293,7 +293,7 @@ test("claim a phone, browse bots, send a task, reconnect, and handle revocation"
   await expect(page.getByText("Cancel request", {exact:true})).toBeVisible();
   await page.getByText("Cancel request", {exact:true}).click();
   await page.getByLabel("Guidance", { exact: true }).fill("Keep this draft");
-  await expect(page.getByText("Dexter installed · idle")).toBeVisible();
+  await expect(page.getByText(/Dexter/)).toHaveCount(0);
   await expect(page.getByText("Send one click")).toHaveCount(0);
   await expect.poll(() => frames).toBe(2);
   expect(screenHashes[0]).toBeUndefined();
@@ -465,7 +465,7 @@ test("embedded phone uses shared portraits, handles two routes and keeps project
   await page.getByRole("button",{name:"Connections · Laptop"}).click();
   await page.getByRole("switch", {name:/PersonaPlex fast start/}).click();
   await expect.poll(() => actions.filter(a => a === "prepareVoice:").length).toBe(1);
-  await page.getByRole("button",{name:/^Laptop ?Direct$/}).click();
+  await page.getByRole("button",{name:"Switch to Laptop"}).click();
   await expect.poll(() => actions.includes("switch:direct")).toBeTruthy();
   expect(errors).toEqual([]);
 });
@@ -617,7 +617,7 @@ test("embedded direct watch pauses streaming during help and sends a scoped inte
   await page.goto("https://taskmaster.invalid/");
   await page.getByRole("button",{name:"Chat with Taskmaster"}).click();
   await page.getByLabel("Watch desktop").click();
-  await expect(page.getByText("Dexter running")).toBeVisible();
+  await expect(page.getByText(/Dexter/)).toHaveCount(0);
   await expect(page.getByLabel(/Live stream/)).toHaveCount(0);
   await page.getByText("Send one click").click();
   await page.getByAltText("Computer desktop").click();

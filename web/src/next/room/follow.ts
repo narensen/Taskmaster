@@ -9,6 +9,8 @@ export interface Follower {
   toEnd(now?: boolean): void;
   /** Stay where the person is, or where the page is about to take them. */
   release(): void;
+  /** Turns went in above by this many pixels. The reader keeps their place, and has not moved. */
+  shift(by: number): void;
   dispose(): void;
 }
 
@@ -123,6 +125,12 @@ export function followEnd(scroller: HTMLElement, column: HTMLElement, still: () 
       } else go();
     },
     release,
+    shift(by) {
+      scroller.scrollTop += by;
+      last = scroller.scrollTop;
+      at += by;
+      height = scroller.scrollHeight;
+    },
     dispose() {
       stop();
       seen.disconnect();

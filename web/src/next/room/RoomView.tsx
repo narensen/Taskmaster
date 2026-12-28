@@ -35,6 +35,7 @@ import type { World } from "../world/engine";
 import { skyFor } from "../world/sky";
 import { WorldStage } from "../world/WorldStage";
 import { TurnItem } from "./TurnItem";
+import { useUnfold } from "./unfold";
 import { WaitStrip } from "./WaitStrip";
 import "./room.css";
 
@@ -235,8 +236,12 @@ export function RoomView({
 
   const palette = useMemo(() => botPalette(bot), [bot]);
 
-  const visibleIds = turnList.ids;
-  const hasOlder = turnList.hasOlder;
+  const holdPlace = useCallback(() => {
+    const first = scrollRef.current?.querySelector<HTMLElement>("[data-session-id]");
+    anchorRef.current = first ? { id: first.dataset.sessionId!, top: first.offsetTop } : null;
+  }, []);
+  const { ids: visibleIds, done: unfolded, unfold } = useUnfold(botId, turnList.ids, focusSessionId !== null, scrollRef, columnRef, holdPlace);
+  const hasOlder = turnList.hasOlder && unfolded;
   const { activeSessionId, session: activeWindowSession, frame: windowFrame, hasWindowFrame, windowOpen, watchId } =
     windowInfo;
 
@@ -298,10 +303,9 @@ export function RoomView({
   }, [focusPageId, pages]);
 
   const loadOlder = useCallback(() => {
-    const first = scrollRef.current?.querySelector<HTMLElement>("[data-session-id]");
-    anchorRef.current = first ? { id: first.dataset.sessionId!, top: first.offsetTop } : null;
+    holdPlace();
     void store.loadOlderTurns(botId);
-  }, [botId]);
+  }, [botId, holdPlace]);
 
   // Load older turns automatically when scrolling near top of transcript.
   useEffect(() => {
@@ -326,7 +330,7 @@ export function RoomView({
     if (!anchor || !scroller || anchor.id === firstId) return;
     anchorRef.current = null;
     const el = scroller.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(anchor.id)}"]`);
-    if (el && el.offsetTop > anchor.top) scroller.scrollTop += el.offsetTop - anchor.top;
+    if (el && el.offsetTop > anchor.top) followRef.current?.shift(el.offsetTop - anchor.top);
   }, [firstId]);
 
   // Scroll to requested turn (even if older than the initial page) and briefly mark it.
@@ -378,6 +382,7 @@ export function RoomView({
   const jumpToSession = useCallback(
     (sessionId: string) => {
       followRef.current?.release();
+      unfold();
       void store.ensureSessionLoaded(botId, sessionId).then((found) => {
         if (!found) return;
         requestAnimationFrame(() => {
@@ -394,7 +399,7 @@ export function RoomView({
         });
       });
     },
-    [botId, markTurn],
+    [botId, markTurn, unfold],
   );
 
   const selectFutureRoutine = useCallback((routineId: string) => {

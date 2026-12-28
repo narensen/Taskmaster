@@ -7,10 +7,14 @@ const session = (id: string, over: Record<string, unknown> = {}) => ({
   stream_text: "", error: null, limit: null, verification: null, notices: [], ...over,
 });
 
-async function longRoom(page: Page) {
-  const all = ["a", "b", "c", "d", "e"].map((id, i) => session(id, { created_at: Math.floor(Date.now() / 1000) - 600 + i }));
+async function longRoom(page: Page, ids = ["a", "b", "c", "d", "e"]) {
+  const all = ids.map((id, i) => session(id, { created_at: Math.floor(Date.now() / 1000) - 600 + i }));
   await page.route("**/api/computer/sessions/*/stream*", (r) => r.fulfill({ contentType: "text/event-stream", body: ": wait\n\n" }));
-  await page.route(/\/api\/computer\/sessions\/[a-e]$/, (r) => r.fulfill({ json: all.find((s) => r.request().url().endsWith(`/${s.id}`)) }));
+  await page.route(/\/api\/computer\/sessions\/[a-z]$/, (r) => r.fulfill({ json: all.find((s) => r.request().url().endsWith(`/${s.id}`)) }));
+  await page.route("**/api/computer/sessions/batch", (r) => {
+    const { ids } = r.request().postDataJSON() as { ids: string[] };
+    return r.fulfill({ json: { sessions: all.filter((s) => ids.includes(s.id)) } });
+  });
   await page.route("**/api/computer/sessions", (r) => r.fulfill({ json: { sessions: all.map((s) => ({ ...s, agent_count: 0, step_count: 0 })) } }));
 }
 const place = (page: Page) => page.locator(".tm-room-scroll").evaluate((el) => ({ top: Math.round(el.scrollTop), left: Math.round(el.scrollHeight - el.clientHeight - el.scrollTop) }));
@@ -45,6 +49,28 @@ test("a small step up from the end stays where it is while the reply grows", asy
   await expect.poll(async () => (await place(page)).left).toBeLessThanOrEqual(1);
   await grow(page, 90);
   await expect.poll(async () => (await place(page)).left).toBeLessThanOrEqual(1);
+});
+
+test("a long room opens at its end, and the turns above it follow without moving the text", async ({ openFixture, page }) => {
+  await longRoom(page, [..."abcdefghijklmn"]);
+  await openFixture("/");
+  await expect(page.locator("[data-session-id=n]")).toBeVisible();
+  await expect.poll(async () => (await place(page)).left).toBeLessThanOrEqual(1);
+  await expect(page.locator("[data-session-id]")).toHaveCount(14);
+  await expect.poll(async () => (await place(page)).left).toBeLessThanOrEqual(1);
+
+  // Someone who moves up at once gets the rest at once, and stays where they went.
+  await page.locator('[data-testid="rail-needs"]').click();
+  await expect(page.getByTestId("needs-page")).toBeVisible();
+  await page.locator(".tm-brand").click();
+  await expect(page.locator("[data-session-id=n]")).toBeVisible();
+  await page.locator(".tm-room-scroll").hover();
+  await page.mouse.wheel(0, -200);
+  await expect(page.locator("[data-session-id]")).toHaveCount(14);
+  await expect.poll(async () => (await place(page)).left).toBeGreaterThan(150);
+  const { left } = await place(page);
+  await page.waitForTimeout(700);
+  expect(Math.abs((await place(page)).left - left)).toBeLessThanOrEqual(2);
 });
 
 test("going up through a long conversation never moves the text by itself", async ({ openFixture, page }) => {

@@ -52,7 +52,9 @@ impl AgentIo {
     /// handed off to the next daemon.
     pub fn set_in_turn(&self, on: bool) {
         match self {
-            AgentIo::Local { .. } => {}
+            AgentIo::Local { .. } => {
+                let _ = on;
+            }
             #[cfg(unix)]
             AgentIo::Held(held) => held.set_in_turn(on),
         }

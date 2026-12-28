@@ -18,6 +18,9 @@
 //! connection owns the agent: the holder sends `{"out": line}` for each line the agent prints
 //! and `{"exit": code}` when it is gone, and the client sends `{"in": line}` to write to it.
 
+// Only a Unix system has a holder. Elsewhere the types stay, and nothing uses them.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

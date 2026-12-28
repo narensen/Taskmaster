@@ -349,6 +349,8 @@ fn spawn_in_own_pgrp(cmd: &mut Command) {
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 fn kill_process_group(pid: u32) {

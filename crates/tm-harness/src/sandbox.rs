@@ -593,6 +593,7 @@ mod tests {
         assert!(!ro.contains("(allow file-write* (subpath \"/Users/dev/project/wt-1\"))"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_in_readable_mounts_canonical_target_once_and_skips_dangling() {
         let base = std::env::temp_dir().join(format!("tm-sandbox-symlink-dedup-{}", std::process::id()));
@@ -603,18 +604,8 @@ mod tests {
         let dangling = base.join("dangling-link");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&real_dir).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
-            std::os::unix::fs::symlink(base.join("does-not-exist"), &dangling).unwrap();
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = &link_dir;
-            let _ = &dangling;
-            let _ = std::fs::remove_dir_all(&base);
-            return;
-        }
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        std::os::unix::fs::symlink(base.join("does-not-exist"), &dangling).unwrap();
 
         let canonical_real = std::fs::canonicalize(&real_dir).unwrap();
         let real_s = canonical_real.display().to_string();
@@ -642,6 +633,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn worker_sandbox_can_execute_symlinked_shared_venv_outside_tmp_and_inside_hidden_home() {
         if !bwrap_usable() {
@@ -658,9 +650,6 @@ mod tests {
             eprintln!("python3 not installed; skipping");
             return;
         }
-        #[cfg(not(unix))]
-        return;
-
         // Place base under target/ (outside /tmp and outside $HOME) so --ro-bind / / exposes the symlink path itself.
         let cwd = std::env::current_dir().unwrap();
         let base = cwd.join(format!("target/tm-sandbox-venv-symlink-{}", std::process::id()));

@@ -76,6 +76,7 @@ fn classify_disk_pressure(free: u64, total: u64) -> PressureLevel {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_df_kb(out: &str) -> Option<(u64, u64)> {
     // POSIX `df -k -P <path>`: header line, then `<fs> <1024-blocks> <used> <available> <cap%> <mount>`.
     let line = out.lines().nth(1)?;

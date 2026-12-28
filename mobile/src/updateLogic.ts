@@ -40,3 +40,13 @@ export function wantsApp(offer: AppOffer | undefined, code: number, refused = ""
 export function appFile(offer: AppOffer): string {
   return `${offer.code}/${offer.size}`;
 }
+
+/** What the page shows under "App version". */
+export interface UpdateState {
+  version: string;
+  phase: "idle" | "checking" | "latest" | "fetching" | "ready" | "installing" | "failed";
+  next?: string;
+  got?: number;
+  size?: number;
+  problem?: string;
+}

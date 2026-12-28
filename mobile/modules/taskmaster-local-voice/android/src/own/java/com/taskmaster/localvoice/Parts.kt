@@ -18,6 +18,7 @@ internal fun ModuleDefinitionBuilder.ownParts(context: () -> Context, apart: (Pr
   AsyncFunction("fetchApp") { base: String, token: String, size: Double, promise: Promise ->
     apart(promise) { Updates.fetchApp(context(), base, token, size.toLong()) }
   }
+  AsyncFunction("fetchedApp") { Updates.fetched.toDouble() }
   AsyncFunction("waitingApp") { Updates.waiting(context()) }
   AsyncFunction("installApp") { quietly: Boolean, promise: Promise ->
     apart(promise) { Updates.install(context(), quietly, problem) }

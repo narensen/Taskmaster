@@ -85,7 +85,7 @@ cd mobile && npm run test:logic
 
 ## Calls
 
-Off until **Bots may call me** is switched on under Notifications. A note whose `call` is set then rings (`PhoneCall.kt`, `CallActivity.kt`) instead of showing a banner. The phone plays its own ringtone for 35 seconds and leaves a missed call after that. It does not ring while the app is open, during another call, or for a note older than three minutes.
+Off until **Bots may call me** is switched on under Notifications. A note whose `call` is set then rings (`PhoneCall.kt`, `CallActivity.kt`) instead of showing a banner. The phone plays its own ringtone for 35 seconds and leaves a missed call after that. It does not ring during another call or for a note older than three minutes, and a question does not ring while the app is open. A call the person asked for does. The phone says with `calls=on|off` whether it rings, and `notify_me` passes that on to the bot.
 
 Each thing said goes to `POST /api/phone/call` on the paired computer, which turns it into text with Cohere Transcribe and answers with the next sentence (`crates/tm-daemon/src/api/calls.rs`). A clear choice settles the question. Anything else is read back and needs a yes. A payment, a sign-in, a secret or a blocked step is told and never settled there. The phone can be locked, so whoever picks up can answer.
 

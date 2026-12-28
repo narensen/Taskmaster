@@ -135,7 +135,7 @@ class NoticeService : Service() {
     while (true) {
       val seen = nudged.value
       val rest = try {
-        val got = untilNudged(seen) { notes(host, hold = busy || charging()) } ?: continue
+        val got = untilNudged(seen) { notes(host, hold = busy || charging(), rings = wishes.calls && Notices.allowed(this@NoticeService)) } ?: continue
         failed = 0
         Notices.heard(this, host.id, got.getLong("last"))
         val list = got.getJSONArray("notes")
@@ -176,9 +176,10 @@ class NoticeService : Service() {
 
   private fun charging() = getSystemService(BatteryManager::class.java).isCharging
 
-  private suspend fun notes(host: Followed, hold: Boolean): JSONObject {
+  /** The computer is told whether this phone rings, so that a bot does not promise a call that never comes. */
+  private suspend fun notes(host: Followed, hold: Boolean, rings: Boolean): JSONObject {
     val after = Notices.after(this, host.id)
-    return line.json(host, "/api/phone/notes?after=$after&wait=${if (hold && after > 0) HOLD_S else 0}", null).also { awake.acquire(10_000) }
+    return line.json(host, "/api/phone/notes?after=$after&wait=${if (hold && after > 0) HOLD_S else 0}&calls=${if (rings) "on" else "off"}", null).also { awake.acquire(10_000) }
   }
 
   private fun answer(wishes: Wishes, intent: Intent) {

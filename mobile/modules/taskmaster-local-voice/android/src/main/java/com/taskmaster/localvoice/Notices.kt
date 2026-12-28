@@ -151,11 +151,16 @@ internal object Notices {
     if (kind == "said" && (!wishes.said || front || age > OLD_WORDS_MS)) return
     val needs = kind == "needs"
     val place = if (needs) ask else other
-    if (kind != "said" && wishes.calls && !front && Calls.fits(note) && Calls.ring(context, host, note)) return
+    // A question is already before the person who looks at the app. A call they asked for comes wherever they are.
+    val asked = !needs && Calls.fits(note)
+    if (kind != "said" && wishes.calls && (!front || asked) && Calls.fits(note) && Calls.ring(context, host, note)) {
+      if (front) runCatching { context.startActivity(Intent(context, CallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+      return
+    }
     val several = wishes.hosts.size > 1
     val post = { quiet: Boolean -> manager.notify(place, NOTE, make(context, host, note, place, needs, quiet, several)) }
     when {
-      !front -> post(false)
+      !front || asked -> post(false)
       needs -> open[ask] = { post(true) }
     }
   }

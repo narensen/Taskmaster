@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { Alert, AppState } from "react-native";
 import { getLocalVoiceNative } from "../modules/taskmaster-local-voice";
 import type { TaskmasterClient } from "./transport/client";
-import { appFile, savedPage, startPage, wantsApp, wantsPage, type Page, type Trial } from "./updateLogic";
+import { appFile, savedPage, startPage, wantsApp, wantsPage, type Page, type Trial, type UpdateState } from "./updateLogic";
 
 /**
  * The app keeps itself up to date from the person's own computer. New screens come as one signed page and show
@@ -73,16 +73,41 @@ AppState.addEventListener("change", (state) => {
 const looked = new Map<string, number>();
 let looking = false;
 
+let now: Omit<UpdateState, "version"> = { phase: "idle" };
+/** Set while the app shows a computer. */
+let hands: { look(): Promise<void>; install(): void } | null = null;
+
+export async function updateState(): Promise<UpdateState | null> {
+  if (!native?.appBuild) return null;
+  const [build, waits] = await Promise.all([native.appBuild(), native.waitingApp?.() ?? null]);
+  if (waits && now.phase !== "installing" && now.phase !== "fetching") now = { phase: "ready", next: waits };
+  const got = now.phase === "fetching" ? await native.fetchedApp?.() : undefined;
+  return { version: build.version, ...now, got };
+}
+
+/** Asked by hand, so it does not wait its turn, and tells what went wrong. */
+export async function checkUpdate(): Promise<UpdateState | null> {
+  if (!looking) void hands?.look();
+  return updateState();
+}
+
+export async function installUpdate(): Promise<UpdateState | null> {
+  hands?.install();
+  return updateState();
+}
+
 /** One small question per computer every 20 minutes while the app is in front, and again soon when a try broke off. Fetches only what is newer. */
-async function look(client: TaskmasterClient): Promise<string | null> {
+async function look(client: TaskmasterClient, byHand = false): Promise<string | null> {
   if (!native?.appBuild || looking) return null;
   const id = client.profile.id;
-  if (Date.now() - (looked.get(id) ?? 0) < LOOK_EVERY_MS) return null;
+  if (!byHand && Date.now() - (looked.get(id) ?? 0) < LOOK_EVERY_MS) return null;
   looking = true;
+  now = { phase: "checking" };
   try {
     const offer = await client.appOffer();
-    if (!offer) return null;
+    if (!offer) throw new Error("Updates come straight from your computer, and this phone only reaches it through the cloud. Pair it again with the code on the computer.");
     const build = await native.appBuild();
+    const newer = (offer.app?.code ?? 0) > build.code;
     let whole = true;
     if (wantsPage(offer.page, Math.max(page.made, next?.made ?? 0), level, trial)) {
       // New screens that do not arrive must not keep a new app away.
@@ -94,34 +119,45 @@ async function look(client: TaskmasterClient): Promise<string | null> {
     }
     if (!wantsApp(offer.app, build.code, (await AsyncStorage.getItem(REFUSED)) ?? "")) {
       if (whole) looked.set(id, Date.now());
+      now = !offer.app ? { phase: "failed", problem: "This computer has no phone app to offer." } : newer ? { phase: "failed", problem: "The version on your computer was signed with another key, so it can’t replace this app." } : { phase: "latest" };
       return null;
     }
+    now = { phase: "fetching", next: offer.app.version, size: offer.app.size };
     try {
       const version = await native.fetchApp!(offer.base, offer.token, offer.app.size);
       looked.set(id, Date.now());
+      now = { phase: "ready", next: version };
       return version;
     } catch (err) {
       if (String(err).includes("maker of this app")) await AsyncStorage.setItem(REFUSED, appFile(offer.app));
       throw err;
     }
-  } catch {
+  } catch (err) {
     // An older computer has nothing to offer, and a lost road is tried again later.
+    now = { phase: "failed", problem: plain(err) };
     return null;
   } finally {
     looking = false;
   }
 }
 
+/** Android wraps the reason in the names of its own classes. */
+function plain(err: unknown): string {
+  const text = String(err instanceof Error ? err.message : err).split(/Caused by:|Exception:/).pop()!.trim();
+  return /network|connect|timed? ?out|socket|stream|unreachable/i.test(text) || !text ? "The download broke off. Check that your computer is on." : text;
+}
+
 /** The version that waits for a tap. `busy` keeps a talk from being cut off by a quiet install. */
 export function useUpdates(client: TaskmasterClient, busy: boolean) {
   const [version, setVersion] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
-  const now = useRef({ busy, version });
-  now.current = { busy, version };
+  const latest = useRef({ busy, version });
+  latest.current = { busy, version };
   useEffect(() => {
     void native?.waitingApp?.().then((v) => v && setVersion(v)).catch(() => {});
     const sub = native?.installApp ? native.addListener("onInstall", ({ problem }) => {
       setWorking(false);
+      now = problem ? { phase: "failed", problem } : { phase: "idle" };
       if (problem) Alert.alert("Couldn’t update Taskmaster", problem);
     }) : undefined;
     return () => sub?.remove();
@@ -135,7 +171,7 @@ export function useUpdates(client: TaskmasterClient, busy: boolean) {
     const timer = setInterval(ask, 5 * 60_000);
     const sub = AppState.addEventListener("change", (state) => {
       if (state === "active") return ask();
-      if (state === "background" && now.current.version && !now.current.busy) void native?.installApp?.(true).catch(() => {});
+      if (state === "background" && latest.current.version && !latest.current.busy) void native?.installApp?.(true).catch(() => {});
     });
     return () => {
       clearTimeout(first);
@@ -145,10 +181,20 @@ export function useUpdates(client: TaskmasterClient, busy: boolean) {
   }, [client]);
   const install = useCallback(() => {
     setWorking(true);
-    void native?.installApp?.(false).then((started) => started || setWorking(false)).catch((err: unknown) => {
+    now = { phase: "installing", next: latest.current.version ?? undefined };
+    void native?.installApp?.(false).then((started) => {
+      if (started) return;
       setWorking(false);
+      now = { phase: "idle" };
+    }).catch((err: unknown) => {
+      setWorking(false);
+      now = { phase: "failed", problem: plain(err) };
       Alert.alert("Couldn’t update Taskmaster", err instanceof Error ? err.message : "Try again.");
     });
   }, []);
+  useEffect(() => {
+    hands = { look: async () => { const v = await look(client, true); if (v) setVersion(v); }, install };
+    return () => { hands = null; };
+  }, [client, install]);
   return { version, working, install, later: useCallback(() => setVersion(null), []) };
 }

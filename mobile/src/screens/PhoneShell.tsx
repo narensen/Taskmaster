@@ -8,7 +8,7 @@ import { phoneSession, phoneSessions } from "../phoneSessions";
 import type { TaskmasterClient, StreamSubscription } from "../transport/client";
 import type { SessionOpenRequest } from "../handoff";
 import type { ThemePalette } from "../theme";
-import { pageWorks, usePage } from "../updates";
+import { checkUpdate, installUpdate, pageWorks, updateState, usePage } from "../updates";
 import { askBattery, askFullScreen, changeNotices, keepFaces, noticeState, tryCall } from "../notices";
 import { CONTACT, PLAY, REPORT_URL, sendReport } from "../play";
 
@@ -47,7 +47,7 @@ const methods = new Set([
 ]);
 /** Settings of the phone itself, which the page shows. */
 const phoneItself: Record<string, (arg: unknown) => Promise<unknown>> = {
-  noticeState, changeNotices, askBattery, askFullScreen, tryCall, keepFaces, report: (what) => sendReport(what, (url) => Linking.openURL(url)),
+  noticeState, changeNotices, askBattery, askFullScreen, tryCall, keepFaces, updateState, checkUpdate, installUpdate, report: (what) => sendReport(what, (url) => Linking.openURL(url)),
 };
 const touches: Record<string, () => Promise<void>> = {
   tick: () => Haptics.selectionAsync(),
@@ -186,6 +186,7 @@ export function PhoneShell({
   const hosts = JSON.stringify({
     nativeVoice: true,
     forgets: true,
+    updates: Boolean(getLocalVoiceNative()?.fetchedApp),
     faces: Boolean(getLocalVoiceNative()?.keepFace),
     reports: Boolean(CONTACT || REPORT_URL),
     play: PLAY,

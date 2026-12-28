@@ -24,6 +24,8 @@ declare global {
       forgets?: boolean;
       /** The app shows the bots' faces in notifications and calls. */
       faces?: boolean;
+      /** The app fetches its own new versions, and can be asked how that goes. */
+      updates?: boolean;
       /** The app takes reports about replies. */
       reports?: boolean;
       /** The app came from Google Play, which has no calendar in it. */

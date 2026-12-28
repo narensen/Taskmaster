@@ -530,3 +530,29 @@ test("the phone gets each bot's face once, for notifications and calls", async (
   expect(p.of("keepFaces")).toHaveLength(2);
   expect(p.errors).toEqual([]);
 });
+
+test("the app can be asked for a new version, and shows how it arrives or why not", async ({ page }) => {
+  let state: Row = { version: "2.15.0", phase: "idle" };
+  const p = await phone(page, [turn("one")], {
+    updateState: () => state,
+    checkUpdate: () => (state = { ...state, phase: "failed", problem: "The download broke off. Check that your computer is on." }),
+    installUpdate: () => (state = { ...state, phase: "installing" }),
+  }, "reduce", true, { updates: true });
+  await page.getByRole("button", { name: /^Connections/ }).click();
+  const check = page.getByRole("button", { name: "Check for updates" });
+  await expect(check).toContainText("Taskmaster 2.15.0");
+  await check.click();
+  await expect(check).toContainText("The download broke off");
+  await expect(check).toContainText("Try again");
+  state = { version: "2.15.0", phase: "fetching", next: "2.15.1", got: 27_000_000, size: 54_000_000 };
+  await page.reload();
+  await page.getByRole("button", { name: /^Connections/ }).click();
+  await expect(check).toContainText("Getting 2.15.1: 27 of 54 MB");
+  await check.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: process.env.TM_SHOTS ? process.env.TM_SHOTS + "/version.png" : "test-results/version.png" });
+  state = { version: "2.15.0", phase: "ready", next: "2.15.1" };
+  await page.getByRole("button", { name: "Install 2.15.1" }).click();
+  await expect(page.getByText("Installing. The app closes when it’s done.")).toBeVisible();
+  expect(p.of("installUpdate")).toHaveLength(1);
+  expect(p.errors).toEqual([]);
+});

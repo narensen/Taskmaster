@@ -29,6 +29,9 @@ object Updates {
   private const val MAX_APP = 300L * 1024 * 1024
   private const val DONE = "dev.taskmaster.INSTALLED"
 
+  /** How much of a new version is here while it is being fetched. */
+  @Volatile var fetched = 0L; private set
+
   private fun dir(context: Context) = File(context.filesDir, "update").apply { mkdirs() }
   private fun page(context: Context) = File(dir(context), "page.json")
   private fun app(context: Context) = File(dir(context), "app.apk")
@@ -86,6 +89,7 @@ object Updates {
     require(size in 1..MAX_APP) { "The new version has an odd size." }
     check(dir(context).usableSpace > size * 3) { "There is not enough free space for the new version." }
     val part = File(dir(context), "app.part")
+    fetched = 0
     try {
       open(base, "/api/phone/app/apk", token) { input ->
         part.outputStream().use { out ->
@@ -97,6 +101,7 @@ object Updates {
             left -= n
             check(left >= 0) { "The new version is larger than it said." }
             out.write(piece, 0, n)
+            fetched = size - left
           }
           check(left == 0L) { "The download stopped early." }
         }

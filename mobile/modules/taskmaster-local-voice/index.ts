@@ -28,6 +28,8 @@ export interface TaskmasterLocalVoiceInterface {
   fetchPage?(base: string, token: string, sign: string): Promise<string>;
   /** Fetches a newer app and keeps it only if it is this app, newer, and signed with the same key. Gives its version. */
   fetchApp?(base: string, token: string, size: number): Promise<string>;
+  /** Bytes of it that are here so far. */
+  fetchedApp?(): Promise<number>;
   /** The version that waits to be installed. */
   waitingApp?(): Promise<string | null>;
   /** Puts it in place. Quietly means only if Android need not ask. False when it did not start. */

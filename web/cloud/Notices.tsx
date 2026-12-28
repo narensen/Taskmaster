@@ -56,7 +56,7 @@ export function Notices({ computer, bot, older, close }: { computer: string; /**
           {now.fullScreen !== undefined && (
             <>
               <button type="button" className="ph-item" role="switch" aria-checked={on && now.calls} disabled={!on} onClick={() => void change({ calls: !now.calls })}>
-                <span>Bots may call me<small>Your phone rings when one needs a decision. You pick up and talk it through.</small></span><i className="ph-switch" aria-hidden />
+                <span>Bots may call me<small>Your phone rings when one needs a decision, or when you ask to be called. You pick up and talk it through.</small></span><i className="ph-switch" aria-hidden />
               </button>
               {on && now.calls && (
                 <>

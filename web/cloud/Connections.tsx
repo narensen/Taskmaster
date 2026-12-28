@@ -7,6 +7,7 @@ import { Face, type Portrait } from "./Face";
 import { BellPic, ComputerPic, FolderPic, PairPic, ToolsPic, VoicePic, WordsPic } from "./Icons";
 import { Notices } from "./Notices";
 import { Sheet } from "./Sheet";
+import { AppVersion } from "./AppVersion";
 
 export function Connections({
   client,
@@ -124,6 +125,7 @@ export function Connections({
             <span>PersonaPlex fast start<small>{failed && fast ? "Preparation failed. Check your computer." : "Ready for 45 seconds after opening. Uses GPU memory."}</small></span>
             <i className="ph-switch" aria-hidden />
           </button>
+          {host?.updates && <AppVersion computer={name} />}
           {forgets ? (
             <div className="ph-forget">
               <button type="button" className="ph-quiet" onClick={() => native("forget", profile.id)}>Remove {name}</button>

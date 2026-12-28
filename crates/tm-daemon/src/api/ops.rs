@@ -744,14 +744,21 @@ pub(super) async fn check_update(
 pub(super) async fn apply_update(Json(body): Json<UpdateParams>) -> Reply {
     let repo = body.repo;
     let pre = body.prerelease;
+    let slot = crate::updater::InstallSlot::claim()
+        .ok_or_else(|| fail(StatusCode::CONFLICT, "an update is already being installed"))?;
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<crate::updater::UpdateResult> {
         let check = crate::updater::check_release(repo.as_deref(), pre)?;
-        crate::updater::apply_update(&check, None)
+        crate::updater::apply_update(&check, None, &|progress| slot.report(progress))
     })
     .await
     .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
     .map_err(|err| fail(StatusCode::BAD_GATEWAY, format!("{err:#}")))?;
     ok(json!(result))
+}
+
+/// `{"progress": {"downloaded", "total"}}` while an install runs, `{"progress": null}` otherwise.
+pub(super) async fn update_progress() -> Reply {
+    ok(json!({ "progress": crate::updater::install_progress() }))
 }
 
 // --- Local Computer Use (opt-in screen, cursor, keyboard, windows) ---

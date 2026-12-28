@@ -3,6 +3,13 @@
 
 interface TauriGlobal {
   core: { invoke: <T>(command: string, args?: Record<string, unknown>) => Promise<T> };
+  event?: { listen: <T>(name: string, cb: (event: { payload: T }) => void) => Promise<() => void> };
+}
+
+export interface UpdateProgress {
+  downloaded: number;
+  /** Null when the server did not say how large the download is. */
+  total: number | null;
 }
 
 export interface AvailableUpdate {
@@ -33,10 +40,18 @@ export async function checkForUpdate(): Promise<AvailableUpdate | null> {
 }
 
 /** Download, check the signature, install and restart. Resolves only on failure. */
-export async function installUpdate(): Promise<void> {
+export async function installUpdate(onProgress?: (progress: UpdateProgress) => void): Promise<void> {
   const t = tauri();
   if (!t) throw new Error("updates are installed by the desktop app");
-  await t.core.invoke("install_update");
+  // Progress is an extra: an install goes ahead without it.
+  const stop = onProgress
+    ? await t.event?.listen<UpdateProgress>("update-progress", (e) => onProgress(e.payload)).catch(() => undefined)
+    : undefined;
+  try {
+    await t.core.invoke("install_update");
+  } finally {
+    stop?.();
+  }
 }
 
 export interface TalkShortcut {

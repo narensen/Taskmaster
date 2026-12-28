@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -117,6 +117,13 @@ struct DrawingModeInfo {
     mode: &'static str,
     is_slow: bool,
     crashes_in_window: usize,
+}
+
+/// Sent to the main window as `update-progress` while an installer downloads.
+#[derive(Clone, Serialize)]
+struct UpdateProgress {
+    downloaded: u64,
+    total: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -514,7 +521,20 @@ async fn check_update(app: tauri::AppHandle, state: tauri::State<'_, AppState>) 
 async fn install_update(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
     let update = state.update.lock().unwrap().take().ok_or("check for updates first")?;
     // The plugin refuses an installer whose signature does not match the built-in key.
-    update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+    // Chunks are small and many: the page hears once per percent, or per megabyte when the size is unknown.
+    let mut downloaded = 0u64;
+    let mut last_step = None;
+    let on_chunk = |chunk: usize, total: Option<u64>| {
+        downloaded += chunk as u64;
+        let step = match total {
+            Some(total) if total > 0 => downloaded * 100 / total,
+            _ => downloaded / 1_000_000,
+        };
+        if last_step.replace(step) != Some(step) {
+            let _ = app.emit_to("main", "update-progress", UpdateProgress { downloaded, total });
+        }
+    };
+    update.download_and_install(on_chunk, || {}).await.map_err(|e| e.to_string())?;
     state.quitting.store(true, Ordering::Release);
     // Builders at work go on in the holder; the restarted app's daemon picks them up (H3).
     let daemon = state.daemon.lock().unwrap().take();

@@ -883,6 +883,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/interactions/{id}", post(ops::respond_interaction))
         .route("/api/update/check", get(ops::check_update))
         .route("/api/update/apply", post(ops::apply_update))
+        .route("/api/update/progress", get(ops::update_progress))
         .route("/api/computer/status", get(ops::computer_status))
         .route("/api/computer/toggle", post(ops::computer_toggle))
         .route("/api/computer/mode", post(ops::computer_mode))

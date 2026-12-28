@@ -68,7 +68,8 @@ updates signed by its private key.
 Settings, Updates, checks
 `https://github.com/narensen/Taskmaster/releases/latest/download/latest.json` when it opens
 and when you press Check for updates. When a newer version is listed it shows the version,
-the date and the release notes. Install and restart downloads the installer for this
+the date and the release notes. While it installs, Settings, Advanced shows how much has
+downloaded, and a failure gives its reason. Install and restart downloads the installer for this
 platform, checks its signature against the built-in public key, installs it, stops
 tm-daemon and restarts.
 

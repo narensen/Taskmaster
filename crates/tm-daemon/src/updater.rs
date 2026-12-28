@@ -8,6 +8,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -69,6 +70,50 @@ pub struct UpdateResult {
     pub bin_dir: String,
     pub restart_required: bool,
     pub verified_sha256: bool,
+}
+
+/// How much of the release has arrived. `total` is missing when the server did not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
+/// The install under way in this process, if there is one.
+static INSTALLING: Mutex<Option<DownloadProgress>> = Mutex::new(None);
+
+fn installing() -> MutexGuard<'static, Option<DownloadProgress>> {
+    INSTALLING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Progress of the install under way, or `None` when nothing is being installed.
+pub fn install_progress() -> Option<DownloadProgress> {
+    *installing()
+}
+
+/// Held for the length of one install, so two of them never write over each other.
+pub struct InstallSlot(());
+
+impl InstallSlot {
+    /// `None` when an install is already under way.
+    pub fn claim() -> Option<Self> {
+        let mut now = installing();
+        if now.is_some() {
+            return None;
+        }
+        *now = Some(DownloadProgress::default());
+        Some(Self(()))
+    }
+
+    pub fn report(&self, progress: DownloadProgress) {
+        *installing() = Some(progress);
+    }
+}
+
+impl Drop for InstallSlot {
+    fn drop(&mut self) {
+        *installing() = None;
+    }
 }
 
 fn platform_asset_hint() -> (&'static str, &'static str) {
@@ -225,8 +270,36 @@ pub fn install_bin_dir() -> PathBuf {
     home.join(".local").join("bin")
 }
 
+/// Read a release to the end, reporting after every chunk (at most 64 KiB each).
+fn read_release(
+    mut reader: impl Read,
+    total: Option<u64>,
+    on_progress: &dyn Fn(DownloadProgress),
+) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    on_progress(DownloadProgress { downloaded: 0, total });
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("failed reading release tarball"),
+        };
+        bytes.extend_from_slice(&chunk[..n]);
+        if bytes.len() as u64 > MAX_TARBALL_BYTES {
+            bail!("release tarball exceeds {MAX_TARBALL_BYTES} byte safety cap");
+        }
+        on_progress(DownloadProgress { downloaded: bytes.len() as u64, total });
+    }
+}
+
 /// Download, SHA-256 verify, unpack, and install the release described by `check` in place.
-pub fn apply_update(check: &UpdateCheck, bin_dir_override: Option<&Path>) -> anyhow::Result<UpdateResult> {
+pub fn apply_update(
+    check: &UpdateCheck,
+    bin_dir_override: Option<&Path>,
+    on_progress: &dyn Fn(DownloadProgress),
+) -> anyhow::Result<UpdateResult> {
     let Some(asset_url) = check.asset_url.as_deref() else {
         let (os, arch) = platform_asset_hint();
         bail!(
@@ -246,14 +319,8 @@ pub fn apply_update(check: &UpdateCheck, bin_dir_override: Option<&Path>) -> any
         .set("User-Agent", concat!("Taskmaster/", env!("CARGO_PKG_VERSION")))
         .call()
         .with_context(|| format!("failed to download `{asset_name}`"))?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(MAX_TARBALL_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .context("failed reading release tarball")?;
-    if bytes.len() as u64 > MAX_TARBALL_BYTES {
-        bail!("release tarball exceeds {MAX_TARBALL_BYTES} byte safety cap");
-    }
+    let total = resp.header("Content-Length").and_then(|len| len.parse().ok());
+    let bytes = read_release(resp.into_reader(), total, on_progress)?;
 
     let mut verified_sha256 = false;
     if let Some(sums_url) = check.sha256sums_url.as_deref() {
@@ -390,6 +457,42 @@ mod tests {
         verify_sha256(&sums, "taskmaster-v2.5.0-linux-x86_64.tar.gz", data).unwrap();
         assert!(verify_sha256(&sums, "taskmaster-v2.5.0-linux-x86_64.tar.gz", b"tampered").is_err());
         assert!(verify_sha256(&sums, "other.tar.gz", data).is_err());
+    }
+
+    #[test]
+    fn reading_a_release_reports_progress_up_to_the_last_byte() {
+        let data = vec![7u8; 150_000];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let bytes = read_release(&data[..], Some(150_000), &|p| seen.borrow_mut().push(p)).unwrap();
+        assert_eq!(bytes, data);
+        let seen = seen.into_inner();
+        assert_eq!(seen.first(), Some(&DownloadProgress { downloaded: 0, total: Some(150_000) }));
+        assert_eq!(seen.last(), Some(&DownloadProgress { downloaded: 150_000, total: Some(150_000) }));
+        assert!(seen.len() > 2 && seen.windows(2).all(|w| w[0].downloaded < w[1].downloaded));
+    }
+
+    #[test]
+    fn a_download_that_breaks_off_is_an_error() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("connection reset"))
+            }
+        }
+        let err = read_release((&b"half"[..]).chain(Broken), Some(8), &|_| {}).unwrap_err();
+        assert_eq!(format!("{err:#}"), "failed reading release tarball: connection reset");
+    }
+
+    #[test]
+    fn only_one_install_at_a_time_and_its_progress_clears() {
+        assert_eq!(install_progress(), None);
+        let slot = InstallSlot::claim().unwrap();
+        assert!(InstallSlot::claim().is_none());
+        slot.report(DownloadProgress { downloaded: 5, total: Some(10) });
+        assert_eq!(install_progress(), Some(DownloadProgress { downloaded: 5, total: Some(10) }));
+        drop(slot);
+        assert_eq!(install_progress(), None);
+        assert!(InstallSlot::claim().is_some());
     }
 
     #[test]

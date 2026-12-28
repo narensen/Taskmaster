@@ -2687,6 +2687,11 @@ export const api = {
       restart_required: boolean;
       verified_sha256: boolean;
     }>("POST", "/api/update/apply", body ?? {}),
+  /** The install under way on the computer, or null when there is none. */
+  updateProgress: () =>
+    call<{ progress: { downloaded: number; total: number | null } | null }>("GET", "/api/update/progress").then(
+      (r) => r.progress,
+    ),
   computerStatus: () => call<ComputerCapabilities>("GET", "/api/computer/status"),
   startDexter: () =>
     call<{ dexter: NonNullable<ComputerCapabilities["dexter"]> }>("POST", "/api/dexter/start", {}),

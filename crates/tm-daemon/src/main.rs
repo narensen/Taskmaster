@@ -199,7 +199,7 @@ fn run_update_cli(args: &[String]) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    match tm_daemon::updater::apply_update(&check, None) {
+    match tm_daemon::updater::apply_update(&check, None, &|_| {}) {
         Ok(res) => {
             println!(
                 "Updated Taskmaster {} -> {} in {} (SHA-256 verified: {}). Restart tm-daemon to use the new build.",

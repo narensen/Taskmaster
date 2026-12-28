@@ -73,7 +73,7 @@ AppState.addEventListener("change", (state) => {
 const looked = new Map<string, number>();
 let looking = false;
 
-/** One small question per computer every 20 minutes while the app is in front. Fetches only what is newer. */
+/** One small question per computer every 20 minutes while the app is in front, and again soon when a try broke off. Fetches only what is newer. */
 async function look(client: TaskmasterClient): Promise<string | null> {
   if (!native?.appBuild || looking) return null;
   const id = client.profile.id;
@@ -82,14 +82,24 @@ async function look(client: TaskmasterClient): Promise<string | null> {
   try {
     const offer = await client.appOffer();
     if (!offer) return null;
-    looked.set(id, Date.now());
     const build = await native.appBuild();
+    let whole = true;
     if (wantsPage(offer.page, Math.max(page.made, next?.made ?? 0), level, trial)) {
-      next = savedPage(await native.fetchPage!(offer.base, offer.token, offer.page.sign), inside, level);
+      // New screens that do not arrive must not keep a new app away.
+      try {
+        next = savedPage(await native.fetchPage!(offer.base, offer.token, offer.page.sign), inside, level);
+      } catch {
+        whole = false;
+      }
     }
-    if (!wantsApp(offer.app, build.code, (await AsyncStorage.getItem(REFUSED)) ?? "")) return null;
+    if (!wantsApp(offer.app, build.code, (await AsyncStorage.getItem(REFUSED)) ?? "")) {
+      if (whole) looked.set(id, Date.now());
+      return null;
+    }
     try {
-      return await native.fetchApp!(offer.base, offer.token, offer.app.size);
+      const version = await native.fetchApp!(offer.base, offer.token, offer.app.size);
+      looked.set(id, Date.now());
+      return version;
     } catch (err) {
       if (String(err).includes("maker of this app")) await AsyncStorage.setItem(REFUSED, appFile(offer.app));
       throw err;

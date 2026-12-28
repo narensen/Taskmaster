@@ -4,3 +4,14 @@
  */
 export const LIGHT = typeof window !== "undefined"
   && ("tmHost" in window || (window.matchMedia?.("(pointer: coarse)").matches === true && Math.min(screen.width, screen.height) < 600));
+
+/**
+ * How many refreshes one picture of the resting world lasts. Breathing and drifting move less than a pixel
+ * at a time, so past about 90 pictures a second nobody sees more, and the rest is heat. Beside another app
+ * about 60 do, and never more than every second refresh, so that app keeps most of the graphics card.
+ * Flights, drags, hops and talk do not ask: they get every refresh.
+ */
+export function restEvery(refreshMs: number, focused: boolean): number {
+  const hz = 1000 / refreshMs;
+  return focused ? Math.max(1, Math.floor(hz / 90)) : Math.max(2, Math.floor(hz / 60));
+}

@@ -1,18 +1,19 @@
 import {
   NeutralToneMapping, AmbientLight, BufferGeometry, CapsuleGeometry, Color, DirectionalLight, Fog, Group, HemisphereLight, LatheGeometry,
-  Mesh, MeshStandardMaterial, PCFShadowMap, PMREMGenerator, PerspectiveCamera, PlaneGeometry, Raycaster, Scene, SphereGeometry, SRGBColorSpace,
+  Mesh, MeshStandardMaterial, PCFShadowMap, PerspectiveCamera, PlaneGeometry, Raycaster, Scene, SphereGeometry, SRGBColorSpace,
   CustomBlending, ShaderMaterial, SrcAlphaFactor, Vector2, Vector3, WebGLRenderer, ZeroFactor, type Texture,
 } from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
-import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { BotMoodState, BotShape, DayMark } from "../store/types";
 import { Confetti, Lamp, breeze, clock, contact, motes, screenPattern, stars } from "./air";
 import { holdWorldBusy, registerSharedStage, setWorldBusy } from "./busy";
 import { Character } from "./character";
 import { DESK, ISLAND_R, buildIsland, type Built } from "./island";
-import { buildIslandAsync, prepareBlueprintAsync } from "./meshPool";
+import { buildIslandAsync, buildsAside, prepareBlueprintAsync } from "./meshPool";
 import { skyFor } from "./sky";
-import { LIGHT } from "./quality";
+import { LIGHT, restEvery } from "./quality";
+import { roomLight } from "./roomLight";
+import { compileGently } from "./gently";
 import { markWorldLive, takeBootWebGL } from "./support";
 
 export type WorldMode = "room" | "overview" | "talk";
@@ -105,6 +106,8 @@ class World {
   private readonly places = new Map<string, Place>();
   private readonly states = new Map<string, BotMoodState>();
   private focusId: string | null = null;
+  /** The bot to fly to as soon as its island is built. */
+  private awaited: string | null = null;
   private mode: WorldMode = "room";
   private theme: "light" | "dark" = "light";
   private marks: DayMark[] = [];
@@ -223,6 +226,8 @@ class World {
       powerPreference: "high-performance",
     });
     markWorldLive();
+    // Asking for errors makes the page wait for every shader once more.
+    this.gl.debug.checkShaderErrors = import.meta.env.DEV;
     this.gl.outputColorSpace = SRGBColorSpace;
     this.gl.toneMapping = NeutralToneMapping;
     this.gl.toneMappingExposure = 1.12;
@@ -233,9 +238,7 @@ class World {
     this.canvas.className = "tm-world-canvas";
     this.canvas.setAttribute("aria-hidden", "true");
 
-    const pmrem = new PMREMGenerator(this.gl);
-    this.env = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    this.env = roomLight(this.gl);
     this.scene.environment = this.env;
     this.scene.fog = this.air;
     registerSharedStage({ gl: this.gl, env: this.env });
@@ -277,8 +280,11 @@ class World {
     this.canvas.addEventListener("pointermove", this.hover);
     window.addEventListener("pointermove", this.look, { passive: true });
     window.addEventListener("keydown", this.input, { passive: true });
-    window.addEventListener("wheel", this.scrolling, { passive: true, capture: true });
-    window.addEventListener("scroll", this.scrolling, { passive: true, capture: true });
+    window.addEventListener("wheel", this.wheel, { passive: true, capture: true });
+    window.addEventListener("touchmove", this.hand, { passive: true, capture: true });
+    window.addEventListener("pointerdown", () => { this.held = true; }, { passive: true, capture: true });
+    for (const kind of ["pointerup", "pointercancel"]) window.addEventListener(kind, () => { this.held = false; this.hand(); }, { passive: true, capture: true });
+    window.addEventListener("scroll", this.scrolled, { passive: true, capture: true });
     window.addEventListener("focus", this.wakeNow);
     document.addEventListener("visibilitychange", this.wakeNow);
     // The phone app says so itself when it goes to the background: its page is never "hidden".
@@ -380,7 +386,14 @@ class World {
   }
 
   focus(id: string) {
+    this.awaited = null;
     if (id === this.focusId) return;
+    // Building it here would stop the page for a fifth of a second. The camera leaves when it is done.
+    if (!this.places.has(id) && !this.ready.has(id) && buildsAside() && this.bots.some((b) => b.id === id)) {
+      this.awaited = id;
+      this.buildMore();
+      return;
+    }
     const had = this.focusId !== null && this.places.has(this.focusId);
     const order = (of: string | null) => this.bots.findIndex((b) => b.id === of);
     const side = order(id) < order(this.focusId) ? -1 : 1;
@@ -407,12 +420,13 @@ class World {
   setMode(mode: WorldMode) {
     if (mode === this.mode) return;
     this.mode = mode;
-    if (mode === "overview") for (const b of this.bots) this.ensure(b.id);
+    if (mode === "overview") for (const b of this.bots) if (this.ready.has(b.id) || !buildsAside()) this.ensure(b.id);
     this.orbit = 0;
     this.orbitSpeed = 0;
     this.arrange();
     if (this.still) this.jump();
     else this.fly();
+    this.buildMore();
     this.wake();
   }
 
@@ -463,11 +477,12 @@ class World {
   }
 
   private nextUnbuilt(): WorldBot | undefined {
-    // Pre-build visible neighbours first, then the top rail bots so switching never pauses to build; overview builds the rest on entry.
+    // The one someone waits for, then the neighbours in sight, then the top of the list. Seen from above, all of them.
+    if (this.awaited) return this.bots.find((b) => b.id === this.awaited);
     for (const id of this.near) {
       if (!this.places.has(id)) return this.bots.find((b) => b.id === id);
     }
-    const top = Math.min(this.bots.length, 5);
+    const top = this.mode === "overview" ? this.bots.length : Math.min(this.bots.length, 5);
     for (let i = 0; i < top; i++) {
       const b = this.bots[i]!;
       if (!this.places.has(b.id)) return b;
@@ -496,7 +511,8 @@ class World {
           built.land.dispose();
           built.drift.dispose();
         }
-        this.buildMore();
+        if (this.awaited === next.id && this.ready.has(next.id)) this.focus(next.id);
+        else this.buildMore();
       });
       return;
     }
@@ -506,7 +522,7 @@ class World {
       this.buildingIdle = false;
       const target = this.nextUnbuilt();
       if (!target) return;
-      if (this.flight >= 1 && !this.drag && performance.now() - this.scrolledAt > 300 && this.host && !this.away && !document.hidden) {
+      if ((this.flight >= 1 || this.mode === "overview") && !this.drag && performance.now() - this.scrolledAt > 300 && this.host && !this.away && !document.hidden) {
         if (this.ready.has(target.id)) {
           this.ensure(target.id);
           this.wake();
@@ -874,6 +890,15 @@ class World {
     this.lastInput = performance.now();
     if (calm) this.wake();
   };
+  /** When a hand was last on the wheel, the screen or a scrollbar. */
+  private handAt = -Infinity;
+  private held = false;
+  private readonly hand = () => { this.handAt = performance.now(); };
+  /** A conversation also scrolls by itself, to follow what the bot writes. The world goes on living then. */
+  private readonly scrolled = () => {
+    if (this.held || performance.now() - this.handAt < 500) this.scrolling();
+  };
+  private readonly wheel = () => { this.hand(); this.scrolling(); };
   /** Text under a moving hand comes first. Breathing waits for it. */
   private readonly scrolling = () => {
     this.scrolledAt = performance.now();
@@ -975,7 +1000,7 @@ class World {
     if (this.warming || !this.places.size || !this.width) return;
     this.warming = true;
     this.hangLamps();
-    void this.gl.compileAsync(this.scene, this.camera).then(() => {
+    void compileGently(this.gl, this.scene, this.camera).then(() => {
       this.warm = true;
       this.canvas.classList.add("is-warm");
       this.syncBusy();
@@ -994,6 +1019,7 @@ class World {
 
   private readonly frame = (at: number) => {
     this.raf = 0;
+    this.clockIn(at);
     if (!this.host || this.away || document.hidden) return this.rest();
     const gap = this.last ? at - this.last : 16;
     this.last = at;
@@ -1010,7 +1036,7 @@ class World {
       return;
     }
     // A still picture shows each pose already reached.
-    this.paint(this.still ? 10 : dt);
+    this.paint(this.still ? 10 : dt, fast);
     if (this.still) return void (this.last = 0);
     if (fast) {
       this.gauge(gap);
@@ -1025,16 +1051,29 @@ class World {
       }
     }
     // On desktop the world lives for as long as it can be seen, also beside the app someone works in.
-    // There it draws every second refresh, so that app keeps most of the graphics card.
-    if (!LIGHT) {
-      this.raf = requestAnimationFrame(document.hasFocus() ? this.frame : () => { this.raf = requestAnimationFrame(this.frame); });
-      return;
-    }
+    if (!LIGHT) return this.after(restEvery(this.refresh, document.hasFocus()));
     const calm = performance.now() - this.lastInput > CALM_AFTER_MS;
     if (calm && !busy && this.mode !== "talk") return void (this.last = 0);
     this.last = 0;
     this.timer = window.setTimeout(() => { this.timer = 0; this.wake(); }, (this.near3d || this.mode !== "room" ? AMBIENT_MS : AMBIENT_AWAY_MS) - 8);
   };
+
+  /** Draws again at the nth refresh from now. */
+  private after(n: number) {
+    this.raf = requestAnimationFrame(n <= 1 ? this.frame : (at) => {
+      this.clockIn(at);
+      this.after(n - 1);
+    });
+  }
+
+  /** Milliseconds between two refreshes of this screen, learned from the frames themselves. */
+  private refresh = 16.7;
+  private tick = 0;
+  private clockIn(at: number) {
+    const gap = at - this.tick;
+    this.tick = at;
+    if (gap > 2 && gap < 40) this.refresh += (gap - this.refresh) * (gap < this.refresh ? 0.1 : 0.01);
+  }
 
   private readonly nowEye = new Vector3();
   private readonly nowAim = new Vector3();
@@ -1122,7 +1161,7 @@ class World {
     return fast;
   }
 
-  private paint(dt: number) {
+  private paint(dt: number, fast = true) {
     if (!this.host || !this.width) return;
     const now = this.time;
     const ease = 1 - Math.exp(-dt * 5);
@@ -1220,9 +1259,10 @@ class World {
     this.key.target.position.copy(at);
     this.key.target.updateMatrixWorld();
 
-    // Keep the full 2048px PCF shadow map at 60 Hz during continuous motion (e.g. 200 Hz flights/drags/talk),
+    // Keep the full 2048px PCF shadow map at 60 Hz during continuous motion (e.g. 200 Hz flights/drags/talk)
+    // and at 30 Hz at rest, where a shadow moves less than a pixel in between,
     // and force an immediate crisp shadow update on jumps, landings, lamp changes, and frustum swaps.
-    if (this.shadowDirty || this.still || wall - this.shadowAtMs >= 16) {
+    if (this.shadowDirty || this.still || wall - this.shadowAtMs >= (fast ? 16 : 30)) {
       this.gl.shadowMap.needsUpdate = true;
       this.shadowAtMs = wall;
       this.shadowDirty = false;

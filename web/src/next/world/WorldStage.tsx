@@ -146,6 +146,7 @@ export const WorldStage = memo(function WorldStage({
   const host = useRef<HTMLDivElement>(null);
   const [world, setWorld] = useState<World | null>(null);
   const labels = useRef(new Map<string, HTMLElement>());
+  const firstBot = useRef(botId);
 
   useLayoutEffect(() => {
     if (!runs) return;
@@ -161,7 +162,13 @@ export const WorldStage = memo(function WorldStage({
       onWorld?.(mine);
     };
     if (loaded) take(loaded);
-    else void import("./engine").then(take).catch(worldFailed);
+    else {
+      // The graphics card, the light and the first island get ready side by side.
+      const first = store.getState().bots.find((b) => b.id === firstBot.current);
+      const look = first && botPalette(first);
+      if (look) void import("./meshPool").then((m) => m.begin(look.shape, look.accent, first.id));
+      void Promise.all([import("./engine"), import("./roomLight").then((m) => m.fetchRoomLight())]).then(([engine]) => take(engine)).catch(worldFailed);
+    }
     return () => {
       live = false;
       if (el) mine?.detach(el);

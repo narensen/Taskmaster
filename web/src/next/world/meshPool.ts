@@ -10,7 +10,8 @@ import { LIGHT } from "./quality";
  * and synchronous fallback when Web Workers or OffscreenCanvas are unavailable.
  */
 
-let worker: Worker | null = null;
+/** One for each kind, so an island and the bot on it are built side by side. */
+const workers = new Map<MeshWorkerRequest["kind"], Worker>();
 // The phone app is one page with no files beside it (`tmHost` is set there), so it has no worker to load.
 let workerBroken = "tmHost" in globalThis;
 let blueprintWorkerBroken = false;
@@ -20,9 +21,15 @@ const pending = new Map<number, { resolve: (v: unknown) => void; reject: (err: u
 const inflightIslands = new Map<string, Promise<Built>>();
 const inflightBlueprints = new Map<BotShape, Promise<void>>();
 
-function getWorker(): Worker | null {
-  if (workerBroken || typeof Worker === "undefined") return null;
-  if (worker) return worker;
+/** Whether an island can be built without holding up the page. */
+export function buildsAside(): boolean {
+  return !workerBroken && typeof Worker !== "undefined";
+}
+
+function getWorker(kind: MeshWorkerRequest["kind"]): Worker | null {
+  if (!buildsAside()) return null;
+  const there = workers.get(kind);
+  if (there) return there;
   try {
     const w = new Worker(new URL("./mesh.worker.ts", import.meta.url), { type: "module" });
     w.onmessage = (e: MessageEvent<MeshWorkerResponse>) => {
@@ -35,12 +42,12 @@ function getWorker(): Worker | null {
     };
     w.onerror = (err) => {
       workerBroken = true;
-      worker?.terminate();
-      worker = null;
+      for (const each of workers.values()) each.terminate();
+      workers.clear();
       for (const slot of pending.values()) slot.reject(err);
       pending.clear();
     };
-    worker = w;
+    workers.set(kind, w);
     return w;
   } catch {
     workerBroken = true;
@@ -49,7 +56,7 @@ function getWorker(): Worker | null {
 }
 
 function send<T>(req: MeshWorkerRequest): Promise<T> {
-  const w = getWorker();
+  const w = getWorker(req.kind);
   if (!w) return Promise.reject(new Error("worker unavailable"));
   return new Promise<T>((resolve, reject) => {
     pending.set(req.reqId, {
@@ -60,8 +67,25 @@ function send<T>(req: MeshWorkerRequest): Promise<T> {
   });
 }
 
+/** Islands begun before the world itself was there to ask for them. */
+const headStart = new Map<string, Promise<Built>>();
+
+/** Begins the first island while the graphics card is still getting ready. */
+export function begin(shape: BotShape, accentHex: string, id: string) {
+  if (!buildsAside()) return;
+  const key = `${id}|${shape}|${accentHex}`;
+  if (headStart.has(key)) return;
+  headStart.set(key, buildIslandAsync(shape, accentHex, id));
+  void prepareBlueprintAsync(shape);
+}
+
 export function buildIslandAsync(shape: BotShape, accentHex: string, id: string): Promise<Built> {
   const key = `${id}|${shape}|${accentHex}`;
+  const early = headStart.get(key);
+  if (early) {
+    headStart.delete(key);
+    return early;
+  }
   const hit = inflightIslands.get(key);
   if (hit) return hit;
   const p = send<RawIsland>({ kind: "island", reqId: nextReqId++, shape, accentHex, id, light: LIGHT })

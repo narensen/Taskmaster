@@ -10,7 +10,8 @@ const result = await build({
   build: {
     write: false,
     cssCodeSplit: false,
-    assetsInlineLimit: 2000000,
+    // The world's ready-made light is for the computer. The phone works it out itself.
+    assetsInlineLimit: (file, content) => !file.endsWith(".bin") && content.length < 2000000,
     rolldownOptions: { output: { codeSplitting: false } },
   },
 });

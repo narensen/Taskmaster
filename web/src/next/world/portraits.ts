@@ -92,7 +92,7 @@ async function shootAll() {
       reelsWanted.clear();
       return;
     }
-    const { Studio } = await import("./portrait");
+    const [{ Studio }] = await Promise.all([import("./portrait"), import("./roomLight").then((m) => m.fetchRoomLight())]);
     studio ??= new Studio();
     while (wanted.size) {
       await waitForCalm();

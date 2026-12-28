@@ -1,13 +1,15 @@
-import { Color, NeutralToneMapping, DirectionalLight, Group, HemisphereLight, PMREMGenerator, PerspectiveCamera, Scene, SRGBColorSpace, Vector4, WebGLRenderer, WebGLRenderTarget, type Texture } from "three";
-import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { Color, NeutralToneMapping, DirectionalLight, Group, HemisphereLight, PerspectiveCamera, Scene, SRGBColorSpace, Vector4, WebGLRenderer, WebGLRenderTarget, type Texture } from "three";
 import type { BotShape } from "../store/types";
 import { getSharedStage, isWorldBusy } from "./busy";
 import { Character } from "./character";
 import { REEL_FRAMES, type PortraitPose, type ReelKind } from "./portraits";
+import { compileGently } from "./gently";
+import { roomLight } from "./roomLight";
 
 const PX = 112;
 /** One picture of a reel. The view is half as wide again as a still, so a jump stays inside it. */
 const CELL = 120;
+const AT_ONCE = 2;
 const wide = new PerspectiveCamera((360 / Math.PI) * Math.atan(1.5 * Math.tan(Math.PI / 18)), 1, 0.1, 30);
 wide.position.set(0, 1.35, 6.35);
 wide.lookAt(0, 1.0, 0);
@@ -54,6 +56,12 @@ function makeTarget(w: number, h: number): WebGLRenderTarget {
   (rt as unknown as { isXRRenderTarget: boolean }).isXRRenderTarget = true;
   return rt;
 }
+
+/**
+ * three.js throws a shader away with the last thing drawn by it. One bot stays for as long as the world does,
+ * or the next strip would build the same shaders again while the camera lands.
+ */
+let keeper: Character | null = null;
 
 /** Which look each picture was taken for, by a sum over its pixels. */
 const takenFor = new Map<number, string>();
@@ -122,9 +130,7 @@ export class Studio {
       this.gl.setSize(PX, PX, false);
       this.gl.toneMapping = NeutralToneMapping;
       this.gl.toneMappingExposure = 1.05;
-      const pmrem = new PMREMGenerator(this.gl);
-      this.ownEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-      pmrem.dispose();
+      this.ownEnv = roomLight(this.gl);
       this.scene.environment = this.ownEnv;
     }
     this.scene.environmentIntensity = 0.6;
@@ -174,7 +180,7 @@ export class Studio {
     try {
       const rt = (this.stillRT ??= makeTarget(PX, PX));
       const buf = (this.stillBuf ??= new Uint8Array(PX * PX * 4));
-      await this.compile(this.camera);
+      await this.compile(this.camera, rt, shape);
       for (let go = 0; go < 4; go++) {
         if (go) await new Promise((r) => setTimeout(r, 120));
         const taken = this.withTarget(rt, () => {
@@ -191,9 +197,15 @@ export class Studio {
     }
   }
 
-  private async compile(camera: PerspectiveCamera) {
+  /** Drawing into a target takes other programs than drawing to the page, so they are made with the target in place. */
+  private async compile(camera: PerspectiveCamera, rt: WebGLRenderTarget, shape: BotShape) {
     if (this.compiled) return;
-    await this.gl.compileAsync(this.scene, camera);
+    if (!this.ownsGl && !keeper) {
+      keeper = new Character(shape, "#ffffff");
+      this.scene.add(keeper.root);
+    }
+    await compileGently(this.gl, this.scene, camera, (fn) => this.withTarget(rt, fn));
+    keeper?.root.removeFromParent();
     this.compiled = true;
     await waitForCalm();
   }
@@ -220,18 +232,17 @@ export class Studio {
     const w = CELL * across;
     const h = CELL * Math.ceil(REEL_FRAMES / across);
     try {
-      await this.compile(wide);
       const rt = (this.stripRT ??= makeTarget(w, h));
+      await this.compile(wide, rt, shape);
       const buf = (this.stripBuf ??= new Uint8Array(w * h * 4));
-      // Eight pictures at a time, so the page's own thread never stalls, then all of them are read back at once.
-      let taken = false;
-      for (let slice = 0; slice < REEL_FRAMES; slice += 8) {
+      // Two pictures at a time, so the world keeps its own pace beside them.
+      for (let slice = 0; slice < REEL_FRAMES; slice += AT_ONCE) {
         if (slice > 0) {
-          await new Promise((r) => setTimeout(r, 8));
+          await new Promise((r) => setTimeout(r, 16));
           await waitForCalm();
         }
         if (!this.stripRT) return null;
-        const end = Math.min(REEL_FRAMES, slice + 8);
+        const end = Math.min(REEL_FRAMES, slice + AT_ONCE);
         this.withTarget(rt, () => {
           this.gl.autoClear = false;
           if (slice === 0) this.gl.clear();
@@ -245,9 +256,12 @@ export class Studio {
             this.gl.render(this.scene, wide);
             for (let k = 0; k < 3; k++) c.update((now += 1 / 72), 1 / 72, looks ? 0.95 : side, looks && kind === "hello" ? -0.35 : 0, 0);
           }
-          if (end === REEL_FRAMES) taken = readBack(this.gl, rt, w, h, buf, `${shape}|${color}`);
         });
       }
+      // Reading waits for the graphics card to finish, and the page with it, so it is given the time first.
+      await new Promise((r) => setTimeout(r, 60));
+      if (!this.stripRT) return null;
+      const taken = this.withTarget(rt, () => readBack(this.gl, rt, w, h, buf, `${shape}|${color}`));
       if (!taken) return null;
       const strip = new ImageData(CELL * REEL_FRAMES, CELL);
       for (let i = 0; i < REEL_FRAMES; i++) {

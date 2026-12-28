@@ -51,6 +51,8 @@ pub struct Feed {
     asked: Mutex<Option<std::time::Instant>>,
     /// What each phone that asks said about calls, and when. A phone from before calls says nothing.
     rings: Mutex<Option<(std::time::Instant, bool)>>,
+    /// What became of the last calls, by the note that asked for them.
+    rang: watch::Sender<VecDeque<(u64, String)>>,
     /// A coding thread is at work.
     pub coding: std::sync::atomic::AtomicBool,
 }
@@ -61,7 +63,7 @@ fn now_ms() -> u64 {
 
 impl Default for Feed {
     fn default() -> Self {
-        Self { notes: Mutex::default(), last: watch::channel(now_ms()).0, asked: Mutex::default(), rings: Mutex::default(), coding: Default::default() }
+        Self { notes: Mutex::default(), last: watch::channel(now_ms()).0, asked: Mutex::default(), rings: Mutex::default(), rang: watch::channel(VecDeque::new()).0, coding: Default::default() }
     }
 }
 
@@ -71,7 +73,8 @@ pub fn feed() -> &'static Feed {
 }
 
 impl Feed {
-    pub fn push(&self, mut note: PhoneNote) {
+    /// Gives the note's id back.
+    pub fn push(&self, mut note: PhoneNote) -> u64 {
         let mut notes = self.notes.lock().unwrap();
         note.id = now_ms().max(*self.last.borrow() + 1);
         note.title = crate::secrets::redact_text(&note.title).chars().take(100).collect();
@@ -86,6 +89,43 @@ impl Feed {
         }
         notes.push_back(note);
         self.last.send_replace(id);
+        id
+    }
+
+    /// A phone says what it did with a call: `<note>:rings`, `<note>:busy`, `<note>:late` or `<note>:off`.
+    pub fn heard_back(&self, said: &str) {
+        for (id, how) in said.split(',').take(8).filter_map(|one| one.split_once(':')) {
+            let Ok(id) = id.parse::<u64>() else { continue };
+            crate::log::note(&format!("phone: the call for note {id}: {}", how.chars().filter(|c| c.is_ascii_alphabetic()).take(12).collect::<String>()));
+            self.rang.send_modify(|all| {
+                all.push_back((id, how.to_string()));
+                if all.len() > 20 {
+                    all.pop_front();
+                }
+            });
+        }
+    }
+
+    /// What became of this call, for the bot that made it. It waits for the phone's own word and never takes a ring for granted.
+    pub async fn call_outcome(&self, id: u64, wait: Duration) -> &'static str {
+        let state = self.call_state();
+        if !state.starts_with("ringing") {
+            return state;
+        }
+        let mut rang = self.rang.subscribe();
+        let how = |all: &VecDeque<(u64, String)>| {
+            let said: Vec<&str> = all.iter().filter(|(n, _)| *n == id).map(|(_, how)| how.as_str()).collect();
+            // With two phones the one that rings counts.
+            said.iter().find(|h| **h == "rings").or(said.first()).map(|h| match *h {
+                "rings" => "ringing: the phone says it rings right now.",
+                "busy" => "not_ringing: the phone is in another call or talk right now. The message was shown on it instead.",
+                "late" => "not_ringing: the phone got this too late to ring. The message was shown on it instead.",
+                _ => "not_ringing: Android did not let the app ring. The message was shown on the phone instead.",
+            })
+        };
+        let _ = tokio::time::timeout(wait, rang.wait_for(|all| how(all).is_some())).await;
+        let said = how(&rang.borrow());
+        said.unwrap_or("on_its_way: the phone sleeps and has not picked this up yet. It rings as soon as it does, mostly within three minutes. Say that it will ring in a moment, not that it rings.")
     }
 
     pub fn clear(&self, tag: String) {
@@ -113,7 +153,7 @@ impl Feed {
         const AGAIN: Duration = Duration::from_secs(20 * 60);
         match *self.rings.lock().unwrap() {
             _ if !self.followed() => "not_ringing: no phone with the Taskmaster app is listening. They open the app and switch on Connections > Notifications.",
-            Some((at, true)) if at.elapsed() < AGAIN => "ringing: the phone takes calls. It may take up to two minutes when it sleeps.",
+            Some((at, true)) if at.elapsed() < AGAIN => "ringing: the phone takes calls.",
             Some((at, false)) if at.elapsed() < AGAIN => "not_ringing: calls are off on the phone. They switch them on in the phone app under Connections > Notifications > Bots may call me. The message was shown instead.",
             _ => "not_ringing: the app on the phone is too old for calls. They update it to 2.15.1 or newer, then switch on Bots may call me. The message was shown instead.",
         }
@@ -172,6 +212,12 @@ mod tests {
         feed.takes_calls(true);
         feed.takes_calls(false);
         assert!(feed.call_state().starts_with("ringing"), "another phone still rings");
+        let id = feed.push(PhoneNote { call: "s".into(), ..note("a", "done") });
+        assert!(feed.call_outcome(id, Duration::from_millis(5)).await.starts_with("on_its_way"), "nobody has said that it rings");
+        feed.heard_back(&format!("{id}:busy"));
+        assert!(feed.call_outcome(id, Duration::from_millis(5)).await.starts_with("not_ringing"));
+        feed.heard_back(&format!("{id}:rings,x:rings,7"));
+        assert!(feed.call_outcome(id, Duration::from_millis(5)).await.starts_with("ringing"));
     }
 
     #[tokio::test]

@@ -8,10 +8,16 @@
 //!
 //! ```text
 //! POST /api/phone/call {session, start: true, open?}               what the bot says first
-//! POST /api/phone/call {session, question?, pending?, told?, audio_base64|text}   one thing the person said
+//! POST /api/phone/call {session, n, question?, pending?, told?, audio_base64|text}   one thing the person said
 //! POST /api/phone/call {session, listen: true, told?}              waits until the worker has something to say
-//! -> {heard, say, question, pending, options, settled, working, news, end}
+//! -> {heard, say, question, pending, options, settled, working, news, end, phone}
 //! ```
+//!
+//! Talk is a call the person starts: its `session` is any name that begins with `talk:`, and `bot` says who it is with.
+//! It goes on in the bot's one chat, and it may begin with no work at all.
+//!
+//! `n` counts the person's turns. A phone that lost the line asks for the same one again and gets the same answer,
+//! so nothing that was asked for is done twice.
 //!
 //! `news` names what the worker said, and the phone gives it back in `told` once it was heard. The words are heard by
 //! Cohere Transcribe on this computer. A payment, a sign-in or a secret is never settled in a call, and an approval
@@ -27,6 +33,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::call_clock::{self, Clock};
 use super::{App, Reply, fail, ok, ops};
 use crate::computer_team::{ComputerSession, HumanHandoff, SaidMidRun, SteerOutcome};
 use crate::notify::{plain_text, trim_readable};
@@ -36,7 +43,15 @@ use crate::notify::{plain_text, trim_readable};
 pub(super) struct CallBody {
     /// Empty for a call that only tries it out.
     session: String,
+    /// Who a talk is with.
+    bot: String,
     start: bool,
+    /// Which turn of the person this is. 0 from an app that does not ask twice.
+    n: u64,
+    /// This phone sets alarms and timers when a call asks for one.
+    clock: bool,
+    /// Why the phone used its own voice for what was said last.
+    spare: String,
     /// Wait for the worker to have something to say.
     listen: bool,
     /// The worker's news the phone has spoken.
@@ -68,6 +83,9 @@ struct Turn {
     working: bool,
     news: String,
     end: bool,
+    /// Something only the phone can do: an alarm or a timer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone: Option<Value>,
 }
 
 const MISSED: &str = "Sorry, I didn’t catch that.";
@@ -88,13 +106,17 @@ struct Live {
     held: String,
     acks: usize,
     last: Instant,
+    /// The bot of a talk the person started. Empty when the bot called.
+    bot: String,
+    /// The turn that came last, and its answer once there is one.
+    turn: (u64, Option<Value>),
 }
 
 static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(Mutex::default);
 
 impl Live {
     fn new(at: String) -> Self {
-        Self { at, talk: Vec::new(), told: HashSet::new(), held: String::new(), acks: 0, last: Instant::now() }
+        Self { at, talk: Vec::new(), told: HashSet::new(), held: String::new(), acks: 0, last: Instant::now(), bot: String::new(), turn: (0, None) }
     }
 
     fn said(&mut self, person: bool, words: &str) {
@@ -532,10 +554,15 @@ pub(super) async fn call(State(app): State<Arc<App>>, Json(body): Json<CallBody>
     if body.session.is_empty() {
         return try_out(&app, &body).await;
     }
-    let s = app.computer_team.get(&body.session).ok_or_else(|| fail(StatusCode::NOT_FOUND, "This work is not on the computer any more."))?;
+    let own = body.session.starts_with("talk:");
+    let s = if own { last_of(&app, &body.bot) } else { app.computer_team.get(&body.session).ok_or_else(|| fail(StatusCode::NOT_FOUND, "This work is not on the computer any more."))? };
     if body.start {
-        let turn = opening(&s, &body.open);
+        let turn = if own { hello(&s) } else { opening(&s, &body.open) };
         let mut live = Live::new(s.id.clone());
+        if own {
+            live.bot = s.bot_id.clone();
+            live.told.extend(past(&s));
+        }
         live.said(false, &turn.say);
         // What it called to say is said, so the end of that job is no news. Work it only went back to is.
         if !turn.news.is_empty() {
@@ -551,6 +578,9 @@ pub(super) async fn call(State(app): State<Arc<App>>, Json(body): Json<CallBody>
         // The daemon was restarted while they talked. What it ended with was not asked for in this call.
         let live = calls.entry(body.session.clone()).or_insert_with(|| {
             let mut live = Live::new(s.id.clone());
+            if own {
+                live.bot = s.bot_id.clone();
+            }
             live.told.insert(format!("end:{}", s.id));
             live
         });
@@ -562,12 +592,81 @@ pub(super) async fn call(State(app): State<Arc<App>>, Json(body): Json<CallBody>
     if body.listen {
         return listen(&app, &body.session).await;
     }
-    let heard = heard_in(&app, &body).await?;
-    let mut turn = Turn { heard: heard.clone(), ..Turn::default() };
-    turn.pending = body.pending.clone();
-    answer(&app, &body.session, &heard, &mut turn).await?;
-    finish(&app, &body.session, &heard, &mut turn);
-    ok(json!(turn))
+    if !body.spare.is_empty() {
+        crate::log::note(&format!("call {}: the phone spoke with its own voice: {}", body.session, trim_readable(&body.spare, 160)));
+    }
+    if body.n > 0 && let Some(before) = answered(&body.session, body.n).await {
+        return ok(before);
+    }
+    // On its own: when the phone loses the line, this still runs to its end and the answer waits for it.
+    tokio::spawn(async move {
+        let done = async {
+            let heard = heard_in(&app, &body).await?;
+            let mut turn = Turn { heard: heard.clone(), ..Turn::default() };
+            turn.pending = body.pending.clone();
+            answer(&app, &body.session, &heard, body.clock, &mut turn).await?;
+            finish(&app, &body.session, &heard, &mut turn);
+            Ok(json!(turn))
+        }
+        .await;
+        with(&body.session, |live| live.turn = if let Ok(turn) = &done { (body.n, Some(turn.clone())) } else { (0, None) });
+        done.and_then(ok)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+/// The answer to a turn that came before. `None` when it is new, and then it counts as begun.
+async fn answered(call: &str, n: u64) -> Option<Value> {
+    let began = Instant::now();
+    loop {
+        let known = with(call, |live| {
+            let known = live.turn.0 == n;
+            if !known {
+                live.turn = (n, None);
+            }
+            known.then(|| live.turn.1.clone())
+        })??;
+        if known.is_some() || began.elapsed() > Duration::from_secs(50) {
+            return known;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+/// The newest work in a bot's chat, or an empty one that stands for a chat with nothing in it.
+fn last_of(app: &App, bot: &str) -> ComputerSession {
+    let bot = crate::bots::BotStore::global().resolve_or_default(Some(bot));
+    app.computer_team.latest_session_id_for_bot(&bot.id).and_then(|id| app.computer_team.get(&id)).unwrap_or_else(|| {
+        serde_json::from_value(json!({ "id": "", "bot_id": bot.id, "bot_name": bot.name, "task": "", "harness": "", "status": "done", "created_at": 0, "agents": [], "final_reply": "" })).expect("every other field has a default")
+    })
+}
+
+/// What is no news to someone who opens a talk: how the last work ended, and the question they are asked right away.
+fn past(s: &ComputerSession) -> Vec<String> {
+    match (s.status.as_str(), &s.handoff) {
+        ("running", _) => Vec::new(),
+        ("needs_human", Some(ho)) => vec![format!("ask:{}", ho.id)],
+        ("paused", _) => vec![format!("paused:{}", s.id)],
+        _ => vec![format!("end:{}", s.id)],
+    }
+}
+
+/// The first words of a talk the person started.
+fn hello(s: &ComputerSession) -> Turn {
+    if let Some(ho) = open_question(s) {
+        return Turn {
+            say: format!("Hey, good that you’re here. {}", asking(ho, &s.bot_name)),
+            question: ho.id.clone(),
+            options: if ho.by_phone() { ho.options.clone() } else { Vec::new() },
+            ..Turn::default()
+        };
+    }
+    if s.status == "running" {
+        return Turn { say: "Hey! I’m still busy with your last one, but go ahead.".into(), working: true, ..Turn::default() };
+    }
+    const HELLO: [&str; 4] = ["Hey, what’s up?", "Hey! What can I do for you?", "Hi, I’m listening.", "Hey, what do you need?"];
+    Turn { say: HELLO[(crate::scheduler::local_clock_now().unix_secs % 4) as usize].into(), ..Turn::default() }
 }
 
 /// Whether the worker is at something the person has not heard the end of.
@@ -630,7 +729,7 @@ async fn listen(app: &Arc<App>, call: &str) -> Reply {
 }
 
 /// One thing the person said, and what comes back at once.
-async fn answer(app: &Arc<App>, call: &str, heard: &str, turn: &mut Turn) -> Result<(), super::ApiError> {
+async fn answer(app: &Arc<App>, call: &str, heard: &str, clock: bool, turn: &mut Turn) -> Result<(), super::ApiError> {
     let waited = turn.pending.take();
     if norm(heard).is_empty() {
         turn.say = MISSED.into();
@@ -639,7 +738,21 @@ async fn answer(app: &Arc<App>, call: &str, heard: &str, turn: &mut Turn) -> Res
     }
     let Some(live) = with(call, |live| live.clone()) else { return Ok(()) };
     let id = app.computer_team.newest_after(&live.at).map(|(id, _, _)| id).unwrap_or_else(|| live.at.clone());
-    let s = app.computer_team.get(&id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "This work is not on the computer any more."))?;
+    let s = match app.computer_team.get(&id) {
+        Some(s) => s,
+        None if !live.bot.is_empty() => last_of(app, &live.bot),
+        None => return Err(fail(StatusCode::NOT_FOUND, "This work is not on the computer any more.")),
+    };
+    // "I was thinking" … "about the header, make it darker" is one sentence.
+    let whole = if live.held.is_empty() { heard.to_string() } else { format!("{} {heard}", live.held) };
+    let now = crate::scheduler::local_clock_now();
+    if clock && let Some(set) = call_clock::read(&whole, (now.hour, now.min)) {
+        with(call, |live| live.held = if set == Clock::When { whole.clone() } else { String::new() });
+        turn.say = set.say();
+        turn.phone = Some(set.for_phone()).filter(|p| !p.is_null());
+        turn.pending = waited;
+        return Ok(());
+    }
     let fresh = unheard(app, &live.at, &live.told);
     if let Some(ho) = open_question(&s) {
         // Words are only an answer to a question the person has heard.
@@ -650,8 +763,6 @@ async fn answer(app: &Arc<App>, call: &str, heard: &str, turn: &mut Turn) -> Res
             return on_question(app, call, &live, &s, ho, heard, waited, turn).await;
         }
     }
-    // "I was thinking" … "about the header, make it darker" is one sentence.
-    let whole = if live.held.is_empty() { heard.to_string() } else { format!("{} {heard}", live.held) };
     with(call, |live| live.held.clear());
     let n = norm(&whole);
     if is_stop(&n) && s.status == "running" {
@@ -687,8 +798,10 @@ async fn answer(app: &Arc<App>, call: &str, heard: &str, turn: &mut Turn) -> Res
                 None => "I can’t tell you that from here.".into(),
             };
             // The chat shows what was talked about, and the next piece of work knows it.
-            app.computer_team.record_aside(&s.id, &whole, turn.say.clone(), "call");
-            app.supabase.wake_sync();
+            if !s.id.is_empty() {
+                app.computer_team.record_aside(&s.id, &whole, turn.say.clone(), "call");
+                app.supabase.wake_sync();
+            }
         }
         _ => {
             let ack = hand_over(app, call, &live, &s, &whole).await;
@@ -741,7 +854,16 @@ async fn hand_over(app: &Arc<App>, call: &str, live: &Live, s: &ComputerSession,
         "paused" => return "I can’t start that yet, I’ve hit a usage limit. Send it in the chat and it goes on from there.".into(),
         _ => {}
     }
-    let start = match serde_json::from_value(json!({ "task": words, "bot_id": s.bot_id, "parent_session_id": s.id, "harness": s.harness, "model": s.model })) {
+    let mut start = json!({ "task": words, "bot_id": s.bot_id });
+    if !s.id.is_empty() {
+        start["parent_session_id"] = json!(s.id);
+    }
+    // In a talk the bot's own engine is asked, as in its chat. A call goes on with the engine that rang.
+    if live.bot.is_empty() {
+        start["harness"] = json!(s.harness);
+        start["model"] = json!(s.model);
+    }
+    let start = match serde_json::from_value(start) {
         Ok(start) => start,
         Err(_) => return "That didn’t go through. Please send it in the chat.".into(),
     };

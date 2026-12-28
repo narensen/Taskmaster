@@ -543,7 +543,7 @@ pub async fn deliver_notify_me(
 
     // A phone with the app hears it with the real words, straight from this computer.
     let app_phone = crate::phone_notes::feed().followed();
-    crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
+    let note = crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
         kind: "done".into(),
         title: if titled { format!("{}: {clean_title}", sanitize_data(bot_name, 32)) } else { format!("{} has news for you", sanitize_data(bot_name, 32)) },
         // There is room for all of it, and a call says it out loud.
@@ -604,7 +604,7 @@ pub async fn deliver_notify_me(
             "channels": channels,
             "errors": errors,
             "setup_hint": setup_hint,
-            "call": if call { json!(crate::phone_notes::feed().call_state()) } else { Value::Null },
+            "call": if call { json!(crate::phone_notes::feed().call_outcome(note, std::time::Duration::from_secs(12)).await) } else { Value::Null },
         },
     })
 }
@@ -666,7 +666,7 @@ impl Extension for AwarenessTools {
                         },
                         "call": {
                             "type": "boolean",
-                            "description": "Ring their phone and say the message out loud, then talk with them. The call greets them and says who you are, so the message is only what you have to say: no hello, no name, no \"I am calling you\". With nothing to tell, write \"You wanted me to call.\" Only when they asked to be called, as in \"call me when it's done\". A phone that takes no calls shows the message instead: read `phone.call` in the result, and tell them exactly that. Never say it rings when it says not_ringing. A question you ask with request_human_intervention rings by itself."
+                            "description": "Ring their phone and say the message out loud, then talk with them. The call greets them and says who you are, so the message is only what you have to say: no hello, no name, no \"I am calling you\". With nothing to tell, write \"You wanted me to call.\" Only when they asked to be called, as in \"call me when it's done\". A phone that takes no calls shows the message instead: read `phone.call` in the result, and tell them exactly that. Never say it rings when it says not_ringing or on_its_way. A question you ask with request_human_intervention rings by itself."
                         }
                     }
                 }

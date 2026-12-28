@@ -3711,7 +3711,7 @@ impl ComputerTeamManager {
     }
 
     /// Newest session for this bot. A bot has one chat, so a start with no parent continues it.
-    fn latest_session_id_for_bot(&self, bot_id: &str) -> Option<String> {
+    pub(crate) fn latest_session_id_for_bot(&self, bot_id: &str) -> Option<String> {
         let target = if bot_id.trim().is_empty() {
             crate::bots::DEFAULT_BOT_ID
         } else {

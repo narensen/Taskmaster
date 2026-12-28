@@ -213,13 +213,14 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
   }
 
   const linked = Boolean(road || supabaseMachineId || directUrl || tailscaleUrl);
+  const voice = assistant && <Assistant autoListen theme={theme} context={() => ""} close={() => setAssistant(undefined)} />;
   return (
+    <>
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.bg }}
       contentContainerStyle={styles.container}
       keyboardShouldPersistTaps="handled"
     >
-      {assistant && <Assistant autoListen theme={theme} context={() => ""} close={() => setAssistant(undefined)} />}
       {scanning ? (
         <View style={styles.camera}>
           <CameraView style={StyleSheet.absoluteFill} facing="back"
@@ -442,6 +443,8 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       </Pressable>}
       {privacy && <PrivacyScreen theme={theme} close={() => setPrivacy(false)} />}
     </ScrollView>
+    {voice}
+    </>
   );
 }
 

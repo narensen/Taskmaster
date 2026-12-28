@@ -1,5 +1,7 @@
 /** Set while `scripts/play.sh` builds the app for Google Play. Updates then come from the store alone. */
 export const PLAY = process.env.EXPO_PUBLIC_PLAY === "1";
+/** For a full-screen panel. The build for Play draws to the edges, and a panel without this gets grey bars there. */
+export const TO_THE_EDGE = PLAY ? { statusBarTranslucent: true, navigationBarTranslucent: true } : {};
 /** Where a report about a bot's reply goes, and whom the privacy page names. Given at build time. */
 export const CONTACT = process.env.EXPO_PUBLIC_CONTACT ?? "";
 /** A web address that takes reports, so nobody has to leave the app. Mail is used without it. */

@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Alert, AppState, Image, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, View, useColorScheme,
 } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { fetch as streamFetch } from "expo/fetch";
 import * as Linking from "expo-linking";
@@ -36,7 +36,7 @@ import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
 import { useNotices } from "./src/notices";
 import { openPage, useUpdates } from "./src/updates";
-import { PLAY } from "./src/play";
+import { PLAY, TO_THE_EDGE } from "./src/play";
 import { getLocalVoiceNative } from "./modules/taskmaster-local-voice";
 import { PrivacyScreen } from "./src/screens/PrivacyScreen";
 
@@ -73,14 +73,20 @@ export default function App() {
         <SafeAreaView edges={["top", "left", "right"]} style={[ui.flex, { backgroundColor: top }]}>
           <StatusBar backgroundColor={top} style={theme.mode === "dark" ? "light" : "dark"} />
           <SafeAreaView edges={["bottom"]} style={[ui.flex, { backgroundColor: bottom }]}>
-            <KeyboardAvoidingView style={ui.flex} behavior={Platform.OS === "ios" || PLAY ? "padding" : undefined}>
+            <AboveKeyboard>
               <Devices theme={theme} onTint={setTint} />
-            </KeyboardAvoidingView>
+            </AboveKeyboard>
           </SafeAreaView>
         </SafeAreaView>
       </Typography>
     </SafeAreaProvider>
   );
+}
+
+/** Android makes room for the keyboard by itself, but not for an app that draws to the edges. */
+function AboveKeyboard({ children }: { children: React.ReactNode }) {
+  const { top } = useSafeAreaInsets();
+  return <KeyboardAvoidingView style={ui.flex} behavior={Platform.OS === "ios" || PLAY ? "padding" : undefined} keyboardVerticalOffset={PLAY ? top : 0}>{children}</KeyboardAvoidingView>;
 }
 
 type Tint = (tint: { top: string; bottom: string } | null) => void;
@@ -504,7 +510,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
           approvals={approvals} decisions={decisions} repoFiles={files.data} failoverBanner={failover}
           onAcceptFailover={switchMachine} onDismissFailover={dismissFailover} onOpenRun={setRunId}
           onRefresh={refresh} onNavigate={navigate} prompt={prompt} setPrompt={setPrompt} />}
-      <Modal visible={menu} onRequestClose={() => setMenu(false)}>
+      <Modal {...TO_THE_EDGE} visible={menu} onRequestClose={() => setMenu(false)}>
         <SafeAreaProvider>
           <SafeAreaView style={[ui.flex, { backgroundColor: theme.bg }]} onAccessibilityEscape={() => setMenu(false)}>
             <ScrollView contentContainerStyle={[styles.frame, ui.list, { flex: 0 }]}>

@@ -2,13 +2,13 @@ import React from "react";
 import { Modal, ScrollView, View } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { Action, Text, ui } from "../components/UI";
-import { CONTACT, PLAY } from "../play";
+import { CONTACT, PLAY, TO_THE_EDGE } from "../play";
 import { policy } from "../privacy";
 import type { ThemePalette } from "../theme";
 
 export function PrivacyScreen({ theme, close }: { theme: ThemePalette; close: () => void }) {
   return (
-    <Modal visible animationType="slide" onRequestClose={close}>
+    <Modal {...TO_THE_EDGE} visible animationType="slide" onRequestClose={close}>
       <SafeAreaProvider>
         <SafeAreaView style={[ui.flex, { backgroundColor: theme.bg }]} onAccessibilityEscape={close}>
           <View style={[ui.row, { justifyContent: "space-between", paddingLeft: 20, paddingRight: 6, paddingVertical: 6 }]}>

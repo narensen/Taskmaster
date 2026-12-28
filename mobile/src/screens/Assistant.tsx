@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Animated, AccessibilityInfo, AppState, KeyboardAvoidingView, Modal, PermissionsAndroid, Pressable, ScrollView, View } from "react-native";
-import { Text, TextInput } from "../components/UI";
+import { Text, TextInput, useBack } from "../components/UI";
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as Notifications from "expo-notifications";
 import * as Haptics from "expo-haptics";
@@ -19,6 +19,13 @@ async function reminders(): Promise<Reminder[]> {
     const at = content.data?.reminderAt;
     return typeof at === "number" ? [{ id: identifier, label: content.body || "Reminder", at }] : [];
   }).sort((a, b) => a.at - b.at);
+}
+
+/** Over everything else. An app that draws to the edges is not told about the keyboard inside a Modal, so there it is a plain view. */
+function Cover({ close, children }: { close: () => void; children: React.ReactNode }) {
+  useBack(PLAY, close);
+  return PLAY ? <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 20, elevation: 20 }}>{children}</View>
+    : <Modal onRequestClose={close} animationType="slide">{children}</Modal>;
 }
 
 export function Assistant({ theme, client, context, close, tasks, autoListen = false, persona = false, talkTo }: {
@@ -276,9 +283,9 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
       <Text style={{ fontWeight: "600", letterSpacing: -0.15, color: primary ? theme.bg : theme.ink }}>{label}</Text>
     </Pressable>
   );
-  return <Modal onRequestClose={close} animationType="slide">
+  return <Cover close={close}>
     <SafeAreaView style={{ flex: 1, backgroundColor: theme.bg }}>
-      <KeyboardAvoidingView style={{ flex: 1, padding: 16, gap: 12 }} behavior="height">
+      <KeyboardAvoidingView style={{ flex: 1, padding: 16, gap: 12 }} behavior={PLAY ? undefined : "height"}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
           <Text style={{ color: theme.ink, fontSize: 24, letterSpacing: -0.5, fontWeight: "600" }}>{persona ? "PersonaPlex" : talkTo ? talkTo.bot.name : live ? "Voice mode" : "Assistant"}</Text>
           {button("Close", close)}
@@ -358,5 +365,5 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
         </>}
       </KeyboardAvoidingView>
     </SafeAreaView>
-  </Modal>;
+  </Cover>;
 }

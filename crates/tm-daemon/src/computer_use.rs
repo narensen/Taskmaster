@@ -829,7 +829,9 @@ impl ComputerTools {
                     .and_then(|c| c.screenshot_backend)
                     .or_else(|| detect_capabilities(enabled).screenshot_backend);
                 if let Some(backend) = backend {
-                    capture_screen_for_agent_opts(&backend, None, force_full, target_hint).ok()
+                    capture_screen_for_agent_opts(&backend, None, force_full, target_hint)
+                        .map_err(|err| msg.push_str(&format!(" [no screenshot: {err:#}]")))
+                        .ok()
                 } else {
                     None
                 }
@@ -904,7 +906,7 @@ fn capture_screen_with_backend_bytes() -> anyhow::Result<(&'static str, String, 
 /// `appsink` (~3–5ms) instead of single-shot PNG compression. Falls back cleanly to PNG bytes.
 fn capture_screen_bytes_fast(backend: &str) -> anyhow::Result<Vec<u8>> {
     if backend == "xdg-desktop-portal" {
-        return crate::wayland_input::capture_portal_frame_raw();
+        return crate::wayland_input::capture_portal_frame_raw().and_then(seen_or_error);
     }
     capture_screen_bytes(backend)
 }
@@ -917,6 +919,31 @@ pub struct ScreenPreview {
     pub info: String,
     pub hash: String,
     pub unchanged: bool,
+}
+
+/// Whether every pixel of a PNG or P6 frame is black: what an X11 tool returns for a Wayland desktop,
+/// and what a display with nothing open looks like.
+/// Frequency × cardinality: once per capture. A picture stops at its first lit pixel, and a PNG is
+/// only decoded when it is far too small to hold one.
+pub(crate) fn is_black_frame(bytes: &[u8]) -> bool {
+    let Some((w, h)) = image_dimensions(bytes) else { return false };
+    let pixels = w as usize * h as usize;
+    let dark = |rgb: &[u8]| !rgb.is_empty() && rgb.iter().all(|&c| c <= 2);
+    if bytes.starts_with(b"P6") {
+        return bytes.len().checked_sub(pixels * 3).is_some_and(|at| dark(&bytes[at..]));
+    }
+    bytes.len() <= 1024 + pixels / 50 && crate::preview_codec::decode_png(bytes).is_some_and(|(_, _, rgb)| dark(&rgb))
+}
+
+pub(crate) const BLACK_SCREEN: &str = "The capture of the person's screen came back completely black, so it shows nothing. Do not click or type from it. Ask the person to wake and unlock the screen, then try again.";
+const EMPTY_BOT_SCREEN: &str = "Nothing is open on your own private computer, so its screen is all black. This is not the person's real screen. Open something first with `open_url` or `open_app`. If the person meant their real screen, tell them to say \"use my screen\".";
+
+/// A black frame of the person's screen is a failed capture. A bot's own display may well be empty.
+fn seen_or_error(bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    if crate::virtual_desktop::active_virtual_display().is_none() && is_black_frame(&bytes) {
+        bail!(BLACK_SCREEN);
+    }
+    Ok(bytes)
 }
 
 fn detect_raw_image_mime(bytes: &[u8]) -> &'static str {
@@ -1159,13 +1186,13 @@ pub fn execute_action_with_capture(
     let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(false);
     let want_full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
     let since_hash = args.get("since_hash").and_then(Value::as_str);
-    let msg = run_computer_action(action, args)?;
+    let mut msg = run_computer_action(action, args)?;
     if wait_after > 0.05 {
         std::thread::sleep(std::time::Duration::from_secs_f64(wait_after));
     }
     let shot = if capture_after {
-        if want_full {
-            capture_screen_now().ok().map(|(data, info)| {
+        let shot = if want_full {
+            capture_screen_now().map(|(data, info)| {
                 let hash = last_capture_raw()
                     .map(|raw| crate::preview_codec::sha256_short(&raw))
                     .unwrap_or_else(|| crate::preview_codec::sha256_short(data.as_bytes()));
@@ -1178,8 +1205,9 @@ pub fn execute_action_with_capture(
                 }
             })
         } else {
-            capture_screen_preview(since_hash).ok()
-        }
+            capture_screen_preview(since_hash)
+        };
+        shot.map_err(|err| msg.push_str(&format!(" [no screenshot: {err:#}]"))).ok()
     } else {
         None
     };
@@ -2019,7 +2047,7 @@ fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
         // Do not fall back to `scrot` here: on Wayland that captures a black X11 frame,
         // and the Screenshot portal flashes. The helper either returns a silent frame
         // or an error.
-        capture_screen_portal()
+        capture_screen_portal().and_then(seen_or_error)
     } else {
         for attempt in 0..2 {
             let path: PathBuf = unique_tmp_png("tm-screen");
@@ -2045,7 +2073,7 @@ fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
             let _ = std::fs::remove_file(&path);
             let valid_png = bytes.len() > 64 && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
             if valid_png || attempt == 1 {
-                return Ok(bytes);
+                return seen_or_error(bytes);
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
@@ -2091,6 +2119,9 @@ fn capture_screen_for_agent_opts(
 ) -> anyhow::Result<AgentShot> {
     let mut raw_bytes = capture_screen_bytes_fast(backend)?;
     let in_virtual = crate::virtual_desktop::active_virtual_display().is_some();
+    if in_virtual && is_black_frame(&raw_bytes) {
+        bail!(EMPTY_BOT_SCREEN);
+    }
     let scale = detect_session_scale(in_virtual);
     let mut res_opt = annotate_grid_and_ocr(&raw_bytes, region, !raw_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), force_full, action_target);
 
@@ -2200,7 +2231,7 @@ fn capture_screen_for_agent_opts(
             .map(|s| format!("\n{s}"))
             .unwrap_or_default()
     } else {
-        String::new()
+        "\nThis is your own private computer, not the person's real screen.".into()
     };
     let space_note = format!(
         "Coordinates are in {out_w}x{out_h} image (screen: {sw}x{sh}, scale: {scale:.2}x); send 0–1000 normalized (default) or image pixels with coord_space:'image'."
@@ -4607,6 +4638,52 @@ mod tests {
         };
         assert_eq!(names, expected);
         assert!(on.tools(&verifier).is_empty());
+    }
+
+    #[test]
+    fn a_black_frame_is_never_the_persons_screen() {
+        use crate::virtual_desktop::{ComputerTarget, with_target_sync};
+        let ppm = |lit: bool| {
+            let mut f = b"P6\n64 48\n255\n".to_vec();
+            f.extend(std::iter::repeat_n(0u8, 64 * 48 * 3));
+            if lit {
+                *f.last_mut().unwrap() = 200;
+            }
+            f
+        };
+        assert!(is_black_frame(&ppm(true)) != is_black_frame(&ppm(false)) && is_black_frame(&ppm(false)));
+        assert!(!is_black_frame(b"") && !is_black_frame(b"P6\n64 48\n255\n"), "cut short is not black");
+        with_target_sync(ComputerTarget::Host, || {
+            assert!(seen_or_error(ppm(true)).is_ok());
+            assert!(seen_or_error(ppm(false)).unwrap_err().to_string().contains("completely black"));
+        });
+        with_target_sync(ComputerTarget::virtual_for("never-started"), || assert!(seen_or_error(ppm(false)).is_ok()));
+    }
+
+    /// An empty display of its own, captured as the bot does it.
+    #[test]
+    fn an_empty_bot_screen_says_whose_it_is() {
+        if !crate::virtual_desktop::is_xvfb_installed() || !has_bin("scrot") {
+            eprintln!("skipped: Xvfb or scrot is not installed");
+            return;
+        }
+        let num = 170 + std::process::id() % 20;
+        let mut x = Command::new("Xvfb").args([&format!(":{num}"), "-screen", "0", "1920x1080x24"]).stderr(Stdio::null()).spawn().unwrap();
+        let path = unique_tmp_png("tm-test-black");
+        let mut png = Vec::new();
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _ = Command::new("scrot").env("DISPLAY", format!(":{num}")).args(["-o", &path.display().to_string()]).stderr(Stdio::null()).status();
+            png = std::fs::read(&path).unwrap_or_default();
+            if !png.is_empty() {
+                break;
+            }
+        }
+        let _ = x.kill();
+        let _ = x.wait();
+        let _ = std::fs::remove_file(&path);
+        assert!(!png.is_empty(), "no picture");
+        assert!(is_black_frame(&png), "{} bytes", png.len());
     }
 
     #[test]

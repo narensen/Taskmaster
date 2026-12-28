@@ -4941,6 +4941,10 @@ pub(super) async fn os_snapshot(
     State(app): State<Arc<App>>,
     body: Option<Json<OsSnapshotBody>>,
 ) -> Reply {
+    // On Wayland this is the screencast approved for computer control, so it follows that switch.
+    if crate::wayland_input::is_wayland() {
+        require_computer_use_enabled(&app)?;
+    }
     let req = body.map(|b| b.0).unwrap_or_default();
     let mode = req.mode.unwrap_or_else(|| "screen".into());
     let snap = crate::desktop_capture::capture_os_snapshot(

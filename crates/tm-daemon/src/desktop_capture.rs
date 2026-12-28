@@ -194,6 +194,8 @@ pub async fn capture_os_snapshot(
         let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
     } else {
         // Linux: try ImageMagick `import` (the window, then the root), `scrot`, `gnome-screenshot`.
+        // On Wayland those see only a black X11 root, so the screen comes from the approved screencast.
+        let wayland = crate::wayland_input::is_wayland();
         let out = out_file.display().to_string();
         let mut attempts: Vec<(&str, Vec<String>)> = Vec::new();
         if mode == "window"
@@ -201,9 +203,11 @@ pub async fn capture_os_snapshot(
         {
             attempts.push(("import", vec!["-window".into(), w.id.clone(), out.clone()]));
         }
-        attempts.push(("import", vec!["-window".into(), "root".into(), out.clone()]));
-        attempts.push(("scrot", vec![out.clone()]));
-        attempts.push(("gnome-screenshot", vec!["-f".into(), out.clone()]));
+        if !wayland {
+            attempts.push(("import", vec!["-window".into(), "root".into(), out.clone()]));
+            attempts.push(("scrot", vec![out.clone()]));
+            attempts.push(("gnome-screenshot", vec!["-f".into(), out.clone()]));
+        }
         let mut captured = false;
         for (bin, args) in attempts {
             let run = tokio::process::Command::new(bin)
@@ -219,12 +223,25 @@ pub async fn capture_os_snapshot(
                 break;
             }
         }
-        if !captured {
+        if !captured && wayland {
+            let shot = tokio::task::spawn_blocking(crate::wayland_input::capture_portal_screenshot).await;
+            let saved = shot
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .and_then(|png| Ok(std::fs::write(&out_file, png)?));
+            if let Err(err) = saved {
+                notes.push(format!("{err:#}"));
+            }
+        } else if !captured {
             notes.push("No X11/Wayland screenshot CLI (`import`, `scrot`, or `gnome-screenshot`) succeeded in this display session.".to_string());
         }
     }
 
-    let bytes = std::fs::read(&out_file).unwrap_or_default();
+    let mut bytes = std::fs::read(&out_file).unwrap_or_default();
+    if crate::computer_use::is_black_frame(&bytes) {
+        bytes.clear();
+        notes.push(crate::computer_use::BLACK_SCREEN.into());
+    }
     if bytes.is_empty() {
         let _ = std::fs::remove_file(&out_file);
         return SnapshotResult {

@@ -6,6 +6,7 @@ test("MCP discovery requires initialization and a lost response never replays a 
   test.skip(!!process.env.SHOTS, "This test needs the fixture's isolated HOME");
   const token = randomUUID();
   let calls = 0;
+  let looks = 0;
   let lists = 0;
   let initialized = false;
   let tokenExpired = false;
@@ -37,6 +38,12 @@ test("MCP discovery requires initialization and a lost response never replays a 
       if (params.name === "t3_thread_search") {
         return respond({ structuredContent: { matches: [{ threadId: "local", title: "Fixture" }] } });
       }
+      // Looking whether the lost message arrived is a read, and it is not in the thread.
+      if (params.name === "t3_thread_read") {
+        looks++;
+        return respond({ structuredContent: { thread: { threadId: "local" }, items: [] } });
+      }
+      expect(params.name).toBe("t3_thread_send");
       calls++;
       if (calls === 1) return res.destroy();
       return respond({ structuredContent: { ok: true, link: "t3://thread/local" } });
@@ -86,6 +93,7 @@ test("MCP discovery requires initialization and a lost response never replays a 
     expect(uncertain.ok).toBe(false);
     expect(await uncertain.text()).toContain("Delivery unconfirmed");
     expect(calls).toBe(1);
+    expect(looks).toBeGreaterThan(0);
     const next = await post("prompt", { ...command, goal: "Read the fixture" });
     expect(await next.json()).toMatchObject({ ok: true, link: "t3://thread/local" });
     expect(calls).toBe(2);

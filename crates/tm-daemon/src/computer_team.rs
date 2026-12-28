@@ -10210,6 +10210,9 @@ for line in sys.stdin:
             }).unwrap();
             assert_eq!(look(crate::waits::ProbeResult::NeedsYou { state: "waiting".into(), last_message: None, link: None }).len(), 1);
             assert!(mgr.still_asked("s-game").is_empty());
+            // Answered: it is at work again, so the job waits for it again.
+            crate::waits::register_wait(wait("s-game")).unwrap();
+            assert_eq!(mgr.still_asked("s-game"), ["T3 Code"]);
         });
         let _ = std::fs::remove_file(path);
         assert!(mgr.tell_waiting_job("s-game", "The game thread finished."));

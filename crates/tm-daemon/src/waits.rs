@@ -476,7 +476,7 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
             && w.target_id == target_id
             && w.environment_id == env_id
     }) {
-        if !title.is_empty() {
+        if title != existing.target_id {
             existing.title = title;
         }
         // The job that asked last is the one the answer is for.
@@ -488,6 +488,13 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         }
         if deadline > existing.deadline {
             existing.deadline = deadline;
+        }
+        // It was answered or got more work: it is at work again, and may ask again.
+        if existing.status == "needs_you" {
+            existing.status = "waiting".into();
+            existing.asked = false;
+            existing.check_interval_secs = INITIAL_POLL_SECS;
+            existing.next_check_at = now_unix.saturating_add(INITIAL_POLL_SECS);
         }
         let cloned = existing.clone();
         write_waits_locked(path, &items)?;
@@ -919,6 +926,16 @@ fn probe_bot_job(app: &crate::api::App, session_id: &str) -> ProbeResult {
     }
 }
 
+/// A report as the bot needs it: with the thread's id and the tool that comes next.
+fn for_the_bot(report: &WaitReport) -> String {
+    let (id, said) = (&report.target_id, &report.message);
+    match (report.kind.as_str(), report.status.as_str()) {
+        ("t3_thread", "needs_you") => format!("{said}\n\nThis is T3 Code thread `{id}`. `t3_code_read` shows its questions and choices; answer with `t3_code_answer`."),
+        ("t3_thread", "finished" | "failed") => format!("{said}\n\nThis is T3 Code thread `{id}`. `t3_code_read` shows the whole answer; `t3_code_send` goes on in it."),
+        _ => said.clone(),
+    }
+}
+
 fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
     // A bot that asked another bot gets the whole answer, with a card that leads to the other chat.
     let ended = matches!(report.status.as_str(), "finished" | "failed");
@@ -926,7 +943,7 @@ fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
     if report.kind == "bot_job" && ended && app.computer_team.tell_running_job(&report.session_id, &report.target_id) {
         return;
     }
-    if report.kind != "bot_job" && app.computer_team.tell_waiting_job(&report.session_id, &report.message) {
+    if report.kind != "bot_job" && app.computer_team.tell_waiting_job(&report.session_id, &for_the_bot(report)) {
         // The bot may be able to answer it. If not, only the person can, so they hear of it too.
         if report.status == "needs_you" {
             let route = format!("/?bot={}&turn={}", report.bot_id, report.session_id);
@@ -937,7 +954,7 @@ fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
     // The job had to end with its goal open, and this is what it was missing.
     if ended && app.computer_team.goal_left_open(&report.session_id, &report.bot_id) {
         let bot = crate::bots::BotStore::global().resolve_or_default(Some(&report.bot_id));
-        let task = format!("{}\n\nThis is what you were waiting for. The goal from before is still open: look at the result, and go on until all of it is done.", report.message);
+        let task = format!("{}\n\nThis is what you were waiting for. The goal from before is still open: look at the result, and go on until all of it is done.", for_the_bot(report));
         let started = app.computer_team.start_for_bot_from(
             crate::computer_team::Origin::promise(report.title.clone()).while_away(true),
             task,

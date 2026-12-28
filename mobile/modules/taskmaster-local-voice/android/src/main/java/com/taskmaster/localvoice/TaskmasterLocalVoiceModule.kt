@@ -3,7 +3,6 @@ package com.taskmaster.localvoice
 import android.app.AlarmManager
 import android.content.Intent
 import android.provider.AlarmClock
-import android.provider.CalendarContract
 import expo.modules.kotlin.functions.Queues
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -98,12 +97,6 @@ class TaskmasterLocalVoiceModule : Module() {
       val power = context.getSystemService(android.os.PowerManager::class.java)
       mapOf("allowed" to Notices.allowed(context), "battery" to power.isIgnoringBatteryOptimizations(context.packageName))
     }
-    AsyncFunction("askBattery") {
-      val context = requireNotNull(appContext.reactContext)
-      @Suppress("BatteryLife")
-      val ask = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.fromParts("package", context.packageName, null))
-      context.startActivity(ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    }
     AsyncFunction("notesSettings") {
       val context = requireNotNull(appContext.reactContext)
       val page = if (android.os.Build.VERSION.SDK_INT >= 26) Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
@@ -122,22 +115,7 @@ class TaskmasterLocalVoiceModule : Module() {
       Unit
     }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("appBuild") { Updates.build(requireNotNull(appContext.reactContext)) }
-    AsyncFunction("readPage") { Updates.readPage(requireNotNull(appContext.reactContext)) }
-    AsyncFunction("dropPage") { Updates.dropPage(requireNotNull(appContext.reactContext)) }
-    // Both can take minutes, so they get their own thread and leave the module's queue free.
-    AsyncFunction("fetchPage") { base: String, token: String, sign: String, promise: Promise ->
-      apart(promise) { Updates.fetchPage(requireNotNull(appContext.reactContext), base, token, sign) }
-    }
-    AsyncFunction("fetchApp") { base: String, token: String, size: Double, promise: Promise ->
-      apart(promise) { Updates.fetchApp(requireNotNull(appContext.reactContext), base, token, size.toLong()) }
-    }
-    AsyncFunction("waitingApp") { Updates.waiting(requireNotNull(appContext.reactContext)) }
-    AsyncFunction("installApp") { quietly: Boolean, promise: Promise ->
-      apart(promise) {
-        Updates.install(requireNotNull(appContext.reactContext), quietly) { sendEvent("onInstall", mapOf("problem" to it)) }
-      }
-    }
+    ownParts({ requireNotNull(appContext.reactContext) }, ::apart) { sendEvent("onInstall", mapOf("problem" to it)) }
 
     AsyncFunction("takeLaunch") {
       val activity = appContext.currentActivity
@@ -224,18 +202,6 @@ class TaskmasterLocalVoiceModule : Module() {
 
     AsyncFunction("nextAlarm") {
       requireNotNull(appContext.reactContext).getSystemService(AlarmManager::class.java).nextAlarmClock?.triggerTime?.toDouble()
-    }
-
-    AsyncFunction("agenda") {
-      val now = System.currentTimeMillis()
-      val events = mutableListOf<Map<String, Any>>()
-      val cols = arrayOf(CalendarContract.Instances.TITLE, CalendarContract.Instances.BEGIN, CalendarContract.Instances.ALL_DAY)
-      CalendarContract.Instances.query(requireNotNull(appContext.reactContext).contentResolver, cols, now, now + 86400000L).use { rows ->
-        while (rows != null && events.size < 8 && rows.moveToNext()) {
-          events.add(mapOf("title" to (rows.getString(0) ?: "Busy").take(100), "at" to rows.getLong(1).toDouble(), "allDay" to (rows.getInt(2) == 1)))
-        }
-      }
-      events
     }
 
     AsyncFunction("getStatus") {

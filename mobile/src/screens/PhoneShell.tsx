@@ -9,6 +9,7 @@ import type { SessionOpenRequest } from "../handoff";
 import type { ThemePalette } from "../theme";
 import { pageWorks, usePage } from "../updates";
 import { askBattery, changeNotices, noticeState } from "../notices";
+import { CONTACT, PLAY, REPORT_URL, sendReport } from "../play";
 
 const origin = "https://taskmaster.invalid/";
 const isApp = (url: string) => url === origin || url === origin.slice(0, -1);
@@ -44,7 +45,9 @@ const methods = new Set([
   "setAfk",
 ]);
 /** Settings of the phone itself, which the page shows. */
-const phoneItself: Record<string, (arg: unknown) => Promise<unknown>> = { noticeState, changeNotices, askBattery };
+const phoneItself: Record<string, (arg: unknown) => Promise<unknown>> = {
+  noticeState, changeNotices, askBattery, report: (what) => sendReport(what, (url) => Linking.openURL(url)),
+};
 const touches: Record<string, () => Promise<void>> = {
   tick: () => Haptics.selectionAsync(),
   sent: () => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light),
@@ -182,6 +185,8 @@ export function PhoneShell({
   const hosts = JSON.stringify({
     nativeVoice: true,
     forgets: true,
+    reports: Boolean(CONTACT || REPORT_URL),
+    play: PLAY,
     active: client.profile.id,
     hosts: machines.map((m) => ({
       id: m.id,

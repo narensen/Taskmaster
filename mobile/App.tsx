@@ -14,6 +14,7 @@ import {
   type LidCloseFailover, detectLidCloseFailover, ensureSupabaseSession, learnRoad, loadMachines, probeMachineTier, saveMachines,
 } from "./src/store/machines";
 import { TaskmasterClient } from "./src/transport/client";
+import { demoClient } from "./src/transport/demo";
 import { provideRoad, roadWay } from "./src/transport/road";
 import {
   attachNotificationActionListener, notifyApprovalNeeded, registerActionableNotifications,
@@ -35,7 +36,9 @@ import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
 import { useNotices } from "./src/notices";
 import { openPage, useUpdates } from "./src/updates";
+import { PLAY } from "./src/play";
 import { getLocalVoiceNative } from "./modules/taskmaster-local-voice";
+import { PrivacyScreen } from "./src/screens/PrivacyScreen";
 
 const localVoice = getLocalVoiceNative();
 /** A notification about another computer opens its chat once that one is in front. */
@@ -70,7 +73,7 @@ export default function App() {
         <SafeAreaView edges={["top", "left", "right"]} style={[ui.flex, { backgroundColor: top }]}>
           <StatusBar backgroundColor={top} style={theme.mode === "dark" ? "light" : "dark"} />
           <SafeAreaView edges={["bottom"]} style={[ui.flex, { backgroundColor: bottom }]}>
-            <KeyboardAvoidingView style={ui.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+            <KeyboardAvoidingView style={ui.flex} behavior={Platform.OS === "ios" || PLAY ? "padding" : undefined}>
               <Devices theme={theme} onTint={setTint} />
             </KeyboardAvoidingView>
           </SafeAreaView>
@@ -148,6 +151,7 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
     if (!active) return;
     const id = ++probeId.current;
     const next = await Promise.all(machines.map(async (m) => {
+      if (m.demo) return m;
       const prepared = await ensureSupabaseSession(m);
       const result = await probeMachineTier(prepared);
       // Reached, the computer says where else it can be found, so the phone finds it from the next network too.
@@ -192,7 +196,7 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
             supabaseUrl: had.supabaseUrl, supabaseAnonKey: had.supabaseAnonKey, supabaseMachineId: had.supabaseMachineId,
             supabasePhoneToken: had.supabasePhoneToken, supabaseRefreshToken: had.supabaseRefreshToken, supabaseTokenExpiresAt: had.supabaseTokenExpiresAt,
           }) };
-        select([...machines.filter(m => !same(m)), machine], machine.id);
+        select([...machines.filter(m => !same(m) && !m.demo), machine], machine.id);
         closePairing();
       }} />;
   }
@@ -208,7 +212,7 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
       const one = machines.find((m) => m.id === id);
       if (!all && !one) return;
       Alert.alert(all ? `Remove all ${machines.length} computers?` : `Remove ${one!.name}?`,
-        "Your bots and chats stay on the computer. To use it from this phone again, pair it again.", [
+        one?.demo ? "You can open it again from the first screen." : "Your bots and chats stay on the computer. To use it from this phone again, pair it again.", [
           { text: "Cancel", style: "cancel" },
           { text: "Remove", style: "destructive", onPress: () => {
             const next = all ? [] : machinesRef.current.filter((m) => m.id !== id);
@@ -243,8 +247,9 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const [showCoding, setShowCoding] = useState(false);
   const [runId, setRunId] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
+  const [privacy, setPrivacy] = useState(false);
   const [prompt, setPrompt] = useState("");
-  const client = useMemo(() => new TaskmasterClient(active, fetch, streamFetch, onSession), [active, onSession]);
+  const client = useMemo(() => active.demo ? demoClient(active) : new TaskmasterClient(active, fetch, streamFetch, onSession), [active, onSession]);
   const update = useUpdates(client, !!assistant);
   async function setBotAlerts(enabled: boolean) {
     try {
@@ -531,10 +536,14 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
                   {name === screen && <Text style={{ color: theme.ink }}>✓</Text>}
                 </Pressable>
               ))}
+              <Pressable style={[styles.destination, { borderColor: theme.line }]} onPress={() => { setMenu(false); setPrivacy(true); }}>
+                <Text style={[ui.title, { color: theme.ink }]}>Privacy</Text>
+              </Pressable>
             </ScrollView>
           </SafeAreaView>
         </SafeAreaProvider>
       </Modal>
+      {privacy && <PrivacyScreen theme={theme} close={() => setPrivacy(false)} />}
     </View>
   );
 }

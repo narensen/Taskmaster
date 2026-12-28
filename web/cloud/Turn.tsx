@@ -7,6 +7,8 @@ import { NextMarkdown } from "../src/next/ui/NextMarkdown";
 import { withoutYou } from "../src/next/room/away";
 import { formatPosted } from "../src/next/store/humanize";
 import { Handoff } from "./Handoff";
+import { Report } from "./Report";
+import { host } from "./embedded";
 import { touch } from "./feel";
 import { statusWord, type Act } from "./model";
 
@@ -116,6 +118,7 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [forgot, setForgot] = useState<string[]>([]);
+  const [reporting, setReporting] = useState(false);
   const updateRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (answer) updateRef.current?.scrollIntoView({ block: "nearest" });
@@ -213,6 +216,10 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
           </p>
         ))}
         {!live && !preview && !view && !reply && !s.error && <p className="cloud-muted">{statusWord(s)}.</p>}
+        {!last && !live && reply && host?.reports && (
+          <button type="button" className="ph-quiet ph-flag" aria-label="Report this reply" onClick={() => setReporting(true)}><Flag size={14} aria-hidden /></button>
+        )}
+        {reporting && reply && <Report text={reply} close={() => setReporting(false)} />}
         {last && !live && reply && (
           <div className="ph-after">
             <button
@@ -230,6 +237,7 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
             </button>
             {again && <button type="button" className="ph-quiet" disabled={disabled} onClick={again}><Repeat2 size={15} aria-hidden /> Do it again</button>}
             {plan && <button type="button" className="ph-quiet" onClick={plan}><CalendarClock size={14} aria-hidden /> Make it a routine</button>}
+            {host?.reports && <button type="button" className="ph-quiet" onClick={() => setReporting(true)}><Flag size={14} aria-hidden /> Report</button>}
           </div>
         )}
       </div>

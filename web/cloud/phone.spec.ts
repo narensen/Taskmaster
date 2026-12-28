@@ -430,3 +430,16 @@ test("computers are removed from the phone one by one or all together", async ({
   await expect.poll(() => p.of("forget")).toEqual([["old"], ["all"]]);
   expect(p.errors).toEqual([]);
 });
+
+test("a reply can be reported with a reason, and only when the app takes reports", async ({ page }) => {
+  const p = await phone(page, [turn("one", { final_reply: "Something odd.", job: { milestones: [] } })], { report: () => "sent" }, "reduce", true, { reports: true });
+  await p.open();
+  await page.getByRole("button", { name: "Report" }).click();
+  const sheet = page.getByRole("dialog", { name: "Report this reply" });
+  await expect(sheet.getByRole("button", { name: "Send report" })).toBeDisabled();
+  await sheet.getByLabel("False or misleading").check();
+  await sheet.getByRole("button", { name: "Send report" }).click();
+  await expect(sheet.getByText("Thank you. The report was sent.")).toBeVisible();
+  expect(p.of("report")).toEqual([[{ reason: "False or misleading", note: "", text: "Something odd." }]]);
+  expect(p.errors).toEqual([]);
+});

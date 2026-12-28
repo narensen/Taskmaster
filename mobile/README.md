@@ -73,7 +73,11 @@ cd mobile && npm run test:logic
 - **The app** (`App.tsx`, `src`, `modules`, permissions). Raise `version` and `versionCode` in `app.json` and run `scripts/android.sh`. Phones fetch it over any network, mobile data included, and show **Install**. After the first such update, Android 12 and newer can put the next ones in place while the app is in the background.
 - **When a page needs a newer app.** A page that calls something `PhoneShell.tsx` did not offer before must raise `level` in `shell-level.json`. Older apps then leave it alone until they are updated.
 
-A build for Google Play must leave out `REQUEST_INSTALL_PACKAGES` and `UPDATE_PACKAGES_WITHOUT_USER_ACTION`, and update through Play.
+## Google Play
+
+`scripts/play.sh` builds the bundle for Google Play and uploads nothing. It takes `src/play` of the voice module instead of `src/own`, so it has no updater, no install permission and no calendar. It targets Android 16, draws to the edges, and is signed with an upload key of its own in `~/.config/taskmaster-play-key`. `docs/play-store.md` holds what the store asks for.
+
+**Look around first** on the first screen opens sample bots without a computer (`src/transport/demo.ts`). Google's reviewers use it.
 
 ## Notifications
 

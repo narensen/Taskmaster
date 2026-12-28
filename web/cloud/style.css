@@ -248,6 +248,11 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .ph-dots i:nth-child(2) { animation-delay: 140ms; }
 .ph-dots i:nth-child(3) { animation-delay: 280ms; }
 .ph-after { display: flex; margin: -6px calc(-1 * var(--edge)) 0; padding: 0 calc(var(--edge) - 10px); overflow-x: auto; }
+.ph-flag { align-self: flex-start; min-width: 44px; margin: -8px 0 0 -12px; color: var(--ink-secondary); opacity: .7; }
+.ph-reasons { display: grid; gap: 2px; margin: 0 0 10px; padding: 0; border: 0; }
+.ph-reasons legend { padding: 0 0 6px; font-weight: 600; }
+.ph-reasons label { display: flex; align-items: center; gap: 12px; min-height: 44px; font-weight: 400; }
+.ph-reasons input { width: 20px; height: 20px; accent-color: var(--bot-accent-ink); }
 .ph-learned { display: flex; align-items: center; gap: 8px; font-size: 14.5px; color: var(--ink-secondary); }
 .ph-learned > svg { flex: none; color: var(--bot-accent-ink); }
 .ph-learned > span { flex: 1; min-width: 0; }

@@ -105,7 +105,7 @@ export function Connections({
           <div className="ph-tiles">
             <button type="button" onClick={away(() => (host ? native("pair") : location.assign("/?pair=1")))}><PairPic size={34} /><span>Pair another computer</span></button>
             <button type="button" disabled={!online && !host} onClick={away(host ? () => setNotices(true) : alerts)}><BellPic size={34} /><span>Notifications<small>When a bot needs you or is done</small></span></button>
-            {host && <button type="button" onClick={away(() => native("assistant"))}><WordsPic size={34} /><span>Type to Assistant<small>Alarms, reminders, your day</small></span></button>}
+            {host && <button type="button" onClick={away(() => native("assistant"))}><WordsPic size={34} /><span>Type to Assistant<small>{host.play ? "Alarms and reminders" : "Alarms, reminders, your day"}</small></span></button>}
             <button type="button" disabled={!online} onClick={away(persona)}><VoicePic size={34} /><span>Call PersonaPlex<small>Conversation only</small></span></button>
             {host ? (
               <>

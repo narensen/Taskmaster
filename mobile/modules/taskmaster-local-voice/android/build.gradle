@@ -30,7 +30,11 @@ def irohNative = tasks.register("irohNative", Sync) {
   includeEmptyDirs = false
   into layout.buildDirectory.dir("iroh/native")
 }
+// `scripts/play.sh` sets this. The build for Google Play has none of `src/own` in it, so it cannot update itself.
+def flavour = System.getenv("EXPO_PUBLIC_PLAY") == "1" ? "play" : "own"
+["debug", "release"].each { android.sourceSets.getByName(it).manifest.srcFile("src/$flavour/AndroidManifest.xml") }
 android.sourceSets.main {
+  java.srcDir("src/$flavour/java")
   java.srcDir(layout.buildDirectory.dir("iroh/kotlin"))
   jniLibs.srcDir(layout.buildDirectory.dir("iroh/native"))
 }

@@ -1,0 +1,6 @@
+<!-- For Google Play: no installing, no calendar, and one reason to keep a talk going. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <service android:name="com.taskmaster.localvoice.VoiceService" android:exported="false" android:foregroundServiceType="microphone" />
+  </application>
+</manifest>

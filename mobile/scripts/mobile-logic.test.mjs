@@ -1996,3 +1996,37 @@ test("AFK Mode goes over whichever road there is", async () => {
   await new TaskmasterClient(machine, fetchImpl).setAfk("tester", true);
   assert.deepEqual(asked, [["http://127.0.0.1:9/api/bots/tester/afk", "POST", '{"on":true}']]);
 });
+
+const { demoClient, DEMO } = await import("../src/transport/demo.ts");
+const { sendReport } = await import("../src/play.ts");
+const { policy } = await import("../src/privacy.ts");
+
+test("the sample computer answers without a network and says that it is a sample", async () => {
+  const client = demoClient(DEMO);
+  const { bots, sessions, online } = await client.workspace();
+  assert.equal(online, true);
+  assert.ok(bots.length > 3 && sessions.some((s) => s.status === "needs_human"));
+  const real = Date.now;
+  try {
+    const begun = await client.startComputerSession({ task: "Water the plants", bot_id: "scout-bot" });
+    assert.equal(begun.status, "running");
+    Date.now = () => real() + 30_000;
+    const done = await client.getComputerSession(begun.id);
+    assert.equal(done.status, "done");
+    assert.match(done.final_reply, /sample answer/);
+  } finally {
+    Date.now = real;
+  }
+  await assert.rejects(client.createRoutine({}), /This is a sample/);
+  assert.equal(await client.appOffer(), null);
+});
+
+test("a report needs a reason, and a build without an address refuses it", async () => {
+  await assert.rejects(sendReport({ text: "x" }, async () => {}), /Choose what is wrong/);
+  await assert.rejects(sendReport({ reason: "Hateful", text: "x" }, async () => {}), /no address/);
+});
+
+test("only the app from the person's own computer speaks of the calendar", () => {
+  assert.match(JSON.stringify(policy("", false)), /Calendar/);
+  assert.doesNotMatch(JSON.stringify(policy("", true)), /Calendar/);
+});

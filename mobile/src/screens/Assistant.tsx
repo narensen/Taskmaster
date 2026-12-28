@@ -8,6 +8,7 @@ import { getLocalVoiceNative } from "../../modules/taskmaster-local-voice";
 import { VoiceTasks, taskReport } from "../voice/tasks";
 import { phoneCommand } from "../voice/assistant";
 import type { ThemePalette } from "../theme";
+import { PLAY } from "../play";
 import type { TaskmasterClient } from "../transport/client";
 import type { BotSummary, ComputerSessionSummary } from "../types";
 
@@ -217,16 +218,17 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
           const at = await native.nextAlarm();
           answer = at ? "Next alarm " + date(at) : "No upcoming alarm reported by Android.";
         } else {
-          const permission = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.READ_CALENDAR);
+          // The app from Google Play never reads the calendar.
+          const permission = PLAY ? "granted" : await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.READ_CALENDAR);
           if (permission !== "granted") throw new Error("Calendar access is off. No events were read.");
-          const events = await native.agenda();
+          const events = PLAY ? [] : await native.agenda();
           const alarm = await native.nextAlarm();
           const list = await reminders();
           answer = [
             alarm && "Next alarm " + date(alarm),
             ...events.map(e => (e.allDay ? "All day" : date(e.at)) + ", " + e.title),
             ...list.slice(0, 3).map(r => "Reminder " + date(r.at) + ", " + r.label),
-          ].filter(Boolean).join(". ") || "No calendar events in the next 24 hours, alarms or reminders.";
+          ].filter(Boolean).join(". ") || (PLAY ? "No alarms or reminders." : "No calendar events in the next 24 hours, alarms or reminders.");
         }
       } else if (command) {
         throw new Error("Install the Android build to access Clock and Calendar.");
@@ -303,7 +305,7 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
         {!history.length && <Text style={{ color: theme.muted, fontSize: 15, lineHeight: 22 }}>{talkTo?.working
           ? talkTo.bot.name + " is working. Ask how it goes, change something, or talk about anything else."
           : client
-          ? "Questions and recent work go to your computer. Your day stays private unless you share it."
+          ? PLAY ? "Questions and recent work go to your computer." : "Questions and recent work go to your computer. Your day stays private unless you share it."
           : "Alarms and reminders work on this phone. Pair your computer for chat."}</Text>}
         {live && <Pressable accessibilityRole="button" accessibilityLabel="Interrupt reply" onPress={interrupt}
           style={{flexDirection:"row", gap:6, height:88, alignItems:"center", justifyContent:"center"}}>
@@ -312,7 +314,7 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
         </Pressable>}
         {client && !history.length && <Text style={{color:theme.ink,fontSize:18,lineHeight:26}}>“Review my latest changes for bugs”{"\n"}“Ask Scout to research train routes”{"\n"}“How is it going?”</Text>}
         {live && !history.length && <Text style={{color:theme.muted}}>Listening continues with the screen locked. End voice here or from the notification.</Text>}
-        {client && button(shareDay ? "Stop sharing my day" : "Share my day with the model", () => {
+        {client && !PLAY && button(shareDay ? "Stop sharing my day" : "Share my day with the model", () => {
           if (shareDay) {
             generation.current++;
             dialogue.current = [];

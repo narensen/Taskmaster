@@ -22,6 +22,10 @@ declare global {
       nativeVoice?: boolean;
       /** The app can forget computers when the page asks. */
       forgets?: boolean;
+      /** The app takes reports about replies. */
+      reports?: boolean;
+      /** The app came from Google Play, which has no calendar in it. */
+      play?: boolean;
       active: string;
       hosts: Host[];
       /** Optional conversation to open at boot, exact session id preserved. */

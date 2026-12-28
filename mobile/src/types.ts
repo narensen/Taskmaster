@@ -12,6 +12,8 @@ export interface PhoneRoad {
 export interface MachineProfile {
   id: string;
   name: string;
+  /** The sample that lives in the app. It stands for no computer. */
+  demo?: boolean;
   role: MachineRole;
   /** Direct LAN URL, e.g. http://192.168.1.42:8737 */
   directUrl?: string;

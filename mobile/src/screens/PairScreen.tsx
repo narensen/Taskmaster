@@ -17,6 +17,9 @@ import { normalizeBaseUrl, parsePairingUri, redactPairingInput } from "../store/
 import { PairScene } from "../components/Scene";
 import { Assistant } from "./Assistant";
 import { TaskmasterClient } from "../transport/client";
+import { DEMO } from "../transport/demo";
+import { PLAY } from "../play";
+import { PrivacyScreen } from "./PrivacyScreen";
 
 interface PairScreenProps {
   theme: ThemePalette;
@@ -32,6 +35,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
   const [byHand, setByHand] = useState(false);
   const claimed = useRef(false);
   const [assistant, setAssistant] = useState<"assistant">();
+  const [privacy, setPrivacy] = useState(false);
   const [pasteInput, setPasteInput] = useState(initialLink ?? "");
   const [name, setName] = useState("My computer");
   const [role, setRole] = useState<MachineRole>("laptop");
@@ -262,7 +266,13 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       {!manual && !scanning && !busy && !onCancel && Platform.OS === "android" && (
         <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface }]} onPress={() => setAssistant("assistant")}>
           <Text style={{ color: theme.ink, fontSize: 17, fontWeight: "600" }}>Start voice mode</Text>
-          <Text style={{ color: theme.muted, fontSize: 15 }}>Alarms, reminders and calendar without pairing</Text>
+          <Text style={{ color: theme.muted, fontSize: 15 }}>{PLAY ? "Alarms and reminders without pairing" : "Alarms, reminders and calendar without pairing"}</Text>
+        </Pressable>
+      )}
+      {!manual && !scanning && !busy && !onCancel && (
+        <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface }]} onPress={() => onPaired(DEMO)}>
+          <Text style={{ color: theme.ink, fontSize: 17, fontWeight: "600" }}>Look around first</Text>
+          <Text style={{ color: theme.muted, fontSize: 15 }}>Sample bots and chats, no computer needed</Text>
         </Pressable>
       )}
       {manual && <>
@@ -427,6 +437,10 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         )}
       </Pressable>
       </>}
+      {!scanning && <Pressable accessibilityRole="button" onPress={() => setPrivacy(true)}>
+        <Text style={{ color: theme.muted, fontSize: 15, textAlign: "center", paddingVertical: 8 }}>Privacy</Text>
+      </Pressable>}
+      {privacy && <PrivacyScreen theme={theme} close={() => setPrivacy(false)} />}
     </ScrollView>
   );
 }

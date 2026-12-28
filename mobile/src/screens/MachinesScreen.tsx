@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Pressable, Text, Notice } from "../components/UI";
-import { Alert, RefreshControl, ScrollView, StyleSheet, View } from "react-native";
+import { RefreshControl, ScrollView, StyleSheet, View } from "react-native";
 import type { ThemePalette } from "../theme";
 import type {
   AcpAgentInfo,
@@ -10,6 +10,7 @@ import type {
 } from "../types";
 import type { TaskmasterClient } from "../transport/client";
 import { isRoad } from "../transport/road";
+import { Laptop, hueOf } from "../components/Scene";
 
 interface MachinesScreenProps {
   theme: ThemePalette;
@@ -19,6 +20,7 @@ interface MachinesScreenProps {
   projects: ProjectSummary[];
   onSelectMachine: (id: string) => void;
   onSelectProject: (path: string) => void;
+  /** One computer, or "all". The question comes from there. */
   onRemoveMachine: (id: string) => void;
   onAddMachine: () => void;
   onRefreshAll: () => Promise<void>;
@@ -32,6 +34,10 @@ function tierBadge(machine: MachineProfile): string {
   if (machine.tier === "realtime") return "Realtime";
   if (machine.tier === "relay") return "Cloud queue";
   return "Offline";
+}
+
+function hostOf(url?: string | null): string {
+  return url?.replace(/^https?:\/\//i, "").replace(/\/$/, "") ?? "";
 }
 
 export function MachinesScreen({
@@ -66,6 +72,11 @@ export function MachinesScreen({
     };
   }, [client, activeMachineId]);
 
+  const ready = [
+    ...acpAgents.filter((a) => a.installed).map((a) => ({ key: "a" + a.id, name: a.name, detail: "", kind: "Agent" })),
+    ...nativeProviders.filter((p) => p.local || p.has_key).map((p) => ({ key: "p" + p.id, name: p.name, detail: p.default_model || "", kind: p.local ? "On the computer" : "Online" })),
+  ];
+
   async function handleRefresh() {
     if (refreshing) return;
     setRefreshing(true);
@@ -88,9 +99,9 @@ export function MachinesScreen({
       }
     >
       <View style={styles.sectionHeader}>
-        <Text style={[styles.sectionTitle, { color: theme.ink }]}>Paired computers</Text>
-        <Pressable accessibilityLabel="Pair a computer" onPress={onAddMachine} style={[styles.smallBtn, { borderColor: theme.line }]}>
-          <Text style={[styles.smallBtnText, { color: theme.ink }]}>+ Pair</Text>
+        <Text accessibilityRole="header" style={[styles.heading, { color: theme.ink }]}>Paired computers</Text>
+        <Pressable accessibilityLabel="Pair a computer" onPress={onAddMachine} style={[styles.pill, { backgroundColor: theme.accentBg }]}>
+          <Text style={[styles.pillText, { color: theme.accentInk }]}>Pair</Text>
         </Pressable>
       </View>
 
@@ -99,55 +110,49 @@ export function MachinesScreen({
 
       {machines.map((m) => {
         const active = m.id === activeMachineId;
+        const hue = hueOf(m.id);
         return (
-          <View key={m.id} style={[styles.card, {
-            backgroundColor: theme.surface, borderColor: active ? theme.ink : theme.line,
-          }]}>
-            <Pressable accessibilityState={{ selected: active }} onPress={() => onSelectMachine(m.id)}>
-              <View style={styles.rowBetween}>
-                <View style={styles.titleCluster}>
-                  <Text style={[styles.cardTitle, { color: theme.ink }]}>{m.name}</Text>
-                  <Text style={[styles.rolePill, { color: theme.muted, borderColor: theme.line }]}>
-                    {m.role === "oracle-vm" ? "Oracle VM" : m.role === "vmware" ? "VMware guest" : m.role}
-                  </Text>
+          <View key={m.id} style={[styles.card, { backgroundColor: theme.surface, borderColor: active ? hue : theme.surface }]}>
+            <Pressable accessibilityState={{ selected: active }} onPress={() => onSelectMachine(m.id)} style={styles.machine}>
+              <View style={[styles.picture, { backgroundColor: hue + "2E" }]}><Laptop size={58} colour={hue} awake={m.online} /></View>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={[styles.cardTitle, { color: theme.ink }]}>{m.name}</Text>
+                <View style={styles.state}>
+                  <View style={[styles.dot, { backgroundColor: m.online ? "#2FAE78" : theme.muted }]} />
+                  <Text style={{ flexShrink: 1, color: theme.muted, fontSize: 15 }}>{tierBadge(m)}</Text>
                 </View>
-                <Text style={[styles.monoMuted, { color: theme.muted }]}>{tierBadge(m)}</Text>
+                <Text style={{ color: theme.muted, fontSize: 14 }} numberOfLines={2}>
+                  {isRoad(m.activeEndpoint) ? (m.way === "relay" ? "Through a relay that can’t read it" : m.way ? "Straight to this phone" : "Works on any network") : hostOf(m.activeEndpoint || m.tailscaleUrl || m.directUrl) || (m.supabaseUrl ? "Through your cloud" : m.road ? "Works on any network" : "No address")}
+                </Text>
               </View>
-              <Text style={[styles.endpoint, { color: theme.muted }]} numberOfLines={1}>
-                {(isRoad(m.activeEndpoint) ? (m.way === "relay" ? "Through a relay that can't read it" : m.way ? "Straight to this phone" : "Works on any network") : m.activeEndpoint) || m.tailscaleUrl || m.directUrl || m.supabaseUrl || "No endpoint"}
-              </Text>
             </Pressable>
             <View style={styles.cardFooter}>
               {active ? (
-                <Text style={[styles.activeTag, { color: theme.ink }]}>Active computer</Text>
+                <Text style={[styles.activeTag, { color: theme.ink }]}>In use now</Text>
               ) : (
-                <Pressable accessibilityLabel={`Switch to ${m.name}`} onPress={() => onSelectMachine(m.id)}>
-                  <Text style={[styles.activeTag, { color: theme.ink }]}>Switch</Text>
+                <Pressable accessibilityLabel={`Switch to ${m.name}`} onPress={() => onSelectMachine(m.id)} style={[styles.pill, { backgroundColor: theme.accentSoft }]}>
+                  <Text style={[styles.pillText, { color: theme.ink }]}>Switch</Text>
                 </Pressable>
               )}
-              {machines.length > 1 ? (
-                <Pressable accessibilityLabel={`Remove ${m.name}`} onPress={() => Alert.alert(
-                  `Remove ${m.name}?`,
-                  "You’ll need to pair again to use this computer on this phone.",
-                  [
-                    { text: "Cancel", style: "cancel" },
-                    { text: "Remove", style: "destructive", onPress: () => onRemoveMachine(m.id) },
-                  ],
-                )}>
-                  <Text style={{ color: theme.ink, fontSize: 12 }}>Remove</Text>
-                </Pressable>
-              ) : null}
+              <Pressable accessibilityLabel={`Remove ${m.name}`} onPress={() => onRemoveMachine(m.id)} style={{ paddingHorizontal: 8 }}>
+                <Text style={[styles.pillText, { color: theme.danger }]}>Remove</Text>
+              </Pressable>
             </View>
           </View>
         );
       })}
+      {machines.length > 1 && (
+        <Pressable onPress={() => onRemoveMachine("all")} style={{ alignItems: "center" }}>
+          <Text style={[styles.pillText, { color: theme.danger }]}>Remove all {machines.length} computers</Text>
+        </Pressable>
+      )}
 
       <View style={styles.sectionHeader}>
         <Text style={[styles.sectionTitle, { color: theme.ink }]}>
           Projects ({projects.length})
         </Text>
       </View>
-      <View style={[styles.listBox, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+      <View style={[styles.listBox, { backgroundColor: theme.surface }]}>
         {projects.length === 0 ? (
           <Text style={[styles.emptyLine, { color: theme.muted }]}>
             No projects found. Open a project on your computer, then pull to refresh.
@@ -166,15 +171,15 @@ export function MachinesScreen({
               >
                 <View style={{ flex: 1 }}>
                   <Text style={[styles.projectName, { color: theme.ink }]}>
-                    {selected ? "● " : ""}
                     {p.name}
                   </Text>
-                  <Text style={[styles.monoMuted, { color: theme.muted }]} numberOfLines={1}>
+                  <Text style={[styles.small, { color: theme.muted }]} numberOfLines={1}>
                     {p.path}
                   </Text>
                 </View>
+                {selected && <Text style={{ color: theme.accent, fontSize: 14, fontWeight: "600" }}>Open</Text>}
                 {p.active_runs && p.active_runs > 0 ? (
-                  <Text style={[styles.activeBadge, { color: theme.ink, borderColor: theme.ink }]}>
+                  <Text style={[styles.activeBadge, { color: theme.ink, backgroundColor: theme.accentSoft }]}>
                     {p.active_runs} active
                   </Text>
                 ) : null}
@@ -184,56 +189,17 @@ export function MachinesScreen({
         )}
       </View>
 
-      {acpAgents.length > 0 ? (
+      {ready.length > 0 ? (
         <>
-          <Text style={[styles.sectionTitle, { color: theme.ink, marginTop: 6 }]}>
-            ACP Agents ({acpAgents.filter((a) => a.installed).length}/{acpAgents.length} installed)
-          </Text>
-          <View style={[styles.listBox, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-            {acpAgents.map((agent) => (
-              <View key={agent.id} style={[styles.projectRow, { borderBottomColor: theme.line }]}>
+          <Text accessibilityRole="header" style={[styles.sectionTitle, { color: theme.ink, marginTop: 10 }]}>Ready on this computer</Text>
+          <View style={[styles.listBox, { backgroundColor: theme.surface }]}>
+            {ready.map((r) => (
+              <View key={r.key} style={[styles.projectRow, { borderBottomColor: theme.line }]}>
                 <View style={{ flex: 1 }}>
-                  <Text style={[styles.projectName, { color: theme.ink }]}>{agent.name}</Text>
-                  <Text style={[styles.monoMuted, { color: theme.muted }]}>{agent.binary}</Text>
+                  <Text style={[styles.projectName, { color: theme.ink }]}>{r.name}</Text>
+                  {r.detail ? <Text style={{ color: theme.muted, fontSize: 14 }} numberOfLines={1}>{r.detail}</Text> : null}
                 </View>
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: "600",
-                    color: agent.installed ? theme.ink : theme.muted,
-                  }}
-                >
-                  {agent.installed ? "Ready" : "Not installed"}
-                </Text>
-              </View>
-            ))}
-          </View>
-        </>
-      ) : null}
-
-      {nativeProviders.length > 0 ? (
-        <>
-          <Text style={[styles.sectionTitle, { color: theme.ink, marginTop: 6 }]}>
-            Providers and local models
-          </Text>
-          <View style={[styles.listBox, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-            {nativeProviders.slice(0, 8).map((p) => (
-              <View key={p.id} style={[styles.projectRow, { borderBottomColor: theme.line }]}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.projectName, { color: theme.ink }]}>{p.name}</Text>
-                  <Text style={[styles.monoMuted, { color: theme.muted }]} numberOfLines={1}>
-                    {p.default_model || p.base_url}
-                  </Text>
-                </View>
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: "600",
-                    color: p.local || p.has_key ? theme.ink : theme.muted,
-                  }}
-                >
-                  {p.local ? "Local" : p.has_key ? "Key set" : "No key"}
-                </Text>
+                <Text style={{ fontSize: 14, color: theme.muted }}>{r.kind}</Text>
               </View>
             ))}
           </View>
@@ -244,45 +210,24 @@ export function MachinesScreen({
 }
 
 const styles = StyleSheet.create({
-  container: { padding: 14, gap: 12, paddingBottom: 32 },
-  sectionHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  sectionTitle: { flexShrink: 1, fontSize: 16, fontWeight: "700" },
-  smallBtn: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 5 },
-  smallBtnText: { fontSize: 12, fontWeight: "600" },
-  card: { borderWidth: 1, borderRadius: 12, padding: 12, gap: 6 },
-  rowBetween: { gap: 4, marginBottom: 4 },
-  titleCluster: { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" },
-  cardTitle: { flexShrink: 1, fontSize: 16, fontWeight: "700" },
-  rolePill: {
-    fontSize: 10,
-    fontWeight: "600",
-    borderWidth: 1,
-    borderRadius: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    textTransform: "uppercase",
-  },
-  monoMuted: { fontSize: 13, fontFamily: "monospace" },
-  endpoint: { fontSize: 12, fontFamily: "monospace" },
-  cardFooter: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginTop: 4 },
-  activeTag: { fontSize: 12, fontWeight: "600" },
-  listBox: { borderWidth: 1, borderRadius: 12, overflow: "hidden" },
-  emptyLine: { padding: 14, fontSize: 13 },
-  projectRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    padding: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 10,
-  },
-  projectName: { fontSize: 13, fontWeight: "600" },
-  activeBadge: {
-    fontSize: 11,
-    fontWeight: "600",
-    borderWidth: 1,
-    borderRadius: 6,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
+  container: { padding: 16, gap: 14, paddingBottom: 40 },
+  sectionHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12, marginTop: 6 },
+  heading: { flexShrink: 1, fontSize: 24, fontWeight: "700", letterSpacing: -0.4 },
+  sectionTitle: { flexShrink: 1, fontSize: 18, fontWeight: "700" },
+  pill: { minHeight: 44, borderRadius: 22, paddingHorizontal: 20, alignItems: "center" },
+  pillText: { fontSize: 15, fontWeight: "600" },
+  card: { borderWidth: 2, borderRadius: 26, padding: 14, gap: 10 },
+  machine: { flexDirection: "row", alignItems: "center", gap: 14 },
+  picture: { width: 78, height: 70, borderRadius: 20, alignItems: "center", justifyContent: "center" },
+  state: { flexDirection: "row", alignItems: "center", gap: 7 },
+  dot: { width: 9, height: 9, borderRadius: 5 },
+  cardTitle: { flexShrink: 1, fontSize: 18, fontWeight: "700" },
+  small: { fontSize: 14 },
+  cardFooter: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  activeTag: { fontSize: 15, fontWeight: "600" },
+  listBox: { borderRadius: 24, overflow: "hidden" },
+  emptyLine: { padding: 16, fontSize: 15, lineHeight: 21 },
+  projectRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, gap: 10 },
+  projectName: { fontSize: 16, fontWeight: "600" },
+  activeBadge: { fontSize: 13, fontWeight: "600", borderRadius: 12, overflow: "hidden", paddingHorizontal: 10, paddingVertical: 4 },
 });

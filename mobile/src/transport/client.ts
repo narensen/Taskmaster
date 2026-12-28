@@ -2050,13 +2050,13 @@ export class TaskmasterClient {
     return { close: () => { clearTimeout(timer); controller.abort(); } };
   }
 
-  subscribeDesktop(onFrame: (frame: ComputerScreenSnapshot) => void, onStop: () => void): StreamSubscription {
+  subscribeDesktop(onFrame: (frame: ComputerScreenSnapshot) => void, onStop: () => void, session?: string): StreamSubscription {
     const controller = new AbortController();
     const signal = controller.signal;
     const base = this.directBase();
     const run = async () => {
       while (!signal.aborted && base && this.canDirect()) {
-        const response = await this.fetchStream(base + "/api/computer/screen/stream", {
+        const response = await this.fetchStream(base + "/api/computer/screen/stream" + (session ? "?session_id=" + encodeURIComponent(session) : ""), {
           headers: this.directHeaders({Accept: "application/x-ndjson"}), signal,
         });
         if (!response.ok || !response.body) return;
@@ -2094,7 +2094,9 @@ export class TaskmasterClient {
 
   async captureComputerScreen(
     source: "desktop" | "chrome" = "desktop",
-    since?: string
+    since?: string,
+    /** Whose computer: the bot's of this chat. Without it, the one the computer is set to. */
+    session?: string
   ): Promise<ComputerScreenSnapshot> {
     return this.withAutoFallback<ComputerScreenSnapshot>(
       async () => {
@@ -2120,7 +2122,7 @@ export class TaskmasterClient {
           unchanged?: boolean;
         }>("/api/computer/screen", {
           method: "POST",
-          body: { compact: true, ...(since ? { since_hash: since } : {}) },
+          body: { compact: true, ...(since ? { since_hash: since } : {}), ...(session ? { session_id: session, watch: true } : {}) },
         });
         return {
           source: "desktop",
@@ -2134,6 +2136,7 @@ export class TaskmasterClient {
       async () => {
         const payload: Record<string, unknown> = { source };
         if (since) payload.since_hash = since;
+        if (session) payload.session_id = session;
         const res = await this.sendRelayCommand<{
           source?: string;
           mime?: string;

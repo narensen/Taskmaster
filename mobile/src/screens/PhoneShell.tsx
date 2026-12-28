@@ -181,6 +181,7 @@ export function PhoneShell({
   // Keep credentials in the native client. A token refresh must not remount chat.
   const hosts = JSON.stringify({
     nativeVoice: true,
+    forgets: true,
     active: client.profile.id,
     hosts: machines.map((m) => ({
       id: m.id,
@@ -237,7 +238,7 @@ export function PhoneShell({
       desktop.current?.stream.close();
       const watch = args[0];
       desktop.current = {id: watch, stream: api.subscribeDesktop(
-        frame => replyFrame(watch, frame), () => replyFrame(watch, null),
+        frame => replyFrame(watch, frame), () => replyFrame(watch, null), typeof args[1] === "string" ? args[1] : undefined,
       )};
     } else if (name === "stopDesktop") {
       if (desktop.current?.id === args[0]) {
@@ -285,6 +286,7 @@ export function PhoneShell({
       [
         "pair",
         "switch",
+        "forget",
         "devices",
         "menu",
         "assistant",

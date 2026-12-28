@@ -762,24 +762,25 @@ test("relay resumes the guarded run by ID and failed lists do not look empty", a
   await assert.rejects(client.listApprovals(), /load approvals/);
 });
 
-test("phone palettes stay neutral with high contrast body and secondary text", async () => {
+test("phone palettes keep words legible on every surface", async () => {
   const { themeForScheme } = await import("../src/theme.ts");
+  const luminance = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((at) => {
+      const n = parseInt(hex.slice(at, at + 2), 16) / 255;
+      return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.05 + 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
   for (const scheme of ["dark", "light"]) {
     const theme = themeForScheme(scheme);
     assert.equal(theme.mode, scheme);
-    for (const [key, value] of Object.entries(theme)) {
-      if (key !== "mode") assert.match(value, /^#([\da-f]{2})\1\1$/i, key);
-    }
-    const luminance = (hex) => {
-      const n = parseInt(hex.slice(1, 3), 16) / 255;
-      return 0.05 + (n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4);
+    const reads = (fore, back) => {
+      const ratio = luminance(theme[fore]) / luminance(theme[back]);
+      assert.ok(Math.max(ratio, 1 / ratio) >= 4.5, `${scheme} ${fore} on ${back}`);
     };
-    for (const fore of [theme.ink, theme.muted]) {
-      for (const back of [theme.bg, theme.surface, theme.surfaceElevated]) {
-        const ratio = luminance(fore) / luminance(back);
-        assert.ok(Math.max(ratio, 1 / ratio) >= 4.5);
-      }
-    }
+    for (const fore of ["ink", "muted", "accent", "danger"]) for (const back of ["bg", "surface", "surfaceElevated"]) reads(fore, back);
+    reads("accentInk", "accentBg");
+    reads("ink", "accentSoft");
   }
 });
 

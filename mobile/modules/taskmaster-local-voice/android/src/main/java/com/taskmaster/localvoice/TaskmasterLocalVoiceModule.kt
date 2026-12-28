@@ -111,6 +111,17 @@ class TaskmasterLocalVoiceModule : Module() {
       context.startActivity(page.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
+    // The app keeps clear of Android's own bar at the bottom, so that bar shows a colour, and black if nobody says which.
+    AsyncFunction("barColour") { hex: String, darkIcons: Boolean ->
+      appContext.currentActivity?.window?.let { window ->
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = android.graphics.Color.parseColor(hex)
+        if (android.os.Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
+        androidx.core.view.WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightNavigationBars = darkIcons
+      }
+      Unit
+    }.runOnQueue(Queues.MAIN)
+
     AsyncFunction("appBuild") { Updates.build(requireNotNull(appContext.reactContext)) }
     AsyncFunction("readPage") { Updates.readPage(requireNotNull(appContext.reactContext)) }
     AsyncFunction("dropPage") { Updates.dropPage(requireNotNull(appContext.reactContext)) }

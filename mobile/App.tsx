@@ -56,12 +56,20 @@ export default function App() {
   // The bots page paints its own sky. The bars around it take the same colours, and give them back on other screens.
   const [tint, setTint] = useState<{ top: string; bottom: string } | null>(null);
   const top = tint?.top ?? theme.bg;
+  const bottom = tint?.bottom ?? theme.bg;
+  // Android's own bar carries on where the app ends. Said again when the app comes back, as another window may have changed it.
+  useEffect(() => {
+    const paint = () => void localVoice?.barColour?.(bottom, theme.mode === "light").catch(() => {});
+    paint();
+    const sub = AppState.addEventListener("change", (state) => { if (state === "active") paint(); });
+    return () => sub.remove();
+  }, [bottom, theme.mode]);
   return (
     <SafeAreaProvider>
       <Typography>
         <SafeAreaView edges={["top", "left", "right"]} style={[ui.flex, { backgroundColor: top }]}>
           <StatusBar backgroundColor={top} style={theme.mode === "dark" ? "light" : "dark"} />
-          <SafeAreaView edges={["bottom"]} style={[ui.flex, { backgroundColor: tint?.bottom ?? theme.bg }]}>
+          <SafeAreaView edges={["bottom"]} style={[ui.flex, { backgroundColor: bottom }]}>
             <KeyboardAvoidingView style={ui.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
               <Devices theme={theme} onTint={setTint} />
             </KeyboardAvoidingView>
@@ -196,8 +204,17 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
     switchProject={(path) => select(machines.map((m) => m === active ? { ...m, activeProject: path } : m), active.id)}
     onSession={onSession} onTint={onTint}
     remove={(id) => {
-      const next = machines.filter((m) => m.id !== id);
-      select(next, id === active.id ? next[0]?.id ?? null : active.id);
+      const all = id === "all";
+      const one = machines.find((m) => m.id === id);
+      if (!all && !one) return;
+      Alert.alert(all ? `Remove all ${machines.length} computers?` : `Remove ${one!.name}?`,
+        "Your bots and chats stay on the computer. To use it from this phone again, pair it again.", [
+          { text: "Cancel", style: "cancel" },
+          { text: "Remove", style: "destructive", onPress: () => {
+            const next = all ? [] : machinesRef.current.filter((m) => m.id !== id);
+            select(next, id === activeIdRef.current || all ? next[0]?.id ?? null : activeIdRef.current);
+          } },
+        ]);
     }} />;
 }
 
@@ -409,6 +426,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   function phoneAction(action: string, id?: string) {
     if (action === "pair") add();
     if (action === "switch" && id && machines.some(m => m.id === id)) switchMachine(id);
+    if (action === "forget" && id) remove(id);
     if (action === "menu") setMenu(true);
     if (action === "devices") navigate("Devices");
     if (action === "persona" || action === "assistant") { setTalkTo(undefined); setAssistant(action); }

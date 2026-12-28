@@ -2307,6 +2307,11 @@ fn relay_screen_body(payload: &Value) -> Value {
     if let Some(since_hash) = payload.get("since_hash").and_then(Value::as_str) {
         body["since_hash"] = json!(since_hash);
     }
+    // The computer of the bot in this chat. A phone from before asked without it.
+    if let Some(session) = payload.get("session_id").and_then(Value::as_str) {
+        body["session_id"] = json!(session);
+        body["watch"] = json!(true);
+    }
     body
 }
 

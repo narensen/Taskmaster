@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
-  Image,
   Linking,
   Platform,
   ScrollView,
@@ -15,6 +14,7 @@ import { scanOffer } from "../store/machineLogic";
 import type { ThemePalette } from "../theme";
 import type { MachineProfile, MachineRole, PhoneRoad } from "../types";
 import { normalizeBaseUrl, parsePairingUri, redactPairingInput } from "../store/machines";
+import { PairScene } from "../components/Scene";
 import { Assistant } from "./Assistant";
 import { TaskmasterClient } from "../transport/client";
 
@@ -29,11 +29,12 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
   const [permission, requestPermission] = useCameraPermissions();
   const [scanning, setScanning] = useState(false);
   const [manual, setManual] = useState(Boolean(initialLink));
+  const [byHand, setByHand] = useState(false);
   const claimed = useRef(false);
   const [assistant, setAssistant] = useState<"assistant">();
   const [pasteInput, setPasteInput] = useState(initialLink ?? "");
-  const [name, setName] = useState("Oracle ARM64 VM");
-  const [role, setRole] = useState<MachineRole>("oracle-vm");
+  const [name, setName] = useState("My computer");
+  const [role, setRole] = useState<MachineRole>("laptop");
   const [directUrl, setDirectUrl] = useState("");
   const [tailscaleUrl, setTailscaleUrl] = useState("");
   const [code, setCode] = useState("");
@@ -207,6 +208,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
     }
   }
 
+  const linked = Boolean(road || supabaseMachineId || directUrl || tailscaleUrl);
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.bg }}
@@ -214,30 +216,35 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       keyboardShouldPersistTaps="handled"
     >
       {assistant && <Assistant autoListen theme={theme} context={() => ""} close={() => setAssistant(undefined)} />}
-      {!scanning && <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 18 }}>
-        <Image source={require("../../assets/icon.png")} style={{ width: 46, height: 46, borderRadius: 14 }} />
-        <Text style={{ color: theme.ink, fontSize: 21, fontWeight: "600" }}>Taskmaster</Text>
-      </View>}
-      <View style={styles.headerRow}>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: theme.ink }]}>Pair your computer</Text>
-          <Text style={[styles.subtitle, { color: theme.muted }]}>
-            Open Connect in Taskmaster on your computer and create a pairing QR code.
-          </Text>
+      {scanning ? (
+        <View style={styles.camera}>
+          <CameraView style={StyleSheet.absoluteFill} facing="back"
+            barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+            onMountError={() => { setScanning(false); setError("Camera unavailable. Use a pairing link below."); }}
+            onBarcodeScanned={({ data }) => void scan(data)} />
+          <View pointerEvents="none" style={styles.finder} />
         </View>
+      ) : <PairScene theme={theme} />}
+      <View style={styles.headerRow}>
+        <Text accessibilityRole="header" style={[styles.title, { color: theme.ink }]}>
+          {scanning ? "Point at the QR code" : onCancel ? "Pair another computer" : "Your bots, on your phone"}
+        </Text>
         {onCancel ? (
-          <Pressable onPress={onCancel} style={[styles.cancelBtn, { borderColor: theme.line }]}>
-            <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>Close</Text>
+          <Pressable onPress={onCancel} style={[styles.pill, { backgroundColor: theme.surfaceElevated }]}>
+            <Text style={{ color: theme.ink, fontSize: 15, fontWeight: "600" }}>Close</Text>
           </Pressable>
         ) : null}
       </View>
 
-      {scanning && (
-        <CameraView style={{ width: "100%", aspectRatio: 1 }} facing="back"
-          barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
-          onMountError={() => { setScanning(false); setError("Camera unavailable. Use a pairing link below."); }}
-          onBarcodeScanned={({ data }) => void scan(data)} />
-      )}
+      {!scanning && ["Open Taskmaster on your computer.", "Go to Settings, then Devices, and create a pairing QR code.", "Scan it here."].map((step, i) => (
+        <View key={step} style={styles.step}>
+          <View style={[styles.number, { backgroundColor: theme.accentSoft }]}>
+            <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "700" }}>{i + 1}</Text>
+          </View>
+          <Text style={{ flex: 1, color: theme.ink, fontSize: 16, lineHeight: 23 }}>{step}</Text>
+        </View>
+      ))}
+
       <Pressable accessibilityRole="button" disabled={busy}
         onPress={() => scanning ? setScanning(false) : void openScanner()}
         style={[styles.primaryBtn, { backgroundColor: theme.accentBg }]}>
@@ -245,44 +252,44 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
           {busy ? "Pairing…" : scanning ? "Cancel scan" : "Scan QR code"}
         </Text>
       </Pressable>
-      {error && !manual && <Text accessibilityRole="alert" style={{ color: theme.ink }}>{error}</Text>}
+      {error && !manual && <Text accessibilityRole="alert" style={[styles.error, { color: theme.danger }]}>{error}</Text>}
       {permission?.canAskAgain === false && !permission.granted &&
-        <Pressable onPress={() => void Linking.openSettings()}><Text style={{ color: theme.ink }}>Open camera settings</Text></Pressable>}
-      {!scanning && !busy && <Pressable accessibilityRole="button" style={styles.primaryBtn}
+        <Pressable onPress={() => void Linking.openSettings()}><Text style={[styles.quiet, { color: theme.accent }]}>Open camera settings</Text></Pressable>}
+      {!scanning && !busy && <Pressable accessibilityRole="button"
         onPress={() => { setManual(!manual); setError(null); }}>
-        <Text style={{ color: theme.ink }}>{manual ? "Hide manual setup" : "Use a link or enter details"}</Text>
+        <Text style={[styles.quiet, { color: theme.accent }]}>{manual ? "Hide the link" : "Use a pairing link instead"}</Text>
       </Pressable>}
       {!manual && !scanning && !busy && !onCancel && Platform.OS === "android" && (
-        <View style={{ gap: 12 }}>
-        <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]} onPress={() => setAssistant("assistant")}>
-          <Text style={{ color: theme.ink, fontSize: 16, fontWeight: "600" }}>Start voice mode</Text>
-          <Text style={{ color: theme.muted }}>Alarms, reminders and calendar without pairing</Text>
+        <Pressable accessibilityRole="button" style={[styles.section, { backgroundColor: theme.surface }]} onPress={() => setAssistant("assistant")}>
+          <Text style={{ color: theme.ink, fontSize: 17, fontWeight: "600" }}>Start voice mode</Text>
+          <Text style={{ color: theme.muted, fontSize: 15 }}>Alarms, reminders and calendar without pairing</Text>
         </Pressable>
-        </View>
       )}
       {manual && <>
-      <View style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-        <Text style={[styles.label, { color: theme.muted }]}>
-          Pairing link
-        </Text>
+      <View style={[styles.section, { backgroundColor: theme.surface }]}>
+        <Text style={[styles.label, { color: theme.ink }]}>Pairing link</Text>
         <TextInput
           value={pasteInput}
           onChangeText={applyLink}
-          placeholder="Paste pairing link or Oracle VM JSON payload"
+          placeholder="Paste it here"
           placeholderTextColor={theme.muted}
           autoCapitalize="none"
           autoCorrect={false}
           multiline
           style={[styles.input, styles.multiline, { color: theme.ink, borderColor: theme.line }]}
         />
+        {linked && !byHand && <Text accessibilityLiveRegion="polite" style={{ color: theme.muted, fontSize: 15 }}>This link is for {name}.</Text>}
       </View>
-
+      <Pressable accessibilityRole="button" accessibilityState={{ expanded: byHand }} onPress={() => setByHand(!byHand)}>
+        <Text style={[styles.quiet, { color: theme.accent }]}>{byHand ? "Hide the details" : "Enter the details by hand"}</Text>
+      </Pressable>
+      {byHand && <>
       <View style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-        <Text style={[styles.label, { color: theme.muted }]}>Machine Name & Role</Text>
+        <Text style={[styles.label, { color: theme.ink }]}>Name</Text>
         <TextInput
           value={name}
           onChangeText={setName}
-          placeholder="e.g. Oracle ARM64 VM or ThinkPad"
+          placeholder="My laptop"
           placeholderTextColor={theme.muted}
           style={[styles.input, { color: theme.ink, borderColor: theme.line }]}
         />
@@ -296,7 +303,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
                 style={[
                   styles.roleChip,
                   {
-                    borderColor: selected ? theme.ink : theme.line,
+                    borderColor: selected ? theme.accent : theme.line,
                     backgroundColor: selected ? theme.accentBg : theme.surfaceElevated,
                   },
                 ]}
@@ -304,7 +311,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
                 <Text
                   style={{
                     color: selected ? theme.accentInk : theme.ink,
-                    fontSize: 12,
+                    fontSize: 14,
                     fontWeight: "600",
                   }}
                 >
@@ -317,11 +324,11 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       </View>
 
       <View style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-        <Text style={[styles.label, { color: theme.muted }]}>Tier 1 · Direct LAN / Tailscale</Text>
+        <Text style={[styles.label, { color: theme.ink }]}>Address</Text>
         <TextInput
           value={tailscaleUrl}
           onChangeText={setTailscaleUrl}
-          placeholder="Tailscale URL (e.g. http://100.80.12.4:8737)"
+          placeholder="Tailscale address, http://100.80.12.4:8737"
           placeholderTextColor={theme.muted}
           autoCapitalize="none"
           autoCorrect={false}
@@ -330,7 +337,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         <TextInput
           value={directUrl}
           onChangeText={setDirectUrl}
-          placeholder="LAN URL (e.g. http://192.168.1.42:8737)"
+          placeholder="Address at home, http://192.168.1.42:8737"
           placeholderTextColor={theme.muted}
           autoCapitalize="none"
           autoCorrect={false}
@@ -339,7 +346,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         <TextInput
           value={code}
           onChangeText={setCode}
-          placeholder="One-time pairing code (or leave blank if token set)"
+          placeholder="Pairing code"
           placeholderTextColor={theme.muted}
           autoCapitalize="none"
           autoCorrect={false}
@@ -348,7 +355,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         <TextInput
           value={token}
           onChangeText={setToken}
-          placeholder="Existing bearer token (optional)"
+          placeholder="Token, if you have one"
           placeholderTextColor={theme.muted}
           autoCapitalize="none"
           autoCorrect={false}
@@ -358,8 +365,8 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       </View>
 
       <View style={[styles.section, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-        <Text style={[styles.label, { color: theme.muted }]}>
-          Tier 2/3 · Supabase Cloud Relay (Optional Fallback)
+        <Text style={[styles.label, { color: theme.ink }]}>
+          Cloud, if you use it
         </Text>
         <TextInput
           value={supabaseUrl}
@@ -397,7 +404,7 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         <TextInput
           value={supabasePhoneToken}
           onChangeText={setSupabasePhoneToken}
-          placeholder="Phone relay JWT (optional)"
+          placeholder="Phone token, if you have one"
           placeholderTextColor={theme.muted}
           autoCapitalize="none"
           autoCorrect={false}
@@ -406,21 +413,17 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
         />
       </View>
 
-      {error ? (
-        <View style={[styles.errorBox, { borderColor: theme.ink }]}>
-          <Text style={{ color: theme.ink, fontSize: 13 }}>{error}</Text>
-        </View>
-      ) : null}
-
+      </>}
+      {error ? <Text accessibilityRole="alert" style={[styles.error, { color: theme.danger }]}>{error}</Text> : null}
       <Pressable
-        disabled={busy}
+        disabled={busy || !linked}
         onPress={handleConnect}
-        style={[styles.primaryBtn, { backgroundColor: theme.accentBg, opacity: busy ? 0.6 : 1 }]}
+        style={[styles.primaryBtn, { backgroundColor: theme.accentBg }]}
       >
         {busy ? (
           <ActivityIndicator color={theme.accentInk} />
         ) : (
-          <Text style={[styles.primaryBtnText, { color: theme.accentInk }]}>Connect Machine</Text>
+          <Text style={[styles.primaryBtnText, { color: theme.accentInk }]}>Connect</Text>
         )}
       </Pressable>
       </>}
@@ -429,24 +432,22 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
 }
 
 const styles = StyleSheet.create({
-  container: { padding: 22, paddingTop: 32, gap: 14, paddingBottom: 36 },
-  headerRow: { flexDirection: "row", alignItems: "flex-start", gap: 12 },
-  title: { fontSize: 28, fontWeight: "600", letterSpacing: -0.8 },
-  subtitle: { fontSize: 13, lineHeight: 18, marginTop: 4 },
-  cancelBtn: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 6 },
-  section: { borderWidth: 1, borderRadius: 12, padding: 12, gap: 10 },
-  label: { fontSize: 11, fontWeight: "600", textTransform: "uppercase", letterSpacing: 0.4 },
-  input: {
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-    fontSize: 13,
-  },
-  multiline: { minHeight: 62, textAlignVertical: "top" },
+  container: { width: "100%", maxWidth: 560, alignSelf: "center", padding: 18, gap: 14, paddingBottom: 40 },
+  camera: { width: "100%", aspectRatio: 1, borderRadius: 30, overflow: "hidden", backgroundColor: "#000000" },
+  finder: { position: "absolute", left: "18%", right: "18%", top: "18%", bottom: "18%", borderRadius: 28, borderWidth: 4, borderColor: "#FFFFFF" },
+  headerRow: { flexDirection: "row", alignItems: "center", gap: 12, marginTop: 6, marginBottom: 2 },
+  title: { flex: 1, fontSize: 28, lineHeight: 33, fontWeight: "700", letterSpacing: -0.6 },
+  pill: { minHeight: 44, borderRadius: 22, paddingHorizontal: 18 },
+  step: { flexDirection: "row", alignItems: "center", gap: 14 },
+  number: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center" },
+  section: { borderRadius: 24, padding: 16, gap: 10 },
+  label: { fontSize: 15, fontWeight: "600" },
+  input: { borderWidth: 1, borderRadius: 16, paddingHorizontal: 14, paddingVertical: 11, fontSize: 16 },
+  multiline: { minHeight: 76, textAlignVertical: "top" },
   roleRow: { flexWrap: "wrap", flexDirection: "row", gap: 8 },
-  roleChip: { flex: 1, borderWidth: 1, borderRadius: 8, paddingVertical: 8, alignItems: "center" },
-  errorBox: { borderWidth: 1, borderRadius: 10, padding: 10 },
-  primaryBtn: { borderRadius: 14, minHeight: 50, justifyContent: "center", paddingVertical: 13, alignItems: "center" },
-  primaryBtnText: { fontSize: 16, fontWeight: "700" },
+  roleChip: { borderWidth: 1, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 8, alignItems: "center" },
+  error: { fontSize: 15, lineHeight: 21 },
+  quiet: { fontSize: 16, fontWeight: "600", textAlign: "center" },
+  primaryBtn: { borderRadius: 28, minHeight: 56, justifyContent: "center", paddingVertical: 13, alignItems: "center", marginTop: 4 },
+  primaryBtnText: { fontSize: 17, fontWeight: "700" },
 });

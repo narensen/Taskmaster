@@ -847,9 +847,9 @@ export function ComputerScreen({
             ? `Chrome extension: ${extPaused ? "Paused" : "Connected"} · ${extTabs} ${extTabs === 1 ? "tab" : "tabs"}`
             : "Chrome extension: Not connected"}
         </Text>}
-        {dexter && (
+        {dexter?.installed && (
           <Text style={[ui.meta, { color: theme.muted }]}>
-            {`Dexter-1 motor: ${dexter.running ? "Running" : dexter.installed ? "Ready (auto-starts)" : "Not installed"}`}
+            {`Dexter-1 motor: ${dexter.running ? "Running" : "Ready (auto-starts)"}`}
           </Text>
         )}
         {t3Code && (

@@ -41,6 +41,8 @@ export interface TaskmasterLocalVoiceInterface {
   askBattery?(): Promise<void>;
   /** Android's page with this app's notifications. */
   notesSettings?(): Promise<void>;
+  /** The colour of Android's own bar at the bottom. Without it that bar is black. */
+  barColour?(hex: string, darkIcons: boolean): Promise<void>;
   addListener(event: "onLaunch", fn: () => void): { remove(): void };
   addListener(event: "onInstall", fn: (event: { problem: string }) => void): { remove(): void };
   startLive(): Promise<void>;

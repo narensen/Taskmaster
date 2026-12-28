@@ -513,6 +513,11 @@ export class TaskmasterClient {
     );
   }
 
+  /** Loads the computer's ears and voice, so the first sentence does not wait for them. */
+  async warmVoice(): Promise<void> {
+    if (this.canDirect()) await this.directJson("/api/voice/warm", { method: "POST" });
+  }
+
   async prepareVoice() {
     return this.withAutoFallback(
       () => this.directJson("/api/voice/prepare", {method: "POST"}),

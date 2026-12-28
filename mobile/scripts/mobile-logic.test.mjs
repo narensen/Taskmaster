@@ -2030,3 +2030,29 @@ test("only the app from the person's own computer speaks of the calendar", () =>
   assert.match(JSON.stringify(policy("", false)), /Calendar/);
   assert.doesNotMatch(JSON.stringify(policy("", true)), /Calendar/);
 });
+
+test("calls stay off until the person turns them on, also for what an older app kept", async () => {
+  const { wishOf } = await import("../src/noticeLogic.ts");
+  assert.deepEqual(wishOf({ on: true, said: false }), { on: true, said: false, calls: false });
+  assert.deepEqual(wishOf({ calls: true }), { on: true, said: true, calls: true });
+});
+
+test("Talk speaks with the computer's voice and falls back to the phone's own", async () => {
+  const { speakThroughDesk } = await import("../src/voice/deskTalk.ts");
+  const text = "The first build is ready for you now. The second one still needs a decision from you.";
+  const run = async ({ fail = -1, cutAt = -1 } = {}) => {
+    const log = [];
+    let made = 0;
+    let played = 0;
+    await speakThroughDesk(
+      { synthesizeSpeech: async (t) => { if (made++ === fail) throw new Error("gone"); return { wavBase64: "wav:" + t, cloudFallback: false }; } },
+      { playDesk: async (_wav, last) => { log.push(last ? "last" : "more"); return played++ !== cutAt; }, sayLive: async (t) => { log.push("own:" + t); } },
+      text, () => true,
+    );
+    return log;
+  };
+  assert.deepEqual(await run(), ["more", "last"]);
+  assert.deepEqual(await run({ cutAt: 0 }), ["more"]);
+  assert.deepEqual(await run({ fail: 1 }), ["more", "own:The second one still needs a decision from you."]);
+  assert.deepEqual(await run({ fail: 0 }), ["own:" + text]);
+});

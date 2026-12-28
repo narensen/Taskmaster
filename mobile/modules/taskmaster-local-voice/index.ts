@@ -34,9 +34,18 @@ export interface TaskmasterLocalVoiceInterface {
   installApp?(quietly: boolean): Promise<boolean>;
   takeLaunch?(): Promise<Launch | null>;
   setShortcuts?(bots: { id: string; name: string }[]): Promise<void>;
-  /** Whom to listen to while the app is closed: `{said, hosts}` as JSON. Null ends it. */
+  /** Whom to listen to while the app is closed: `{said, calls, hosts}` as JSON. Null ends it. */
   followNotes?(wishes: string | null): Promise<void>;
-  notesState?(): Promise<{ allowed: boolean; battery: boolean }>;
+  notesState?(): Promise<{ allowed: boolean; battery: boolean; fullScreen?: boolean }>;
+  /** Android's own page: may a call fill the screen while the phone is locked. */
+  askFullScreen?(): Promise<void>;
+  keepFace?(bot: string, colour: string, picture: string): Promise<void>;
+  /** Rings now, from this computer. Nothing is decided in it. */
+  tryCall?(host: string, bot: string, name: string): Promise<void>;
+  /** Talk through the computer: "onLiveVoice" then brings each sentence as "audio", a WAV in base64. */
+  startDesk?(): Promise<void>;
+  /** Plays a WAV. False when the person talked over it or stopped it. */
+  playDesk?(wav: string, last: boolean): Promise<boolean>;
   /** Android's own question whether this app may run while the phone sleeps. */
   askBattery?(): Promise<void>;
   /** Android's page with this app's notifications. */

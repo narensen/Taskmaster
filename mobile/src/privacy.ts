@@ -19,7 +19,7 @@ export function policy(contact: string, play: boolean): { title: string; text: s
     ] },
     { title: "Permissions", text: [
       "Camera: only to scan a pairing code. The pictures aren’t kept or sent. Google’s ML Kit reads the code on the phone, and sends Google technical data about the device, the app and how well it runs.",
-      "Microphone: only after you start voice mode or a recording. A notice stays visible while it listens, also with the screen locked, and you can end it there. Your words are turned into text by the phone’s speech service, often Google’s, under its own policy, or on your computer.",
+      "Microphone: only after you start voice mode or a recording, or pick up a call from a bot. Bots call only if you switched that on. A notice stays visible while it listens, also with the screen locked, and you can end it there. Your words are turned into text by the phone’s speech service, often Google’s, under its own policy, or on your computer.",
       "Notifications: to tell you when a bot needs you or is done. A small notice shows while the app listens for that. You can turn it off under Connections, then Notifications.",
       ...(play ? [] : ["Calendar: only when you ask about your day. It stays on the phone unless you share your day with the model."]),
     ] },

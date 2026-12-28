@@ -83,6 +83,14 @@ cd mobile && npm run test:logic
 
 `NoticeService.kt` is a foreground service (`remoteMessaging`) that asks each paired computer `GET /api/phone/notes?after=&wait=` over the phone's own road, LAN or Tailscale. It holds the request open while the computer says `busy` or the phone charges, asks every minute and a half otherwise, and is woken by an alarm about every ten minutes in deep sleep. It starts again after a restart of the phone and after an update. Whom to follow, with the tokens, is kept encrypted with a key of the Android Keystore. A computer paired only through the cloud cannot be followed. `src/notices.ts` holds the settings the page shows.
 
+## Calls
+
+Off until **Bots may call me** is switched on under Notifications. A note whose `call` is set then rings (`PhoneCall.kt`, `CallActivity.kt`) instead of showing a banner. The phone plays its own ringtone for 35 seconds and leaves a missed call after that. It does not ring while the app is open, during another call, or for a note older than three minutes.
+
+Each thing said goes to `POST /api/phone/call` on the paired computer, which turns it into text with Cohere Transcribe and answers with the next sentence (`crates/tm-daemon/src/api/calls.rs`). A clear choice settles the question. Anything else is read back and needs a yes. A payment, a sign-in, a secret or a blocked step is told and never settled there. The phone can be locked, so whoever picks up can answer.
+
+Talk uses the same road (`DeskVoice.kt`) and falls back to Android's recognizer when the computer has no Cohere model or cannot be reached.
+
 ## Production updates and bot alerts
 
 The initial install requires a signed Android or iOS build. Expo Go is insufficient for testing remote notifications. Use the same Expo project for the builds and the release workflow.
@@ -104,7 +112,7 @@ Android runtime 2.3.0 adds a native speech module and needs a new install. Open 
 - **How is my run going?** uses the paired daemon and a local Ollama model. Install a small chat model such as llama3.2:3b. The assistant can read saved preferences, recent work in the selected bot, run summaries, pending approval count and recent conversation turns. Mention T3 or threads to include the five most recent T3 thread statuses. This endpoint cannot invoke tools or approve jobs.
 - **Share my day with the model** adds event titles, times, alarms and reminders to general questions during this session. Closing the assistant clears conversation history and sharing. When paired via Supabase, text and context travel through the relay. The daemon clears the command payload after processing. Replies can remain in command results. Avoid speaking credentials.
 
-Live uses Android's on-device recognizer while offline speech plays. A recognized interruption stops playback and supersedes pending replies. The model generates a reply after the final transcript arrives. Recognition restarts between utterances, so gaps and echo are possible. Test speech overlap on the physical phone with and without headphones. Voice control runs only in the foreground.
+Without a computer that has Cohere Transcribe, Live uses Android's on-device recognizer while offline speech plays. A recognized interruption stops playback and supersedes pending replies. The model generates a reply after the final transcript arrives. Recognition restarts between utterances, so gaps and echo are possible. Test speech overlap on the physical phone with and without headphones. Voice control runs only in the foreground.
 
 ## PersonaPlex on a Pixel
 

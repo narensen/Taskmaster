@@ -7,8 +7,12 @@
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+  <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+  <uses-permission android:name="android.permission.VIBRATE" />
   <application android:networkSecurityConfig="@xml/taskmaster_network">
     <service android:name="com.taskmaster.localvoice.NoticeService" android:exported="false" android:foregroundServiceType="remoteMessaging" />
+    <activity android:name="com.taskmaster.localvoice.CallActivity" android:exported="false" android:launchMode="singleInstance" android:taskAffinity="" android:excludeFromRecents="true" android:showWhenLocked="true" android:turnScreenOn="true" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|density|fontScale" android:theme="@android:style/Theme.Material.NoActionBar" android:label="Call from a bot" />
     <receiver android:name="com.taskmaster.localvoice.NoticeReceiver" android:exported="false">
       <intent-filter>
         <action android:name="android.intent.action.BOOT_COMPLETED" />

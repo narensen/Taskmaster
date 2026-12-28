@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Animated, AccessibilityInfo, AppState, KeyboardAvoidingView, Modal, PermissionsAndroid, Pressable, ScrollView, View } from "react-native";
+import { Animated, AccessibilityInfo, AppState, PermissionsAndroid, Pressable, ScrollView, View } from "react-native";
 import { Text, TextInput, useBack } from "../components/UI";
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as Notifications from "expo-notifications";
@@ -7,6 +7,7 @@ import * as Haptics from "expo-haptics";
 import { getLocalVoiceNative } from "../../modules/taskmaster-local-voice";
 import { VoiceTasks, taskReport } from "../voice/tasks";
 import { phoneCommand } from "../voice/assistant";
+import { speakThroughDesk } from "../voice/deskTalk";
 import type { ThemePalette } from "../theme";
 import { PLAY } from "../play";
 import type { TaskmasterClient } from "../transport/client";
@@ -21,11 +22,22 @@ async function reminders(): Promise<Reminder[]> {
   }).sort((a, b) => a.at - b.at);
 }
 
-/** Over everything else. An app that draws to the edges is not told about the keyboard inside a Modal, so there it is a plain view. */
+/** Over everything else. A plain view, not a Modal: a Modal brings its own dark bars, or is not told about the keyboard. */
 function Cover({ close, children }: { close: () => void; children: React.ReactNode }) {
-  useBack(PLAY, close);
-  return PLAY ? <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 20, elevation: 20 }}>{children}</View>
-    : <Modal onRequestClose={close} animationType="slide">{children}</Modal>;
+  useBack(true, close);
+  const [up] = useState(() => new Animated.Value(0));
+  useEffect(() => {
+    let there = true;
+    void AccessibilityInfo.isReduceMotionEnabled().catch(() => false).then((calm) => {
+      if (!there) return;
+      if (calm) up.setValue(1);
+      else Animated.spring(up, { toValue: 1, useNativeDriver: true, damping: 26, stiffness: 260, mass: 0.9, overshootClamping: true }).start();
+    });
+    return () => { there = false; };
+  }, [up]);
+  return <Animated.View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 20, elevation: 20,
+    opacity: up.interpolate({ inputRange: [0, 0.4], outputRange: [0, 1], extrapolate: "clamp" }),
+    transform: [{ translateY: up.interpolate({ inputRange: [0, 1], outputRange: [64, 0] }) }] }}>{children}</Animated.View>;
 }
 
 export function Assistant({ theme, client, context, close, tasks, autoListen = false, persona = false, talkTo }: {
@@ -48,6 +60,9 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
   const scroll = useRef<ScrollView>(null);
   const active = useRef(false);
   const inCall = useRef(false);
+  /** The computer hears and speaks. Otherwise this phone does it with what Android has. */
+  const desk = useRef(false);
+  const heardLast = useRef<Promise<void>>(Promise.resolve());
   const pulse = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     if (!live) return;
@@ -72,12 +87,41 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
     work.discard();
     active.current = false;
     inCall.current = false;
+    desk.current = false;
     setDuplex(false);
     setLive(false);
     setPartial("");
     setPhase("Ready");
     void native?.endLive().catch(report);
   }
+
+  function speak(text: string): Promise<void> {
+    if (!native) return Promise.resolve();
+    if (!desk.current || !client || !native.playDesk) return native.sayLive(text);
+    const ticket = generation.current;
+    return speakThroughDesk(client, native as Required<typeof native>, text, () => active.current && desk.current && ticket === generation.current, talkTo?.bot.id);
+  }
+
+  /** One sentence as the microphone took it. In the order they were said. */
+  async function understand(wav: string) {
+    if (!client || !desk.current) return;
+    setPhase("Thinking");
+    try {
+      const text = await client.transcribeAudio(wav, "audio/wav", "talk.wav");
+      if (!active.current || !desk.current) return;
+      if (text) handler.current(text);
+      else setPhase(p => p === "Thinking" ? "Listening" : p);
+    } catch {
+      if (!active.current || !desk.current) return;
+      desk.current = false;
+      try {
+        await native?.startLive();
+        setError("Your computer can’t listen just now, so this phone does. Please say that again.");
+      } catch { end(); setError("Your computer can’t listen just now. Check that it is on, then start voice again."); }
+    }
+  }
+  const taken = useRef(understand);
+  taken.current = understand;
 
   useEffect(() => {
     void reminders().then(setScheduled, report);
@@ -91,8 +135,10 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
       if (kind === "duplex") setPhase("PersonaPlex · microphone on");
       if (kind === "error") { end(); setError(text); }
       if (kind === "partial") { generation.current++; setPartial(text); setPhase("Listening"); }
+      if (kind === "hearing") setPhase("Hearing you");
+      if (kind === "audio") heardLast.current = heardLast.current.then(() => taken.current(text));
       if (kind === "turn") { setPartial(""); handler.current(text); }
-      if (kind === "speaking") setPhase("Speaking · say “hold on” or tap Interrupt");
+      if (kind === "speaking") setPhase(desk.current ? "Speaking · just talk to interrupt" : "Speaking · say “hold on” or tap Interrupt");
       if (kind === "listening") setPhase(p => p === "Thinking" ? p : "Listening");
     });
     return () => {
@@ -138,7 +184,13 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
         return;
       }
       setPhase("Starting microphone");
-      await native.startLive();
+      if (client && !client.profile.demo && native.startDesk) {
+        desk.current = true;
+        void client.warmVoice().catch(() => {});
+        await native.startDesk();
+      } else {
+        await native.startLive();
+      }
     } catch (e) { if (ticket === generation.current) { end(); report(e); } }
   }
 
@@ -160,7 +212,7 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
       if (!alive || !update) return;
       setHistory(prev => [...prev.slice(-31), update]);
       if (active.current && !inCall.current && !voiceState.current.partial && voiceState.current.phase === "Listening") {
-        void native?.sayLive(update).catch(report);
+        void speak(update).catch(report);
       }
     };
     const timer = setInterval(() => void tick(), 2000);
@@ -265,7 +317,7 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
       }
       if (ticket !== generation.current) return;
       setHistory(prev => [...prev.slice(-31), answer]);
-      if (active.current) await native?.sayLive(answer);
+      if (active.current) await speak(answer);
       else setPhase("Ready");
     } catch (e) {
       if (ticket === generation.current) { report(e); setPhase(active.current ? "Listening" : "Ready"); }
@@ -284,8 +336,8 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
     </Pressable>
   );
   return <Cover close={close}>
-    <SafeAreaView style={{ flex: 1, backgroundColor: theme.bg }}>
-      <KeyboardAvoidingView style={{ flex: 1, padding: 16, gap: 12 }} behavior={PLAY ? undefined : "height"}>
+    <SafeAreaView edges={PLAY ? undefined : ["left", "right", "bottom"]} style={{ flex: 1, backgroundColor: theme.bg }}>
+      <View style={{ flex: 1, padding: 16, gap: 12 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
           <Text style={{ color: theme.ink, fontSize: 24, letterSpacing: -0.5, fontWeight: "600" }}>{persona ? "PersonaPlex" : talkTo ? talkTo.bot.name : live ? "Voice mode" : "Assistant"}</Text>
           {button("Close", close)}
@@ -363,7 +415,7 @@ export function Assistant({ theme, client, context, close, tasks, autoListen = f
           {(live || !draft.trim()) && button(live ? "End voice" : "Start voice", live ? end : () => void start(), !live)}
         </View>
         </>}
-      </KeyboardAvoidingView>
+      </View>
     </SafeAreaView>
   </Cover>;
 }

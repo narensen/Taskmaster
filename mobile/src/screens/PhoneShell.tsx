@@ -3,12 +3,13 @@ import { AppState, BackHandler, Linking } from "react-native";
 import * as Haptics from "expo-haptics";
 import { WebView } from "react-native-webview";
 import type { BotSummary, ComputerScreenSnapshot, ComputerSessionSummary, MachineProfile } from "../types";
+import { getLocalVoiceNative } from "../../modules/taskmaster-local-voice";
 import { phoneSession, phoneSessions } from "../phoneSessions";
 import type { TaskmasterClient, StreamSubscription } from "../transport/client";
 import type { SessionOpenRequest } from "../handoff";
 import type { ThemePalette } from "../theme";
 import { pageWorks, usePage } from "../updates";
-import { askBattery, changeNotices, noticeState } from "../notices";
+import { askBattery, askFullScreen, changeNotices, keepFaces, noticeState, tryCall } from "../notices";
 import { CONTACT, PLAY, REPORT_URL, sendReport } from "../play";
 
 const origin = "https://taskmaster.invalid/";
@@ -46,7 +47,7 @@ const methods = new Set([
 ]);
 /** Settings of the phone itself, which the page shows. */
 const phoneItself: Record<string, (arg: unknown) => Promise<unknown>> = {
-  noticeState, changeNotices, askBattery, report: (what) => sendReport(what, (url) => Linking.openURL(url)),
+  noticeState, changeNotices, askBattery, askFullScreen, tryCall, keepFaces, report: (what) => sendReport(what, (url) => Linking.openURL(url)),
 };
 const touches: Record<string, () => Promise<void>> = {
   tick: () => Haptics.selectionAsync(),
@@ -185,6 +186,7 @@ export function PhoneShell({
   const hosts = JSON.stringify({
     nativeVoice: true,
     forgets: true,
+    faces: Boolean(getLocalVoiceNative()?.keepFace),
     reports: Boolean(CONTACT || REPORT_URL),
     play: PLAY,
     active: client.profile.id,

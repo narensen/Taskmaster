@@ -3,6 +3,7 @@ package com.taskmaster.localvoice
 import android.app.AlarmManager
 import android.content.Intent
 import android.provider.AlarmClock
+import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.functions.Queues
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -29,6 +30,7 @@ class TaskmasterLocalVoiceModule : Module() {
   private var offer: CloudVoice? = null
   private var duplex: DuplexCall? = null
   private var live: LiveVoice? = null
+  private var desk: DeskVoice? = null
   @Volatile private var launch: Intent? = null
   private val listening = AtomicBoolean(false)
   private val speaking = AtomicBoolean(false)
@@ -95,8 +97,23 @@ class TaskmasterLocalVoiceModule : Module() {
     AsyncFunction("notesState") {
       val context = requireNotNull(appContext.reactContext)
       val power = context.getSystemService(android.os.PowerManager::class.java)
-      mapOf("allowed" to Notices.allowed(context), "battery" to power.isIgnoringBatteryOptimizations(context.packageName))
+      mapOf("allowed" to Notices.allowed(context), "battery" to power.isIgnoringBatteryOptimizations(context.packageName), "fullScreen" to Calls.fullScreen(context))
     }
+    AsyncFunction("askFullScreen") {
+      val context = requireNotNull(appContext.reactContext)
+      if (android.os.Build.VERSION.SDK_INT >= 34) {
+        context.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, android.net.Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      }
+    }
+    // How the bots look, for notifications and calls.
+    AsyncFunction("keepFace") { bot: String, colour: String, picture: String ->
+      Faces.keep(requireNotNull(appContext.reactContext), bot, colour, picture)
+    }
+    AsyncFunction("tryCall") { host: String, bot: String, name: String ->
+      val context = requireNotNull(appContext.reactContext)
+      val to = Notices.kept(context)?.hosts?.let { all -> all.find { it.id == host } ?: all.firstOrNull() }
+      Calls.tryNow(context, checkNotNull(to) { "Pair this phone with your computer first." }, bot, name)
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("notesSettings") {
       val context = requireNotNull(appContext.reactContext)
       val page = if (android.os.Build.VERSION.SDK_INT >= 26) Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
@@ -136,6 +153,8 @@ class TaskmasterLocalVoiceModule : Module() {
       offer = cloud
       live?.close()
       live = null
+      desk?.close()
+      desk = null
       duplex?.close()
       duplex = DuplexCall(requireNotNull(appContext.reactContext), cloud) { kind, text ->
         sendEvent("onLiveVoice", mapOf("kind" to kind, "text" to text))
@@ -153,6 +172,8 @@ class TaskmasterLocalVoiceModule : Module() {
     AsyncFunction("startDuplex") { url: String, authorization: String ->
       live?.close()
       live = null
+      desk?.close()
+      desk = null
       duplex?.close()
       duplex = DuplexCall(requireNotNull(appContext.reactContext), null) { kind, text ->
         sendEvent("onLiveVoice", mapOf("kind" to kind, "text" to text))
@@ -160,9 +181,26 @@ class TaskmasterLocalVoiceModule : Module() {
       duplex?.start(url, authorization)
     }.runOnQueue(Queues.MAIN)
 
+    // Talk with the computer's own ears and voice: this phone only finds where a sentence begins and ends.
+    AsyncFunction("startDesk") {
+      duplex?.close()
+      duplex = null
+      live?.close()
+      live = null
+      desk?.close()
+      desk = DeskVoice(requireNotNull(appContext.reactContext)) { kind, text ->
+        sendEvent("onLiveVoice", mapOf("kind" to kind, "text" to text))
+      }
+      try { desk?.start() } catch (e: Exception) { desk?.close(); desk = null; throw e }
+    }.runOnQueue(Queues.MAIN)
+    // True when it was said to its end. False when the person talks, or stopped it.
+    AsyncFunction("playDesk") Coroutine { wav: String, last: Boolean -> desk?.play(wav, last) ?: false }
+
     AsyncFunction("startLive") {
       duplex?.close()
       duplex = null
+      desk?.close()
+      desk = null
       live?.close()
       live = LiveVoice(requireNotNull(appContext.reactContext)) { kind, text ->
         sendEvent("onLiveVoice", mapOf("kind" to kind, "text" to text))
@@ -176,13 +214,16 @@ class TaskmasterLocalVoiceModule : Module() {
       duplex = null
       live?.close()
       live = null
+      desk?.close()
+      desk = null
     }.runOnQueue(Queues.MAIN)
-    AsyncFunction("interruptLive") { live?.interrupt() }.runOnQueue(Queues.MAIN)
-    AsyncFunction("sayLive") { text: String -> live?.speak(text) }.runOnQueue(Queues.MAIN)
+    AsyncFunction("interruptLive") { live?.interrupt(); desk?.interrupt() }.runOnQueue(Queues.MAIN)
+    AsyncFunction("sayLive") { text: String -> live?.speak(text); desk?.say(text) }.runOnQueue(Queues.MAIN)
 
     OnDestroy {
       duplex?.close()
       val current = live
+      desk?.close()
       android.os.Handler(android.os.Looper.getMainLooper()).post { current?.close() }
     }
 

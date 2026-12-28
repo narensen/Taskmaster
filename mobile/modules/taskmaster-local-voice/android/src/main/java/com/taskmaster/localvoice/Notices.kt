@@ -37,6 +37,8 @@ internal class Followed(from: JSONObject) {
 internal class Wishes(json: String) {
   private val all = JSONObject(json)
   val said = all.optBoolean("said", true)
+  /** Off until the person wants it: a bot that needs a decision may ring. */
+  val calls = all.optBoolean("calls", false)
   val hosts = all.getJSONArray("hosts").let { a -> (0 until a.length()).map { Followed(a.getJSONObject(it)) } }
 }
 
@@ -131,7 +133,7 @@ internal object Notices {
     }
   }
 
-  fun show(context: Context, host: Followed, note: JSONObject, said: Boolean, several: Boolean) {
+  fun show(context: Context, host: Followed, note: JSONObject, wishes: Wishes) {
     val kind = note.optString("kind")
     val tag = note.optString("tag")
     val manager = manager(context)
@@ -142,17 +144,28 @@ internal object Notices {
       open.remove(ask)
       manager.cancel(ask, NOTE)
       manager.cancel("${host.id}/said-" + tag.removePrefix("bot-"), NOTE)
+      Calls.gone(context, host.id, tag)
     }
     val age = System.currentTimeMillis() - note.optLong("id")
     if (kind == "clear" || age > OLD_MS) return
-    if (kind == "said" && (!said || front || age > OLD_WORDS_MS)) return
+    if (kind == "said" && (!wishes.said || front || age > OLD_WORDS_MS)) return
     val needs = kind == "needs"
     val place = if (needs) ask else other
+    if (kind != "said" && wishes.calls && !front && Calls.fits(note) && Calls.ring(context, host, note)) return
+    val several = wishes.hosts.size > 1
     val post = { quiet: Boolean -> manager.notify(place, NOTE, make(context, host, note, place, needs, quiet, several)) }
     when {
       !front -> post(false)
       needs -> open[ask] = { post(true) }
     }
+  }
+
+  /** What a call left open. */
+  fun left(context: Context, host: Followed, note: JSONObject, missed: Boolean) {
+    val needs = note.optString("kind") == "needs"
+    val place = host.id + (if (needs) "/ask/" else "/") + note.optString("tag")
+    val told = if (missed) JSONObject(note.toString()).put("title", "Missed call · " + note.optString("title")) else note
+    manager(context).notify(place, NOTE, make(context, host, told, place, needs, !missed, (kept(context)?.hosts?.size ?: 1) > 1))
   }
 
   private fun make(context: Context, host: Followed, note: JSONObject, place: String, needs: Boolean, quiet: Boolean, several: Boolean): Notification {
@@ -167,7 +180,10 @@ internal object Notices {
       .setCategory(if (needs) Notification.CATEGORY_MESSAGE else Notification.CATEGORY_STATUS)
       .setPublicVersion(builder(context, channel).setContentTitle(title).build())
       .setContentIntent(chat(context, host, note.optString("path"), place))
-    if (several) made.setSubText(host.name)
+    val bot = note.optString("bot")
+    if (bot.isNotEmpty()) made.setLargeIcon(Faces.round(context, bot, note.optString("who").ifEmpty { title }))
+    val about = listOfNotNull(note.optString("about").ifEmpty { null }, host.name.takeIf { several })
+    if (about.isNotEmpty()) made.setSubText(about.joinToString(" · "))
     val session = note.optString("session")
     if (needs && session.isNotEmpty()) answers(context, host, note, place).forEach { made.addAction(it) }
     return made.build()

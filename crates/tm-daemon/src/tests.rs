@@ -18606,7 +18606,13 @@ async fn phase4_provider_handoff_retry_and_git_pr_stale_head_recovery_and_readin
     )
     .await;
     assert_eq!(st, 202, "{started_p4}");
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    // Until the worker is in its turn. A busy machine takes longer than any fixed pause.
+    for _ in 0..500 {
+        if !hold_first.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     // Switching with force_live while provider hasn't stopped returns explicit 409 stop_blocked (no fixed-delay race!).
     let (st, blocked) = call_http(

@@ -3,6 +3,7 @@
 //! are never served. A project with no page at all gets one page listing its files, so a
 //! preview always shows something.
 
+use tm_harness::paths::RealPath as _;
 use std::path::{Path, PathBuf};
 
 use axum::Router;
@@ -140,8 +141,8 @@ pub fn resolve(root: &Path, request: &str) -> Option<PathBuf> {
         file.push("index.html");
     }
     // A link out of the project is not followed.
-    let real = file.canonicalize().ok()?;
-    (real.is_file() && real.starts_with(root.canonicalize().ok()?)).then_some(real)
+    let real = file.real_path().ok()?;
+    (real.is_file() && real.starts_with(root.real_path().ok()?)).then_some(real)
 }
 
 fn content_type(file: &Path) -> &'static str {

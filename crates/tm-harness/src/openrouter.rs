@@ -799,7 +799,7 @@ async fn run_builtin_file_tool(
                 *denied += 1;
                 return Some("permission denied".into());
             }
-            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let canon_cwd = crate::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             let mut files = Vec::new();
             walk_files(&canon_cwd, &dir, &mut files, 200);
             files.sort();
@@ -825,7 +825,7 @@ async fn run_builtin_file_tool(
                 *denied += 1;
                 return Some("permission denied".into());
             }
-            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let canon_cwd = crate::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             let mut files = Vec::new();
             walk_files(&canon_cwd, &canon_cwd, &mut files, 500);
             let mut hits = Vec::new();

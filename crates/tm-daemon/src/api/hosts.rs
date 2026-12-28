@@ -15,6 +15,7 @@
 //! A token is checked against the host before it is written, stored only in the home
 //! directory, and sent to git as one request header. It is not written into the remote URL.
 
+use tm_harness::paths::RealPath as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -354,7 +355,7 @@ fn clone_into(url: &str, dest: &std::path::Path) -> Result<PathBuf, String> {
         let _ = std::fs::remove_dir_all(dest);
     }
     cloned.map_err(|err| hosts::scrub(&format!("{err:#}"), &token))?;
-    dest.canonicalize().map_err(|err| format!("cannot open the clone: {err}"))
+    dest.real_path().map_err(|err| format!("cannot open the clone: {err}"))
 }
 
 // ---------------------------------------------------------------------------

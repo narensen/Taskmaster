@@ -252,7 +252,24 @@ fn unix_local_clock(sys_unix: u64) -> Option<WallClock> {
     })
 }
 
-/// Read the system's current local wall-clock time without spawning a subprocess on Unix.
+/// Windows gives the local date and time but no offset; the offset is how far they are from UTC.
+#[cfg(windows)]
+fn windows_local_clock(sys_unix: u64) -> Option<WallClock> {
+    let ts = libc::time_t::try_from(sys_unix).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to live values on this stack; the C library keeps its own time zone lock.
+    if unsafe { libc::localtime_s(&mut tm, &ts) } != 0 {
+        return None;
+    }
+    let days = crate::time::days_from_civil(i64::from(tm.tm_year) + 1900, i64::from(tm.tm_mon) + 1, i64::from(tm.tm_mday));
+    let local = days * 86_400 + i64::from(tm.tm_hour) * 3600 + i64::from(tm.tm_min) * 60 + i64::from(tm.tm_sec);
+    let offset = local - i64::try_from(sys_unix).ok()?;
+    let sign = if offset < 0 { '-' } else { '+' };
+    let name = format!("UTC{sign}{:02}:{:02}", offset.abs() / 3600, offset.abs() / 60 % 60);
+    Some(WallClock::from_unix_offset(sys_unix, offset, &name))
+}
+
+/// Read the system's current local wall-clock time without spawning a subprocess.
 pub fn local_clock_now() -> WallClock {
     let sys_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -262,63 +279,11 @@ pub fn local_clock_now() -> WallClock {
     if let Some(clock) = unix_local_clock(sys_unix) {
         return clock;
     }
-    #[cfg(not(unix))]
-    if let Ok(out) = std::process::Command::new("date")
-        .arg("+%s:%M:%H:%d:%m:%w:%z:%Z")
-        .output()
-        && out.status.success()
-    {
-        let raw = String::from_utf8_lossy(&out.stdout);
-        let parts: Vec<&str> = raw.trim().split(':').collect();
-        if parts.len() >= 8
-            && let (Ok(unix_secs), Ok(min), Ok(hour), Ok(dom), Ok(month), Ok(dow)) = (
-                parts[0].parse::<u64>(),
-                parts[1].parse::<u32>(),
-                parts[2].parse::<u32>(),
-                parts[3].parse::<u32>(),
-                parts[4].parse::<u32>(),
-                parts[5].parse::<u32>(),
-            )
-        {
-            let offset_secs = parse_z_offset(parts[6]).unwrap_or(0);
-            let tz_abbr = parts[7..].join(":");
-            return WallClock {
-                unix_secs,
-                min,
-                hour,
-                dom,
-                month,
-                dow,
-                offset_secs,
-                tz_abbr,
-            };
-        }
+    #[cfg(windows)]
+    if let Some(clock) = windows_local_clock(sys_unix) {
+        return clock;
     }
     WallClock::from_unix_offset(sys_unix, 0, "UTC")
-}
-
-#[allow(dead_code)]
-fn parse_z_offset(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    if s.len() < 5 {
-        return None;
-    }
-    let sign = match &s[..1] {
-        "+" => 1i64,
-        "-" => -1i64,
-        _ => return None,
-    };
-    let rest = &s[1..];
-    let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
-        (h, m)
-    } else if rest.len() >= 4 {
-        (&rest[..2], &rest[2..4])
-    } else {
-        return None;
-    };
-    let h = hh.parse::<i64>().ok()?;
-    let m = mm.parse::<i64>().ok()?;
-    (h <= 23 && m < 60).then_some(sign * (h * 3600 + m * 60))
 }
 
 /// Format a [`WallClock`] cleanly for prompts & API diagnostics (`YYYY-MM-DD HH:MM TZ (+HH:MM)`).

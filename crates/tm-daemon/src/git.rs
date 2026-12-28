@@ -1,6 +1,7 @@
 //! Git operations the daemon needs. Identity is never written; a repository without a
 //! local `user.name` and `user.email` is refused rather than given one.
 
+use tm_harness::paths::RealPath as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -382,7 +383,7 @@ fn gitdir_of(worktree: &Path) -> Option<PathBuf> {
 ///
 /// Returns `None` when the worktree is intact or is not a linked worktree of `project`.
 pub fn restore_worktree_git(project: &Path, worktree: &Path) -> anyhow::Result<Option<Relocated>> {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| tm_harness::paths::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if canon(worktree) == canon(project) {
         return Ok(None);
     }
@@ -1166,7 +1167,7 @@ pub fn in_worktree(project: &Path, path: &Path) -> Option<(PathBuf, PathBuf)> {
     let prefix = worktree_prefix(project);
     let temp = std::env::temp_dir();
     // The temp directory may itself be reached through a link (`/tmp` on a Mac).
-    for base in [Some(temp.clone()), temp.canonicalize().ok()].into_iter().flatten() {
+    for base in [Some(temp.clone()), temp.real_path().ok()].into_iter().flatten() {
         let Ok(rest) = path.strip_prefix(&base) else { continue };
         let mut parts = rest.components();
         let Some(first) = parts.next() else { continue };
@@ -1189,7 +1190,7 @@ pub fn unroot_worktrees(project: &Path, text: &str) -> String {
     let prefix = worktree_prefix(project);
     let temp = std::env::temp_dir();
     let mut bases = vec![temp.display().to_string()];
-    if let Ok(real) = temp.canonicalize() {
+    if let Ok(real) = temp.real_path() {
         bases.push(real.display().to_string());
     }
     let mut out = text.to_string();
@@ -1968,7 +1969,7 @@ mod tests {
         assert!(check_remote_url("git@github.com:ada/shop.git").is_ok());
         assert!(check_remote_url("ssh://git@github.com/ada/shop.git").is_ok());
         assert!(check_remote_url("http://github.com/ada/shop.git").is_err());
-        let local = root.canonicalize().unwrap();
+        let local = root.real_path().unwrap();
         assert!(check_remote_url(&local.display().to_string()).is_ok());
         assert!(check_remote_url("/tmp").is_err());
         assert!(check_branch_name("-main").is_err());

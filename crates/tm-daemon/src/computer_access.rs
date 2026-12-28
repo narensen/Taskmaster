@@ -227,12 +227,12 @@ pub(crate) fn resolve_safe_user_path(raw: &str, must_exist: bool) -> Result<Path
     };
     let clean = normalize_lexical(&joined)?;
     let target = if must_exist {
-        std::fs::canonicalize(&clean)
+        tm_harness::paths::canonicalize(&clean)
             .with_context(|| format!("path does not exist: {}", clean.display()))?
     } else {
         let parent = clean.parent().context("path must have a parent directory")?;
         if parent.exists() {
-            let canon_parent = std::fs::canonicalize(parent)?;
+            let canon_parent = tm_harness::paths::canonicalize(parent)?;
             let fname = clean.file_name().context("missing file name")?;
             canon_parent.join(fname)
         } else {
@@ -244,7 +244,7 @@ pub(crate) fn resolve_safe_user_path(raw: &str, must_exist: bool) -> Result<Path
     }
     let roots = allowed_roots();
     let allowed = roots.iter().any(|r| {
-        let rc = std::fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+        let rc = tm_harness::paths::canonicalize(r).unwrap_or_else(|_| r.clone());
         target == rc || target.starts_with(&rc)
     });
     if !allowed {
@@ -1373,7 +1373,7 @@ fn resolve_terminal_cwd(raw: Option<&str>, default_cwd: &Path) -> Result<PathBuf
             }
         }
     };
-    let canonical = std::fs::canonicalize(&base)
+    let canonical = tm_harness::paths::canonicalize(&base)
         .with_context(|| format!("working directory `{}` does not exist", base.display()))?;
     if !canonical.is_dir() {
         bail!("working directory `{}` is not a directory", canonical.display());

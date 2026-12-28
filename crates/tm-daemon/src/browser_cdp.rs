@@ -2937,7 +2937,7 @@ fn resolve_upload_paths(raw: &[String]) -> anyhow::Result<Vec<String>> {
         } else {
             PathBuf::from(trimmed)
         };
-        let canon = std::fs::canonicalize(&expanded)
+        let canon = tm_harness::paths::canonicalize(&expanded)
             .with_context(|| format!("upload file not found: {}", expanded.display()))?;
         if !canon.is_file() {
             bail!("upload path is not a regular file: {}", canon.display());

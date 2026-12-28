@@ -503,7 +503,7 @@ fn local_target_exists(tree: &Path, base_dir: &Path, raw: &str) -> bool {
     if resolved.exists() {
         return true;
     }
-    if let Ok(resolved_canon) = std::fs::canonicalize(&resolved)
+    if let Ok(resolved_canon) = tm_harness::paths::canonicalize(&resolved)
         && resolved_canon.starts_with(tree)
     {
         return true;

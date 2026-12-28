@@ -1181,7 +1181,7 @@ struct Looker<'a> {
 
 impl Looker<'_> {
     fn inside(&self, path: &Path) -> bool {
-        let real = |root: &Path| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let real = |root: &Path| tm_harness::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         [&self.at.home, &self.at.work].into_iter().any(|root| path.starts_with(root) || path.starts_with(real(root)))
     }
 
@@ -1193,7 +1193,7 @@ impl Looker<'_> {
         let mut real = path.to_path_buf();
         for _ in 0..4 {
             let Some(parent) = real.parent() else { return Probe::Closed };
-            match std::fs::canonicalize(parent) {
+            match tm_harness::paths::canonicalize(parent) {
                 Ok(dir) if self.inside(&dir) => real = dir.join(real.file_name().unwrap_or_default()),
                 Ok(_) => return Probe::Closed,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Probe::Absent,
@@ -1236,7 +1236,7 @@ impl Looker<'_> {
     }
 
     fn list(&mut self, dir: &Path) -> Option<Vec<(String, bool)>> {
-        if !self.inside(dir) || !std::fs::canonicalize(dir).is_ok_and(|d| self.inside(&d)) {
+        if !self.inside(dir) || !tm_harness::paths::canonicalize(dir).is_ok_and(|d| self.inside(&d)) {
             return None;
         }
         let mut out = Vec::new();

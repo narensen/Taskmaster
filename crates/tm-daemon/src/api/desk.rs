@@ -37,6 +37,7 @@
 //! absolute. Only files under the project or the home directory are opened, previewed or
 //! reported as real.
 
+use tm_harness::paths::RealPath as _;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
@@ -131,11 +132,11 @@ pub fn resolve_open_target(project: &Path, raw: &str, run: Option<&str>) -> Opti
     {
         let tree = crate::git::worktree_dir(project, run_id, "tree");
         if tree.is_dir()
-            && let Ok(full) = tree.canonicalize()
+            && let Ok(full) = tree.real_path()
         {
             return Some(full);
         }
-        return project.canonicalize().ok().filter(|p| p.is_dir());
+        return project.real_path().ok().filter(|p| p.is_dir());
     }
     resolve_with(project, raw, true)
 }
@@ -158,23 +159,23 @@ fn resolve_with(project: &Path, raw: &str, allow_dir: bool) -> Option<PathBuf> {
         let valid = |p: &Path| p.is_file() || (allow_dir && p.is_dir());
         let in_project = project
             .join(&inner)
-            .canonicalize()
+            .real_path()
             .ok()
             .filter(|full| valid(full) && full.starts_with(project));
         let in_tree = || {
-            let tree_root = tree.canonicalize().unwrap_or(tree.clone());
+            let tree_root = tree.real_path().unwrap_or(tree.clone());
             tree.join(&inner)
-                .canonicalize()
+                .real_path()
                 .ok()
                 .filter(|full| valid(full) && full.starts_with(&tree_root))
         };
         return in_project.or_else(in_tree);
     }
-    let full = path.canonicalize().ok()?;
+    let full = path.real_path().ok()?;
     if !(full.is_file() || (allow_dir && full.is_dir())) {
         return None;
     }
-    let allowed = full.starts_with(project) || home().and_then(|h| h.canonicalize().ok()).is_some_and(|h| full.starts_with(h));
+    let allowed = full.starts_with(project) || home().and_then(|h| h.real_path().ok()).is_some_and(|h| full.starts_with(h));
     allowed.then_some(full)
 }
 
@@ -3096,7 +3097,7 @@ pub async fn save_file(State(app): State<Arc<App>>, Json(body): Json<SaveFileBod
     let rel_for_flow = raw.clone();
     let content = body.content;
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let canon_project = project.canonicalize().map_err(|e| e.to_string())?;
+        let canon_project = project.real_path().map_err(|e| e.to_string())?;
         let parent = dest.parent().ok_or_else(|| "invalid parent path".to_string())?;
         // Walk up to the nearest existing ancestor and verify no symlink escapes project root.
         let mut probe = parent.to_path_buf();
@@ -3110,14 +3111,14 @@ pub async fn save_file(State(app): State<Arc<App>>, Json(body): Json<SaveFileBod
                 return Err("path escapes project root".into());
             }
         }
-        let canon_ancestor = probe.canonicalize().map_err(|e| e.to_string())?;
+        let canon_ancestor = probe.real_path().map_err(|e| e.to_string())?;
         if !canon_ancestor.starts_with(&canon_project) {
             return Err("path escapes project root".into());
         }
         if !parent.exists() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
+        let canon_parent = parent.real_path().map_err(|e| e.to_string())?;
         if !canon_parent.starts_with(&canon_project) {
             return Err("path escapes project root".into());
         }
@@ -5882,7 +5883,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tm-desk-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
-        let project = dir.canonicalize().unwrap();
+        let project = dir.real_path().unwrap();
         assert_eq!(resolve(&project, "src/main.rs"), Some(project.join("src/main.rs")));
         assert_eq!(resolve(&project, "./src/main.rs"), Some(project.join("src/main.rs")));
         assert_eq!(resolve(&project, "src/missing.rs"), None);
@@ -5891,7 +5892,7 @@ mod tests {
         assert_eq!(resolve_open_target(&project, ".", Some("r1")), Some(project.clone()));
         let tree = crate::git::worktree_dir(&project, "r1", "tree");
         std::fs::create_dir_all(&tree).unwrap();
-        assert_eq!(resolve_open_target(&project, ".", Some("r1")), Some(tree.canonicalize().unwrap()));
+        assert_eq!(resolve_open_target(&project, ".", Some("r1")), Some(tree.real_path().unwrap()));
         assert_eq!(editor_args(Style::Goto, &project, None, None, false), vec![project.display().to_string()]);
         assert_eq!(resolve(&project, "/etc/hostname"), None);
         assert!(valid_recipient("page:a") && valid_recipient("workers") && !valid_recipient("page:../x"));

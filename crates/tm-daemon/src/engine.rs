@@ -1,5 +1,6 @@
 //! Drive a run until it finishes, waits for approval, or is cancelled.
 
+use tm_harness::paths::RealPath as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -449,7 +450,7 @@ enum Step {
 pub(crate) fn project_lock(project: &Path) -> Arc<Mutex<()>> {
     use std::sync::OnceLock;
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let key = project.canonicalize().unwrap_or_else(|_| project.to_path_buf());
+    let key = project.real_path().unwrap_or_else(|_| project.to_path_buf());
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap();
     Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
@@ -757,7 +758,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     let started_mono = Instant::now();
     let project = config
         .project
-        .canonicalize()
+        .real_path()
         .with_context(|| format!("cannot open {}", config.project.display()))?;
     if !git::is_repo(&project) {
         bail!("{} is not a git repository", project.display());
@@ -6943,7 +6944,7 @@ impl Driver {
         let worktree = self.fresh_worktree("unowned")?;
         let harness = self.harnesses.master.clone();
         if self.code.is_none() && harness.id() == "antigravity" {
-            let wt = std::fs::canonicalize(&worktree).unwrap_or_else(|_| worktree.clone());
+            let wt = tm_harness::paths::canonicalize(&worktree).unwrap_or_else(|_| worktree.clone());
             brief.push_str(&format!(
                 "\nYour worktree directory is `{}`. Pass absolute paths under it to `read_file`, `write_file`, and `edit_file`.\n",
                 wt.display()
@@ -7102,7 +7103,7 @@ impl Driver {
         let worktree = self.fresh_worktree("shared")?;
         let harness = self.harnesses.master.clone();
         if self.code.is_none() && harness.id() == "antigravity" {
-            let wt = std::fs::canonicalize(&worktree).unwrap_or_else(|_| worktree.clone());
+            let wt = tm_harness::paths::canonicalize(&worktree).unwrap_or_else(|_| worktree.clone());
             brief.push_str(&format!(
                 "\nYour worktree directory is `{}`. Pass absolute paths under it to `read_file`, `write_file`, and `edit_file`.\n",
                 wt.display()
@@ -8203,7 +8204,7 @@ impl Driver {
         let active_glob = split.as_ref().map_or(page.owned_glob.as_str(), |u| u.owned_glob.as_str());
         let needs_abs_paths = self.code.is_none() && self.harness_for(tier).id() == "antigravity";
         let abs_worktree = if needs_abs_paths {
-            std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf())
+            tm_harness::paths::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf())
         } else {
             worktree.to_path_buf()
         };
@@ -12233,7 +12234,7 @@ fn resolve_env_path(raw: &str, project: &Path, tree: &Path) -> PathBuf {
 }
 
 fn canonicalize_allow_root(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    tm_harness::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn validate_venv_candidate(
@@ -12243,7 +12244,7 @@ fn validate_venv_candidate(
     tree: &Path,
     cache_root: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let real = std::fs::canonicalize(raw)
+    let real = tm_harness::paths::canonicalize(raw)
         .map_err(|_| format!("taskmaster: ignoring venv {}: cannot resolve path", raw.display()))?;
     if !real.is_dir() {
         return Err(format!("taskmaster: ignoring venv {}: not a directory", raw.display()));
@@ -12838,7 +12839,7 @@ mod engine_coherence_tests {
             None,
             Some(&cache_root),
         );
-        let expected_cached = std::fs::canonicalize(&cached_venv).unwrap();
+        let expected_cached = tm_harness::paths::canonicalize(&cached_venv).unwrap();
         assert_eq!(venvs, vec![expected_cached]);
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
 

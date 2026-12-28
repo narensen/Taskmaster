@@ -37,6 +37,7 @@
 // starts, approves and cancels runs through it. It listens on `127.0.0.1:8737` unless
 // `--bind` or `--tailscale` says otherwise.
 
+use tm_harness::paths::RealPath as _;
 use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -214,6 +215,8 @@ fn run_update_cli(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    tm_daemon::computer_platform::prepare_windows();
     // `tm-daemon hold <socket>`: the holder that keeps builders across a daemon update (H3).
     // It is started by the daemon itself and runs its own small runtime.
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -368,7 +371,7 @@ async fn run() -> anyhow::Result<MainResult> {
             return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Report { project, run, json, append } => {
-            let project = project.canonicalize().with_context(|| format!("cannot open {}", project.display()))?;
+            let project = project.real_path().with_context(|| format!("cannot open {}", project.display()))?;
             let records = Settings::load(&project)?.records(&project)?;
             if records.events(&run)?.is_empty() && records.ledger(&run)?.is_empty() {
                 bail!("there is no run `{run}` in {}", project.display());
@@ -394,7 +397,7 @@ async fn run() -> anyhow::Result<MainResult> {
     };
     let mut args = args;
     {
-        let project = args.project.canonicalize().unwrap_or_else(|_| args.project.clone());
+        let project = args.project.real_path().unwrap_or_else(|_| args.project.clone());
         let chosen = match serde_json::to_value(&args.roles)? {
             serde_json::Value::Object(map) => map,
             _ => Default::default(),
@@ -436,7 +439,7 @@ async fn run() -> anyhow::Result<MainResult> {
     config.timeout = match args.timeout {
         Some(secs) => tm_daemon::settings::agent_limit(secs),
         None => {
-            let project = args.project.canonicalize().unwrap_or_else(|_| args.project.clone());
+            let project = args.project.real_path().unwrap_or_else(|_| args.project.clone());
             tm_daemon::settings::agent_limit(Settings::load(&project).map(|s| s.agents.timeout_secs).unwrap_or(tm_daemon::settings::DEFAULT_AGENT_SECS))
         }
     };
@@ -445,9 +448,9 @@ async fn run() -> anyhow::Result<MainResult> {
     config.run_id = args.run_id.clone();
     config.template = args.template.clone();
     config.models = args.models;
-    let project_root = args.project.canonicalize().unwrap_or_else(|_| args.project.clone());
+    let project_root = args.project.real_path().unwrap_or_else(|_| args.project.clone());
     let settings = Settings::load(&project_root)?;
-    config.store = settings.store(&config.project.canonicalize().unwrap_or_else(|_| config.project.clone()))?;
+    config.store = settings.store(&config.project.real_path().unwrap_or_else(|_| config.project.clone()))?;
     config.checker = settings.checker.enabled;
     config.code_mode = settings.code_mode.enabled;
     config.code_script_secs = settings.code_mode.script_secs;
@@ -536,7 +539,7 @@ fn home_commons() -> Option<PathBuf> {
 
 /// Start the API and print where it is and the code that pairs a device with it.
 async fn start_server(args: &ServeArgs, bind: SocketAddr) -> anyhow::Result<Server> {
-    let project = args.project.canonicalize().with_context(|| format!("cannot open {}", args.project.display()))?;
+    let project = args.project.real_path().with_context(|| format!("cannot open {}", args.project.display()))?;
     let settings = Settings::load(&project)?;
     let (auth, code) = settings.auth(settings.records(&project)?)?;
     let mut options = ServerOptions::new(project.clone(), bind, auth);
@@ -575,7 +578,7 @@ fn installed_web() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     let installed = data.map(|dir| dir.join("taskmaster/web"));
-    let exe = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    let exe = std::env::current_exe().ok().and_then(|p| p.real_path().ok());
     let bundled = exe.as_deref().map(bundled_web).unwrap_or_default();
     [from_env, installed].into_iter().flatten().chain(bundled).find(|dir| dir.join("index.html").is_file())
 }
@@ -608,7 +611,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         eprintln!("taskmaster: {bind} is neither this machine nor its tailnet; anyone who can reach it can try the code");
     }
     if args.auto_resume
-        && let Ok(project) = args.project.canonicalize()
+        && let Ok(project) = args.project.real_path()
         && let Ok(settings) = Settings::load(&project)
         && let Ok(records) = settings.records(&project)
     {
@@ -886,7 +889,7 @@ fn preview_args(argv: &[String]) -> anyhow::Result<PreviewArgs> {
 }
 
 async fn run_preview_cli(args: PreviewArgs) -> anyhow::Result<()> {
-    let project = args.project.canonicalize().with_context(|| format!("cannot open {}", args.project.display()))?;
+    let project = args.project.real_path().with_context(|| format!("cannot open {}", args.project.display()))?;
     let settings = Settings::load(&project)?;
     let (key, branch) = match &args.run {
         Some(run_id) => {

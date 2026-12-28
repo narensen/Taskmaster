@@ -85,7 +85,7 @@ pub struct WorktreeGate {
 impl WorktreeGate {
     pub fn new(root: impl Into<PathBuf>, allowed_tool_prefixes: Vec<String>) -> Self {
         let root = root.into();
-        let root = std::fs::canonicalize(&root).unwrap_or_else(|_| normalize(&root));
+        let root = crate::paths::canonicalize(&root).unwrap_or_else(|_| normalize(&root));
         WorktreeGate {
             root,
             allowed_tool_prefixes,
@@ -163,7 +163,7 @@ impl WorktreeGate {
     /// Allow reads (never writes) under `dir`.
     pub fn with_readable(mut self, dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
-        self.readable.push(std::fs::canonicalize(&dir).unwrap_or_else(|_| normalize(&dir)));
+        self.readable.push(crate::paths::canonicalize(&dir).unwrap_or_else(|_| normalize(&dir)));
         self
     }
 
@@ -258,7 +258,7 @@ impl WorktreeGate {
     fn resolve(&self, path: &Path) -> PathBuf {
         let absolute = if path.is_absolute() { path.to_path_buf() } else { self.root.join(path) };
         // Resolve symlinks where the path exists, so a link cannot point out of the worktree.
-        std::fs::canonicalize(&absolute).unwrap_or_else(|_| normalize(&absolute))
+        crate::paths::canonicalize(&absolute).unwrap_or_else(|_| normalize(&absolute))
     }
 }
 

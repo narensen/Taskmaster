@@ -4,6 +4,7 @@
 //! shared prompt prefix so the planner and every parallel worker skip redundant `ls`/`grep`
 //! discovery turns while hitting the provider's prompt cache.
 
+use tm_harness::paths::RealPath as _;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -69,7 +70,7 @@ fn tree_cache_key(tree: &Path) -> Option<(PathBuf, String)> {
     }
 
     let status = String::from_utf8_lossy(&status_out.stdout);
-    let canonical = tree.canonicalize().unwrap_or_else(|_| tree.to_path_buf());
+    let canonical = tree.real_path().unwrap_or_else(|_| tree.to_path_buf());
     if status.trim().is_empty() && head_tree != "no-head" {
         return Some((canonical, head_tree));
     }

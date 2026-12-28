@@ -760,7 +760,7 @@ fn new_folder(named: &str, environment_id: Option<&str>) -> Option<T3Project> {
     if environment_id.is_some_and(|e| !e.trim().is_empty()) {
         return None;
     }
-    let path = Path::new(named.trim().trim_end_matches('/'));
+    let path = Path::new(named.trim().trim_end_matches(['/', '\\']));
     let home = crate::computer_platform::home_dir();
     if !path.is_absolute() || !path.is_dir() || path.components().count() < 4 || home.starts_with(path) {
         return None;

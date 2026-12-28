@@ -457,7 +457,7 @@ impl DevTools {
             Some(_) => return mcp_err("`cwd` must be relative to the project root"),
             None => root,
         };
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new("sh");
         cmd.args(["-c", command])
             .current_dir(&cwd)
             .stdin(Stdio::null())
@@ -931,7 +931,7 @@ impl DevTools {
     }
 
     async fn handle_port_inspect(&self) -> Value {
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new("sh");
         cmd.args(["-c", "command -v ss >/dev/null && ss -tlnp || (command -v lsof >/dev/null && lsof -nP -iTCP -sTCP:LISTEN) || echo 'neither ss nor lsof available'"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

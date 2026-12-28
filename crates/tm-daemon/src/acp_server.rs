@@ -4,6 +4,7 @@
 //! stdin/stdout so Zed, JetBrains, Neovim, VS Code, and Android Studio can run Taskmaster
 //! directly inside the editor. All diagnostics stay on stderr; stdout carries pure JSON-RPC.
 
+use tm_harness::paths::RealPath as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -499,7 +500,7 @@ where
                     .map(PathBuf::from)
                     .or_else(|| opts.default_cwd.clone())
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-                let cwd = cwd.canonicalize().unwrap_or(cwd);
+                let cwd = cwd.real_path().unwrap_or(cwd);
                 let sid = format!("acp-{}", random_hex(6).unwrap_or_else(|_| "000000".into()));
                 let (harness, model) = pick_default_harness(&cwd, &opts);
                 let mode = opts
@@ -547,7 +548,7 @@ where
                     .map(PathBuf::from)
                     .or_else(|| opts.default_cwd.clone())
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-                let cwd = cwd.canonicalize().unwrap_or(cwd);
+                let cwd = cwd.real_path().unwrap_or(cwd);
 
                 let (history, config_options, current_model) = {
                     let mut guard = sessions.lock().await;

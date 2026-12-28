@@ -823,7 +823,7 @@ impl CodeTools {
             Some(sync) => Some(sync.lock_for_exec().await),
             None => None,
         };
-        let sh = std::fs::canonicalize("/bin/sh").context("no /bin/sh")?;
+        let sh = tm_harness::paths::canonicalize("/bin/sh").context("no /bin/sh")?;
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let sandbox = tm_harness::sandbox::Sandbox { home, state_dirs: vec![] };
         let mut shell = shell.clone();

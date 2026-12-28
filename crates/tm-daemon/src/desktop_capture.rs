@@ -403,8 +403,14 @@ pub fn signal_process(pid: u32, signal: &str) -> Result<(), String> {
         "HUP" | "SIGHUP" => "HUP",
         other => return Err(format!("unsupported signal `{other}`; allowed: TERM, KILL, INT, HUP")),
     };
-    let status = std::process::Command::new("kill")
-        .args(["-s", sig, &pid.to_string()])
+    let mut stop = std::process::Command::new(if cfg!(windows) { "taskkill" } else { "kill" });
+    if cfg!(windows) {
+        // Windows has no signals: a plain request to close, or the end of the process.
+        stop.args(["/PID", &pid.to_string()]).args((sig == "KILL").then_some("/F"));
+    } else {
+        stop.args(["-s", sig, &pid.to_string()]);
+    }
+    let status = stop
         .status()
         .map_err(|e| format!("failed to invoke kill: {e}"))?;
     if !status.success() {

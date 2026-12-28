@@ -5,6 +5,7 @@
 //! run branch into a temporary detached worktree, invokes the caller's check callback on the
 //! combined tree, and only advances the base branch when the combined result passes.
 
+use tm_harness::paths::RealPath as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -24,7 +25,7 @@ pub enum MergeQueueOutcome {
 
 /// Obtain the serialized async merge lock for `project`.
 pub fn lock_for(project: &Path) -> Arc<AsyncMutex<()>> {
-    let key = project.canonicalize().unwrap_or_else(|_| project.to_path_buf());
+    let key = project.real_path().unwrap_or_else(|_| project.to_path_buf());
     let mut map = PROJECT_LOCKS.lock().unwrap();
     map.entry(key).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
 }

@@ -1,5 +1,6 @@
 //! Run a plan twice: once with the Taskmaster ladder, once with a single model.
 
+use tm_harness::paths::RealPath as _;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -44,9 +45,9 @@ pub async fn evaluate(
 ) -> anyhow::Result<(Outcome, EvalReport)> {
     let records = match &config.store {
         Some(store) => Records::new(store.clone()),
-        None => Records::files(&config.project.canonicalize().unwrap_or_else(|_| config.project.clone())),
+        None => Records::files(&config.project.real_path().unwrap_or_else(|_| config.project.clone())),
     };
-    let project = config.project.canonicalize().unwrap_or_else(|_| config.project.clone());
+    let project = config.project.real_path().unwrap_or_else(|_| config.project.clone());
     let id = config.run_id.clone();
     let taskmaster_name = harnesses.worker.id().to_string();
     config.incremental = true;

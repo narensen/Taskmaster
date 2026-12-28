@@ -48,6 +48,29 @@ jobs:
       - run: cargo test --workspace --locked
       - run: bash deploy/commons/lib/test-load-env.sh
 
+  # The code that only Windows compiles, and the tests that touch its paths and its one-window rule.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.93.1 --profile minimal && rustup default 1.93.1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            desktop/src-tauri/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'desktop/src-tauri/Cargo.lock') }}
+      - run: cargo build -p tm-daemon --locked
+      - run: cargo test -p tm-harness --locked --lib paths
+      # The shell is bundled with the daemon under this name.
+      - shell: bash
+        run: |
+          mkdir -p desktop/src-tauri/binaries web/dist
+          cp target/debug/tm-daemon.exe desktop/src-tauri/binaries/tm-daemon-x86_64-pc-windows-msvc.exe
+          cd desktop/src-tauri && cargo test --locked single_instance
+
   web:
     runs-on: ubuntu-latest
     defaults:

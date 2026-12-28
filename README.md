@@ -182,6 +182,7 @@ tinydb greenfield, one prompt, scored by a hidden 24-check grader. Every row is 
 - **Crash recovery:** run state is replayed from `events.jsonl`, and in-flight commands are recovered from `inflight.json` or derived from the phase. Interrupted runs resume with `taskmaster resume` or `serve --auto-resume`.
 - **Outbound actions:** sending a draft requires the reviewed payload to equal the stored draft (`Review the current draft before sending.`). Daemon fetches are HTTPS-only and refused when the host resolves to a private or local address.
 - **Limits:** Taskmaster's own OS sandbox is bubblewrap (Linux) or Seatbelt (macOS); neither exists on Windows, where Claude Code runs unconfined. Codex relies on its own `--sandbox`. Desktop input from the phone needs a direct connection, and physical-device input and a deployed Supabase relay still need live verification. The benchmark suite is small, single-run and custom; there is no public-benchmark (SWE-bench, Terminal-Bench) result.
+- **Windows:** the app needs Git for Windows; its `sh` runs project commands. A bot works on your own screen and in your browser there, because the separate hidden computer for each bot is Linux only.
 
 ## CLI
 

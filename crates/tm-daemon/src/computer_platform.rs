@@ -26,6 +26,33 @@ pub fn home_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// What the rest of the daemon expects of its surroundings, set once before any thread starts: `HOME`,
+/// and an `sh` for project commands. Git for Windows ships one but leaves it off `PATH`; its folders go
+/// last, so nothing of Windows is replaced.
+#[cfg(windows)]
+pub fn prepare_windows() {
+    let set = |name: &str, value: &std::ffi::OsStr| {
+        // SAFETY: called first thing in `main`, while this is the only thread.
+        unsafe { std::env::set_var(name, value) }
+    };
+    if std::env::var_os("HOME").is_none_or(|h| h.is_empty()) {
+        set("HOME", home_dir().as_os_str());
+    }
+    let mut path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if path.iter().any(|dir| dir.join("sh.exe").is_file()) {
+        return;
+    }
+    let beside_git = path.iter().filter(|dir| dir.join("git.exe").is_file()).filter_map(|dir| dir.parent()).map(Path::to_path_buf);
+    let usual = [("ProgramFiles", "Git"), ("LOCALAPPDATA", r"Programs\Git")]
+        .into_iter()
+        .filter_map(|(var, rest)| std::env::var_os(var).map(|base| PathBuf::from(base).join(rest)));
+    let Some(git) = beside_git.chain(usual).find(|root| root.join(r"bin\sh.exe").is_file()) else { return };
+    path.extend([git.join("bin"), git.join(r"usr\bin")]);
+    if let Ok(joined) = std::env::join_paths(path) {
+        set("PATH", &joined);
+    }
+}
+
 /// Cross-platform sensitive path segment check (normalizes both `/` and `\` separators).
 pub fn is_sensitive_path(path: &Path) -> bool {
     let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();

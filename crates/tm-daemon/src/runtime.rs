@@ -1377,7 +1377,7 @@ pub(crate) async fn venv_has_pytest(venv: &Path) -> bool {
 }
 
 async fn venv_has_pytest_with_home(venv: &Path, home: Option<&Path>) -> bool {
-    let ro_venv = std::fs::canonicalize(venv).unwrap_or_else(|_| venv.to_path_buf());
+    let ro_venv = tm_harness::paths::canonicalize(venv).unwrap_or_else(|_| venv.to_path_buf());
     let bin = ro_venv.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
     if !bin.is_file() {
         return false;

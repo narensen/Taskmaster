@@ -192,6 +192,7 @@
 //! the log's numbering is unchanged. `?agents_after=<n>` skips entries the client has.
 //! `approve` takes `{note?}`: a note to every worker that builds after it.
 
+use tm_harness::paths::RealPath as _;
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -533,7 +534,7 @@ impl Server {
     pub async fn serve(options: ServerOptions) -> anyhow::Result<Self> {
         let project = options
             .project
-            .canonicalize()
+            .real_path()
             .with_context(|| format!("cannot open {}", options.project.display()))?;
         let records = match &options.store {
             Some(store) => Records::new(store.clone()),
@@ -1727,12 +1728,12 @@ impl App {
             candidate
         };
         let path = resolved
-            .canonicalize()
+            .real_path()
             .map_err(|_| fail(StatusCode::NOT_FOUND, format!("`{trimmed}` is not a folder on this machine")))?;
         if let Some(existing) = self.projects.lock().unwrap().get(&path).cloned() {
             return Ok(existing);
         }
-        let workspace = self.workspace.canonicalize().unwrap_or_else(|_| self.workspace.clone());
+        let workspace = self.workspace.real_path().unwrap_or_else(|_| self.workspace.clone());
         if path.parent() != Some(workspace.as_path()) || !path.join(".git").exists() {
             return Err(fail(StatusCode::BAD_REQUEST, "open a git repository that sits in the workspace"));
         }
@@ -3772,7 +3773,7 @@ pub(crate) async fn list_projects(State(app): State<Arc<App>>) -> Reply {
             if name.starts_with('.') {
                 continue;
             }
-            let path = path.canonicalize().unwrap_or(path);
+            let path = path.real_path().unwrap_or(path);
             let active_runs = active_by_path.get(&path).copied().unwrap_or(0);
             let opened = active_by_path.contains_key(&path);
             list.push(json!({
@@ -3807,13 +3808,13 @@ pub(crate) struct OpenProject {
 /// Open another project of the workspace, or the one open already.
 pub(crate) async fn open_project(State(app): State<Arc<App>>, Json(body): Json<OpenProject>) -> Reply {
     let path = PathBuf::from(body.path.trim())
-        .canonicalize()
+        .real_path()
         .map_err(|_| fail(StatusCode::NOT_FOUND, format!("`{}` is not a folder on this machine", body.path)))?;
     let current_default = app.default_project.lock().unwrap().clone();
     if path == current_default {
         return ok(json!({ "project": path.display().to_string() }));
     }
-    let workspace = app.workspace.canonicalize().unwrap_or_else(|_| app.workspace.clone());
+    let workspace = app.workspace.real_path().unwrap_or_else(|_| app.workspace.clone());
     if path.parent() != Some(workspace.as_path()) || !path.join(".git").exists() {
         return Err(fail(StatusCode::BAD_REQUEST, "open a git repository that sits in the workspace"));
     }
@@ -3884,7 +3885,7 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
     }
     let from = app.project();
     crate::git::init_repo(&dest, Some(&from)).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
-    let path = dest.canonicalize().map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    let path = dest.real_path().map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     let Some((request, decision)) = start else {
         if switch {
             app.use_project(path.clone())?;

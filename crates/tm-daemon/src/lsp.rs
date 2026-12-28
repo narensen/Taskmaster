@@ -8,6 +8,7 @@
 //! and falls back cleanly to zero-dependency structural analysis & fast mechanical checks
 //! when no LSP binary is installed.
 
+use tm_harness::paths::RealPath as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -388,7 +389,7 @@ impl LspManager {
 }
 
 fn path_to_uri(path: &Path) -> String {
-    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let abs = path.real_path().unwrap_or_else(|_| path.to_path_buf());
     format!("file://{}", abs.to_string_lossy())
 }
 

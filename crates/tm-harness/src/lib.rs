@@ -14,6 +14,7 @@ pub mod gate;
 pub mod hold;
 pub mod native_agent;
 pub mod openrouter;
+pub mod paths;
 pub mod providers;
 pub mod pty;
 pub mod sandbox;

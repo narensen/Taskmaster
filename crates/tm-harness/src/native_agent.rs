@@ -735,7 +735,7 @@ pub(crate) fn safe_join_canonical(root: &Path, rel: &str) -> Result<PathBuf> {
     {
         bail!("path `{rel}` must be relative to the worktree root");
     }
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_root = crate::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let joined = canon_root.join(p);
     // Walk up until an existing ancestor is found, canonicalize it, and verify containment.
     let mut probe = joined.as_path();
@@ -746,7 +746,7 @@ pub(crate) fn safe_join_canonical(root: &Path, rel: &str) -> Result<PathBuf> {
         }
     }
     if probe.exists() {
-        let canon_probe = std::fs::canonicalize(probe)?;
+        let canon_probe = crate::paths::canonicalize(probe)?;
         if !canon_probe.starts_with(&canon_root) {
             bail!("path `{rel}` escapes the worktree via symlink");
         }
@@ -934,7 +934,7 @@ async fn run_native_builtin_tool(
                 *denied += 1;
                 return Some("permission denied".into());
             }
-            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let canon_cwd = crate::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             let mut files = Vec::new();
             walk_files(&canon_cwd, &dir, &mut files, 200);
             files.sort();
@@ -960,7 +960,7 @@ async fn run_native_builtin_tool(
                 *denied += 1;
                 return Some("permission denied".into());
             }
-            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let canon_cwd = crate::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             let mut files = Vec::new();
             walk_files(&canon_cwd, &canon_cwd, &mut files, 500);
             let mut hits = Vec::new();

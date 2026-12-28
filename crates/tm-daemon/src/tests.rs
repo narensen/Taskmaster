@@ -1,5 +1,6 @@
 //! The daemon against a fake harness. No model is started.
 
+use tm_harness::paths::RealPath as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2279,7 +2280,7 @@ async fn a_contract_nobody_can_repair_fails_the_run() {
 #[tokio::test]
 async fn a_page_s_skills_are_in_its_worktree_and_brief_and_never_merged() {
     let tmp = seeded("skills");
-    let store_dir = tmp.0.join("../").canonicalize().unwrap().join(format!("{}-store", tmp.0.file_name().unwrap().to_string_lossy()));
+    let store_dir = tmp.0.join("../").real_path().unwrap().join(format!("{}-store", tmp.0.file_name().unwrap().to_string_lossy()));
     let canned = Arc::new(crate::skills::tests::Canned::default());
     crate::skills::tests::canned_repo(&canned, "v1", "---\nname: tidy-css\ndescription: Keep stylesheets ordered.\n---\n");
     let store = crate::skills::Store::new(&store_dir, canned);
@@ -3573,7 +3574,7 @@ mod http {
         client.token = Some(paired["token"].as_str().unwrap().to_string());
 
         let (_, found) = client.post("/api/paths", json!({ "paths": ["src/main.rs", "src/nope.rs", "/etc/passwd"] })).await;
-        let full = tmp.0.canonicalize().unwrap().join("src/main.rs").display().to_string();
+        let full = tmp.0.real_path().unwrap().join("src/main.rs").display().to_string();
         assert_eq!(found["paths"]["src/main.rs"], full.as_str());
         assert!(found["paths"]["src/nope.rs"].is_null() && found["paths"]["/etc/passwd"].is_null(), "{found}");
         let (status, preview) = client.get("/api/file?path=src/main.rs").await;
@@ -3598,7 +3599,7 @@ mod http {
         let (_, skills) = client.get("/api/skills").await;
         assert!(!skills["skills"].as_array().unwrap().iter().any(|s| s["place"] == "store"), "{skills}");
         let (_, settings) = client.get("/api/settings").await;
-        assert_eq!(settings["project"], tmp.0.canonicalize().unwrap().display().to_string().as_str());
+        assert_eq!(settings["project"], tmp.0.real_path().unwrap().display().to_string().as_str());
     }
 
     #[tokio::test]
@@ -3610,7 +3611,7 @@ mod http {
         client.token = Some(paired["token"].as_str().unwrap().to_string());
         let (_, settings) = client.get("/api/settings").await;
         let workspace = PathBuf::from(settings["workspace"].as_str().unwrap());
-        assert_eq!(workspace, tmp.0.parent().unwrap().canonicalize().unwrap());
+        assert_eq!(workspace, tmp.0.parent().unwrap().real_path().unwrap());
 
         assert_eq!(client.post("/api/projects", json!({ "name": "../escape" })).await.0, 400);
         assert_eq!(client.post("/api/projects", json!({ "name": "bad/name" })).await.0, 400);
@@ -3630,11 +3631,11 @@ mod http {
         let (status, body) = client.post("/api/projects", json!({ "name": name, "switch": false })).await;
         assert_eq!(status, 200, "{body}");
         let path = PathBuf::from(body["project"].as_str().unwrap());
-        assert_eq!(path, dest.canonicalize().unwrap());
+        assert_eq!(path, dest.real_path().unwrap());
         assert!(path.join(".git").exists());
         assert!(crate::git::has_head(&path));
         let (_, still) = client.get("/api/settings").await;
-        assert_eq!(still["project"], tmp.0.canonicalize().unwrap().display().to_string().as_str());
+        assert_eq!(still["project"], tmp.0.real_path().unwrap().display().to_string().as_str());
         let _ = std::fs::remove_dir_all(&path);
     }
 
@@ -3646,7 +3647,7 @@ mod http {
         let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
         client.token = Some(paired["token"].as_str().unwrap().to_string());
 
-        let proj_a = tmp_a.0.canonicalize().unwrap();
+        let proj_a = tmp_a.0.real_path().unwrap();
         let proj_a_str = proj_a.display().to_string();
 
         // Create sibling repo B without switching yet.
@@ -4550,7 +4551,7 @@ mod http {
     #[tokio::test]
     async fn open_uses_the_editor_from_the_settings_and_remaps_worktree_paths() {
         let tmp = repo("api-paths-2");
-        let project = tmp.0.canonicalize().unwrap();
+        let project = tmp.0.real_path().unwrap();
         std::fs::create_dir_all(project.join("app/home")).unwrap();
         std::fs::write(project.join("app/home/page.tsx"), "in the project\n").unwrap();
         let (bin, log) = (project.join("bin"), project.join("editor.log"));
@@ -4661,7 +4662,7 @@ mod http {
     #[tokio::test]
     async fn the_ui_endpoints_refuse_bad_input_with_json_errors_and_never_leave_the_project() {
         let tmp = repo("api-harden");
-        let project = tmp.0.canonicalize().unwrap();
+        let project = tmp.0.real_path().unwrap();
         std::fs::create_dir_all(project.join("src")).unwrap();
         std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(project.join(".env"), "TOKEN=hunter2\n").unwrap();
@@ -4873,7 +4874,7 @@ mod http {
         git(&tmp.0, &["add", "."]);
         git(&tmp.0, &["commit", "-q", "-m", "branch work"]);
         git(&tmp.0, &["checkout", "-q", "main"]);
-        let project = tmp.0.canonicalize().unwrap();
+        let project = tmp.0.real_path().unwrap();
         assert!(!project.join("only-on-the-branch.txt").exists());
 
         let previews = Previews::new(project.clone(), STUB.into());
@@ -4892,7 +4893,7 @@ mod http {
     async fn a_dev_server_that_dies_is_reported_with_what_it_said() {
         use crate::preview::Previews;
         let tmp = repo("preview-fail");
-        let project = tmp.0.canonicalize().unwrap();
+        let project = tmp.0.real_path().unwrap();
         let previews = Previews::new(project.clone(), "echo cannot bind {port} >&2; exit 3".into());
         previews.start("r1", None).await.unwrap();
         until("the failure", || async { previews.status("r1").unwrap().state == "failed" }).await;
@@ -4943,7 +4944,7 @@ mod http {
         use crate::preview::Previews;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let tmp = repo("preview-static");
-        let project = tmp.0.canonicalize().unwrap();
+        let project = tmp.0.real_path().unwrap();
         std::fs::create_dir_all(project.join("app")).unwrap();
         std::fs::write(project.join("app/index.html"), "<h1>hi</h1>").unwrap();
         let previews = Previews::new(project, String::new());
@@ -4976,7 +4977,7 @@ mod http {
             return;
         }
         let tmp = repo("preview-group");
-        let project = tmp.0.canonicalize().unwrap();
+        let project = tmp.0.real_path().unwrap();
         let pidfile = project.join("server.pid");
         let script = project.join("serve.py");
         // The shell traps SIGTERM and the server ignores SIGHUP, so killing only the shell
@@ -5010,7 +5011,7 @@ mod http {
             return;
         }
         let tmp = repo("preview-drop");
-        let project = tmp.0.canonicalize().unwrap();
+        let project = tmp.0.real_path().unwrap();
         let port = {
             let previews = Previews::new(project, STUB.into());
             let started = previews.start("r", None).await.unwrap();
@@ -5027,7 +5028,7 @@ mod http {
             return;
         }
         let tmp = repo("preview-once");
-        let project = tmp.0.canonicalize().unwrap();
+        let project = tmp.0.real_path().unwrap();
         let marker = project.join("starts.txt");
         let command = format!("echo started >> '{}'; python3 -m http.server {{port}} --bind 127.0.0.1", marker.display());
         let previews = Arc::new(Previews::new(project, command));
@@ -5046,7 +5047,7 @@ mod http {
         use crate::preview::Previews;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let tmp = repo("preview-spa");
-        let project = tmp.0.canonicalize().unwrap();
+        let project = tmp.0.real_path().unwrap();
         std::fs::create_dir_all(project.join("dist/assets")).unwrap();
         std::fs::write(project.join("dist/index.html"), "<html><head></head><body><script src=\"/assets/app.js\"></script></body></html>").unwrap();
         std::fs::write(project.join("dist/assets/app.js"), "console.log('v1');").unwrap();
@@ -11344,7 +11345,7 @@ async fn flow_env_json_prepared_before_wave1_with_relative_paths_and_shared_venv
             {
                 let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/root".into()));
                 let sandbox = tm_harness::sandbox::Sandbox { home, state_dirs: vec![] };
-                let sh = std::fs::canonicalize("/bin/sh")?;
+                let sh = tm_harness::paths::canonicalize("/bin/sh")?;
                 let cmd_str = r#""$TASKMASTER_SHARED_VENV/bin/python" -c "import sys; print(sys.prefix)""#;
                 let args = sandbox.bwrap_args_with(&sh, &["-c".into(), cmd_str.into()], &task.cwd, false, Some(shell));
                 let out = std::process::Command::new("bwrap").args(&args).output()?;
@@ -12681,7 +12682,7 @@ async fn tok3_antigravity_non_code_mode_worker_gets_absolute_worktree_paths_and_
     assert!(prefix0.contains("do not run trailing `git status`"));
 
     let (alpha_cwd, alpha_brief) = captured.iter().find(|(_, b)| b.contains("Build unit `alpha`")).unwrap();
-    let alpha_abs = std::fs::canonicalize(alpha_cwd).unwrap_or_else(|_| alpha_cwd.clone());
+    let alpha_abs = tm_harness::paths::canonicalize(alpha_cwd).unwrap_or_else(|_| alpha_cwd.clone());
     let expected_a = alpha_abs.join("pkg/a.py").display().to_string();
     let expected_test = alpha_abs.join("tests/test_a.py").display().to_string();
     assert!(alpha_brief.contains(&format!("Your worktree directory is `{}`", alpha_abs.display())));

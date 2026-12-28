@@ -1,23 +1,47 @@
 //! Single-instance lock and "show existing window" IPC for the desktop app.
 //!
 //! On Unix, binds a per-user Unix domain socket under `$XDG_RUNTIME_DIR` (or
-//! `$XDG_STATE_HOME/taskmaster`). If another instance is already listening, the new
+//! `$XDG_STATE_HOME/taskmaster`). Windows has no such sockets in std, so there it is a port of this
+//! computer only, and the file at that path holds its number. If another instance is already listening, the new
 //! process sends `SHOW` (`TALK` with `--talk`, nothing to show with `--hidden`), waits briefly for an ack,
 //! and exits so only one desktop shell and one daemon ever run.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
 use std::sync::Arc;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
 use std::time::Duration;
+
+#[cfg(unix)]
+mod wire {
+    pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
+    use std::path::Path;
+
+    pub fn connect(path: &Path) -> std::io::Result<Stream> {
+        Stream::connect(path)
+    }
+    pub fn bind(path: &Path) -> std::io::Result<Listener> {
+        Listener::bind(path)
+    }
+}
+
+#[cfg(not(unix))]
+mod wire {
+    pub use std::net::{TcpListener as Listener, TcpStream as Stream};
+    use std::path::Path;
+
+    pub fn connect(path: &Path) -> std::io::Result<Stream> {
+        let port: u16 = std::fs::read_to_string(path)?.trim().parse().map_err(std::io::Error::other)?;
+        Stream::connect_timeout(&([127, 0, 0, 1], port).into(), std::time::Duration::from_secs(1))
+    }
+    pub fn bind(path: &Path) -> std::io::Result<Listener> {
+        let listener = Listener::bind(("127.0.0.1", 0))?;
+        std::fs::write(path, listener.local_addr()?.port().to_string())?;
+        Ok(listener)
+    }
+}
 
 const SOCKET_NAME: &str = "taskmaster-desktop.sock";
 
@@ -81,10 +105,8 @@ fn stamp_of(path: &Path) -> Option<(u64, std::time::SystemTime)> {
 }
 
 /// What the running app answers when it leaves so that a newer version can start.
-#[cfg(unix)]
 const REPLACED: &str = "REPLACED";
 /// Stopping the daemon with its jobs may take a while.
-#[cfg(unix)]
 const LEAVE_WITHIN: Duration = Duration::from_secs(45);
 
 /// What a second launch asks of the app that is already open.
@@ -96,7 +118,6 @@ pub enum Ask {
 }
 
 impl Ask {
-    #[cfg(unix)]
     const fn word(self) -> &'static str {
         match self {
             Self::Nothing => "PING",
@@ -116,49 +137,37 @@ pub enum AcquireResult {
 
 /// Held by the primary instance until the listener is started (or dropped on early exit).
 pub struct InstanceGuard {
-    #[cfg(unix)]
-    listener: Option<UnixListener>,
+    listener: Option<wire::Listener>,
     path: PathBuf,
 }
 
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
         if self.listener.is_some() {
             let _ = std::fs::remove_file(&self.path);
         }
-        #[cfg(not(unix))]
-        let _ = &self.path;
     }
 }
 
 /// Keeps the background listener alive and cleans up the socket file on drop.
 pub struct ListenerHandle {
-    #[cfg(unix)]
     stop: Arc<AtomicBool>,
-    #[cfg(unix)]
     thread: Option<std::thread::JoinHandle<()>>,
     path: PathBuf,
 }
 
 impl Drop for ListenerHandle {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            self.stop.store(true, Ordering::Release);
-            if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
-            }
-            let _ = std::fs::remove_file(&self.path);
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
         }
-        #[cfg(not(unix))]
-        let _ = &self.path;
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
-#[cfg(unix)]
 fn notify_existing(path: &Path, ask: Ask) -> bool {
-    let Ok(mut stream) = UnixStream::connect(path) else {
+    let Ok(mut stream) = wire::connect(path) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -171,7 +180,8 @@ fn notify_existing(path: &Path, ask: Ask) -> bool {
     let mut reader = BufReader::new(stream);
     let _ = reader.read_line(&mut ack);
     if ack.trim() != REPLACED {
-        return true;
+        // After a crash, another program may have been given the port. It does not know the answer.
+        return cfg!(unix) || ack.trim() == "OK";
     }
     let deadline = std::time::Instant::now() + LEAVE_WITHIN;
     while path.exists() && std::time::Instant::now() < deadline {
@@ -183,41 +193,24 @@ fn notify_existing(path: &Path, ask: Ask) -> bool {
 /// Acquire the single-instance socket at `path`.
 /// If a primary instance is already running, notifies it and returns `AcquireResult::Secondary`.
 pub fn acquire_at(path: PathBuf, ask: Ask) -> std::io::Result<AcquireResult> {
-    #[cfg(unix)]
-    {
-        if notify_existing(&path, ask) {
-            return Ok(AcquireResult::Secondary);
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Remove a stale socket left behind by a crashed process.
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
-        match UnixListener::bind(&path) {
-            Ok(listener) => {
-                listener.set_nonblocking(true)?;
-                Ok(AcquireResult::Primary(InstanceGuard {
-                    listener: Some(listener),
-                    path,
-                }))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                // Another instance won the bind race.
-                if notify_existing(&path, ask) {
-                    Ok(AcquireResult::Secondary)
-                } else {
-                    Err(err)
-                }
-            }
-            Err(err) => Err(err),
-        }
+    if notify_existing(&path, ask) {
+        return Ok(AcquireResult::Secondary);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = ask;
-        Ok(AcquireResult::Primary(InstanceGuard { path }))
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Remove a stale socket left behind by a crashed process.
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    match wire::bind(&path) {
+        Ok(listener) => {
+            listener.set_nonblocking(true)?;
+            Ok(AcquireResult::Primary(InstanceGuard { listener: Some(listener), path }))
+        }
+        // Another instance won the bind race.
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && notify_existing(&path, ask) => Ok(AcquireResult::Secondary),
+        Err(err) => Err(err),
     }
 }
 
@@ -229,43 +222,37 @@ impl InstanceGuard {
         on_ask: impl Fn(Ask) -> bool + Send + 'static,
     ) -> ListenerHandle {
         let path = self.path.clone();
-        #[cfg(unix)]
-        {
-            let listener = self.listener.take().expect("listener already taken");
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_bg = Arc::clone(&stop);
-            let thread = std::thread::spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                            let mut line = String::new();
-                            let mut reader = BufReader::new(&stream);
-                            if reader.read_line(&mut line).is_ok() {
-                                let stays = match line.trim() {
-                                    "SHOW" => on_ask(Ask::Show),
-                                    "TALK" => on_ask(Ask::Talk),
-                                    _ => true,
-                                };
-                                let _ = stream.write_all(if stays { "OK\n".into() } else { format!("{REPLACED}\n") }.as_bytes());
-                                let _ = stream.flush();
-                            }
+        let listener = self.listener.take().expect("listener already taken");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        // Windows hands the listener's mode on to its connections.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(&stream);
+                        if reader.read_line(&mut line).is_ok() {
+                            let stays = match line.trim() {
+                                "SHOW" => on_ask(Ask::Show),
+                                "TALK" => on_ask(Ask::Talk),
+                                _ => true,
+                            };
+                            let _ = stream.write_all(if stays { "OK\n".into() } else { format!("{REPLACED}\n") }.as_bytes());
+                            let _ = stream.flush();
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        Err(_) => break,
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => break,
                 }
-            });
-            ListenerHandle { stop, thread: Some(thread), path }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = on_ask;
-            ListenerHandle { path }
-        }
+            }
+        });
+        ListenerHandle { stop, thread: Some(thread), path }
     }
 }
 
@@ -293,7 +280,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn second_instance_activates_first_and_stale_socket_is_recovered() {
         use std::sync::atomic::AtomicUsize;
@@ -336,7 +322,7 @@ mod tests {
         assert!(!sock.exists());
 
         // Stale socket file left on disk is cleaned up and recovered.
-        let stale = UnixListener::bind(&sock).unwrap();
+        let stale = wire::bind(&sock).unwrap();
         drop(stale);
         assert!(sock.exists());
         let recovered = acquire_at(sock.clone(), Ask::Show).unwrap();

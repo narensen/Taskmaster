@@ -3,6 +3,7 @@
 //! - `request_secret`: request a private secret/token stored straight into `OsKeychain` (never logged)
 //! - `delegate_task`: run a read-only specialist subagent on any configured harness & model
 
+use tm_harness::paths::RealPath as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2551,7 +2552,7 @@ fn resolve_host_cwd(default_root: &Path, raw_cwd: Option<&str>) -> Result<PathBu
         }
         None => default_root.to_path_buf(),
     };
-    let canonical = dir.canonicalize().map_err(|e| format!("invalid cwd `{}`: {e}", dir.display()))?;
+    let canonical = dir.real_path().map_err(|e| format!("invalid cwd `{}`: {e}", dir.display()))?;
     if !canonical.is_dir() {
         return Err(format!("cwd is not a directory: {}", canonical.display()));
     }

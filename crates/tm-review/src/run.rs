@@ -392,7 +392,7 @@ fn prepare(o: &Target, worktree: &Path, base: &str, head: &str) -> anyhow::Resul
 /// Review `options.spec` and record the result in that repository's history.
 pub async fn run(options: &Options, reviewer: Arc<dyn Harness>, verifier: Arc<dyn Harness>) -> anyhow::Result<Report> {
     let opened = forge::open(&options.spec, options.pr, options.base.as_deref(), options.head.as_deref(), options.dirty)?;
-    let repo = std::fs::canonicalize(&opened.repo)
+    let repo = tm_harness::paths::canonicalize(&opened.repo)
         .with_context(|| format!("no such directory: {}", opened.repo.display()))?;
     let target = Target {
         repo,

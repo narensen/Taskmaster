@@ -4,6 +4,7 @@
 //! live watching, run inspection/resume/approve/reject/note/cancel/diff/undo/pr,
 //! config management, log tailing, ASCII branding, and consent-gated True RSI issue reporting.
 
+use tm_harness::paths::RealPath as _;
 use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -1254,7 +1255,7 @@ pub async fn execute(cmd: Command) -> anyhow::Result<CliResult> {
 
 fn canonical_project(project: &Path) -> anyhow::Result<PathBuf> {
     project
-        .canonicalize()
+        .real_path()
         .with_context(|| format!("cannot open {}", project.display()))
 }
 
@@ -2984,7 +2985,7 @@ fn run_logs(args: LogsArgs) {
 }
 
 fn run_issue(args: IssueArgs) -> anyhow::Result<()> {
-    let project = args.project.canonicalize().ok();
+    let project = args.project.real_path().ok();
     let draft = build_draft(
         project.as_deref(),
         &RsiDraftRequest {

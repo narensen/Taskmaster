@@ -325,15 +325,20 @@ export function sameRoomDayLine(a: RoomDayLineSlice, b: RoomDayLineSlice): boole
   return sameMarks(a.past, b.past) && sameMarks(a.future, b.future);
 }
 
-export function selectTrailingCards(state: StoreState, botId: string): BotCard[] {
+/** What stands at the end of the conversation: open cards whose turn is not the last one, or not there at all. */
+export function selectTrailingCards(state: StoreState, botId: string, lastId: string | null = null): BotCard[] {
   const raw = state.cardsByBot[botId];
   if (!raw || raw.length === 0) return EMPTY_CARDS;
   const open = raw.filter((c) => c.status === "open" && c.kind !== "result" && c.kind !== "team");
   if (open.length === 0) return EMPTY_CARDS;
-  const { ids } = selectRoomTurnList(state, botId);
-  const rendered = new Set(ids);
-  const trailing = open.filter((c) => !c.session_id || !rendered.has(c.session_id));
+  const trailing = open.filter((c) => !c.session_id || c.session_id !== lastId);
   return trailing.length === 0 ? EMPTY_CARDS : trailing;
+}
+
+/** A question of a turn that is not the last one would sit far above, so it is asked at the end. */
+export function selectTrailingAsks(state: StoreState, botId: string, lastId: string | null): ComputerSessionSummary[] {
+  const asks = getBotSessions(state.sessions, botId).filter((s) => s.id !== lastId && s.status === "needs_human" && s.handoff);
+  return asks.length === 0 ? EMPTY_SESSIONS : asks;
 }
 
 export function selectRoomOpenWaits(state: StoreState, botId: string): ComputerWait[] {

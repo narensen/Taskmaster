@@ -6,7 +6,6 @@ import { handoffView } from "../../mobile/src/handoff";
 import { NextMarkdown } from "../src/next/ui/NextMarkdown";
 import { withoutYou } from "../src/next/room/away";
 import { formatPosted } from "../src/next/store/humanize";
-import { Handoff } from "./Handoff";
 import { Report } from "./Report";
 import { host } from "./embedded";
 import { touch } from "./feel";
@@ -186,8 +185,8 @@ export const Turn = memo(function Turn({ replies, turn, said, last, act, client,
           </div>
         )}
         {fresh && <div className="cloud-update" ref={updateRef} role="status"><p className="ph-aside">{fresh.answer}</p></div>}
-        {view && <Handoff s={s} act={act} client={client} disabled={disabled} />}
         {reply && <div className="cloud-reply"><NextMarkdown text={reply} /></div>}
+        {view && <p className="ph-asked">Waiting for your answer below.</p>}
         {s.error && <p className="cloud-error" role="alert">{s.error}</p>}
         {goal && (
           <p className="ph-goal" data-met={goal.met || undefined}>

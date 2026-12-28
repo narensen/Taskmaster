@@ -215,4 +215,14 @@ describe("roomSelectors narrow subscriptions", () => {
     assert.notEqual(dayA, dayC);
     assert.equal(dayC.past.length, dayA.past.length + 1);
   });
+
+  it("asks what an older turn wants at the end of the conversation, and leaves the last turn's own question alone", () => {
+    const old = makeSummary({ id: "old", status: "needs_human", handoff: { id: "h1", category: "decision", reason: "Which green?" } });
+    const last = makeSummary({ id: "last", status: "needs_human", handoff: { id: "h2", category: "decision", reason: "Send it?" }, created_at: old.created_at + 5 });
+    const card = (id, session_id, kind = "approval") => ({ id, session_id, kind, status: "open", bot_id: "taskmaster-pa" });
+    const state = makeState({ sessions: [old, last], cardsByBot: { "taskmaster-pa": [card("a", "old"), card("b", "last"), card("c", "old", "result")] } });
+    assert.deepEqual(mod.selectTrailingAsks(state, "taskmaster-pa", "last").map((s) => s.id), ["old"]);
+    assert.deepEqual(mod.selectTrailingAsks(state, "taskmaster-pa", null).map((s) => s.id), ["old", "last"]);
+    assert.deepEqual(mod.selectTrailingCards(state, "taskmaster-pa", "last").map((c) => c.id), ["a"]);
+  });
 });

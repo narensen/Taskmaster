@@ -5,7 +5,7 @@ import { welcomeCards } from "../../components/botWelcome";
 import { store, useStore } from "../store/clientStore";
 import { botPalette, formatElapsed } from "../store/humanize";
 import { go } from "../store/router";
-import { CardAsk } from "../ui/AskView";
+import { CardAsk, HandoffAsk } from "../ui/AskView";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { LiveWindow } from "../window/LiveWindow";
 import { LiveScreenClient } from "../window/screenStream";
@@ -27,6 +27,7 @@ import {
   selectRoomStatus,
   selectRoomTurnList,
   selectRoomWindow,
+  selectTrailingAsks,
   selectTrailingCards,
   useRoomStore,
 } from "./roomSelectors";
@@ -150,10 +151,6 @@ export function RoomView({
   const windowInfo = useRoomStore(
     useCallback((s) => selectRoomWindow(s, botId), [botId]),
     sameRoomWindow,
-  );
-  const trailingCards = useRoomStore(
-    useCallback((s) => selectTrailingCards(s, botId), [botId]),
-    sameRefArray,
   );
   const openWaits = useRoomStore(
     useCallback((s) => selectRoomOpenWaits(s, botId), [botId]),
@@ -367,6 +364,16 @@ export function RoomView({
   // Scroll to bottom when opening a room normally or when new turns / queued prompts arrive.
   const latestId = visibleIds[visibleIds.length - 1] ?? null;
   const queuedCount = queuedMessages.length;
+  /** The turn at the very end keeps its questions. Those of any other turn are asked below everything. */
+  const endId = pendingPrompt || queuedCount > 0 ? null : latestId;
+  const trailingCards = useRoomStore(
+    useCallback((s) => selectTrailingCards(s, botId, endId), [botId, endId]),
+    sameRefArray,
+  );
+  const trailingAsks = useRoomStore(
+    useCallback((s) => selectTrailingAsks(s, botId, endId), [botId, endId]),
+    sameRefArray,
+  );
   const shownBot = useRef<string | null>(null);
   const wroteRef = useRef({ focusSessionId, pendingPrompt, queuedCount });
   useEffect(() => {
@@ -615,6 +622,7 @@ export function RoomView({
                     bot={bot}
                     sessionId={sessionId}
                     marked={markedSessionId === sessionId}
+                    atEnd={sessionId === endId}
                   />
                 ))}
 
@@ -650,6 +658,7 @@ export function RoomView({
                   </div>
                 ))}
 
+                {trailingAsks.map((s) => s.handoff && <HandoffAsk key={s.id} sessionId={s.id} handoff={s.handoff} />)}
                 {trailingCards.map((card) => (
                   <CardAsk key={card.id} botId={botId} card={card} />
                 ))}

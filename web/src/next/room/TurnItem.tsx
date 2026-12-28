@@ -85,11 +85,14 @@ export const TurnItem = memo(function TurnItem({
   bot,
   sessionId,
   marked = false,
+  atEnd = true,
 }: {
   botId: string;
   bot: Bot | null;
   sessionId: string;
   marked?: boolean;
+  /** False when something stands below this turn. Its open questions are then asked at the end of the conversation. */
+  atEnd?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const [carryingOn, setCarryingOn] = useState(false);
@@ -361,8 +364,9 @@ export const TurnItem = memo(function TurnItem({
           </div>
         )}
 
-        {status === "needs_human" && handoff && (
-          <HandoffAsk sessionId={summary.id} handoff={handoff} />
+        {status === "needs_human" && handoff && (atEnd
+          ? <HandoffAsk sessionId={summary.id} handoff={handoff} />
+          : <p className="tm-notice-line">Waiting for your answer below.</p>
         )}
 
         {status === "paused" && (
@@ -423,7 +427,7 @@ export const TurnItem = memo(function TurnItem({
           <p className="tm-notice-line">Stopped before finishing.</p>
         )}
 
-        {cards.map((card) => (
+        {cards.filter((c) => atEnd || c.kind === "result" || c.kind === "team").map((card) => (
           <CardAsk key={card.id} botId={botId} card={card} />
         ))}
       </div>

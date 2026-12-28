@@ -7,7 +7,8 @@ import { askedFor } from "../src/next/room/again";
 import { host, native, type Gift } from "./embedded";
 import { Face, moodOf, type Portrait } from "./Face";
 import { touch } from "./feel";
-import { lineOf, statusWord, type Act } from "./model";
+import { Handoff } from "./Handoff";
+import { lineOf, statusWord, waiting, type Act } from "./model";
 import type { Queued } from "./kept";
 import { packed } from "./photo";
 import { Plan } from "./Plan";
@@ -80,6 +81,9 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
 
   const last = thread[thread.length - 1];
   const lastHandoff = handoffView(last);
+  // The newest open question stays right above the composer, however long the chat grows under its turn.
+  const asking = useMemo(() => thread.filter((s) => waiting(s) && handoffView(s)), [thread]);
+  const ask = asking[asking.length - 1];
   const running = last?.status === "running";
   // The turn that runs is named, so its words can come straight from the computer.
   const working = running ? last?.id : undefined;
@@ -296,8 +300,14 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
             {sendError && <p className="cloud-banner cloud-chat-error" role="alert">{sendError}</p>}
           </div>
         </div>
-        {away && <button type="button" className="ph-round ph-end" aria-label="Newest message" onClick={() => toEnd(true)}><ArrowDown size={19} /></button>}
-        {afk && !blocked && (
+        {away && <div className="ph-end-at"><button type="button" className="ph-round ph-end" aria-label="Newest message" onClick={() => toEnd(true)}><ArrowDown size={19} /></button></div>}
+        {ask && !opening && (
+          <div className="ph-dock">
+            <Handoff key={ask.id} s={ask} act={act} client={client} disabled={disabled} />
+            {asking.length > 1 && <small>{asking.length - 1} more after this</small>}
+          </div>
+        )}
+        {afk && !blocked && !ask && (
           <p className="ph-afk" role="status">{running ? bot.name + " goes on until it’s done." : "Give " + bot.name + " a goal and leave."} It only asks about payments and secrets.</p>
         )}
         <form className="cloud-composer" data-afk={afk || undefined} onSubmit={(e) => { e.preventDefault(); void send(); }}>

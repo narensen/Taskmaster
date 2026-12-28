@@ -655,6 +655,17 @@ impl ComputerTools {
             }
             g.consecutive_screens += 1;
         }
+        if args.get("ask_permission").and_then(Value::as_bool) == Some(true)
+            && crate::virtual_desktop::active_virtual_display().is_none()
+            && crate::wayland_input::is_wayland()
+        {
+            self.audit(grant, "ask_permission", json!({}));
+            match crate::virtual_desktop::spawn_blocking(|| crate::wayland_input::connect(45)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => return mcp_err(&format!("No permission yet: {err:#}")),
+                Err(err) => return mcp_err(&format!("computer_screen panicked: {err}")),
+            }
+        }
         let caps = detect_capabilities(self.enabled);
         let Some(backend) = caps.screenshot_backend.clone() else {
             let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
@@ -4511,6 +4522,10 @@ impl Extension for ComputerTools {
                         "full": {
                             "type": "boolean",
                             "description": "Optional: pass true only when tiny text requires full native resolution instead of fast 1280px JPEG or skipping unchanged frames"
+                        },
+                        "ask_permission": {
+                            "type": "boolean",
+                            "description": "Only when told the screen is not allowed yet, and the person just said they are at the computer: opens the system dialog and waits 45s"
                         },
                         "region": {
                             "type": "object",

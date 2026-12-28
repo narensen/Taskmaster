@@ -1486,7 +1486,7 @@ pub(super) async fn delete_computer_session(
 
 pub(super) async fn computer_wayland_connect(State(app): State<Arc<App>>) -> Reply {
     require_computer_use_enabled(&app)?;
-    let status = tokio::task::spawn_blocking(crate::wayland_input::connect)
+    let status = tokio::task::spawn_blocking(|| crate::wayland_input::connect(90))
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;

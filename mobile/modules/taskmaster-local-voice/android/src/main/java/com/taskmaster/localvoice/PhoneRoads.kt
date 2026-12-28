@@ -41,7 +41,8 @@ internal object PhoneRoads {
     val roads = made ?: return
     resting?.cancel()
     resting = scope.launch {
-      do delay(ms) while (!roads.rest(ms))
+      // Between two sentences nothing is open, and yet the talk goes on.
+      do delay(ms) while (Calls.now != null || !roads.rest(ms))
     }
   }
 

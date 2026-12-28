@@ -32,6 +32,7 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
@@ -43,9 +44,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** The screen of a call from a bot, also over the lock screen. The call itself lives in `Calls`, so it goes on without this. */
+/** The screen of a call with a bot, also over the lock screen, and of Talk, which is a call the person starts. The call itself lives in `Calls`, so it goes on without this. */
 class CallActivity : Activity() {
-  private companion object { const val MIC = 1 }
+  internal companion object {
+    private const val MIC = 1
+    /** The call screen while someone looks at it. Android opens other apps only from there. */
+    @Volatile var front: CallActivity? = null; private set
+  }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private var call: PhoneCall? = null
@@ -96,7 +101,13 @@ class CallActivity : Activity() {
 
   override fun onResume() {
     super.onResume()
+    front = this
     if (wantsAnswer) { wantsAnswer = false; answer() } else Calls.screen(this, seen = true)
+  }
+
+  override fun onPause() {
+    super.onPause()
+    if (front === this) front = null
   }
 
   override fun onStop() {
@@ -123,8 +134,12 @@ class CallActivity : Activity() {
 
   override fun onRequestPermissionsResult(code: Int, asked: Array<out String>, got: IntArray) {
     super.onRequestPermissionsResult(code, asked, got)
-    if (code != MIC || got.isEmpty()) return
-    if (got[0] == PackageManager.PERMISSION_GRANTED) answer() else about.text = "Taskmaster needs the microphone for a call."
+    if (code != MIC) return
+    if (got.isNotEmpty() && got[0] == PackageManager.PERMISSION_GRANTED) return answer()
+    if (call?.own == true) {
+      Toast.makeText(this, "Talk needs the microphone. Allow it for Taskmaster in your phone’s settings.", Toast.LENGTH_LONG).show()
+      Calls.giveUp(this)
+    } else if (got.isNotEmpty()) about.text = "Taskmaster needs the microphone for a call."
   }
 
   override fun onKeyDown(code: Int, event: KeyEvent): Boolean {
@@ -259,14 +274,14 @@ class CallActivity : Activity() {
     button.imageTintList = ColorStateList.valueOf(if (on) 0xFF1B1B1B.toInt() else Color.WHITE)
   }
 
-  private fun state(call: PhoneCall, now: CallView): String = when (now.stage) {
+  private fun state(call: PhoneCall, now: CallView): String = if (now.lost && now.stage != Stage.ENDED) "Reconnecting" else when (now.stage) {
     Stage.RINGING -> call.note.optString("title").removePrefix(call.name).trim().ifEmpty { "is calling" }
     Stage.JOINING -> "Connecting"
     Stage.SPEAKING -> "Speaking"
     Stage.LISTENING -> if (now.muted) "You are muted" else "Listening"
     Stage.HEARING -> "Hearing you"
     Stage.THINKING -> "One moment"
-    Stage.ENDED -> "Call ended"
+    Stage.ENDED -> if (call.own) "Bye" else "Call ended"
   } + if (now.since > 0 && now.stage != Stage.ENDED) " · " + time(now.since) else ""
 
   private fun time(since: Long) = ((System.currentTimeMillis() - since) / 1000).coerceAtLeast(0).let { "%d:%02d".format(it / 60, it % 60) }
@@ -305,6 +320,8 @@ private class Orb(context: Context, private val call: PhoneCall, private val own
   private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
   private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
   private val ball = Paint(Paint.ANTI_ALIAS_FLAG)
+  private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+  private val shade = Paint(Paint.ANTI_ALIAS_FLAG)
   private val light = Faces.mix(own, Color.WHITE, 0.6f)
   private val box = RectF()
   private var level = 0f
@@ -320,7 +337,11 @@ private class Orb(context: Context, private val call: PhoneCall, private val own
     val r = radius()
     if (r <= 0) return
     glow.shader = RadialGradient(0f, 0f, r * 2.1f, intArrayOf(Faces.mix(own, Color.WHITE, 0.25f) and 0x00FFFFFF or 0x66000000, own and 0x00FFFFFF), null, Shader.TileMode.CLAMP)
-    ball.shader = LinearGradient(0f, -r, 0f, r, Faces.mix(own, Color.WHITE, 0.86f), Faces.mix(own, Color.WHITE, 0.5f), Shader.TileMode.CLAMP)
+    // Lit from the upper left, as the bots themselves are.
+    ball.shader = RadialGradient(-r * 0.38f, -r * 0.5f, r * 1.9f, intArrayOf(Faces.mix(own, Color.WHITE, 0.94f), Faces.mix(own, Color.WHITE, 0.72f), Faces.mix(own, Color.WHITE, 0.34f)), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+    rim.shader = LinearGradient(-r, -r, r * 0.4f, r * 0.7f, 0xCCFFFFFF.toInt(), 0x00FFFFFF, Shader.TileMode.CLAMP)
+    rim.strokeWidth = r * 0.018f
+    shade.shader = RadialGradient(0f, 0f, 1f, Faces.mix(own, Color.BLACK, 0.55f) and 0x00FFFFFF or 0x59000000, own and 0x00FFFFFF, Shader.TileMode.CLAMP)
   }
 
   private fun radius() = min(width / 4.1f, height / 3.4f)
@@ -348,11 +369,24 @@ private class Orb(context: Context, private val call: PhoneCall, private val own
     canvas.translate(0f, bob)
     canvas.scale(1 + level * 0.06f, 1 + level * 0.06f)
     canvas.drawCircle(0f, 0f, r, ball)
+    canvas.drawCircle(0f, 0f, r * 0.99f, rim)
     if (figure != null) {
-      box.set(-r * 0.78f, -r * 0.78f, r * 0.78f, r * 0.78f)
+      val feet = r * 0.6f
+      canvas.save()
+      canvas.translate(0f, feet)
+      canvas.scale(r * 0.5f, r * 0.1f)
+      canvas.drawCircle(0f, 0f, 1f, shade)
+      canvas.restore()
+      // It stands on its feet and stretches with its own voice, and leans in while the person speaks.
+      canvas.save()
+      val lean = if (!moves) 0f else sin(now / 1300f) * 1.2f + if (stage == Stage.SPEAKING) sin(now / 170f) * level * 2.6f else 0f
+      canvas.rotate(lean, 0f, feet)
+      if (moves) canvas.scale(1 - level * 0.025f, 1 + level * 0.06f, 0f, feet)
+      box.set(-r * 0.86f, -r * 0.9f, r * 0.86f, r * 0.82f)
       paint.style = Paint.Style.FILL
       paint.alpha = 255
       canvas.drawBitmap(figure, null, box, paint)
+      canvas.restore()
     } else {
       paint.style = Paint.Style.FILL
       paint.color = Faces.mix(own, Color.BLACK, 0.4f)

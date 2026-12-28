@@ -93,7 +93,15 @@ Each thing said goes to `POST /api/phone/call`, which turns it into text with Co
 
 A choice settles a question, and free words do where a free answer was wanted. An approval needs a clear yes or no. A payment, a sign-in, a secret or a blocked step is told and never settled there. The phone can be locked, so whoever picks up can answer.
 
-Talk uses the same road (`DeskVoice.kt`) and falls back to Android's recognizer when the computer has no Cohere model or cannot be reached.
+Talk is the same call, started by the person (`Calls.talk`): the same screen, the same voice, and it goes on with the screen off. Its session is `talk:<n>` with the bot's id, the loudspeaker is on unless a headset is plugged in, and it says goodbye by itself after a while of silence. Only a computer too old to know this, or one that cannot be reached, gets the older in-app Talk (`DeskVoice.kt`).
+
+A lost connection shows "Reconnecting" and the same sentence is sent again with the same number (`n`), so nothing is done twice. An alarm or a timer asked for in a call is set on the phone itself (`clock`).
+
+The phone tells the computer what became of a ring (`rang=<id>:rings|busy|late|off`), and `notify_me` waits up to twelve seconds for that, so a bot never says it rings when it doesn't.
+
+## Setting up
+
+On opening, the app asks one after the other for whatever is missing: notifications, microphone, ringing on the locked screen, running with the battery saver on, and the maker's own autostart page where there is one (`Setup.tsx`, `setupSteps` in `noticeLogic.ts`, `Background.kt`). What was put off is asked again after 20 hours. With calls on and the battery exempt, the phone wakes every three minutes to look for a call when Android has cut the line, else every ten.
 
 ## Production updates and bot alerts
 

@@ -85,7 +85,7 @@ class TaskmasterLocalVoiceModule : Module() {
     OnActivityEntersBackground {
       PhoneRoads.background()
       appContext.reactContext?.let { Notices.inFront(it, false) }
-      NoticeService.running?.nudge()
+      NoticeService.running?.run { stirred(); nudge() }
     }
 
     // Whom to listen to while the app is closed, as JSON. Nothing ends the listening.
@@ -96,8 +96,7 @@ class TaskmasterLocalVoiceModule : Module() {
     }
     AsyncFunction("notesState") {
       val context = requireNotNull(appContext.reactContext)
-      val power = context.getSystemService(android.os.PowerManager::class.java)
-      mapOf("allowed" to Notices.allowed(context), "battery" to power.isIgnoringBatteryOptimizations(context.packageName), "fullScreen" to Calls.fullScreen(context))
+      mapOf("allowed" to Notices.allowed(context), "battery" to Background.free(context), "fullScreen" to Calls.fullScreen(context), "data" to Background.data(context), "maker" to Background.maker(context))
     }
     AsyncFunction("askFullScreen") {
       val context = requireNotNull(appContext.reactContext)
@@ -105,6 +104,12 @@ class TaskmasterLocalVoiceModule : Module() {
         context.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, android.net.Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
       }
     }
+    // Android's page for whatever still holds this app back: "data", "maker" or "limits". False when there is none.
+    AsyncFunction("askBackground") { what: String -> Background.ask(requireNotNull(appContext.reactContext), what) }
+    // Talk: a call the person starts. `host` is one entry of what `followNotes` takes, as JSON.
+    AsyncFunction("startTalk") { host: String, bot: String, name: String ->
+      Calls.talk(requireNotNull(appContext.reactContext), Followed(org.json.JSONObject(host)), bot, name)
+    }.runOnQueue(Queues.MAIN)
     // How the bots look, for notifications and calls.
     AsyncFunction("keepFace") { bot: String, colour: String, picture: String ->
       Faces.keep(requireNotNull(appContext.reactContext), bot, colour, picture)

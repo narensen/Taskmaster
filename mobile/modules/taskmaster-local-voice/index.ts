@@ -38,7 +38,11 @@ export interface TaskmasterLocalVoiceInterface {
   setShortcuts?(bots: { id: string; name: string }[]): Promise<void>;
   /** Whom to listen to while the app is closed: `{said, calls, hosts}` as JSON. Null ends it. */
   followNotes?(wishes: string | null): Promise<void>;
-  notesState?(): Promise<{ allowed: boolean; battery: boolean; fullScreen?: boolean }>;
+  notesState?(): Promise<{ allowed: boolean; battery: boolean; fullScreen?: boolean; data?: boolean; maker?: string | null }>;
+  /** Android's page for what still holds the app back: "data", "maker" or "limits". False when there is none. */
+  askBackground?(what: string): Promise<boolean>;
+  /** Opens Talk with this bot as a call. `host` is one entry of what `followNotes` takes, as JSON. */
+  startTalk?(host: string, bot: string, name: string): Promise<void>;
   /** Android's own page: may a call fill the screen while the phone is locked. */
   askFullScreen?(): Promise<void>;
   keepFace?(bot: string, colour: string, picture: string): Promise<void>;

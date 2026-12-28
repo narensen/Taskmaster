@@ -12,6 +12,7 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -125,9 +126,18 @@ internal class Roads(
     }
     val send = stream.send()
     val recv = stream.recv()
+    // How much is on its way up, and when the last of it left. A photo on a slow line is no sign that the computer has gone.
+    val sent = AtomicLong()
+    val moved = AtomicLong(System.nanoTime())
     val doubt = scope.launch {
-      delay(DOUBT_MS)
-      check(road, over)
+      while (true) {
+        val quiet = (System.nanoTime() - moved.get()) / 1_000_000
+        // `writeAll` waits while the line is full, so for that long no news is no bad news.
+        val patience = if (sent.get() > SMALL) UPLOAD_DOUBT_MS else DOUBT_MS
+        if (quiet >= patience) break
+        delay(patience - quiet)
+      }
+      check(road, over, CHECK_MS + (sent.get() / SLOWEST).coerceAtMost(UPLOAD_CHECK_MS))
     }
     try {
       val up = scope.launch {
@@ -138,6 +148,8 @@ internal class Roads(
             val n = from.read(buffer)
             if (n < 0) break
             send.writeAll(buffer.copyOf(n))
+            sent.addAndGet(n.toLong())
+            moved.set(System.nanoTime())
           }
           send.finish()
         } catch (_: Exception) {
@@ -171,10 +183,10 @@ internal class Roads(
    * An answer is slow. The computer may be working on it, or it may have gone away without a word, which
    * the connection itself only notices after half a minute. A computer that is there answers this at once.
    */
-  private suspend fun check(road: Road, over: Connection) {
+  private suspend fun check(road: Road, over: Connection, ms: Long) {
     if (!road.checking.compareAndSet(false, true)) return
     try {
-      withTimeout(CHECK_MS) {
+      withTimeout(ms) {
         over.openBi().use { stream ->
           stream.send().use { it.writeAll(HELLO); it.finish() }
           stream.recv().use { check(it.read(16u).isNotEmpty()) }
@@ -233,6 +245,12 @@ internal class Roads(
     const val DIAL_MS = 20_000L
     const val DOUBT_MS = 1_000L
     const val CHECK_MS = 2_500L
+    /** Above this it is a file or a sentence, not a question. */
+    const val SMALL = 48 * 1024L
+    const val UPLOAD_DOUBT_MS = 8_000L
+    const val UPLOAD_CHECK_MS = 30_000L
+    /** Bytes in a millisecond on a poor mobile line. */
+    const val SLOWEST = 40L
     val HELLO = "GET /api/health HTTP/1.1\r\nHost: taskmaster\r\nConnection: close\r\n\r\n".toByteArray()
   }
 }

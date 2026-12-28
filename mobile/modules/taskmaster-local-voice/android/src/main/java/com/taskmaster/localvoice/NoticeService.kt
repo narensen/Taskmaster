@@ -31,9 +31,10 @@ import org.json.JSONObject
 /**
  * Listens to the paired computers while the app is closed.
  *
- * While a bot works, or the phone charges, one request per computer is held open and a note comes at once. Otherwise
- * the phone asks now and then and lets go of the network. In deep sleep Android runs nothing by itself, so an
- * alarm wakes the listening about every ten minutes.
+ * While a bot works, the phone charges, or the person was here a moment ago, one request per computer is held open and a
+ * note comes at once. Otherwise the phone asks now and then and lets go of the network. In deep sleep Android runs nothing
+ * by itself, so an alarm wakes the listening: every three minutes when bots may call and Android lets this app run in the
+ * background, else about every ten.
  */
 class NoticeService : Service() {
   internal companion object {
@@ -42,6 +43,9 @@ class NoticeService : Service() {
     private const val HOLD_S = 50
     private const val IDLE_MS = 90_000L
     private const val WAKE_MS = 10 * 60_000L
+    private const val WAKE_FOR_CALLS_MS = 3 * 60_000L
+    /** How long the line stays held after the last sign of the person or of work. */
+    private const val STIRRED_MS = 15 * 60_000L
     private const val FIRST_RETRY_MS = 5_000L
     private const val LAST_RETRY_MS = 5 * 60_000L
     @Volatile var running: NoticeService? = null
@@ -61,13 +65,21 @@ class NoticeService : Service() {
     fun alarm(context: Context, on: Boolean) {
       val alarms = context.getSystemService(AlarmManager::class.java)
       val poke = PendingIntent.getBroadcast(context, 1, Intent(context, NoticeReceiver::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-      if (on) alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + WAKE_MS, poke) else alarms.cancel(poke)
+      if (!on) return alarms.cancel(poke)
+      val free = context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
+      if (free && Notices.kept(context)?.calls == true) {
+        // Android allows this to an app that may run in the background, and holds it back for every other.
+        val set = runCatching { alarms.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + WAKE_FOR_CALLS_MS, poke) }
+        if (set.isSuccess) return
+      }
+      alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + WAKE_MS, poke)
     }
   }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var following: Job? = null
   private val nudged = MutableStateFlow(0)
+  @Volatile private var stirredAt = SystemClock.elapsedRealtime()
   private val line = Line(this, HOLD_S + 25L)
   private lateinit var awake: PowerManager.WakeLock
   private val network = object : ConnectivityManager.NetworkCallback() {
@@ -90,6 +102,10 @@ class NoticeService : Service() {
     if (awake.isHeld) awake.release()
     super.onDestroy()
   }
+
+  /** The person was just here, so a bot may have something for them soon. */
+  fun stirred() { stirredAt = SystemClock.elapsedRealtime() }
+  private fun lively() = SystemClock.elapsedRealtime() - stirredAt < STIRRED_MS
 
   /** Asks again now: the network changed, the alarm rang, or the app went out of sight. */
   fun nudge() {
@@ -132,17 +148,29 @@ class NoticeService : Service() {
   private suspend fun follow(host: Followed, wishes: Wishes) {
     var failed = 0
     var busy = false
+    // What this phone did with calls, for the bots that made them. Kept until the computer has it.
+    var rang = ""
     while (true) {
       val seen = nudged.value
       val rest = try {
-        val got = untilNudged(seen) { notes(host, hold = busy || charging(), rings = wishes.calls && Notices.allowed(this@NoticeService)) } ?: continue
+        val hold = busy || charging() || (wishes.calls && lively())
+        val telling = rang
+        val got = untilNudged(seen) { notes(host, hold, rings = wishes.calls && Notices.allowed(this@NoticeService), rang = telling) } ?: continue
         failed = 0
+        rang = ""
+        val list = got.getJSONArray("notes").let { all -> (0 until all.length()).map(all::getJSONObject) }
+        list.forEachIndexed { i, note ->
+          // A question that was settled while the phone slept needs no call and no notification.
+          val settled = note.optString("kind") == "needs" && list.drop(i + 1).any { it.optString("tag") == note.optString("tag") && it.optString("kind") != "said" }
+          // One note that can't be shown must not take the others with it, nor come back for ever.
+          val became = if (settled) null else runCatching { Notices.show(this, host, note, wishes) }.getOrElse { "off" }
+          if (became != null) rang += (if (rang.isEmpty()) "" else ",") + note.optLong("id") + ":" + became
+        }
         Notices.heard(this, host.id, got.getLong("last"))
-        val list = got.getJSONArray("notes")
-        for (i in 0 until list.length()) Notices.show(this, host, list.getJSONObject(i), wishes)
         val was = busy
         busy = got.optBoolean("busy")
-        if (busy || was || charging()) 0 else IDLE_MS
+        if (busy || was) stirred()
+        if (busy || was || rang.isNotEmpty() || charging() || (wishes.calls && lively())) 0 else IDLE_MS
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -177,9 +205,12 @@ class NoticeService : Service() {
   private fun charging() = getSystemService(BatteryManager::class.java).isCharging
 
   /** The computer is told whether this phone rings, so that a bot does not promise a call that never comes. */
-  private suspend fun notes(host: Followed, hold: Boolean, rings: Boolean): JSONObject {
+  private suspend fun notes(host: Followed, hold: Boolean, rings: Boolean, rang: String): JSONObject {
     val after = Notices.after(this, host.id)
-    return line.json(host, "/api/phone/notes?after=$after&wait=${if (hold && after > 0) HOLD_S else 0}&calls=${if (rings) "on" else "off"}", null).also { awake.acquire(10_000) }
+    // With the processor asleep the line would go dead without anybody noticing, and with it the call.
+    if (hold && rings) awake.acquire((HOLD_S + 20) * 1000L)
+    val said = if (rang.isEmpty()) "" else "&rang=" + android.net.Uri.encode(rang)
+    return line.json(host, "/api/phone/notes?after=$after&wait=${if (hold && after > 0 && rang.isEmpty()) HOLD_S else 0}&calls=${if (rings) "on" else "off"}$said", null).also { awake.acquire(10_000) }
   }
 
   private fun answer(wishes: Wishes, intent: Intent) {

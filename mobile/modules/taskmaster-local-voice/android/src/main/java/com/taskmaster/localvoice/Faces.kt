@@ -12,7 +12,8 @@ import java.io.File
 
 /** The bots' faces as the app shows them, kept so a notification or a call can show them while the app is closed. */
 internal object Faces {
-  private const val MAX = 400_000
+  /** Room for a picture of 640 by 640: on the call screen a bot is about that big. */
+  private const val MAX = 2_000_000
   private fun dir(context: Context) = File(context.filesDir, "faces").apply { mkdirs() }
   private fun prefs(context: Context) = context.getSharedPreferences("taskmaster-faces", Context.MODE_PRIVATE)
   private fun safe(bot: String) = bot.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
@@ -32,6 +33,8 @@ internal object Faces {
   /** The bot itself, on nothing. */
   fun figure(context: Context, bot: String): Bitmap? =
     File(dir(context), safe(bot) + ".png").takeIf { it.isFile }?.let { BitmapFactory.decodeFile(it.path) }
+      // A small copy of it, as in a notification, is made in steps, so it stays smooth.
+      ?.apply { setHasMipMap(true) }
 
   /** In a round, light field, for a list. A bot this phone has not seen yet shows its first letter. */
   fun round(context: Context, bot: String, name: String): Bitmap {

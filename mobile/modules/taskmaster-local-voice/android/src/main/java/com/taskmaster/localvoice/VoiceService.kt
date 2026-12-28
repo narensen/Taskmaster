@@ -54,7 +54,13 @@ class VoiceService : Service() {
     }
     return START_NOT_STICKY
   }
-  override fun onTaskRemoved(rootIntent: Intent?) { assistant?.finish(); desk?.finish(); current?.close("Call ended"); stopSelf() }
+  /** Swiped away. A call or talk with a bot goes on, as any call does, until someone hangs up. */
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    assistant?.finish()
+    desk?.finish()
+    current?.close("Call ended")
+    if (Calls.now?.pickedUp != true) stopSelf()
+  }
   override fun onDestroy() {
     lock?.let { if (it.isHeld) it.release() }
     super.onDestroy()

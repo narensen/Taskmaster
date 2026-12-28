@@ -120,6 +120,7 @@ internal object Notices {
   }
 
   fun whenAway(then: () -> Unit) { if (!front) then() }
+  val inFront get() = front
 
   fun inFront(context: Context, now: Boolean) {
     front = now
@@ -133,7 +134,8 @@ internal object Notices {
     }
   }
 
-  fun show(context: Context, host: Followed, note: JSONObject, wishes: Wishes) {
+  /** What became of a call this note asked for: "rings", "busy", "late", "off". Nothing when it asked for none. */
+  fun show(context: Context, host: Followed, note: JSONObject, wishes: Wishes): String? {
     val kind = note.optString("kind")
     val tag = note.optString("tag")
     val manager = manager(context)
@@ -147,22 +149,30 @@ internal object Notices {
       Calls.gone(context, host.id, tag)
     }
     val age = System.currentTimeMillis() - note.optLong("id")
-    if (kind == "clear" || age > OLD_MS) return
-    if (kind == "said" && (!wishes.said || front || age > OLD_WORDS_MS)) return
+    if (kind == "clear" || age > OLD_MS) return null
+    if (kind == "said" && (!wishes.said || front || age > OLD_WORDS_MS)) return null
     val needs = kind == "needs"
     val place = if (needs) ask else other
     // A question is already before the person who looks at the app. A call they asked for comes wherever they are.
     val asked = !needs && Calls.fits(note)
-    if (kind != "said" && wishes.calls && (!front || asked) && Calls.fits(note) && Calls.ring(context, host, note)) {
-      if (front) runCatching { context.startActivity(Intent(context, CallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-      return
+    val rings = when {
+      kind == "said" || !wishes.calls || note.optString("call").isEmpty() || (front && !asked && Calls.fits(note)) -> null
+      !Calls.fits(note) -> "late"
+      else -> Calls.ring(context, host, note)
     }
+    if (rings == "rings") {
+      if (front) runCatching { context.startActivity(Intent(context, CallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+      return rings
+    }
+    // The two are talking right now, and the bot says it there.
+    if (kind != "said" && Calls.talkingWith?.let { it == note.optString("bot") } == true) return rings
     val several = wishes.hosts.size > 1
     val post = { quiet: Boolean -> manager.notify(place, NOTE, make(context, host, note, place, needs, quiet, several)) }
     when {
       !front || asked -> post(false)
       needs -> open[ask] = { post(true) }
     }
+    return rings
   }
 
   /** What a call left open. */

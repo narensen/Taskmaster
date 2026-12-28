@@ -9,7 +9,7 @@ import type { TaskmasterClient, StreamSubscription } from "../transport/client";
 import type { SessionOpenRequest } from "../handoff";
 import type { ThemePalette } from "../theme";
 import { checkUpdate, installUpdate, pageWorks, updateState, usePage } from "../updates";
-import { askBattery, askFullScreen, changeNotices, keepFaces, noticeState, tryCall } from "../notices";
+import { askBattery, askFullScreen, changeNotices, keepFaces, noticeState, setUp, tryCall } from "../notices";
 import { CONTACT, PLAY, REPORT_URL, sendReport } from "../play";
 
 const origin = "https://taskmaster.invalid/";
@@ -47,7 +47,7 @@ const methods = new Set([
 ]);
 /** Settings of the phone itself, which the page shows. */
 const phoneItself: Record<string, (arg: unknown) => Promise<unknown>> = {
-  noticeState, changeNotices, askBattery, askFullScreen, tryCall, keepFaces, updateState, checkUpdate, installUpdate, report: (what) => sendReport(what, (url) => Linking.openURL(url)),
+  noticeState, changeNotices, setUp, askBattery, askFullScreen, tryCall, keepFaces, updateState, checkUpdate, installUpdate, report: (what) => sendReport(what, (url) => Linking.openURL(url)),
 };
 const touches: Record<string, () => Promise<void>> = {
   tick: () => Haptics.selectionAsync(),
@@ -73,7 +73,7 @@ export function PhoneShell({
   client: TaskmasterClient;
   machines: MachineProfile[];
   theme: ThemePalette;
-  action: (name: string, id?: string) => void;
+  action: (name: string, id?: string, title?: string) => void;
   /** Native Computer screen request to open a bot at an exact session. */
   open?: SessionOpenRequest | null;
   onOpenConsumed?: () => void;
@@ -278,6 +278,13 @@ export function PhoneShell({
           if (now.route === "cloud") reply(id, now);
           else reply(id, { ...now, sessions: phoneSessions(now.sessions) });
         } else {
+          // How far a file is, at most ten times a second.
+          let last = 0;
+          if (name === "sendFile") args.splice(2, args.length, (part: number) => {
+            if (part < 1 && Date.now() - last < 100) return;
+            last = Date.now();
+            ref.current?.injectJavaScript(`window.tmPart?.(${id},${Number(part) || 0});true;`);
+          });
           const fn = api[name as keyof TaskmasterClient];
           if (typeof fn !== "function") throw Error("Unsupported action");
           const value = await Reflect.apply(fn, api, args);
@@ -304,7 +311,7 @@ export function PhoneShell({
         "advanced",
       ].includes(name)
     ) {
-      action(name, args[0]);
+      action(name, args[0], typeof args[1] === "string" ? args[1] : undefined);
     }
   }
   return (

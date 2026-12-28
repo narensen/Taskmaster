@@ -34,7 +34,7 @@ import { ComputerScreen } from "./src/screens/ComputerScreen";
 import { sessionOpenRequest, type SessionOpenRequest } from "./src/handoff";
 import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
-import { useNotices } from "./src/notices";
+import { startTalk, useNotices } from "./src/notices";
 import { openPage, useUpdates } from "./src/updates";
 import { PLAY, TO_THE_EDGE } from "./src/play";
 import { getLocalVoiceNative } from "./modules/taskmaster-local-voice";
@@ -396,15 +396,9 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
       return;
     }
     navigate("Bots");
-    const files: { id: string; name: string }[] = [];
     let problem = launch.skipped ? "Some files were left out. A file can be up to 8 MB, and four go at once." : undefined;
-    for (const file of launch.files) {
-      try {
-        files.push({ id: (await client.sendFile(file.name, file.data)).id, name: file.name });
-      } catch (err) {
-        problem = messageOf(err);
-      }
-    }
+    const sent = await Promise.all(launch.files.map((file) => client.sendFile(file.name, file.data).then(({ id }) => ({ id, name: file.name }), (err) => { problem = messageOf(err); })));
+    const files = sent.flatMap((file) => file ? [file] : []);
     if (launch.text || files.length || problem) setShare({ text: launch.text, files, problem });
   }
   const onArrived = useRef(arrived);
@@ -417,11 +411,13 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     return () => sub?.remove();
   }, []);
   const shortcuts = useRef("");
+  const names = useRef(new Map<string, string>());
   const keepShortcuts = useCallback((bots: BotSummary[], sessions: ComputerSessionSummary[]) => {
     // The bots last talked to, then the rest in their own order. Set only when that changes.
     const recent = [...sessions].sort((a, b) => b.created_at - a.created_at).map((s) => s.bot_id || "taskmaster-pa");
     const place = (id: string) => { const at = recent.indexOf(id); return at < 0 ? recent.length : at; };
     const top = [...bots].sort((a, b) => place(a.id) - place(b.id)).slice(0, 3).map(({ id, name }) => ({ id, name }));
+    for (const bot of bots) names.current.set(bot.id, bot.name);
     const key = JSON.stringify(top);
     if (key === shortcuts.current) return;
     shortcuts.current = key;
@@ -434,23 +430,35 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
     .filter(Boolean).join(" · ");
   const runContext = () => [context, approvals.data.length + " pending approvals",
     ...runs.data.slice(0, 4).map(r => r.state + " " + (r.prompt_head || r.id).slice(0, 100))].join("\n");
-  function phoneAction(action: string, id?: string) {
+  /** Talk is a call the person starts, so it goes on with the screen dark. Only through the cloud it is the older screen. */
+  async function talk(id = "taskmaster-pa", title?: string) {
+    try {
+      const name = title || names.current.get(id) || (await client.listBots().catch(() => [])).find((b) => b.id === id)?.name || "Taskmaster";
+      if (await startTalk(client.profile, id, name)) return;
+    } catch (e) {
+      Alert.alert("Couldn’t start Talk", messageOf(e));
+      return;
+    }
+    talkInApp(id);
+  }
+  function talkInApp(id: string) {
+    setTalkTo(undefined);
+    // It waits a moment to learn who it is for. If the computer is slow it opens anyway, for the main bot.
+    const known = Promise.all([client.listBots(), client.listComputerSessions()]).then(([bots, sessions]) => {
+      const bot = bots.find(b => b.id === id);
+      if (bot) setTalkTo({ bot, working: sessions.find(s => (s.bot_id || "taskmaster-pa") === id && s.status === "running") });
+    });
+    const wait = new Promise<void>(done => setTimeout(done, 1200));
+    void Promise.race([known.catch(() => {}), wait]).then(() => setAssistant("voice"));
+  }
+  function phoneAction(action: string, id?: string, title?: string) {
     if (action === "pair") add();
     if (action === "switch" && id && machines.some(m => m.id === id)) switchMachine(id);
     if (action === "forget" && id) remove(id);
     if (action === "menu") setMenu(true);
     if (action === "devices") navigate("Devices");
     if (action === "persona" || action === "assistant") { setTalkTo(undefined); setAssistant(action); }
-    if (action === "voice") {
-      setTalkTo(undefined);
-      // Talk waits a moment to learn who it is for. If the computer is slow it opens anyway, for the main bot.
-      const known = id ? Promise.all([client.listBots(), client.listComputerSessions()]).then(([bots, sessions]) => {
-        const bot = bots.find(b => b.id === id);
-        if (bot) setTalkTo({ bot, working: sessions.find(s => (s.bot_id || "taskmaster-pa") === id && s.status === "running") });
-      }) : Promise.resolve();
-      const wait = new Promise<void>(done => setTimeout(done, 1200));
-      void Promise.race([known.catch(() => {}), wait]).then(() => setAssistant("voice"));
-    }
+    if (action === "voice") void talk(id, title);
     if (action === "advanced" && id) void client.listBots().then(bots => {
       const bot = bots.find(b => b.id === id);
       if (bot) setAdvanced(bot);

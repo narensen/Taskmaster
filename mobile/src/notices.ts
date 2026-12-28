@@ -1,27 +1,28 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Notifications from "expo-notifications";
 import { useEffect } from "react";
-import { PermissionsAndroid } from "react-native";
+import { AppState, Linking, PermissionsAndroid } from "react-native";
 import { getLocalVoiceNative } from "../modules/taskmaster-local-voice";
 import type { MachineProfile } from "./types";
-import { followed, wishOf, type NoticeState, type Wish } from "./noticeLogic";
+import { askNow, followed, setupSteps, wishOf, type NoticeState, type Settled, type SetupStep, type Wish } from "./noticeLogic";
 
 /**
  * Notifications about the bots, straight from the person's own computers. The phone's own service holds a line to
  * each computer that has work going on, so nothing passes a push service. This file only says whom to follow.
  */
 const KEY = "taskmaster.notices";
+const SETTLED = "taskmaster.setup";
 const native = getLocalVoiceNative();
 let machines: MachineProfile[] = [];
 let wish: Wish | undefined;
 let told = "";
 
-async function read(): Promise<Wish & { asked: boolean }> {
+async function read(): Promise<Wish> {
   const raw = await AsyncStorage.getItem(KEY).catch(() => null);
   try {
-    if (raw) return { ...wishOf(JSON.parse(raw) as Partial<Wish>), asked: true };
+    if (raw) return wishOf(JSON.parse(raw) as Partial<Wish>);
   } catch { /* written by something else */ }
-  return { ...wishOf({}), asked: false };
+  return wishOf({});
 }
 
 async function apply(): Promise<void> {
@@ -38,7 +39,79 @@ export async function noticeState(): Promise<NoticeState | null> {
   if (!native?.notesState) return null;
   wish ??= await read();
   await apply().catch(() => {});
-  return { ...wish, ...(await native.notesState()), reach: followed(machines).length > 0 };
+  const settled = await settledBefore();
+  const mic = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO).catch(() => undefined);
+  const now = { ...wish, ...(await native.notesState()), mic, reach: followed(machines).length > 0 };
+  const setup = setupSteps(now, settled);
+  return { ...now, setup, ask: askNow(setup, settled, Date.now()) };
+}
+
+async function settledBefore(): Promise<Settled> {
+  try {
+    return (JSON.parse((await AsyncStorage.getItem(SETTLED)) ?? "{}") ?? {}) as Settled;
+  } catch {
+    return {};
+  }
+}
+
+/** Opens one of Android's own pages and waits until the person is back from it. */
+async function there(open: () => Promise<unknown>): Promise<void> {
+  let left = false;
+  let back = () => {};
+  const returned = new Promise<void>((done) => { back = done; });
+  const sub = AppState.addEventListener("change", (state) => {
+    if (state !== "active") left = true;
+    else if (left) back();
+  });
+  // Some pages never open, and some people stay. Neither may hold up the rest.
+  const never = setTimeout(() => { if (!left) back(); }, 2500);
+  const long = setTimeout(back, 60_000);
+  try {
+    if ((await open()) === false) return;
+    await returned;
+  } finally {
+    sub.remove();
+    clearTimeout(never);
+    clearTimeout(long);
+  }
+}
+
+/** One step of the setup, or how it ended: "done", "later". Gives what is missing after it. */
+export async function setUp(step: unknown): Promise<NoticeState | null> {
+  if (step === "done" || step === "later") {
+    const settled = { ...(await settledBefore()), ...(step === "done" ? { done: true, later: Date.now() } : { later: Date.now() }) };
+    await AsyncStorage.setItem(SETTLED, JSON.stringify(settled));
+    return noticeState();
+  }
+  const steps: Record<SetupStep, () => Promise<unknown>> = {
+    notify: async () => {
+      const { granted, canAskAgain } = await Notifications.requestPermissionsAsync();
+      if (!granted && !canAskAgain) await there(async () => native?.notesSettings?.());
+      return changeNotices({ on: true }).catch(() => {});
+    },
+    mic: async () => {
+      const got = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+      if (got === "never_ask_again") await there(() => Linking.openSettings());
+    },
+    calls: () => changeNotices({ calls: true }).catch(() => {}),
+    screen: () => there(async () => native?.askFullScreen?.()),
+    battery: () => there(async () => (await native?.askBackground?.("limits")) || native?.askBattery?.()),
+    data: () => there(async () => native?.askBackground?.("data")),
+    maker: async () => {
+      await AsyncStorage.setItem(SETTLED, JSON.stringify({ ...(await settledBefore()), maker: true }));
+      await there(async () => native?.askBackground?.("maker"));
+    },
+  };
+  if (typeof step === "string" && Object.hasOwn(steps, step)) await steps[step as SetupStep]();
+  return noticeState();
+}
+
+/** Opens Talk as a call the person starts. False when this phone or this computer has only the older way. */
+export async function startTalk(machine: MachineProfile, bot: string, name: string): Promise<boolean> {
+  const [host] = followed([machine]);
+  if (!native?.startTalk || !host || (machine.tier !== "direct" && !host.road)) return false;
+  await native.startTalk(JSON.stringify(host), bot, name);
+  return true;
 }
 
 export async function changeNotices(next: unknown): Promise<NoticeState | null> {
@@ -85,23 +158,14 @@ export async function keepFaces(faces: unknown): Promise<void> {
   }
 }
 
-/** Keeps the phone's service in step with the paired computers. Asks for permission once, a moment after the first start. */
+/** Keeps the phone's service in step with the paired computers. The page asks for what is missing. */
 export function useNotices(list: MachineProfile[]): void {
   useEffect(() => {
     machines = list;
     if (!native?.followNotes) return;
-    let alive = true;
     void (async () => {
-      const kept = await read();
-      wish ??= wishOf(kept);
-      await apply();
-      if (kept.asked || !followed(list).length) return;
-      await new Promise((done) => setTimeout(done, 3000));
-      if (!alive) return;
-      await Notifications.requestPermissionsAsync();
-      await AsyncStorage.setItem(KEY, JSON.stringify(wish));
+      wish ??= await read();
       await apply();
     })().catch(() => {});
-    return () => { alive = false; };
   }, [list]);
 }

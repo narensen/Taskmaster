@@ -894,10 +894,12 @@ class World {
   private handAt = -Infinity;
   private held = false;
   private readonly hand = () => { this.handAt = performance.now(); };
-  /** A conversation also scrolls by itself, to follow what the bot writes. The world goes on living then. */
+  /** A conversation also scrolls by itself, to follow what the bot writes. The world goes on living then, a little calmer. */
   private readonly scrolled = () => {
     if (this.held || performance.now() - this.handAt < 500) this.scrolling();
+    else this.followedAt = performance.now();
   };
+  private followedAt = -Infinity;
   private readonly wheel = () => { this.hand(); this.scrolling(); };
   /** Text under a moving hand comes first. Breathing waits for it. */
   private readonly scrolling = () => {
@@ -1051,7 +1053,7 @@ class World {
       }
     }
     // On desktop the world lives for as long as it can be seen, also beside the app someone works in.
-    if (!LIGHT) return this.after(restEvery(this.refresh, document.hasFocus()));
+    if (!LIGHT) return this.after(restEvery(this.refresh, document.hasFocus() && performance.now() - this.followedAt > 400));
     const calm = performance.now() - this.lastInput > CALM_AFTER_MS;
     if (calm && !busy && this.mode !== "talk") return void (this.last = 0);
     this.last = 0;

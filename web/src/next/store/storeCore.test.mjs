@@ -85,7 +85,7 @@ beforeEach(async () => {
     const delWait = p.match(/^\/api\/computer\/waits\/([^/]+)$/);
     let json = {};
     if (p === "/api/health") json = { ok: true };
-    else if (p === "/api/bots") json = { bots: [], avatars: [], capabilities: [], default_bot_id: "a" };
+    else if (p === "/api/bots") json = { bots: server.bots ?? [], avatars: [], capabilities: [], default_bot_id: "a" };
     else if (p === "/api/computer/sessions" && method === "POST") {
       const body = JSON.parse(String(init?.body ?? "{}"));
       server.sentTasks.push(body);
@@ -493,4 +493,20 @@ test("loadRoom fetches multiple missing turns in one batch call and falls back c
   assert.equal(server.batchRequests, 2);
   assert.equal(server.detailRequests, 2);
   assert.equal(store.getState().sessionDetails.old2?.final_reply, "Single 2");
+});
+
+test("the ends of the other chats are read ahead in one request, and never one by one", async () => {
+  server.bots = [{ id: "a", name: "A" }, { id: "b", name: "B" }];
+  server.supportBatch = true;
+  for (let i = 1; i <= 5; i++) put(`a${i}`, "a", { status: "done", created_at: 1000 + i, final_reply: `A ${i}` });
+  for (let i = 1; i <= 5; i++) put(`b${i}`, "b", { status: "done", created_at: 2000 + i, final_reply: `B ${i}` });
+  await open("a");
+  const before = server.batchRequests;
+  await store.readAhead();
+  assert.equal(server.batchRequests, before + 1);
+  assert.equal(server.detailRequests, 0);
+  const { sessionDetails } = store.getState();
+  assert.deepEqual(["b1", "b2", "b3", "b4", "b5"].map((id) => id in sessionDetails), [false, false, true, true, true]);
+  await store.readAhead();
+  assert.equal(server.batchRequests, before + 1, "nothing is asked for twice");
 });

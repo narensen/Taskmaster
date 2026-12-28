@@ -17,6 +17,10 @@ import type { QueuedMessage, ScreenFrame, StoreState, StreamSlice } from "./type
 import { fetchComputerWaits, isOpenWait } from "./waitsApi";
 
 export const PAGE_SIZE = 16;
+/** The end of the chat of the bots on top of the list, read once after start, so a first visit has its text at hand. */
+const AHEAD_BOTS = 8;
+const AHEAD_TURNS = 3;
+const AHEAD_AFTER_MS = 1500;
 export const QUEUED_MESSAGES_KEY = "taskmaster.next.queuedMessages.v1";
 const WAITS_POLL_MS = 15_000;
 const RECONNECT_FIRST_MS = 1_000;
@@ -689,6 +693,8 @@ export class StoreCore {
 
   stop() {
     this.started = false;
+    if (this.aheadTimer !== null) clearTimeout(this.aheadTimer);
+    this.aheadTimer = null;
     if (this.onVisible) {
       document.removeEventListener("visibilitychange", this.onVisible);
       this.onVisible = null;
@@ -800,6 +806,7 @@ export class StoreCore {
       this.syncLiveSubscriptions(sessRes.sessions);
       if (this.activeRoomBotId) void this.loadRoom(this.activeRoomBotId);
       if (this.state.queuedMessages.length > 0) this.onReconnected();
+      this.aheadTimer ??= setTimeout(() => void this.readAhead(), AHEAD_AFTER_MS);
     } catch (err) {
       if (isNetworkError(err)) {
         this.setState({ ready: true, loading: false, error: null });
@@ -812,6 +819,20 @@ export class StoreCore {
         });
       }
     }
+  }
+
+  private aheadTimer: ReturnType<typeof setTimeout> | null = null;
+  /** One request a start, for at most 24 turns. */
+  async readAhead() {
+    if (this.state.reconnecting) return;
+    const byBot = indexSessionsByBot(this.state.sessions);
+    const ids = this.state.bots.slice(0, AHEAD_BOTS).flatMap((b) =>
+      (byBot.get(normalizeBotId(b.id)) ?? [])
+        .slice(-AHEAD_TURNS)
+        .filter((s) => s.status !== "running" && !this.state.sessionDetails[s.id])
+        .map((s) => s.id));
+    // Without the batch call it would be a request for each. The rooms load their own then.
+    if (ids.length > 1 && this.batchSessionsSupported) await this.fetchSessionDetails(ids);
   }
 
   async refreshLight() {

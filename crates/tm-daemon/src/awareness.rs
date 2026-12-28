@@ -510,9 +510,9 @@ pub async fn deliver_notify_me(
             "error": "`message` is required and cannot be empty.",
         });
     }
-    let clean_title = raw_title
-        .map(crate::notify::plain_text)
-        .filter(|t| !t.is_empty())
+    let given = raw_title.map(crate::notify::plain_text).filter(|t| !t.is_empty());
+    let titled = given.is_some();
+    let clean_title = given
         .map(|t| crate::notify::trim_readable(&t, 72))
         .unwrap_or_else(|| sanitize_data(bot_name, 40));
 
@@ -545,8 +545,9 @@ pub async fn deliver_notify_me(
     let app_phone = crate::phone_notes::feed().followed();
     crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
         kind: "done".into(),
-        title: if raw_title.is_some() { format!("{}: {clean_title}", sanitize_data(bot_name, 32)) } else { clean_title.clone() },
-        body: clean_msg.clone(),
+        title: if titled { format!("{}: {clean_title}", sanitize_data(bot_name, 32)) } else { format!("{} has news for you", sanitize_data(bot_name, 32)) },
+        // There is room for all of it, and a call says it out loud.
+        body: sanitize_data(raw_message, 500),
         path: route.clone(),
         tag: format!("ping-{session_id}"),
         who: sanitize_data(bot_name, 32),

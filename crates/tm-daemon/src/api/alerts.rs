@@ -247,6 +247,19 @@ impl App {
     pub(super) fn send_completion(self: &Arc<Self>, note: Note) {
         let run = note.path.strip_prefix("/runs/").map(|id| self.run_about(id)).unwrap_or_default();
         onto_feed(&note, "done", run);
+        self.push_out(note);
+    }
+
+    /// The paired phone reads what the thread said last. A push service only gets its title.
+    fn thread_ended(self: &Arc<Self>, note: Note, said: Option<String>) {
+        match said.filter(|s| !s.trim().is_empty()) {
+            Some(said) => onto_feed(&Note { body: said, ..note.clone() }, "done", note.body.clone()),
+            None => onto_feed(&note, "done", String::new()),
+        }
+        self.push_out(note);
+    }
+
+    fn push_out(self: &Arc<Self>, note: Note) {
         let Some(push) = self.push.clone().filter(|p| p.has_targets()) else { return };
         let app = self.clone();
         tokio::spawn(async move {
@@ -276,7 +289,10 @@ impl App {
                         let coding = snapshot["threads"].as_array().is_some_and(|t| t.iter().any(|r| r["status"] == "running"));
                         crate::phone_notes::feed().coding.store(coding, std::sync::atomic::Ordering::Relaxed);
                         for note in completions(&mut previous, &snapshot) {
-                            app.send_completion(note);
+                            // One look per thread that has just ended.
+                            let id = note.tag.trim_start_matches("t3-").to_string();
+                            let said = tokio::task::spawn_blocking(move || crate::t3_code::last_words(&id)).await.ok().flatten();
+                            app.thread_ended(note, said);
                         }
                     }
                     active

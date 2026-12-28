@@ -123,6 +123,75 @@ fn strip_inline_markdown(s: &str) -> String {
     out
 }
 
+/// What a bot said, ready for a phone's notification: the outcome comes first, because one line is all that shows
+/// until it is opened, and lists keep their lines.
+pub fn phone_text(raw: &str, max_chars: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        // Rules between parts, and the line under a table's head.
+        if line.is_empty() || line.len() > 2 && line.chars().all(|c| matches!(c, '-' | '=' | '*' | '_' | '|' | ':' | ' ')) {
+            continue;
+        }
+        if in_fence {
+            lines.push(line.to_string());
+            continue;
+        }
+        let item = ["- ", "* ", "• "].iter().any(|m| line.starts_with(m));
+        let number: String = line.chars().take_while(char::is_ascii_digit).collect();
+        let number = (matches!(number.len(), 1..=3) && line[number.len()..].starts_with(". ")).then_some(number);
+        let text = if line.starts_with('|') {
+            line.trim_matches('|').split('|').map(plain_text).filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" · ")
+        } else {
+            plain_text(line)
+        };
+        let text = text.trim();
+        if text.chars().any(char::is_alphanumeric) {
+            lines.push(match number {
+                Some(n) => format!("{n}. {text}"),
+                None if item => format!("• {text}"),
+                None => text.to_string(),
+            });
+        } else if !text.is_empty() && lines.is_empty() {
+            lines.push(text.to_string());
+        }
+    }
+    if let Some(first) = lines.first() {
+        let rest = without_opener(first);
+        if !rest.is_empty() {
+            lines[0] = rest;
+        } else if lines.len() > 1 {
+            lines.remove(0);
+        }
+    }
+    trim_readable(&crate::redact::redact_with_runtime(&lines.join("\n")), max_chars)
+}
+
+/// "Done! I sent the mail." says it with "I sent the mail."
+fn without_opener(line: &str) -> String {
+    const OPENERS: [&str; 13] =
+        ["all done", "done", "great news", "good news", "got it", "sure thing", "sure", "okay", "ok", "of course", "absolutely", "certainly", "perfect"];
+    let lower = line.to_ascii_lowercase();
+    for opener in OPENERS {
+        let Some(after) = lower.strip_prefix(opener) else { continue };
+        let rest = &line[line.len() - after.len()..];
+        let said = rest.trim_start();
+        // Only where the word stands alone: "Done with two of three" says something.
+        if !said.is_empty() && !said.starts_with(['.', '!', ':', '—', '–']) {
+            continue;
+        }
+        let said = said.trim_start_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '"' | '“' | '(' | '$' | '€' | '₹' | '£' | '#' | '@'));
+        let mut chars = said.chars();
+        return chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    }
+    line.to_string()
+}
+
 /// Trim text to at most `max_chars` at a word boundary, appending `…` when cut.
 pub fn trim_readable(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
@@ -899,6 +968,23 @@ mod tests {
         assert!(!clean.contains("https://example.com/r"));
         // Preserves underscores inside identifiers.
         assert_eq!(plain_text("check _this_ `foo_bar` now"), "check this foo_bar now");
+    }
+
+    #[test]
+    fn a_phone_shows_the_outcome_first_and_keeps_the_lines() {
+        let raw = "Done! ✅ **There's mail from UMass.**\n\n---\n### Two mails\n- **Visa office:** your [I-20](https://e.com/x) is fine\n- Admissions: check the portal\n\n| Day | Time |\n|---|---|\n| Mon | 9:00 |\n1. Reply";
+        assert_eq!(phone_text(raw, 600), "There's mail from UMass.\nTwo mails\n• Visa office: your I-20 is fine\n• Admissions: check the portal\nDay · Time\nMon · 9:00\n1. Reply");
+        assert_eq!(phone_text("All done!\n\nThe file is on your desktop.", 600), "The file is on your desktop.");
+        assert_eq!(phone_text("Done.", 600), "Done.");
+        assert_eq!(phone_text("Done with two of three.", 600), "Done with two of three.");
+        assert_eq!(phone_text("Surely it rains.", 600), "Surely it rains.");
+        assert_eq!(phone_text("Great news — the build is green", 600), "The build is green");
+        assert_eq!(phone_text("Sure", 600), "Sure");
+        assert_eq!(phone_text("👍", 600), "👍");
+        assert_eq!(phone_text("İstanbul is sunny", 600), "İstanbul is sunny");
+        assert!(phone_text(&"word ".repeat(300), 100).ends_with('…'));
+        let once = phone_text(raw, 600);
+        assert_eq!(phone_text(&once, 600), once, "a second pass changes nothing");
     }
 
     #[test]

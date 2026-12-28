@@ -7669,11 +7669,11 @@ impl ComputerTeamManager {
         }
         let (kind, does, text) = match snap.status.as_str() {
             "done" if snap.job.goal.as_ref().is_some_and(|g| !g.met) => ("failed", " couldn’t reach the goal", &snap.final_reply),
-            "done" => ("done", " is done", &snap.final_reply),
+            "done" => ("done", "", &snap.final_reply),
             "failed" => ("failed", " couldn’t finish", snap.error.as_ref().unwrap_or(&snap.final_reply)),
             _ => return,
         };
-        self.phone_note(&snap.id, kind, does, &crate::notify::trim_readable(&crate::notify::plain_text(text), 420), None);
+        self.phone_note(&snap.id, kind, does, text, None);
     }
 
     /// Emit at most one honest, plain-text alert for a non-inline session completion or wait.

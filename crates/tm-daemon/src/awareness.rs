@@ -545,9 +545,9 @@ pub async fn deliver_notify_me(
     let app_phone = crate::phone_notes::feed().followed();
     let note = crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
         kind: "done".into(),
-        title: if titled { format!("{}: {clean_title}", sanitize_data(bot_name, 32)) } else { format!("{} has news for you", sanitize_data(bot_name, 32)) },
+        title: if titled { format!("{}: {clean_title}", sanitize_data(bot_name, 32)) } else if call { format!("{} has news for you", sanitize_data(bot_name, 32)) } else { sanitize_data(bot_name, 32) },
         // There is room for all of it, and a call says it out loud.
-        body: sanitize_data(raw_message, 500),
+        body: raw_message.to_string(),
         path: route.clone(),
         tag: format!("ping-{session_id}"),
         who: sanitize_data(bot_name, 32),

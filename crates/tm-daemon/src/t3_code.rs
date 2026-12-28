@@ -1661,6 +1661,18 @@ pub(crate) fn thread_title(thread_id: &str, environment_id: Option<&str>) -> Opt
     got.pointer("/thread/title").and_then(Value::as_str).map(|t| t.chars().take(120).collect())
 }
 
+/// What a thread that has ended said last.
+pub(crate) fn last_words(thread_id: &str) -> Option<String> {
+    use crate::waits::ProbeResult as P;
+    if cfg!(test) {
+        return None;
+    }
+    match probe_thread(thread_id, None) {
+        P::Finished { last_message, .. } | P::Failed { last_message, .. } | P::NeedsYou { last_message, .. } => last_message,
+        _ => None,
+    }
+}
+
 /// Probe a T3 Code thread once for the daemon wait loop. When nobody answers, T3 Code may have
 /// restarted somewhere else, so it is looked for again before it counts as out of reach.
 /// At most once per look of a wait, which is every 20 to 120 seconds.

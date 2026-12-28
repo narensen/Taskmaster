@@ -116,7 +116,7 @@ internal object Notices {
   fun builder(context: Context, channel: String): Notification.Builder {
     @Suppress("DEPRECATION")
     val made = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(context, channel) else Notification.Builder(context)
-    return made.setSmallIcon(R.drawable.tm_note).setColor(0xFFB4532A.toInt())
+    return made.setSmallIcon(R.drawable.tm_note).setColor(0xFFE4521B.toInt())
   }
 
   fun whenAway(then: () -> Unit) { if (!front) then() }
@@ -188,12 +188,14 @@ internal object Notices {
     val body = note.optString("body")
     val channel = when { note.optString("kind") == "said" || quiet -> SAID; needs -> ASKS; else -> ENDS }
     val made = builder(context, channel)
-      .setContentTitle(title).setContentText(body).setStyle(Notification.BigTextStyle().bigText(body))
+      // One line until it is opened: the outcome. Then all of it, with its lists.
+      .setContentTitle(title).setContentText(body.substringBefore('\n')).setStyle(Notification.BigTextStyle().bigText(body))
       // Alone in its group. Android would bundle it with the listening line, and a tap on a bundle opens no chat.
       .setGroup(place)
       .setWhen(note.optLong("id")).setShowWhen(true).setAutoCancel(true)
       .setCategory(if (needs) Notification.CATEGORY_MESSAGE else Notification.CATEGORY_STATUS)
-      .setPublicVersion(builder(context, channel).setContentTitle(title).build())
+      .setPublicVersion(builder(context, channel).setContentTitle(title)
+        .setContentText(when { needs -> "Has a question for you"; note.optString("kind") == "failed" -> "Open it to see why"; else -> "Has news for you" }).build())
       .setContentIntent(chat(context, host, note.optString("path"), place))
     val bot = note.optString("bot")
     if (bot.isNotEmpty()) made.setLargeIcon(Faces.round(context, bot, note.optString("who").ifEmpty { title }))

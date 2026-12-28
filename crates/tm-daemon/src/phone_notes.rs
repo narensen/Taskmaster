@@ -20,6 +20,7 @@ pub struct PhoneNote {
     /// `needs` and `done` and `failed` make a sound. `said` does not. `clear` takes the ones with its tag away.
     pub kind: String,
     pub title: String,
+    /// The words themselves. The first line is all that shows until the notification is opened.
     pub body: String,
     /// The chat it opens, such as `/?bot=..&turn=..`.
     pub path: String,
@@ -78,7 +79,7 @@ impl Feed {
         let mut notes = self.notes.lock().unwrap();
         note.id = now_ms().max(*self.last.borrow() + 1);
         note.title = crate::secrets::redact_text(&note.title).chars().take(100).collect();
-        note.body = crate::secrets::redact_text(&note.body).chars().take(600).collect();
+        note.body = crate::notify::phone_text(&crate::secrets::redact_text(&note.body), 700);
         note.about = crate::secrets::redact_text(&note.about).chars().take(80).collect();
         if note.bot.is_empty() {
             note.bot = note.path.split_once("?bot=").map(|(_, rest)| rest.split('&').next().unwrap_or_default().to_string()).unwrap_or_default();

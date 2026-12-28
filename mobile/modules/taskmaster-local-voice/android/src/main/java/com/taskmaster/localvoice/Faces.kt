@@ -5,7 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.util.Base64
 import java.io.File
@@ -36,26 +42,52 @@ internal object Faces {
       // A small copy of it, as in a notification, is made in steps, so it stays smooth.
       ?.apply { setHasMipMap(true) }
 
-  /** In a round, light field, for a list. A bot this phone has not seen yet shows its first letter. */
+  /** Head and shoulders in a round field of its own colour, for a list. A bot this phone has not seen yet shows its first letter. */
   fun round(context: Context, bot: String, name: String): Bitmap {
-    val size = 192
+    val size = 256
+    val full = size.toFloat()
     val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(out)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     val own = colour(context, bot)
     val face = figure(context, bot)
-    paint.color = if (face == null) own else mix(own, Color.WHITE, 0.78f)
-    canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+    paint.shader = if (face == null) LinearGradient(0f, 0f, 0f, full, mix(own, Color.WHITE, 0.18f), own, Shader.TileMode.CLAMP)
+      else LinearGradient(0f, 0f, 0f, full, mix(own, Color.WHITE, 0.9f), mix(own, Color.WHITE, 0.52f), Shader.TileMode.CLAMP)
+    canvas.drawCircle(full / 2, full / 2, full / 2, paint)
     if (face != null) {
-      canvas.drawBitmap(face, null, android.graphics.RectF(size * 0.12f, size * 0.12f, size * 0.88f, size * 0.88f), paint)
+      paint.shader = null
+      val from = bust(face)
+      // Drawn on the round only, so the shoulders end where it does.
+      paint.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
+      canvas.drawBitmap(face, from, RectF(full * 0.1f, full * 0.17f, full * 0.9f, full * 0.97f), paint)
     } else {
+      paint.shader = null
       paint.color = Color.WHITE
-      paint.textSize = size * 0.5f
+      paint.textSize = full * 0.5f
       paint.typeface = Typeface.DEFAULT_BOLD
       paint.textAlign = Paint.Align.CENTER
-      canvas.drawText(name.take(1).uppercase(), size / 2f, size / 2f - (paint.ascent() + paint.descent()) / 2, paint)
+      canvas.drawText(name.take(1).uppercase(), full / 2, full / 2 - (paint.ascent() + paint.descent()) / 2, paint)
     }
     return out
+  }
+
+  /** The square from the top of the head down that is as wide as the bot. Looked for in a copy of 64 by 64, once per notification. */
+  private fun bust(face: Bitmap): Rect {
+    val n = 64
+    val small = Bitmap.createScaledBitmap(face, n, n, true)
+    val dots = IntArray(n * n).also { small.getPixels(it, 0, n, 0, 0, n, n) }
+    val seen = dots.indices.filter { Color.alpha(dots[it]) > 60 }
+    if (seen.isEmpty()) return Rect(0, 0, face.width, face.height)
+    val left = seen.minOf { it % n }
+    val right = seen.maxOf { it % n } + 1
+    val top = seen.first() / n
+    val bottom = seen.last() / n + 1
+    val side = minOf(right - left, bottom - top).coerceAtLeast(n / 4)
+    val x = ((left + right - side) / 2).coerceIn(0, n - side)
+    val y = top.coerceAtMost(n - side)
+    val by = face.width / n.toFloat()
+    val down = face.height / n.toFloat()
+    return Rect((x * by).toInt(), (y * down).toInt(), ((x + side) * by).toInt(), ((y + side) * down).toInt())
   }
 
   fun mix(a: Int, b: Int, part: Float): Int {

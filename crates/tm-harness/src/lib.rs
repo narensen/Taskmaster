@@ -260,18 +260,22 @@ pub const REVIEWER_RULES: &str = "Rules: you can only read files in the current 
 no shell and cannot edit, create or delete anything; do not try. Answer from what you read.\n\n\
 Task: ";
 
-/// Hidden prefix [`WorkerTask::allow_desktop_tools`] writes. [`WorkerTask::framed_brief_for`]
+/// Hidden prefix [`WorkerTask::act_as_bot`] writes. [`WorkerTask::framed_brief_for`]
 /// strips it and swaps in [`COMPUTER_SESSION_RULES`]. Reviewers never carry it.
 const COMPUTER_SESSION_MARK: &str = "[[taskmaster-desktop-tools]]\n";
 
-/// Opening rules for a Computer bot. The worktree stays read-only, so the session must not
-/// use reviewer rules: those say "only read files", and the model then never calls the desktop.
-pub const COMPUTER_SESSION_RULES: &str = "Rules: this is a Computer session on the person's desktop. \
-You have no shell and you cannot edit, create, or delete files. Carry out the request with the \
-desktop tools named in the task: `computer_screen`, `computer_act`, and the browser, docs, memory, \
-and web tools. When those tools are not already in your tool list, call `search_tool` for \
-`taskmaster` (and for `computer_act` / `computer_screen`) and then `use_tool`, passing the \
-parameters in `tool_input`. Reading the scratch folder does not finish the task.\n\nTask: ";
+/// Opening rules for a bot. The provider's own shell and file editing stay closed, so all work goes through
+/// Taskmaster's tools and its approvals. The rules have to say both halves: told only what is closed, a model
+/// answers that it cannot make a folder, with `use_terminal` in its list.
+pub const COMPUTER_SESSION_RULES: &str = "Rules: this is a Computer session. You work for the person on their \
+own computer, and you do the work yourself. Your command-line program's built-in shell and file editing are closed, \
+because everything goes through Taskmaster's own tools instead. Use the ones the task below names: `use_terminal` \
+runs commands and scripts, and so reads, makes, changes and deletes files; `computer_files` handles files and \
+folders; `computer_screen` and `computer_act` use the desktop; and there are browser, docs, memory, and web tools. \
+When those tools are not already in your tool list, call `search_tool` for `taskmaster` (and for the tool's name) \
+and then `use_tool`, passing the parameters in `tool_input`. Never say that you have no access, or that a file is \
+missing, before one of these tools has told you so. `~` is the person's home folder; the scratch folder you start \
+in is not where their files are, and reading it does not finish the task.\n\nTask: ";
 
 /// The Dictionary MCP server a worker may read from, with its run-scoped token.
 #[derive(Debug, Clone)]
@@ -478,10 +482,9 @@ impl WorkerTask {
         self.framed_brief_for("run_code")
     }
 
-    /// Let a read-only Computer session call desktop and dictionary tools.
-    /// File edits and the shell stay off (`read_only` is unchanged). Without this, the
-    /// opening rules tell the model it can only read files, and it never calls the screen.
-    pub fn allow_desktop_tools(&mut self) {
+    /// This is a bot at work, not a reviewer. The provider's own edits and shell stay off (`read_only`
+    /// is unchanged), but without this the opening rules say it can only read, and it gives up.
+    pub fn act_as_bot(&mut self) {
         if !self.brief.starts_with(COMPUTER_SESSION_MARK) {
             self.brief.insert_str(0, COMPUTER_SESSION_MARK);
         }
@@ -1271,17 +1274,18 @@ mod computer_session_rules_tests {
     }
 
     #[test]
-    fn a_computer_session_may_use_the_desktop_and_still_cannot_edit_files() {
+    fn a_bot_is_told_what_it_works_with_and_not_only_what_is_closed() {
         let mut task = task("Open Gmail and locate the letter.", true);
-        task.allow_desktop_tools();
-        task.allow_desktop_tools();
+        task.act_as_bot();
+        task.act_as_bot();
         let framed = task.framed_brief();
         assert!(task.read_only, "the worktree gate stays read-only");
         assert!(!framed.contains("you can only read files"), "{framed}");
         assert!(!framed.contains("Answer from what you read"), "{framed}");
         assert!(!framed.contains("[[taskmaster-desktop-tools]]"), "{framed}");
-        assert!(framed.contains("no shell"), "{framed}");
-        assert!(framed.contains("cannot edit, create, or delete files"), "{framed}");
+        assert!(!framed.contains("no shell") && !framed.contains("cannot edit"), "{framed}");
+        assert!(framed.contains("`use_terminal` runs commands"), "{framed}");
+        assert!(framed.contains("`computer_files`"), "{framed}");
         assert!(framed.contains("`computer_screen`"), "{framed}");
         assert!(framed.contains("`computer_act`"), "{framed}");
         assert!(framed.contains("`search_tool`"), "{framed}");
@@ -1302,7 +1306,7 @@ mod computer_session_rules_tests {
     fn desktop_mark_does_not_replace_shell_worker_rules() {
         let mut task = task("Build the page.", false);
         task.shell = Some(ShellScope::default());
-        task.allow_desktop_tools();
+        task.act_as_bot();
         let framed = task.framed_brief();
         assert!(framed.contains("you have a shell"), "{framed}");
         assert!(!framed.contains("this is a Computer session"), "{framed}");

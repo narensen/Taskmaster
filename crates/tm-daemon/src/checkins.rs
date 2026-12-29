@@ -1944,7 +1944,7 @@ pub async fn execute_follow_up_routine(
         user_mcp_servers: Vec::new(),
     };
     if desktop_ok {
-        worker_task.allow_desktop_tools();
+        worker_task.act_as_bot();
     }
 
     let prefixes = crate::computer_team::computer_gate_prefixes();

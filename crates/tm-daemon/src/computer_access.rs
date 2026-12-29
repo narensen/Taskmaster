@@ -35,6 +35,10 @@ const MAX_MACROS: usize = 48;
 const MAX_MACRO_STEPS: usize = 12;
 const TERMINAL_DEFAULT_TIMEOUT_SECS: u64 = 15 * 60;
 const TERMINAL_MAX_TIMEOUT_SECS: u64 = 24 * 3600;
+/// How long one call waits before it hands back what the command has printed and lets it run on. Under three minutes,
+/// because that is when agy gives up on any tool, and the connection it uses has no field to ask for longer.
+const TERMINAL_HAND_BACK: Duration = Duration::from_secs(150);
+const TERMINAL_LIVE_BYTES: usize = 4 * 1024;
 const TERMINAL_MAX_COMMAND_BYTES: usize = 32 * 1024;
 const TERMINAL_MAX_CAPTURE_BYTES: usize = 128 * 1024;
 const TERMINAL_MAX_OUTPUT_CHARS: usize = 16 * 1024;
@@ -62,6 +66,7 @@ pub struct TerminalConfig {
     pub approval_mode: String,
     pub confirmer: Option<TerminalConfirmer>,
     pub password_prompter: Option<TerminalPasswordPrompter>,
+    pub hand_back: Duration,
 }
 
 impl TerminalConfig {
@@ -72,6 +77,7 @@ impl TerminalConfig {
             approval_mode: "confirm_sensitive".into(),
             confirmer: None,
             password_prompter: None,
+            hand_back: TERMINAL_HAND_BACK,
         }
     }
 
@@ -86,6 +92,7 @@ impl TerminalConfig {
             approval_mode: approval_mode.into(),
             confirmer,
             password_prompter: None,
+            hand_back: TERMINAL_HAND_BACK,
         }
     }
 
@@ -131,7 +138,38 @@ pub struct ComputerAccessTools {
     enabled: bool,
     cdp: Arc<BrowserCdpTools>,
     terminal: TerminalConfig,
+    running: Mutex<HashMap<String, RunningCommand>>,
 }
+
+type CommandResult = std::result::Result<Value, String>;
+
+/// A command and the place its result arrives. Dropping it stops the command, so nothing outlives the bot's turn.
+struct RunningCommand {
+    owner: String,
+    began: Instant,
+    live: LiveOutput,
+    done: tokio::sync::watch::Receiver<Option<CommandResult>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RunningCommand {
+    fn printed(&self) -> String {
+        String::from_utf8_lossy(&self.live.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for RunningCommand {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn owner_of(grant: &Grant) -> String {
+    format!("{}/{}", grant.run, grant.page)
+}
+
+/// The newest output of a command that still runs.
+type LiveOutput = Arc<Mutex<Vec<u8>>>;
 
 impl ComputerAccessTools {
     pub fn new(enabled: bool, cdp: Arc<BrowserCdpTools>) -> Arc<Self> {
@@ -140,7 +178,7 @@ impl ComputerAccessTools {
         } else {
             TerminalConfig::disabled()
         };
-        Arc::new(Self { enabled, cdp, terminal })
+        Arc::new(Self { enabled, cdp, terminal, running: Default::default() })
     }
 
     pub fn with_terminal(
@@ -152,6 +190,7 @@ impl ComputerAccessTools {
             enabled: desktop_enabled,
             cdp,
             terminal,
+            running: Default::default(),
         })
     }
 }
@@ -847,18 +886,25 @@ impl Extension for ComputerAccessTools {
         if self.terminal.enabled {
             list.push(json!({
                 "name": "use_terminal",
-                "description": "DIRECT LOCAL TERMINAL: Execute a shell command or multi-line bash script directly on this computer and return `stdout`, `stderr`, `exit_code`, `cwd`, and `duration_ms`. ALWAYS use this instead of opening a GUI terminal/notepad or pasting commands via clipboard whenever installing packages/skills (`npx`, `npm`, `pip`, `cargo`, `git`, `brew`, `apt`), running scripts, checking processes/ports, or executing CLI commands. Not for saving a file from a website: use `browser_download`. Default `cwd` is the user's home directory (`~`).",
+                "description": "DIRECT LOCAL TERMINAL: Execute a shell command or multi-line bash script directly on this computer and return `stdout`, `stderr`, `exit_code`, `cwd`, and `duration_ms`. ALWAYS use this instead of opening a GUI terminal/notepad or pasting commands via clipboard whenever installing packages/skills (`npx`, `npm`, `pip`, `cargo`, `git`, `brew`, `apt`), running scripts, checking processes/ports, or executing CLI commands. Not for saving a file from a website: use `browser_download`. To send a web form with curl, use `-d` without `-X POST`: with `-L`, `-X POST` sends the form again at every redirect. A command still running after about two and a half minutes comes back with `running: true` and a `command_id`; it runs on. Call again with only that `command_id` to wait for it, or with `stop: true` to end it. Default `cwd` is the user's home directory (`~`).",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["command"],
                     "properties": {
                         "command": {
                             "type": "string",
-                            "description": "Shell command or bash script to execute."
+                            "description": "Shell command or bash script to execute. Left out only when `command_id` is given."
                         },
                         "cwd": {
                             "type": "string",
                             "description": "Optional working directory (supports `~` expansion; defaults to `~`)."
+                        },
+                        "command_id": {
+                            "type": "string",
+                            "description": "Instead of `command`: wait for a command that came back with `running: true`."
+                        },
+                        "stop": {
+                            "type": "boolean",
+                            "description": "With `command_id`: end that command."
                         },
                         "timeout_secs": {
                             "type": "integer",
@@ -1034,10 +1080,57 @@ impl ComputerAccessTools {
         if !self.terminal.enabled {
             return mcp_err("`use_terminal` is disabled in Computer Settings.");
         }
-        match self.run_terminal_command(grant, args).await {
+        let id = args.get("command_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let done = match id {
+            Some(id) => self.follow_command(grant, id, args.get("stop").and_then(Value::as_bool) == Some(true)).await,
+            None => self.run_terminal_command(grant, args).await,
+        };
+        match done {
             Ok(val) => mcp_ok(&val.to_string()),
             Err(e) => mcp_err(&format!("{e:#}")),
         }
+    }
+
+    /// Wait for a command that was handed back, or end it.
+    async fn follow_command(&self, grant: &Grant, id: &str, stop: bool) -> Result<Value> {
+        let gone = || format!("no running command `{id}`: its result was already given, or it was stopped");
+        {
+            let mut running = self.running.lock().unwrap();
+            if running.get(id).is_none_or(|c| c.owner != owner_of(grant)) {
+                bail!(gone());
+            }
+            if stop {
+                let cmd = running.remove(id).with_context(gone)?;
+                return Ok(json!({ "ok": true, "stopped": true, "ran_secs": cmd.began.elapsed().as_secs(), "output_so_far": cmd.printed() }));
+            }
+        }
+        self.wait_or_hand_back(id).await
+    }
+
+    /// The command's result. When it takes longer than one call may: what it printed so far, and the id to ask with.
+    /// The command stays in the list meanwhile, so a caller that goes away does not take it along.
+    async fn wait_or_hand_back(&self, id: &str) -> Result<Value> {
+        let gone = || format!("command `{id}` was stopped");
+        let mut done = self.running.lock().unwrap().get(id).with_context(gone)?.done.clone();
+        let finished = match tokio::time::timeout(self.terminal.hand_back, done.wait_for(Option::is_some)).await {
+            Ok(Ok(result)) => Some(result.clone()),
+            Ok(Err(_)) => bail!("the command was cut off"),
+            Err(_) => None,
+        };
+        let mut running = self.running.lock().unwrap();
+        if let Some(Some(result)) = finished {
+            running.remove(id);
+            return result.map_err(anyhow::Error::msg);
+        }
+        let cmd = running.get(id).with_context(gone)?;
+        Ok(json!({
+            "ok": true,
+            "running": true,
+            "command_id": id,
+            "ran_secs": cmd.began.elapsed().as_secs(),
+            "output_so_far": cmd.printed(),
+            "note": "Not finished yet, and still running. Call `use_terminal` with only this `command_id` to wait for it, or with `stop: true` as well to end it. If the output shows no progress between two looks, stop it and say what is wrong. It ends with your turn, so do not finish while you need its result.",
+        }))
     }
 
     async fn run_terminal_command(&self, grant: &Grant, args: &Value) -> Result<Value> {
@@ -1122,75 +1215,28 @@ impl ComputerAccessTools {
             }
         }
 
-        let started = Instant::now();
-        let (mut exit_code, mut timed_out, mut stdout, mut stdout_trunc, mut stderr, mut stderr_trunc) =
-            exec_shell_once(command, &cwd, timeout_secs, stdin_data.clone(), &extra_env).await?;
-        let mut password_used = false;
-        let mut note: Option<String> = None;
-
-        if (exit_code != 0 || timed_out)
-            && stdin_data.is_none()
-            && output_requests_password(command, &stdout, &stderr)
-        {
-            if let Some(prompter) = &self.terminal.password_prompter {
-                match (prompter)(
-                    grant.page.clone(),
-                    "Terminal command requested a password".into(),
-                    preview.clone(),
-                )
-                .await?
-                {
-                    Some(pw) if !pw.is_empty() => {
-                        crate::secrets::register_secret(&pw);
-                        let retry_cmd = inject_sudo_stdin(command).unwrap_or_else(|| command.to_string());
-                        let (ec, to, out, out_t, err, err_t) = exec_shell_once(
-                            &retry_cmd,
-                            &cwd,
-                            timeout_secs,
-                            Some(format!("{pw}\n")),
-                            &extra_env,
-                        )
-                        .await?;
-                        exit_code = ec;
-                        timed_out = to;
-                        stdout = out.replace(&pw, "[REDACTED]");
-                        stderr = err.replace(&pw, "[REDACTED]");
-                        stdout_trunc = out_t;
-                        stderr_trunc = err_t;
-                        password_used = true;
-                    }
-                    _ => {
-                        note = Some("Command asked for a password and password entry was cancelled.".into());
-                    }
-                }
-            } else {
-                note = Some("Command asked for a password (`sudo` / interactive prompt), but no password prompter is attached. Call `request_secret` or pass non-interactive flags.".into());
-            }
-        }
-
-        let duration_ms = started.elapsed().as_millis() as u64;
-        let mut res = json!({
-            "ok": exit_code == 0 && !timed_out,
-            "exit_code": exit_code,
-            "timed_out": timed_out,
-            "cwd": cwd.display().to_string(),
-            "duration_ms": duration_ms,
-            "stdout": stdout,
-            "stderr": stderr,
-            "stdout_truncated": stdout_trunc,
-            "stderr_truncated": stderr_trunc,
+        let live = LiveOutput::default();
+        let (tell, done) = tokio::sync::watch::channel(None);
+        let job = TerminalJob {
+            command: command.to_string(),
+            cwd,
+            timeout_secs,
+            stdin_data,
+            extra_env,
+            preview,
+            page: grant.page.clone(),
+            password_prompter: self.terminal.password_prompter.clone(),
+            live: Arc::clone(&live),
+        };
+        let task = tokio::spawn(async move {
+            let result = job.run().await.map_err(|e| format!("{e:#}"));
+            let _ = tell.send(Some(result));
         });
-        if password_used {
-            res["password_used"] = json!(true);
-        }
-        if timed_out {
-            res["note"] = json!(format!(
-                "Command timed out after {timeout_secs}s and its process group was terminated. Pass a higher `timeout_secs` (up to {TERMINAL_MAX_TIMEOUT_SECS}) or non-interactive flags (`--yes` / `-y`) if the command waited for input."
-            ));
-        } else if let Some(msg) = note {
-            res["note"] = json!(msg);
-        }
-        Ok(res)
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = format!("cmd-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let cmd = RunningCommand { owner: owner_of(grant), began: Instant::now(), live, done, task };
+        self.running.lock().unwrap().insert(id.clone(), cmd);
+        self.wait_or_hand_back(&id).await
     }
 
     async fn handle_macro(&self, args: &Value) -> Value {
@@ -1387,6 +1433,7 @@ fn resolve_terminal_cwd(raw: Option<&str>, default_cwd: &Path) -> Result<PathBuf
 async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
     mut stream: R,
     max_bytes: usize,
+    live: Option<LiveOutput>,
 ) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut overflow = false;
@@ -1395,6 +1442,12 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
         match stream.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
+                if let Some(live) = &live {
+                    let mut tail = live.lock().unwrap();
+                    tail.extend_from_slice(&chunk[..n]);
+                    let over = tail.len().saturating_sub(TERMINAL_LIVE_BYTES);
+                    tail.drain(..over);
+                }
                 if buf.len() < max_bytes {
                     let take = (max_bytes - buf.len()).min(n);
                     buf.extend_from_slice(&chunk[..take]);
@@ -1461,6 +1514,7 @@ pub fn classify_terminal_command(command: &str) -> TerminalRisk {
     let trimmed = command.trim();
     let low = trimmed.to_ascii_lowercase();
     let norm: String = low.split_whitespace().collect::<Vec<_>>().join(" ");
+    let exact: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
 
     // 1. Hard-blocked catastrophic or secret-vault commands (never allowed in any mode).
     for vault_pat in [
@@ -1579,8 +1633,10 @@ pub fn classify_terminal_command(command: &str) -> TerminalRisk {
             || norm.contains(" --request put")
             || norm.contains(" --request delete")
             || norm.contains(" --data")
-            || norm.contains(" -d ")
-            || norm.contains(" -f ")
+            || norm.contains(" --form")
+            || norm.contains(" --json")
+            // The case matters: `-D` saves the headers and `-f` fails on an error page, and both only read.
+            || [" -d ", " -d@", " -d'", " -d\"", " -F ", " -F'", " -F\""].iter().any(|f| exact.contains(f))
             || norm.contains(" --upload-file")
             || norm.contains(" --post-data")
             || norm.contains(" --post-file"))
@@ -1669,12 +1725,102 @@ pub fn classify_terminal_command(command: &str) -> TerminalRisk {
     TerminalRisk::Standard
 }
 
+/// Everything a command needs to run apart from the call that asked for it.
+struct TerminalJob {
+    command: String,
+    cwd: PathBuf,
+    timeout_secs: u64,
+    stdin_data: Option<String>,
+    extra_env: Vec<(String, String)>,
+    preview: String,
+    page: String,
+    password_prompter: Option<TerminalPasswordPrompter>,
+    live: LiveOutput,
+}
+
+impl TerminalJob {
+    async fn run(self) -> Result<Value> {
+        let Self { command, cwd, timeout_secs, stdin_data, extra_env, preview, page, password_prompter, live } = self;
+        let started = Instant::now();
+        let (mut exit_code, mut timed_out, mut stdout, mut stdout_trunc, mut stderr, mut stderr_trunc) =
+            exec_shell_once(&command, &cwd, timeout_secs, stdin_data.clone(), &extra_env, Some(live)).await?;
+        let mut password_used = false;
+        let mut note: Option<String> = None;
+
+        if (exit_code != 0 || timed_out)
+            && stdin_data.is_none()
+            && output_requests_password(&command, &stdout, &stderr)
+        {
+            if let Some(prompter) = &password_prompter {
+                match (prompter)(
+                    page.clone(),
+                    "Terminal command requested a password".into(),
+                    preview.clone(),
+                )
+                .await?
+                {
+                    Some(pw) if !pw.is_empty() => {
+                        crate::secrets::register_secret(&pw);
+                        let retry_cmd = inject_sudo_stdin(&command).unwrap_or_else(|| command.to_string());
+                        let (ec, to, out, out_t, err, err_t) = exec_shell_once(
+                            &retry_cmd,
+                            &cwd,
+                            timeout_secs,
+                            Some(format!("{pw}\n")),
+                            &extra_env,
+                            None,
+                        )
+                        .await?;
+                        exit_code = ec;
+                        timed_out = to;
+                        stdout = out.replace(&pw, "[REDACTED]");
+                        stderr = err.replace(&pw, "[REDACTED]");
+                        stdout_trunc = out_t;
+                        stderr_trunc = err_t;
+                        password_used = true;
+                    }
+                    _ => {
+                        note = Some("Command asked for a password and password entry was cancelled.".into());
+                    }
+                }
+            } else {
+                note = Some("Command asked for a password (`sudo` / interactive prompt), but no password prompter is attached. Call `request_secret` or pass non-interactive flags.".into());
+            }
+        }
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let mut res = json!({
+            "ok": exit_code == 0 && !timed_out,
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "cwd": cwd.display().to_string(),
+            "duration_ms": duration_ms,
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_truncated": stdout_trunc,
+            "stderr_truncated": stderr_trunc,
+        });
+        if password_used {
+            res["password_used"] = json!(true);
+        }
+        if timed_out {
+            res["note"] = json!(format!(
+                "Command timed out after {timeout_secs}s and its process group was terminated. Pass a higher `timeout_secs` (up to {TERMINAL_MAX_TIMEOUT_SECS}) or non-interactive flags (`--yes` / `-y`) if the command waited for input."
+            ));
+        } else if let Some(msg) = note {
+            res["note"] = json!(msg);
+        }
+        Ok(res)
+    }
+}
+
 async fn exec_shell_once(
     command: &str,
     cwd: &Path,
     timeout_secs: u64,
     stdin_data: Option<String>,
     extra_env: &[(String, String)],
+    live: Option<LiveOutput>,
 ) -> Result<(i32, bool, String, bool, String, bool)> {
     let mut cmd = build_shell_command(command);
     cmd.current_dir(cwd)
@@ -1704,14 +1850,15 @@ async fn exec_shell_once(
         });
     }
 
+    let (out_live, err_live) = (live.clone(), live);
     let out_task = child
         .stdout
         .take()
-        .map(|s| tokio::spawn(async move { read_bounded_stream(s, TERMINAL_MAX_CAPTURE_BYTES).await }));
+        .map(|s| tokio::spawn(async move { read_bounded_stream(s, TERMINAL_MAX_CAPTURE_BYTES, out_live).await }));
     let err_task = child
         .stderr
         .take()
-        .map(|s| tokio::spawn(async move { read_bounded_stream(s, TERMINAL_MAX_CAPTURE_BYTES).await }));
+        .map(|s| tokio::spawn(async move { read_bounded_stream(s, TERMINAL_MAX_CAPTURE_BYTES, err_live).await }));
 
     let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
     let (exit_code, timed_out) = match wait_res {
@@ -1928,6 +2075,13 @@ mod tests {
         assert!(matches!(classify_terminal_command("git reset --hard HEAD~1"), TerminalRisk::Sensitive(_)));
         assert!(matches!(classify_terminal_command("git push origin main"), TerminalRisk::Sensitive(_)));
         assert!(matches!(classify_terminal_command("curl -X POST https://api.example.com/v1 -d '{\"a\":1}'"), TerminalRisk::Sensitive(_)));
+        // Saving a file is no form, whatever case its flags are in.
+        for get in ["curl -fSL -D - https://example.com/a.pdf -o a.pdf", "curl -f https://example.com/a.pdf -o a.pdf", "curl -v --max-time 15 -D - https://example.com"] {
+            assert!(!matches!(classify_terminal_command(get), TerminalRisk::Sensitive(_)), "{get}");
+        }
+        for send in ["curl -d a=1 https://example.com", "curl -d@form.txt https://example.com", "curl -F file=@a.pdf https://example.com", "curl --form a=1 https://example.com", "curl --json '{}' https://example.com"] {
+            assert!(matches!(classify_terminal_command(send), TerminalRisk::Sensitive(_)), "{send}");
+        }
         assert_eq!(classify_terminal_command("ls -la"), TerminalRisk::ReadOnly);
         assert_eq!(classify_terminal_command("git status"), TerminalRisk::ReadOnly);
         assert_eq!(classify_terminal_command("node --version"), TerminalRisk::ReadOnly);
@@ -1935,6 +2089,47 @@ mod tests {
             classify_terminal_command("npx --yes @skills/add github:cursor/plugins/deslop"),
             TerminalRisk::Standard
         );
+    }
+
+    #[tokio::test]
+    async fn a_long_command_is_handed_back_and_runs_on() {
+        let mut config = TerminalConfig::enabled(std::env::temp_dir(), "confirm_sensitive", None);
+        config.hand_back = Duration::from_millis(300);
+        let tools = ComputerAccessTools::with_terminal(true, BrowserCdpTools::new(), config);
+        let grant = Grant { run: "comp-long".into(), page: "main".into(), unit: String::new() };
+        let other = Grant { run: "comp-else".into(), page: "main".into(), unit: String::new() };
+        let ask = |who: Grant, args: Value| {
+            let tools = Arc::clone(&tools);
+            async move {
+                let res = tools.call(&who, "use_terminal", &args).await.expect("handled");
+                let text = res["content"][0]["text"].as_str().unwrap().to_string();
+                (res["isError"] == true, serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
+            }
+        };
+
+        let (_, first) = ask(grant.clone(), json!({ "command": "echo one; sleep 1; echo two" })).await;
+        assert_eq!((&first["running"], first["output_so_far"].as_str()), (&json!(true), Some("one\n")), "{first}");
+        let id = first["command_id"].clone();
+        assert!(ask(other, json!({ "command_id": id })).await.0, "another bot cannot read it");
+        let mut last = first;
+        for _ in 0..20 {
+            last = ask(grant.clone(), json!({ "command_id": id })).await.1;
+            if last["running"] != true {
+                break;
+            }
+        }
+        assert_eq!((&last["exit_code"], last["stdout"].as_str()), (&json!(0), Some("one\ntwo\n")), "{last}");
+        assert!(ask(grant.clone(), json!({ "command_id": id })).await.0, "its result is given once");
+
+        // Stopped by the bot, and stopped with the turn.
+        let mark = std::env::temp_dir().join(format!("tm-long-{}", std::process::id()));
+        let late = json!({ "command": format!("sleep 1.2; touch {}", mark.display()) });
+        let (_, one) = ask(grant.clone(), late.clone()).await;
+        assert_eq!(ask(grant.clone(), json!({ "command_id": one["command_id"], "stop": true })).await.1["stopped"], true);
+        assert_eq!(ask(grant.clone(), late).await.1["running"], true);
+        drop(tools);
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(!mark.exists(), "a stopped command still ran on");
     }
 
     #[tokio::test]

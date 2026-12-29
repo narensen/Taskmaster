@@ -953,7 +953,7 @@ impl AgentTools {
             user_mcp_servers: Vec::new(),
         };
         if wants_computer {
-            worker_task.allow_desktop_tools();
+            worker_task.act_as_bot();
         }
         let dict_prefixes = vec![
             "dictionary__".into(),

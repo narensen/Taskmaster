@@ -4724,7 +4724,6 @@ impl ComputerTeamManager {
             live: Arc::clone(&live),
             max_specialists: comp_settings.max_specialists,
             allow_team: bot.has_capability("team"),
-            desktop: computer_desktop_enabled,
             project: project.clone(),
             records: records.clone(),
             chain_depth,
@@ -4987,11 +4986,9 @@ impl ComputerTeamManager {
                     output_schema: None,
                     user_mcp_servers: Vec::new(),
                 };
-                // read_only keeps the scratch folder and the shell closed. The opening rules
-                // must still allow the desktop, or the model only lists that folder.
-                if computer_desktop_enabled {
-                    worker_task.allow_desktop_tools();
-                }
+                // read_only closes the provider's own shell and edits. With Computer off, as after a
+                // fresh install, the bot still has its terminal, and must not be told it can only read.
+                worker_task.act_as_bot();
 
                 let prefixes = computer_gate_prefixes();
                 let mut wgate = WorktreeGate::new(&scratch_c, prefixes).read_only();
@@ -5699,8 +5696,6 @@ struct TeamTools {
     live: Arc<Live>,
     max_specialists: usize,
     allow_team: bool,
-    /// When set, specialist prompts may call the desktop. The scratch folder stays read-only.
-    desktop: bool,
     project: PathBuf,
     records: Records,
     chain_depth: u32,
@@ -5899,9 +5894,7 @@ impl TeamTools {
             output_schema: None,
             user_mcp_servers: Vec::new(),
         };
-        if self.desktop {
-            worker_task.allow_desktop_tools();
-        }
+        worker_task.act_as_bot();
 
         let mut wgate = WorktreeGate::new(&self.cwd, prefixes)
             .read_only()
@@ -8233,7 +8226,7 @@ fn format_next_act(name: &str, raw_input: &Value) -> String {
             .get("command")
             .and_then(Value::as_str)
             .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
-            .unwrap_or("command");
+            .unwrap_or(if input.get("command_id").is_some() { "waiting for a command" } else { "command" });
         return format!("Terminal: {}", clip_act_label(cmd, 36));
     }
     if stripped == "computer_files" {
@@ -9920,7 +9913,6 @@ mod tests {
             live,
             max_specialists: 4,
             allow_team: true,
-            desktop: true,
             project: dir.to_path_buf(),
             records: Records::files(dir),
             chain_depth: 0,

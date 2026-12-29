@@ -275,6 +275,21 @@ pub fn person_asks_for_host_screen(task: &str) -> bool {
     })
 }
 
+/// The person sends the bot back to its own computer, or off theirs.
+pub fn person_asks_for_the_bots_computer(task: &str) -> bool {
+    let low = task.to_lowercase().replace('\u{2019}', "'");
+    if low.contains("virtual") || ["your", " ur"].iter().any(|your| {
+        ["", " own"].iter().any(|own| ["browser", "chrome", "computer", "screen", "desktop", "pc", "laptop"].iter().any(|w| low.contains(&format!("{your}{own} {w}"))))
+    }) {
+        return true;
+    }
+    ["not", "don't", "dont", "stop", "off", "leave", "without"].iter().any(|no| {
+        ["", " use", " using", " touch", " touching", " on"].iter().any(|verb| {
+            ["screen", "browser", "chrome", "computer", "desktop", "pc", "laptop", "mouse"].iter().any(|w| low.contains(&format!("{no}{verb} my {w}")))
+        })
+    })
+}
+
 /// Decide the desktop mode once per turn:
 /// 1. Explicit routine mode (`"virtual"` or `"host"`),
 /// 2. Else `Host` when the person clearly asks for their own screen or own Chrome in that message,
@@ -2288,6 +2303,16 @@ mod tests {
             "test it in the local browser",
         ] {
             assert!(!person_asks_for_host_screen(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_person_can_send_a_bot_back_to_its_own_computer() {
+        for yes in ["use your browser", "do that in your own Chrome", "use the virtual one", "stop using my screen", "don't touch my mouse", "get off my computer"] {
+            assert!(person_asks_for_the_bots_computer(yes), "{yes}");
+        }
+        for no in ["just check that out its already logged in", "yes do it", "open the second tab", "after that paste your answer there"] {
+            assert!(!person_asks_for_the_bots_computer(no), "{no}");
         }
     }
 

@@ -69,6 +69,46 @@ def ensure_portal():
     rd = dbus.Interface(portal, 'org.freedesktop.portal.RemoteDesktop')
     sc = dbus.Interface(portal, 'org.freedesktop.portal.ScreenCast')
 
+FRONT = 'org.freedesktop.portal.Desktop'
+GNOME_BACK = 'org.freedesktop.impl.portal.desktop.gnome'
+
+def portal_offers(dest, iface, prop):
+    """What a portal service says it can do. None when it does not answer."""
+    try:
+        obj = bus.get_object(dest, '/org/freedesktop/portal/desktop', introspect=False)
+        return int(dbus.Interface(obj, 'org.freedesktop.DBus.Properties').Get(iface, prop, timeout=4))
+    except Exception:
+        return None
+
+def mend_portal():
+    """GNOME's part of the portal can crash and come back while the part in front of it goes on saying
+    that there are no screens, for days, to every app. Only a restart of the front makes it look again.
+    Nothing can be sharing a screen through it in that state, so nothing is cut off."""
+    global _registered
+    source = 'org.freedesktop.portal.ScreenCast', 'AvailableSourceTypes'
+    if portal_offers(FRONT, *source) != 0:
+        return True
+    if not portal_offers(GNOME_BACK, 'org.freedesktop.impl.portal.ScreenCast', 'AvailableSourceTypes'):
+        return False
+    print('wayland: the screen sharing service offers no screens, restarting it', file=sys.stderr)
+    try:
+        subprocess.run(['systemctl', '--user', 'restart', 'xdg-desktop-portal.service'], timeout=15,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        return False
+    _registered = False
+    ensure_portal()
+    for _ in range(30):
+        if portal_offers(FRONT, *source):
+            return True
+        time.sleep(0.2)
+    return False
+
+def cursor_mode():
+    """The pointer drawn into the picture (2), or none (1) where that is not offered."""
+    offered = portal_offers(FRONT, 'org.freedesktop.portal.ScreenCast', 'AvailableCursorModes')
+    return 1 if offered and not offered & 2 else 2
+
 def open_pipewire_fd(session_path):
     """Borrow the already-approved screencast node on the same D-Bus connection.
     Must use `bus` (the SessionBus that created `session_path`) — a separate Gio
@@ -895,6 +935,8 @@ def connect(wait_sec=45):
         return {'ok': True, 'connected': True, 'stream': int(stream_id), 'width': int(stream_w), 'height': int(stream_h)}
 
     ensure_portal()
+    if not mend_portal():
+        return {'ok': False, 'error': "This computer's screen sharing service offers no screens to any app, and restarting it did not help. The person has to log out and in again. Nothing they can click in a dialog fixes it."}
     tok_suffix = f"tm_{os.getpid()}_{int(time.time() * 1000) % 100000}"
     h_create = f'h_create_{tok_suffix}'
     code, res = call_portal(rd.CreateSession, h_create, {
@@ -931,7 +973,7 @@ def connect(wait_sec=45):
         'handle_token': dbus.String(h_sc),
         'types': dbus.UInt32(1), # Monitor
         'multiple': dbus.Boolean(False),
-        'cursor_mode': dbus.UInt32(2), # Embedded pointer in captured frames
+        'cursor_mode': dbus.UInt32(cursor_mode()),
     }
     code, _ = call_portal(sc.SelectSources, h_sc, dbus.ObjectPath(sh), sc_opts)
     if code != 0:
@@ -1670,7 +1712,9 @@ mod tests {
         assert!(HELPER_SCRIPT.contains("PipeWireGrabber"));
         assert!(HELPER_SCRIPT.contains("appsink"));
         assert!(HELPER_SCRIPT.contains("'restore_data'"));
-        assert!(HELPER_SCRIPT.contains("'cursor_mode': dbus.UInt32(2)"));
+        assert!(HELPER_SCRIPT.contains("'cursor_mode': dbus.UInt32(cursor_mode())"));
+        // The front of the portal can go on saying "no screens" after GNOME's part came back.
+        assert!(HELPER_SCRIPT.contains("    ensure_portal()\n    if not mend_portal():"));
         assert!(HELPER_SCRIPT.contains("Allow Remote Interaction"));
         assert!(HELPER_SCRIPT.contains("devices = int(res.get('devices', 0) or 0)"));
         assert!(HELPER_SCRIPT.contains("portal_dialog_visible"));

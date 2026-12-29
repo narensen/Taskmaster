@@ -2868,7 +2868,7 @@ impl ComputerTeamManager {
             Ok(next_session) => {
                 let mgr_cb = Arc::clone(self);
                 let next_id = next_session.id.clone();
-                crate::desktop_overlay::start(move |ev| match ev {
+                crate::desktop_overlay::start(overlay_look(&next_session.bot_id), move |ev| match ev {
                     crate::desktop_overlay::OverlayEvent::Stop => {
                         mgr_cb.cancel(&next_id);
                     }
@@ -3238,6 +3238,22 @@ impl ComputerTeamManager {
         self.busy_with(bot_id).is_none()
             && crate::bots::BotStore::global().get(bot_id).is_some_and(|b| b.afk)
             && self.get(session_id).is_some_and(|s| s.status == "done" && s.job.afk && s.job.goal.is_some_and(|g| !g.met))
+    }
+
+    /// It has used a tool in this turn, so its engine was signed in.
+    fn has_worked(&self, session_id: &str) -> bool {
+        self.sessions.lock().unwrap().get(session_id).is_some_and(|s| !s.steps.is_empty())
+    }
+
+    /// "Use my computer", and then "just check that": the second message means the same screen. True
+    /// for a while after the person's own last turn there, until they name the bot's computer.
+    fn still_on_their_screen(&self, parent: Option<&str>, said: &str, now: u64) -> bool {
+        const STAYS_SECS: u64 = 15 * 60;
+        parent.and_then(|id| self.get(id)).is_some_and(|last| {
+            last.origin == "user"
+                && last.job.recovery.desktop == "host"
+                && now.saturating_sub(last.finished_at.unwrap_or(last.created_at)) <= STAYS_SECS
+        }) && !crate::virtual_desktop::person_asks_for_the_bots_computer(said)
     }
 
     /// Puts a bot's words before a job that is working. False when that job has ended.
@@ -4004,7 +4020,9 @@ impl ComputerTeamManager {
         // not the person asking for their own screen.
         let said = if origin.kind == "user" { task.as_str() } else { "" };
         let desktop_on = bot.has_capability("computer") && crate::computer_use::computer_bot_desktop_enabled(&project);
-        let target = turn_target(&bot, desktop_on, origin.desktop.as_deref(), &settings.default_mode, said);
+        let stays = (origin.kind == "user" && origin.desktop.is_none() && self.still_on_their_screen(parent_session_id.as_deref(), said, now))
+            .then_some("host");
+        let target = turn_target(&bot, desktop_on, origin.desktop.as_deref().or(stays), &settings.default_mode, said);
         job_state.recovery.desktop = target.mode_str().into();
         let session = ComputerSession {
             id: id.clone(),
@@ -5144,7 +5162,7 @@ impl ComputerTeamManager {
                 });
             }
             let transient_limit = match &attempt_res {
-                Ok(_) => reply::limit_of(&attempt_reply),
+                Ok(_) => reply::limit_of_answer(&attempt_reply, self.has_worked(session_id)),
                 Err(err) => reply::limit_from_error(err),
             };
             let denied_this_turn = !attempt_denied.is_empty()
@@ -5398,11 +5416,12 @@ impl ComputerTeamManager {
         let mut learned: Option<PlaybookLearnData> = None;
         match run_res {
             Ok(summary) => {
-                if reply::limit_of(&reply_text).is_none() {
+                let limit = reply::limit_of_answer(&reply_text, self.has_worked(session_id));
+                if limit.is_none() {
                     live.usage.record_success(harness.id());
                     bot_threads::wake(harness.id());
                 }
-                if let Some(limit) = reply::limit_of(&reply_text) {
+                if let Some(limit) = limit {
                     let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
                     let disp = limit.disposition(quota_attempt, quota_cfg.max_wait_secs);
                     let sentence = reported.sentence();
@@ -6275,6 +6294,7 @@ impl SteerAware {
                     title,
                     link,
                     deadline: None,
+                    then: None,
                 });
             }
         }
@@ -7091,6 +7111,7 @@ impl Extension for TeamTools {
                         title: format!("{peer_name}: {}", crate::notify::clean_task_title(task_brief)),
                         link: Some(peer_route.clone()),
                         deadline: None,
+                        then: None,
                     })
                 };
                 if !wait {
@@ -7833,6 +7854,10 @@ fn needs_own_computer(tool: &str) -> bool {
     tool == "dexter_act"
         || tool.starts_with("browser_")
         || matches!(tool, "computer_screen" | "computer_act" | "computer_inspect_point" | "computer_macro" | "computer_clipboard_history" | "meet_join")
+}
+
+fn overlay_look(bot_id: &str) -> crate::desktop_overlay::Who {
+    crate::desktop_overlay::Who::of(&crate::bots::BotStore::global().resolve_or_default(Some(bot_id)))
 }
 
 /// Which computer a turn works on, decided once when it starts.
@@ -9184,7 +9209,8 @@ fn spawn_agent_event_collector(
                         if !overlay_started {
                             let mgr_cb = Arc::clone(ov_mgr);
                             let id_cb = ov_id.clone();
-                            crate::desktop_overlay::start(move |ev| match ev {
+                            let look = overlay_look(&ov_mgr.get(ov_id).map(|s| s.bot_id).unwrap_or_default());
+                            crate::desktop_overlay::start(look, move |ev| match ev {
                                 crate::desktop_overlay::OverlayEvent::Stop => {
                                     mgr_cb.cancel(&id_cb);
                                 }
@@ -10339,7 +10365,7 @@ for line in sys.stdin:
         crate::waits::with_test_waits_path(Some(path.clone()), || {
             let wait = |session: &str| crate::waits::NewWait {
                 bot_id: "taskmaster-pa".into(), session_id: session.into(), kind: "t3_thread".into(), target_id: "th-1".into(),
-                environment_id: None, title: "Game".into(), link: None, deadline: None,
+                environment_id: None, title: "Game".into(), link: None, deadline: None, then: None,
             };
             // Watched for an older job first. The job that sends the next message is the one that waits.
             crate::waits::register_wait(wait("s-old")).unwrap();

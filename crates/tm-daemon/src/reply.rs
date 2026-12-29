@@ -1460,6 +1460,15 @@ pub fn limit_of(text: &str) -> Option<ProviderLimit> {
     })
 }
 
+/// The same for the reply of a turn that ended well. "You're not signed in yet: Google needs your
+/// password" is the bot talking about a website. An engine that is itself signed out, or out of
+/// credit, says so in a line or two and has done nothing before it.
+pub fn limit_of_answer(text: &str, worked: bool) -> Option<ProviderLimit> {
+    let hit = limit_of(text)?;
+    let own_words = worked || text.lines().filter(|l| !l.trim().is_empty()).count() > 2;
+    (!own_words || !matches!(hit.kind, LimitKind::Auth | LimitKind::Balance)).then_some(hit)
+}
+
 fn has_answer_json(text: &str) -> bool {
     if let Ok(value) = parse_json_object_lenient(text, "")
         && (value.get("pages").is_some()
@@ -1667,6 +1676,18 @@ mod tests {
             Ok(_) => panic!("a usage limit is not an arbitration"),
         }
         assert!(matches!(parse_resolution("{\"resolution\":\"conform\"}").unwrap(), Resolution::Conform));
+    }
+
+    #[test]
+    fn a_bot_that_talks_about_a_sign_in_is_not_signed_out() {
+        // Recorded: it had filled in the email, and the turn was marked failed.
+        let said = "**You're not signed in yet: Google needs your password.** I entered the email under \"Continue with Google\", and it reached the password screen.\n\nIn **my virtual Chrome**, type the password.\n\nThen say done.";
+        assert!(limit_of(said).is_some(), "the plain look can't tell");
+        assert!(limit_of_answer(said, true).is_none());
+        assert!(limit_of_answer(said, false).is_none());
+        assert!(limit_of_answer("You're not signed in to Gmail.", true).is_none());
+        assert_eq!(limit_of_answer("Not logged in. Please run /login", false).unwrap().kind, LimitKind::Auth);
+        assert_eq!(limit_of_answer("You've hit your usage limit. Resets 6:30 PM.", true).unwrap().kind, LimitKind::Quota);
     }
 
     #[test]

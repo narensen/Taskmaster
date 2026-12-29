@@ -27,6 +27,8 @@ const PROGRESS: &str = "wait_progress";
 const LOOP_TICK_SECS: u64 = 5;
 const IDLE_TICK_SECS: u64 = 30;
 const MAX_OUTCOME_CHARS: usize = 260;
+/// The part of another bot's answer that starts the next job.
+const MAX_ANSWER_CHARS: usize = 12_000;
 const MAX_CONCURRENT_REMOTE_PROBES: usize = 8;
 
 struct CachedWaits {
@@ -182,6 +184,9 @@ pub struct WaitEntry {
     /// The words it was told then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub told: String,
+    /// What the bot promised to do once it ends. Empty: the person is only told.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub then: String,
 }
 
 fn default_poll_secs() -> u64 {
@@ -208,6 +213,7 @@ impl WaitEntry {
             last_checked_at: self.last_checked_at,
             deadline: self.deadline,
             link: self.link.clone(),
+            then: self.then.clone(),
         }
     }
 }
@@ -228,6 +234,8 @@ pub struct WaitApiItem {
     pub last_checked_at: Option<u64>,
     pub deadline: u64,
     pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub then: String,
 }
 
 /// Parameters to register a new durable wait.
@@ -241,6 +249,7 @@ pub struct NewWait {
     pub title: String,
     pub link: Option<String>,
     pub deadline: Option<u64>,
+    pub then: Option<String>,
 }
 
 /// Result of probing a target once.
@@ -294,6 +303,7 @@ pub struct WaitReport {
     pub message: String,
     pub short_detail: String,
     pub link: Option<String>,
+    pub then: String,
 }
 
 pub fn normalize_kind(raw: &str) -> Result<String> {
@@ -521,6 +531,7 @@ fn report(w: &WaitEntry, notify_kind: &str, label: &str, text: Option<&str>) -> 
         message,
         short_detail,
         link: w.link.clone(),
+        then: w.then.clone(),
     }
 }
 
@@ -580,6 +591,7 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         .unwrap_or_else(|| now_unix.saturating_add(DEFAULT_DEADLINE_SECS));
 
     let link = req.link.as_deref().and_then(link_target);
+    let then = req.then.as_deref().map(str::trim).unwrap_or_default().to_string();
     let _g = wait_lock().lock().unwrap();
     let mut items = read_waits_locked(path);
     if let Some(existing) = items.iter_mut().find(|w| {
@@ -598,6 +610,9 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         }
         if link.is_some() {
             existing.link = link;
+        }
+        if !then.is_empty() {
+            existing.then = then;
         }
         if deadline > existing.deadline {
             existing.deadline = deadline;
@@ -643,6 +658,7 @@ pub fn register_wait_at(path: &Path, req: NewWait, now_unix: u64) -> Result<Wait
         asked: false,
         told_at: None,
         told: String::new(),
+        then,
     };
     items.push(entry.clone());
     trim_waits(&mut items);
@@ -1211,6 +1227,25 @@ fn for_the_bot(report: &WaitReport) -> String {
     }
 }
 
+/// The words that start the job after a wait. `whole` is the other bot's full answer.
+fn next_step(report: &WaitReport, whole: Option<&str>, open_goal: bool) -> String {
+    let mut task = for_the_bot(report);
+    if let Some(answer) = whole.map(str::trim).filter(|a| !a.is_empty()) {
+        task = format!("{} has ended ({}). Its whole answer:\n\n{}", report.title, report.status, answer.chars().take(MAX_ANSWER_CHARS).collect::<String>());
+    }
+    task.push_str("\n\nThis is what you were waiting for.");
+    if !report.then.is_empty() {
+        task.push_str(&format!(" You promised the person to do this now, so do it, all of it:\n{}", report.then));
+        if report.status == "failed" {
+            task.push_str("\n\nWhat you waited for did not succeed. If the step makes no sense without it, tell the person what went wrong instead.");
+        }
+    }
+    if open_goal {
+        task.push_str("\n\nThe goal from before is still open: look at the result, and go on until all of it is done.");
+    }
+    task
+}
+
 fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
     if report.notify_kind == PROGRESS {
         // A quiet line in the chat. No sound for it, and no word into a job that is still going.
@@ -1233,12 +1268,15 @@ fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
         }
         return;
     }
-    // The job had to end with its goal open, and this is what it was missing.
-    if ended && app.computer_team.goal_left_open(&report.session_id, &report.bot_id) {
+    // The bot promised to do something with it, or the job had to end with its goal open and this is
+    // what it was missing.
+    let open_goal = ended && app.computer_team.goal_left_open(&report.session_id, &report.bot_id);
+    if open_goal || (ended && !report.then.is_empty()) {
         let bot = crate::bots::BotStore::global().resolve_or_default(Some(&report.bot_id));
-        let task = format!("{}\n\nThis is what you were waiting for. The goal from before is still open: look at the result, and go on until all of it is done.", for_the_bot(report));
+        let whole = (report.kind == "bot_job").then(|| app.computer_team.get(&report.target_id)).flatten().map(|s| s.final_reply);
+        let task = next_step(report, whole.as_deref(), open_goal);
         let started = app.computer_team.start_for_bot_from(
-            crate::computer_team::Origin::promise(report.title.clone()).while_away(true),
+            crate::computer_team::Origin::promise(report.title.clone()).while_away(open_goal),
             task,
             crate::computer_team::resolve_default_harness(&app.project(), Some(bot.harness.as_str()).filter(|h| !h.trim().is_empty())),
             Some(bot.model.clone()).filter(|m| !m.trim().is_empty()),
@@ -1365,6 +1403,7 @@ mod tests {
                 title: "Fix build".into(),
                 link: Some("t3://thread/th-123".into()),
                 deadline: None,
+                then: None,
             },
             1_000,
         )
@@ -1398,6 +1437,33 @@ mod tests {
     }
 
     #[test]
+    fn what_was_promised_for_the_end_is_kept_and_started() {
+        let path = temp_waits_file("then");
+        let ask = |then: Option<&str>| NewWait {
+            bot_id: "chad".into(),
+            session_id: "comp-1".into(),
+            kind: "bot_job".into(),
+            target_id: "comp-code".into(),
+            environment_id: None,
+            title: "Code Man's run".into(),
+            link: None,
+            deadline: None,
+            then: then.map(str::to_string),
+        };
+        register_wait_at(&path, ask(Some("Paste the results into the Duet chat.")), 1_000).unwrap();
+        // Watching the same job again without a next step does not drop the promise.
+        register_wait_at(&path, ask(None), 1_010).unwrap();
+        let reports = tick_due_waits_at(&path, 1_030, |_| ProbeResult::Finished { state: "done".into(), last_message: Some("short".into()), link: None }).unwrap();
+        assert_eq!(reports.len(), 1);
+        let long = format!("MRR 0.77 {}", "row ".repeat(200));
+        let task = next_step(&reports[0], Some(&long), false);
+        assert!(task.contains(long.trim()), "the whole answer, not the short line");
+        assert!(task.contains("Paste the results into the Duet chat."));
+        assert!(!task.contains("did not succeed") && !task.contains("goal from before"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn unreachable_then_recovered() {
         let path = temp_waits_file("unreach");
         register_wait_at(
@@ -1411,6 +1477,7 @@ mod tests {
                 title: "Deploy check".into(),
                 link: None,
                 deadline: None,
+                then: None,
             },
             10_000,
         )
@@ -1470,6 +1537,7 @@ mod tests {
                 title: "Book dinner".into(),
                 link: Some("[Book dinner](/?bot=muse&turn=comp-9)".into()),
                 deadline: None,
+                then: None,
             },
             now,
         )
@@ -1532,6 +1600,7 @@ mod tests {
                 title: "Shared thread".into(),
                 link: None,
                 deadline: None,
+                then: None,
             },
             5_000,
         )
@@ -1547,6 +1616,7 @@ mod tests {
                 title: "Shared thread".into(),
                 link: None,
                 deadline: None,
+                then: None,
             },
             5_001,
         )
@@ -1582,6 +1652,7 @@ mod tests {
                 title: "Old open".into(),
                 link: None,
                 deadline: Some(1_050),
+                then: None,
             },
             1_000,
         )
@@ -1597,6 +1668,7 @@ mod tests {
                 title: "New open".into(),
                 link: None,
                 deadline: Some(5_000),
+                then: None,
             },
             1_010,
         )
@@ -1667,6 +1739,7 @@ mod tests {
                 title: "Check build".into(),
                 link: None,
                 deadline: None,
+                then: None,
             },
             1_700_000_000,
         )
@@ -1685,7 +1758,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("tm-waits-late-{}.json", crate::secret::random_hex(4).unwrap()));
         let wait = || NewWait {
             bot_id: "taskmaster-pa".into(), session_id: "s".into(), kind: "t3_thread".into(), target_id: "th".into(),
-            environment_id: None, title: "Boss".into(), link: None, deadline: None,
+            environment_id: None, title: "Boss".into(), link: None, deadline: None, then: None,
         };
         register_wait_at(&path, wait(), 1_000).unwrap();
         // The bot answers while the look at 1030 is still under way.
@@ -1729,6 +1802,7 @@ mod tests {
                 asked: false,
                 told_at: None,
                 told: String::new(),
+                then: String::new(),
             });
             for i in 1..total {
                 items.push(WaitEntry {
@@ -1754,6 +1828,7 @@ mod tests {
                     asked: false,
                     told_at: None,
                     told: String::new(),
+                    then: String::new(),
                 });
             }
             {
@@ -1810,6 +1885,7 @@ mod tests {
                 title: "Hanging T3 thread".into(),
                 link: None,
                 deadline: None,
+                then: None,
             },
             1_000,
         )
@@ -1825,6 +1901,7 @@ mod tests {
                 title: "Fast T3 thread".into(),
                 link: None,
                 deadline: None,
+                then: None,
             },
             1_000,
         )
@@ -1840,6 +1917,7 @@ mod tests {
                 title: "Fast bot job".into(),
                 link: None,
                 deadline: None,
+                then: None,
             },
             1_000,
         )
@@ -1936,7 +2014,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tm-waits-progress-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("w.json");
-        let req = NewWait { bot_id: "t3".into(), session_id: "s".into(), kind: "t3_thread".into(), target_id: "th".into(), environment_id: None, title: "Boss".into(), link: None, deadline: None };
+        let req = NewWait { bot_id: "t3".into(), session_id: "s".into(), kind: "t3_thread".into(), target_id: "th".into(), environment_id: None, title: "Boss".into(), link: None, deadline: None, then: None };
         register_wait_at(&path, req, 1_000).unwrap();
         let look = |now: u64, said: &str| {
             let said = said.to_string();

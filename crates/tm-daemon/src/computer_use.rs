@@ -1662,8 +1662,15 @@ def encode_thumb_jpeg_b64(img):
     t.save(jbuf, format='JPEG', quality=60)
     return base64.b64encode(jbuf.getvalue()).decode('ascii')
 
-def _compute_frame_luma_and_hash(im_rgb):
-    tiny = im_rgb.convert('L').resize((64, 36), Image.Resampling.BILINEAR)
+def _without_own(im_rgb, own):
+    """The picture in grey, with Taskmaster's own moving light and cards blanked."""
+    grey = im_rgb.convert('L')
+    for x, y, w, h in own or []:
+        grey.paste(0, (max(0, x), max(0, y), min(grey.width, x + w), min(grey.height, y + h)))
+    return grey
+
+def _compute_frame_luma_and_hash(im_rgb, own=None):
+    tiny = _without_own(im_rgb, own).resize((64, 36), Image.Resampling.BILINEAR)
     raw_bytes = tiny.tobytes()
     return raw_bytes, hashlib.md5(raw_bytes).hexdigest()
 
@@ -1718,7 +1725,7 @@ for line in sys.stdin:
         if mode == 'preview':
             resp = encode_preview_jpeg(im_rgb, req.get('since_hash'))
         elif mode == 'luma_hash':
-            tiny = im_rgb.convert('L').resize((32, 18), Image.Resampling.BILINEAR)
+            tiny = _without_own(im_rgb, req.get('own')).resize((32, 18), Image.Resampling.BILINEAR)
             resp = {'ok': True, 'luma': list(tiny.tobytes())}
         elif mode == 'find_text':
             resp = {'ok': True, 'matches': find_text_fast(im_rgb, req.get('query', ''))}
@@ -1729,7 +1736,7 @@ for line in sys.stdin:
             hud_rect = req.get('hud_rect')
             action_target = req.get('action_target')
             sw_hdr, sh_hdr = im_rgb.size
-            luma_64, frame_hash = _compute_frame_luma_and_hash(im_rgb)
+            luma_64, frame_hash = _compute_frame_luma_and_hash(im_rgb, req.get('own'))
             if not region and not force_full and action_target:
                 region = _local_action_crop_if_contained(sw_hdr, sh_hdr, luma_64, action_target)
             last_luma_64 = luma_64
@@ -1871,6 +1878,7 @@ fn annotate_grid_and_ocr(
     });
     if let Some((hx, hy, hw, hh)) = crate::desktop_overlay::active_hud_rect() {
         payload["hud_rect"] = json!([hx, hy, hw, hh]);
+        payload["own"] = json!(own_overlay_rects());
     }
     let parsed = vision_worker_call(raw_bytes, payload)?;
     let jpeg_b64 = parsed.get("jpeg_b64")?.as_str()?.to_string();
@@ -2794,9 +2802,14 @@ fn query_linux_atspi_x11(_mode: &str, _query: &str, _app_hint: &str) -> anyhow::
     bail!("AT-SPI2 is only available on Linux desktops")
 }
 
+fn own_overlay_rects() -> Vec<[i64; 4]> {
+    let (w, h) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+    crate::desktop_overlay::own_rects(w.into(), h.into())
+}
+
 fn sample_luma_vec(backend: &str) -> Option<Vec<u8>> {
     let bytes = capture_screen_bytes_fast(backend).ok()?;
-    let parsed = vision_worker_call(&bytes, json!({ "mode": "luma_hash" }))?;
+    let parsed = vision_worker_call(&bytes, json!({ "mode": "luma_hash", "own": own_overlay_rects() }))?;
     if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }

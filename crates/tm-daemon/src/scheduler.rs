@@ -3737,7 +3737,7 @@ impl Extension for ScheduleTools {
                 }
                 vec![json!({
                     "name": "computer_schedule",
-                    "description": "Manage waits, one-shot tasks, follow-ups, and recurring routines. For 'tell me when X finishes' (a T3 Code thread, coding run, or bot job), ALWAYS use `wait_for` — the daemon watches it with zero model calls and reports back once when done. NEVER chain `schedule_once` checks to poll a run or thread (no polling chains). Also supports `cancel_wait`, `schedule_once` (e.g. 'in 20m', 'tomorrow 09:00', '18:30'), `follow_up` (read-only reply checks at most every 30m; ONLY when asked), `create_routine`, `list` (includes active waits), `toggle`, `delete`, and `run_now`.",
+                    "description": "Manage waits, one-shot tasks, follow-ups, and recurring routines. For 'tell me when X finishes' (a T3 Code thread, coding run, or bot job), ALWAYS use `wait_for` — the daemon watches it with zero model calls and reports back once when done. For 'when X finishes, do Y', put Y in `then`, or Y never happens. NEVER chain `schedule_once` checks to poll a run or thread (no polling chains). Also supports `cancel_wait`, `schedule_once` (e.g. 'in 20m', 'tomorrow 09:00', '18:30'), `follow_up` (read-only reply checks at most every 30m; ONLY when asked), `create_routine`, `list` (includes active waits), `toggle`, `delete`, and `run_now`.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["action"],
@@ -3747,6 +3747,7 @@ impl Extension for ScheduleTools {
                             "target_id": { "type": "string", "description": "For wait_for: exact T3 thread ID, coding run ID, or bot session ID" },
                             "query": { "type": "string", "description": "For wait_for: optional title query to resolve target_id when not known" },
                             "environment_id": { "type": "string", "description": "For wait_for (t3_thread): optional remote environment ID" },
+                            "then": { "type": "string", "description": "For wait_for: what you will do once it ends, as complete instructions for yourself (which site or chat, what to paste or run, who to hand on to, when to stop). Required whenever the person asked for something AFTER it finishes ('once he is done, paste it to…'). Without it they are only told." },
                             "deadline": { "type": "string", "description": "For wait_for: optional deadline (e.g. '6h', 'tomorrow 09:00', ISO datetime; defaults to 24h)" },
                             "name": { "type": "string", "description": "Short descriptive title" },
                             "prompt": { "type": "string", "description": "Complete self-contained instructions to execute when triggered" },
@@ -4004,6 +4005,12 @@ pub(crate) fn handle_computer_schedule_at(
                 .map(str::to_string)
                 .or(bot_id)
                 .unwrap_or_else(|| crate::bots::DEFAULT_BOT_ID.to_string());
+            let then = args
+                .get("then")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let wait = crate::waits::register_wait(crate::waits::NewWait {
                 bot_id: resolved_bot_id,
                 session_id: session_id.to_string(),
@@ -4013,12 +4020,17 @@ pub(crate) fn handle_computer_schedule_at(
                 title,
                 link,
                 deadline: deadline_unix,
+                then: then.clone(),
             })?;
             Ok(json!({
                 "ok": true,
                 "now_local": format_local_clock(now),
                 "wait": wait.to_api_item(),
-                "note": "Watching in the background with no model calls. You will be notified once when it finishes, fails, or needs input."
+                "note": if then.is_some() {
+                    "Watching in the background with no model calls. When it ends you are started again with its full answer and your `then` step."
+                } else {
+                    "Watching in the background with no model calls. When it ends the person gets one message and NOTHING else happens: you are not started again. If you told the person you will do something with the result, call wait_for again now with the same target and `then`."
+                }
             }))
         }
         "cancel_wait" => {

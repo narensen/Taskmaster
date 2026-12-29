@@ -3765,7 +3765,7 @@ impl ComputerTeamManager {
     }
 
     /// The turns this bot has in front of it anyway.
-    fn in_view(&self, bot_id: &str) -> Vec<String> {
+    fn in_view(&self, bot_id: &str) -> std::collections::HashSet<String> {
         let sessions = self.sessions.lock().unwrap();
         self.order.lock().unwrap().iter().filter(|id| sessions.get(*id).is_some_and(|s| s.bot_id == bot_id)).take(HISTORY_TURNS + 1).cloned().collect()
     }

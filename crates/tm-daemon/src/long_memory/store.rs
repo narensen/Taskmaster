@@ -2,7 +2,8 @@
 //!
 //! A record is one chat, one finished job, or one document. It is cut into passages of about a paragraph,
 //! because a passage is what a bot gets to read. Every passage can be found by its words (FTS5) and, once
-//! a local model has read it, by its meaning (a 512 number vector). The numbers' signs alone, 64 bytes a
+//! a local model has read it, by its meaning (a 512 number vector). What the person said in a long chat is
+//! kept a second time on its own: "my commute takes 45 minutes" is lost between a bot's long answers. The numbers' signs alone, 64 bytes a
 //! passage, stay in memory: a scan of those picks the few hundred whose full vectors are compared.
 
 use std::collections::{HashMap, HashSet};
@@ -20,6 +21,8 @@ const WORDS: usize = DIMS / 64;
 const PASSAGE: usize = 900;
 /// How many each way of searching puts forward.
 const PUT_FORWARD: usize = 60;
+/// Measured on 470 questions: what is meant counts more than which words were used.
+const BY_WORDS: f32 = 0.4;
 
 #[derive(Debug, Clone, Default)]
 pub struct Entry {
@@ -32,6 +35,8 @@ pub struct Entry {
     pub title: String,
     pub at: u64,
     pub text: String,
+    /// What the person said in it, turn by turn.
+    pub said: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -69,7 +74,7 @@ pub struct Ask {
     pub after: Option<u64>,
     pub before: Option<u64>,
     /// Records not to look in, such as the turns the bot already has in front of it.
-    pub leave_out: Vec<String>,
+    pub leave_out: HashSet<String>,
     pub limit: usize,
 }
 
@@ -86,6 +91,9 @@ pub struct Counts {
 }
 
 type Signs = [u64; WORDS];
+/// A person's own turns are numbered from here. They have their own index: beside long answers, short
+/// lines would win every place in a common one.
+const OWN: i64 = 1 << 40;
 
 pub struct Store {
     write: Mutex<Connection>,
@@ -117,6 +125,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS passages (id INTEGER PRIMARY KEY, item INTEGER NOT NULL, n INTEGER NOT NULL, text TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS passages_item ON passages (item, n);
              CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(title, text, content='', contentless_delete=1, tokenize='porter unicode61 remove_diacritics 2');
+             CREATE VIRTUAL TABLE IF NOT EXISTS own_words USING fts5(title, text, content='', contentless_delete=1, tokenize='porter unicode61 remove_diacritics 2');
              CREATE VIRTUAL TABLE IF NOT EXISTS vocab USING fts5vocab(words, 'row');
              CREATE TABLE IF NOT EXISTS vectors (id INTEGER PRIMARY KEY, signs BLOB NOT NULL, full BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS unread (id INTEGER PRIMARY KEY);
@@ -166,15 +175,23 @@ impl Store {
         )?;
         let item = tx.last_insert_rowid();
         {
-            let mut text = tx.prepare_cached("INSERT INTO passages (item, n, text) VALUES (?1, ?2, ?3)")?;
+            let mut text = tx.prepare_cached("INSERT INTO passages (id, item, n, text) VALUES (?1, ?2, ?3, ?4)")?;
+            let mut last = tx.prepare_cached("SELECT max(id) FROM passages WHERE id >= ?1 AND id < ?2")?;
+            let mut next = |from: i64, to: i64| last.query_row([from, to], |r| r.get::<_, Option<i64>>(0)).map(|n| n.map_or(from + 1, |n| n + 1));
+            let (mut record, mut turn) = (next(0, OWN)?, next(OWN, i64::MAX)?);
             let mut words = tx.prepare_cached("INSERT INTO words (rowid, title, text) VALUES (?1, ?2, ?3)")?;
+            let mut own_words = tx.prepare_cached("INSERT INTO own_words (rowid, title, text) VALUES (?1, ?2, ?3)")?;
             let mut unread = tx.prepare_cached("INSERT INTO unread VALUES (?1)")?;
             let title = spaced(&e.title);
-            for (n, p) in passages.iter().enumerate() {
-                text.execute(params![item, n as i64, p])?;
-                let id = tx.last_insert_rowid();
-                words.execute(params![id, title, spaced(p)])?;
-                unread.execute([id])?;
+            // Below zero stand the person's own turns, so that the record itself reads on from 0.
+            let own = e.said.iter().filter(|_| passages.len() > 1).flat_map(|t| self::passages(t)).enumerate().map(|(n, p)| (-1 - n as i64, p));
+            for (n, p) in passages.iter().cloned().enumerate().map(|(n, p)| (n as i64, p)).chain(own.take(400)) {
+                let p = &p;
+                let (id, words) = if n < 0 { (&mut turn, &mut own_words) } else { (&mut record, &mut words) };
+                text.execute(params![*id, item, n, p])?;
+                words.execute(params![*id, title, spaced(p)])?;
+                unread.execute([&*id])?;
+                *id += 1;
             }
         }
         tx.commit()?;
@@ -208,7 +225,7 @@ impl Store {
         tx.commit()?;
         if for_good && count > 0 {
             // The index only marks a word as gone. Rewriting it takes the word out.
-            db.execute("INSERT INTO words(words) VALUES ('optimize')", [])?;
+            db.execute_batch("INSERT INTO words(words) VALUES ('optimize'); INSERT INTO own_words(own_words) VALUES ('optimize');")?;
         }
         let _ = db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);");
         drop(db);
@@ -219,7 +236,7 @@ impl Store {
     pub fn forget_all(&self, now: u64) -> Result<()> {
         let db = self.write.lock().unwrap();
         db.execute_batch(
-            "BEGIN; DELETE FROM passages; DELETE FROM items; DELETE FROM vectors; DELETE FROM unread; INSERT INTO words(words) VALUES ('delete-all'); COMMIT;",
+            "BEGIN; DELETE FROM passages; DELETE FROM items; DELETE FROM vectors; DELETE FROM unread; INSERT INTO words(words) VALUES ('delete-all'); INSERT INTO own_words(own_words) VALUES ('delete-all'); COMMIT;",
         )?;
         db.execute("INSERT INTO meta VALUES ('since', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [now.to_string()])?;
         db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
@@ -274,7 +291,7 @@ impl Store {
     /// Passages no model has read yet, with the title they stand under.
     pub fn unread(&self, count: usize) -> Result<Vec<(i64, String, String)>> {
         let db = self.read.lock().unwrap();
-        let mut q = db.prepare_cached("SELECT p.id, i.title, p.text FROM unread u JOIN passages p ON p.id = u.id JOIN items i ON i.id = p.item ORDER BY u.id DESC LIMIT ?1")?;
+        let mut q = db.prepare_cached("SELECT p.id, CASE WHEN p.n < 0 THEN '' ELSE i.title END, p.text FROM unread u JOIN passages p ON p.id = u.id JOIN items i ON i.id = p.item ORDER BY u.id DESC LIMIT ?1")?;
         let rows = q.query_map([count as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -337,19 +354,21 @@ impl Store {
         let Some(q) = shorten(query) else { return Ok(Vec::new()) };
         self.load_signs()?;
         let want = signs_of(&q);
-        let mut near: Vec<(u32, i64)> = {
-            let signs = self.signs.read().unwrap();
-            signs.iter().flatten().map(|(id, s)| ((0..WORDS).map(|i| (s[i] ^ want[i]).count_ones()).sum(), *id)).collect()
-        };
-        let take = if filtered { 4000 } else { 400 }.min(near.len());
-        if take == 0 {
-            return Ok(Vec::new());
+        let mut near: [Vec<(u32, i64)>; 2] = Default::default();
+        for (id, s) in self.signs.read().unwrap().iter().flatten() {
+            near[usize::from(*id >= OWN)].push(((0..WORDS).map(|i| (s[i] ^ want[i]).count_ones()).sum(), *id));
         }
-        near.select_nth_unstable(take - 1);
-        near.truncate(take);
+        for list in &mut near {
+            let take = if filtered { 3000 } else { 400 };
+            if list.len() > take {
+                list.select_nth_unstable(take);
+                list.truncate(take);
+            }
+        }
+        let near = near.concat();
         let db = self.read.lock().unwrap();
         let mut full = db.prepare_cached("SELECT full FROM vectors WHERE id = ?1")?;
-        let mut found = Vec::with_capacity(take);
+        let mut found = Vec::with_capacity(near.len());
         for (_, id) in near {
             let Some(v) = full.query_row([id], |r| r.get::<_, Vec<u8>>(0)).optional()? else { continue };
             let (mut dot, mut len) = (0f32, 0f32);
@@ -368,34 +387,32 @@ impl Store {
 
     pub fn search(&self, ask: &Ask) -> Result<Vec<Hit>> {
         let terms = terms(&ask.query);
-        let filtered = ask.kind.is_some() || ask.bot.is_some() || ask.after.is_some() || ask.before.is_some();
+        let filtered = ask.leave_out.len() > 50 || ask.kind.is_some() || ask.bot.is_some() || ask.after.is_some() || ask.before.is_some();
         let near = match &ask.vector {
             Some(v) => self.nearest(v, filtered)?,
             None => Vec::new(),
         };
         let db = self.read.lock().unwrap();
         let weights = weigh(&db, &terms)?;
-        let mut ranks: HashMap<i64, (Option<usize>, Option<usize>)> = HashMap::new();
+        let mut by_words: Vec<i64> = Vec::new();
 
         if !terms.is_empty() {
-            let mut sql = String::from("SELECT words.rowid FROM words");
+            let mut only = String::new();
             let mut args: Vec<rusqlite::types::Value> = vec![terms.iter().map(|t| t.fts()).collect::<Vec<_>>().join(" OR ").into()];
-            if filtered {
-                sql.push_str(" JOIN passages p ON p.id = words.rowid JOIN items i ON i.id = p.item");
+            let wanted = [("i.kind =", ask.kind.clone().map(Into::into)), ("i.bot_id =", ask.bot.clone().map(Into::into)), ("i.at >=", ask.after.map(|t| (t as i64).into())), ("i.at <", ask.before.map(|t| (t as i64).into()))];
+            for (clause, value) in wanted {
+                if let Some(value) = value {
+                    args.push(value);
+                    only.push_str(&format!(" AND {clause} ?{}", args.len()));
+                }
             }
-            sql.push_str(" WHERE words MATCH ?1");
-            let mut only = |clause: &str, value: rusqlite::types::Value| {
-                args.push(value);
-                sql.push_str(&format!(" AND {clause} ?{}", args.len()));
-            };
-            if let Some(k) = &ask.kind { only("i.kind =", k.clone().into()) }
-            if let Some(b) = &ask.bot { only("i.bot_id =", b.clone().into()) }
-            if let Some(t) = ask.after { only("i.at >=", (t as i64).into()) }
-            if let Some(t) = ask.before { only("i.at <", (t as i64).into()) }
-            sql.push_str(&format!(" ORDER BY bm25(words, 0.6, 1.0) LIMIT {PUT_FORWARD}"));
-            let mut q = db.prepare_cached(&sql)?;
-            for (n, id) in q.query_map(params_from_iter(args), |r| r.get::<_, i64>(0))?.enumerate() {
-                ranks.entry(id?).or_default().0 = Some(n);
+            let join = |index: &str| if only.is_empty() { String::new() } else { format!(" JOIN passages p ON p.id = {index}.rowid JOIN items i ON i.id = p.item") };
+            let most = if ask.leave_out.len() > 50 { 2000 } else { PUT_FORWARD * 3 };
+            for index in ["words", "own_words"] {
+                let mut q = db.prepare_cached(&format!("SELECT {index}.rowid FROM {index}{} WHERE {index} MATCH ?1{only} ORDER BY bm25({index}, 0.6, 1.0) LIMIT {most}", join(index)))?;
+                for id in q.query_map(params_from_iter(&args), |r| r.get(0))? {
+                    by_words.push(id?);
+                }
             }
         }
         let meaning: HashMap<i64, f32> = near.iter().copied().collect();
@@ -405,10 +422,11 @@ impl Store {
         let mut load = |id: i64| -> Result<Option<Hit>> {
             let hit = row
                 .query_row([id], |r| {
-                    Ok(Hit {
+                    let hit = Hit {
                         passage: r.get(0)?, item: r.get(1)?, kind: r.get(2)?, source: r.get(3)?, bot_id: r.get(4)?, bot_name: r.get(5)?, title: r.get(6)?, at: r.get(7)?, text: r.get(8)?,
                         ..Default::default()
-                    })
+                    };
+                    Ok(hit)
                 })
                 .optional()?;
             Ok(hit.filter(|h| {
@@ -419,51 +437,63 @@ impl Store {
                     && !ask.leave_out.contains(&h.source)
             }))
         };
+        // Four lists: whole records and the person's own turns, each by words and by meaning. In a list a
+        // record counts once, at its best place, and the places add up: lists that agree beat one.
         let mut hits: HashMap<i64, Hit> = HashMap::new();
-        let mut n = 0;
-        for (id, _) in &near {
-            if n == PUT_FORWARD {
-                break;
-            }
-            if let Some(hit) = load(*id)? {
-                hits.insert(*id, hit);
-                ranks.entry(*id).or_default().1 = Some(n);
-                n += 1;
-            }
-        }
-        for id in ranks.keys() {
-            if !hits.contains_key(id)
-                && let Some(hit) = load(*id)?
-            {
-                hits.insert(*id, hit);
+        let mut items: HashMap<i64, f32> = HashMap::new();
+        for (list, weight) in [(by_words, BY_WORDS), (near.iter().map(|n| n.0).collect(), 1.0)] {
+            let mut seen: [HashSet<i64>; 2] = Default::default();
+            for id in list {
+                let seen = &mut seen[usize::from(id >= OWN)];
+                if seen.len() >= PUT_FORWARD {
+                    continue;
+                }
+                let Some(hit) = load(id)?.filter(|h| !seen.contains(&h.item)) else { continue };
+                let worth = weight / (20.0 + seen.len() as f32);
+                seen.insert(hit.item);
+                *items.entry(hit.item).or_default() += worth;
+                hits.entry(id).or_insert(hit).score += worth;
             }
         }
         drop(row);
         drop(db);
         let total: f32 = weights.iter().sum();
-        let mut found: Vec<Hit> = hits
+        // Of each record the passage that did most for it, and of the person's turns in it the same.
+        let mut best: HashMap<(i64, bool), Hit> = HashMap::new();
+        for hit in hits.into_values() {
+            let place = best.entry((hit.item, hit.passage >= OWN)).or_insert_with(|| hit.clone());
+            if (hit.score, hit.passage) > (place.score, place.passage) {
+                *place = hit;
+            }
+        }
+        let turns: Vec<i64> = best.keys().filter(|(item, own)| *own && best.contains_key(&(*item, false))).map(|k| k.0).collect();
+        for item in turns {
+            let turn = best.remove(&(item, true)).unwrap();
+            let whole = best.get_mut(&(item, false)).unwrap();
+            if !whole.text.contains(turn.text.as_str()) {
+                whole.text = format!("Person: {}\n…\n{}", turn.text, whole.text);
+            }
+            let near = |h: &Hit| meaning.get(&h.passage).copied().unwrap_or(0.0);
+            if near(&turn) > near(whole) {
+                whole.passage = turn.passage;
+            }
+        }
+        let mut found: Vec<Hit> = best
             .into_values()
             .map(|mut h| {
                 let text = Stems::of(&format!("{}\n{}", h.title, h.text));
                 h.words = if total > 0.0 { terms.iter().zip(&weights).filter(|(t, _)| text.has(t)).map(|(_, w)| w).sum::<f32>() / total } else { 0.0 };
                 h.meaning = meaning.get(&h.passage).copied().unwrap_or(0.0);
                 h.sure = sure(h.words, h.meaning);
-                let (by_words, by_meaning) = ranks[&h.passage];
-                let place = |r: Option<usize>| r.map_or(0.0, |n| 1.0 / (20.0 + n as f32));
-                // Two lists that agree beat one. How much of the question it answers settles what is close.
-                h.score = place(by_words) + place(by_meaning) + 0.04 * h.words + 0.06 * h.meaning.max(0.0);
+                // How much of the question it answers settles what is close.
+                h.score = items[&h.item] + 0.01 * h.words;
                 h
             })
             .collect();
         found.sort_by(|a, b| b.score.total_cmp(&a.score).then(b.at.cmp(&a.at)));
-        let mut per_item: HashMap<i64, usize> = HashMap::new();
+        // A routine writes the same thing every day. One of them is enough.
         let mut said: HashSet<String> = HashSet::new();
-        found.retain(|h| {
-            // A routine writes the same thing every day. One of them is enough.
-            let n = per_item.entry(h.item).or_default();
-            *n += 1;
-            *n <= 2 && said.insert(h.text.chars().filter(|c| c.is_alphabetic()).take(240).collect())
-        });
+        found.retain(|h| said.insert(h.text.chars().filter(|c| c.is_alphabetic()).take(240).collect()));
         found.truncate(ask.limit.max(1));
         Ok(found)
     }
@@ -495,10 +525,19 @@ impl Store {
             return Ok(None);
         };
         let middle: Option<i64> = match around {
-            Some(p) => db.query_row("SELECT n FROM passages WHERE id = ?1 AND item = ?2", [p, id], |r| r.get(0)).optional()?,
+            // One of the person's turns is found again in the record by how it begins.
+            Some(p) => db
+                .query_row(
+                    "SELECT (SELECT w.n FROM passages w WHERE w.item = p.item AND w.n >= 0 AND (w.id = p.id OR (p.n < 0 AND instr(w.text, substr(p.text, 1, 60)) > 0)) ORDER BY w.n LIMIT 1)
+                     FROM passages p WHERE p.id = ?1 AND p.item = ?2",
+                    [p, id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten(),
             None => None,
         };
-        let (from, to) = middle.map_or((0, i64::MAX), |n| (n - 2, n + 2));
+        let (from, to) = middle.map_or((0, i64::MAX), |n| ((n - 2).max(0), n + 2));
         let mut q = db.prepare_cached("SELECT text FROM passages WHERE item = ?1 AND n BETWEEN ?2 AND ?3 ORDER BY n LIMIT 200")?;
         let texts = q.query_map([id, from, to], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(Some((head, texts)))
@@ -524,7 +563,7 @@ fn size(db: &Connection) -> Result<u64> {
 fn drop_passages(db: &Connection, item: i64) -> Result<Vec<i64>> {
     let ids: Vec<i64> = db.prepare_cached("SELECT id FROM passages WHERE item = ?1")?.query_map([item], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     for id in &ids {
-        db.prepare_cached("DELETE FROM words WHERE rowid = ?1")?.execute([id])?;
+        db.prepare_cached(if *id < OWN { "DELETE FROM words WHERE rowid = ?1" } else { "DELETE FROM own_words WHERE rowid = ?1" })?.execute([id])?;
         db.prepare_cached("DELETE FROM vectors WHERE id = ?1")?.execute([id])?;
         db.prepare_cached("DELETE FROM unread WHERE id = ?1")?.execute([id])?;
     }
@@ -762,7 +801,7 @@ mod tests {
     }
 
     fn chat(source: &str, at: u64, text: &str) -> Entry {
-        Entry { kind: "chat".into(), source: source.into(), bot_id: "nova".into(), bot_name: "Nova".into(), title: text.chars().take(40).collect(), at, text: text.into() }
+        Entry { kind: "chat".into(), source: source.into(), bot_id: "nova".into(), bot_name: "Nova".into(), title: text.chars().take(40).collect(), at, text: text.into(), said: Vec::new() }
     }
 
     fn find(s: &Store, query: &str) -> Vec<Hit> {
@@ -823,7 +862,7 @@ mod tests {
         };
         assert_eq!(ask(|a| a.after = Some(150)), ["b"]);
         assert_eq!(ask(|a| a.before = Some(150)), ["a"]);
-        assert_eq!(ask(|a| a.leave_out = vec!["b".into()]), ["a"]);
+        assert_eq!(ask(|a| a.leave_out = ["b".to_string()].into()), ["a"]);
         assert!(ask(|a| a.kind = Some("file".into())).is_empty());
         assert!(ask(|a| a.bot = Some("other".into())).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
@@ -853,6 +892,22 @@ mod tests {
         s.keep(&chat("jp", 1, "会議は東京駅の近くで行います")).unwrap();
         s.keep(&chat("jp2", 2, "明日は雨が降るでしょう")).unwrap();
         assert_eq!(find(&s, "東京駅")[0].source, "jp");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_person_mentions_in_a_long_chat_is_found_on_its_own() {
+        let (s, dir) = store();
+        let answer = "Here are many books to listen to, each with a long description of what it is about. ".repeat(40);
+        let mine = "I listen to audiobooks on my commute, which takes 45 minutes each way.";
+        s.keep(&Entry { said: vec![mine.into()], ..chat("books", 1, &format!("Person: Which books?\n\nNova: {answer}\n\nPerson: {mine}\n\nNova: {answer}")) }).unwrap();
+        let hits = find(&s, "how long is my commute");
+        assert!(hits.len() == 1 && hits[0].text.contains(mine), "{hits:?}");
+        // The record itself does not say it twice, and opens at the right place.
+        let (_, all) = s.item(hits[0].item, None).unwrap().unwrap();
+        assert!(!all.contains(&mine.to_string()));
+        let (_, around) = s.item(hits[0].item, Some(hits[0].passage)).unwrap().unwrap();
+        assert!(around.len() < all.len() && around.iter().any(|t| t.contains("45 minutes")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

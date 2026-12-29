@@ -62,8 +62,8 @@ impl LongMemoryTools {
             kind: text("kind").filter(|k| matches!(*k, "chat" | "job" | "file")).map(str::to_string),
             after: text("after").and_then(midnight),
             before: text("before").and_then(midnight),
-            leave_out: vec![self.session.clone()],
-            limit: args["limit"].as_u64().unwrap_or(6).clamp(1, 12) as usize,
+            leave_out: [self.session.clone()].into(),
+            limit: args["limit"].as_u64().unwrap_or(10).clamp(1, 20) as usize,
             ..Default::default()
         };
         match self.memory.find(ask, Duration::from_secs(12)) {
@@ -119,7 +119,7 @@ impl Extension for LongMemoryTools {
                     "after": { "type": "string", "description": "Only from this day on, as 2026-03-12" },
                     "before": { "type": "string", "description": "Only before this day, as 2026-03-12" },
                     "kind": { "type": "string", "enum": ["chat", "job", "file"] },
-                    "limit": { "type": "integer", "description": "How many passages, 6 if left out" }
+                    "limit": { "type": "integer", "description": "How many passages, 10 if left out" }
                 } }
             }));
             tools.push(json!({

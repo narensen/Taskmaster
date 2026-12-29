@@ -322,7 +322,7 @@ impl LongMemory {
     }
 
     /// What a bot is told before it starts: the passages that surely belong to the task, if there are any.
-    pub fn for_task(&self, task: &str, leave_out: Vec<String>) -> String {
+    pub fn for_task(&self, task: &str, leave_out: HashSet<String>) -> String {
         if !self.is_on() || !store::has_question(task) {
             return String::new();
         }
@@ -507,6 +507,7 @@ pub fn entries(s: &ComputerSession) -> Vec<Entry> {
         title: clean(&title),
         at: s.created_at,
         text: clean(text.trim()),
+        said: (s.origin == "user").then_some(asked).into_iter().chain(s.job.asides.iter().map(|a| a.question.as_str())).filter(|t| t.chars().count() > 15).map(clean).collect(),
     }];
     out.extend(docs.iter().map(|(_, d)| Entry { kind: "file".into(), source: d.desktop_path.clone().unwrap_or_else(|| d.path.clone()), bot_id: s.bot_id.clone(), bot_name: s.bot_name.clone(), ..Default::default() }));
     out

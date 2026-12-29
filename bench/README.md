@@ -53,3 +53,8 @@ only when the files, the site or the reminders are right afterwards, not when th
 - The one left is a download that never finishes. The bot stopped and said so, was told to try
   again by the script, and ran out of its 240 seconds.
 - One engine was measured. The others can differ.
+
+# Long memory
+
+How often the right old chat is found among thousands, and whether a real bot uses what it finds:
+[memory/README.md](memory/README.md).

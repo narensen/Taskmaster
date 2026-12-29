@@ -103,6 +103,7 @@
 //! GET  /api/memories            list or search personal user memories
 //! POST /api/memories            create or update a personal user memory
 //! POST /api/memories/{id}/delete delete a personal user memory
+//! .../api/memory/long...         the long memory, listed in `api/recall.rs`
 //! GET  /api/bots                list Taskmaster PA, specialist, and custom bots + cute avatar presets
 //! POST /api/bots                create or update a custom bot
 //! POST /api/bots/{id}           update a bot by id
@@ -234,6 +235,7 @@ pub(crate) mod ops;
 mod workspace;
 mod phone_app;
 mod race;
+mod recall;
 mod settle;
 mod setup;
 pub(crate) mod switch;
@@ -620,6 +622,10 @@ impl Server {
         });
         app.close_interrupted_reviews();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            if let Some(memory) = crate::long_memory::LongMemory::global() {
+                let team = Arc::downgrade(&app.computer_team);
+                memory.start(move || team.upgrade().map(|t| t.for_long_memory()).unwrap_or_default());
+            }
             app.computer_team.recover_on_startup(Some(
                 crate::job_recovery::RecoveryLaunchCtx {
                     project: app.project(),
@@ -1021,6 +1027,11 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/issues/parse", post(ops::parse_issue))
         .route("/api/memories", get(ops::list_user_memories).post(ops::upsert_user_memory))
         .route("/api/memories/{id}/delete", post(ops::delete_user_memory))
+        .route("/api/memory/long", get(recall::status).post(recall::change))
+        .route("/api/memory/long/search", get(recall::search))
+        .route("/api/memory/long/items/{id}", get(recall::item).delete(recall::forget))
+        .route("/api/memory/long/forget-all", post(recall::forget_all))
+        .route("/api/memory/long/model", post(recall::fetch_model))
         .route("/api/bots", get(ops::list_bots).post(ops::upsert_bot))
         .route("/api/bots/converse", post(ops::create_bot_converse))
         .route("/api/bots/{id}", post(ops::update_bot))

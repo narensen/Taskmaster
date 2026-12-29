@@ -40,7 +40,7 @@ fn records() -> Result<Records, ApiError> {
 }
 
 /// Work with the disk or a helper, off the server's own threads.
-async fn aside<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+pub(super) async fn aside<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("It stopped: {err}")))
 }
 
@@ -165,8 +165,8 @@ pub(super) async fn sort(Json(body): Json<SortBody>) -> Reply {
 }
 
 #[derive(Default, Clone, serde::Serialize)]
-struct Fetching {
-    model: String,
+pub(super) struct Fetching {
+    pub(super) model: String,
     done: u64,
     total: u64,
     /// "" | "fetching" | "ready" | "failed"
@@ -174,7 +174,7 @@ struct Fetching {
     error: String,
 }
 
-fn fetching() -> &'static Mutex<Fetching> {
+pub(super) fn fetching() -> &'static Mutex<Fetching> {
     static SLOT: OnceLock<Mutex<Fetching>> = OnceLock::new();
     SLOT.get_or_init(Mutex::default)
 }
@@ -200,7 +200,11 @@ pub(super) async fn local_model() -> Reply {
 }
 
 pub(super) async fn fetch_local_model() -> Reply {
-    let model = model_for_this_computer();
+    fetch(model_for_this_computer())
+}
+
+/// One download at a time. A second request gets the state of the first.
+pub(super) fn fetch(model: &'static str) -> Reply {
     {
         let mut slot = fetching().lock().unwrap();
         if slot.state == "fetching" {

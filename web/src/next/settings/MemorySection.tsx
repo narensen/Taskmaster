@@ -1,6 +1,8 @@
 import { Select } from "../ui/Select";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api, type UserMemory } from "../../api";
+import { LongMemorySettings } from "../memory/LongMemory";
+import { longMemory, type MemoryStatus } from "../memory/memoryApi";
 import { store, useStore } from "../store/clientStore";
 import {
   InlineConfirm,
@@ -217,6 +219,7 @@ export function MemorySection() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [memories, setMemories] = useState<UserMemory[]>([]);
+  const [long, setLong] = useState<MemoryStatus | null>(null);
   const [query, setQuery] = useState("");
   const [newContent, setNewContent] = useState("");
   const [newCategory, setNewCategory] = useState<string>("preference");
@@ -230,7 +233,9 @@ export function MemorySection() {
     setError(null);
     try {
       // One request per open section; filtering runs client-side with zero extra calls.
-      const list = await api.memories();
+      // Both at once, so nothing moves under a hand that is already pressing something.
+      const [list, long] = await Promise.all([api.memories(), longMemory.status().catch(() => null)]);
+      setLong(long);
       setMemories(listOf(list));
     } catch {
       setError("Couldn’t load saved memory.");
@@ -329,6 +334,7 @@ export function MemorySection() {
 
   return (
     <div className="tm-settings-section-body" data-testid="settings-memory">
+      {long && <LongMemorySettings first={long} />}
       <SettingSubsection
         title="Add a memory"
         description="Save preferences, contacts, or context you want your bots to remember. Passwords and keys are blocked automatically."

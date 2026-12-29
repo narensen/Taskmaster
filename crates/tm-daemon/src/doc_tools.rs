@@ -42,7 +42,7 @@ fn user_documents_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-fn doc_venv_python() -> Result<PathBuf> {
+pub(crate) fn doc_venv_python() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set")?;
     let venv = PathBuf::from(home).join(".taskmaster").join("doc-venv");
     let py = venv.join("bin").join("python");

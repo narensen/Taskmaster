@@ -431,7 +431,7 @@ function BotMenuBody({
 
           {panel === "clear" && (
             <div className="tm-menu-panel">
-              <p className="tm-menu-confirm">Clear every turn in {bot.name}’s room? Saved memory stays intact.</p>
+              <p className="tm-menu-confirm">Clear every turn in {bot.name}’s room? They leave the long memory too. What you taught {bot.name} stays.</p>
               <div className="tm-menu-panel-foot">
                 <button type="button" className="tm-btn-text" onClick={() => setPanel(null)}>Cancel</button>
                 <button

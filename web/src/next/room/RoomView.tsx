@@ -44,6 +44,9 @@ import { useUnfold } from "./unfold";
 import { WaitStrip } from "./WaitStrip";
 import "./room.css";
 
+// It brings the window for choosing a folder along, which most visits never need.
+const AskMemory = lazy(() => import("../memory/AskMemory").then((m) => ({ default: m.AskMemory })));
+
 const TalkView = lazy(() => import("../talk/TalkView"));
 
 const EMPTY_PAGES: BotPage[] = [];
@@ -697,7 +700,8 @@ export function RoomView({
                 {trailingCards.map((card) => (
                   <CardAsk key={card.id} botId={botId} card={card} />
                 ))}
-
+                {/* Asked once there is something worth keeping, and never in the middle of a job. */}
+                {bot?.builtin && visibleIds.length >= 3 && !statusInfo.runningSessionId && !pendingPrompt && <Suspense fallback={null}><AskMemory /></Suspense>}
               </div>
             )}
           </div>

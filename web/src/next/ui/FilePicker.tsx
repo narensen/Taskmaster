@@ -132,7 +132,7 @@ const FileTile = memo(function FileTile({ entry, picked, tooBig, pictures, onPic
 });
 
 /** The app's own window for choosing files on this computer. */
-export function FilePicker({ title, action, multiple = false, accept, maxBytes = Infinity, onPick, onClose, onSystem }: {
+export function FilePicker({ title, action, multiple = false, accept, maxBytes = Infinity, onPick, onFolder, onClose, onSystem }: {
   title: string;
   /** The verb on the button, such as "Attach". */
   action: string;
@@ -140,7 +140,9 @@ export function FilePicker({ title, action, multiple = false, accept, maxBytes =
   /** File endings without the dot. Everything when left out. */
   accept?: string[];
   maxBytes?: number;
-  onPick: (entries: BrowseEntry[]) => void;
+  onPick?: (entries: BrowseEntry[]) => void;
+  /** Takes the open folder instead of files. */
+  onFolder?: (path: string) => void;
   onClose: () => void;
   /** Opens the system's window instead, offered when this one cannot read the computer. */
   onSystem?: () => void;
@@ -150,7 +152,7 @@ export function FilePicker({ title, action, multiple = false, accept, maxBytes =
   const find = useRef<HTMLInputElement>(null);
   const [start] = useState(kept);
   const [folder, setFolder] = useState<BrowseFolder | null>(null);
-  const [asked, setAsked] = useState(start.path ?? RECENT);
+  const [asked, setAsked] = useState(onFolder ? "~" : start.path ?? RECENT);
   const [error, setError] = useState<string | null>(null);
   const [hidden, setHidden] = useState(false);
   const [list, setList] = useState(start.list ?? false);
@@ -207,8 +209,8 @@ export function FilePicker({ title, action, multiple = false, accept, maxBytes =
   const isRecent = folder !== null && !folder.path;
   const shown = useMemo(() => {
     const all = folder?.entries ?? [];
-    return arrange(accept ? all.filter((e) => e.dir || accept.includes(extOf(e.name))) : all, query, sort);
-  }, [folder, accept, query, sort]);
+    return arrange(all.filter((e) => e.dir || (!onFolder && (!accept || accept.includes(extOf(e.name))))), query, sort);
+  }, [folder, accept, onFolder, query, sort]);
   const chosen = [...picked.values()];
 
   const pick = useCallback((entry: BrowseEntry) => setPicked((was) => {
@@ -220,7 +222,7 @@ export function FilePicker({ title, action, multiple = false, accept, maxBytes =
   const pickedRef = useRef(picked);
   pickedRef.current = picked;
   const take = useCallback((entry: BrowseEntry) => {
-    onPick([...new Map(multiple ? pickedRef.current : []).set(entry.path, entry).values()]);
+    onPick?.([...new Map(multiple ? pickedRef.current : []).set(entry.path, entry).values()]);
   }, [multiple, onPick]);
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -231,7 +233,7 @@ export function FilePicker({ title, action, multiple = false, accept, maxBytes =
     }
     if (e.key === "Enter" && inBox) {
       e.preventDefault();
-      if (picked.size && !query) return onPick(chosen);
+      if (picked.size && !query) return onPick?.(chosen);
       const first = shown.files.find((f) => f.size <= maxBytes);
       if (shown.folders[0] && query) return go(shown.folders[0].path);
       if (first && query) pick(first);
@@ -343,7 +345,7 @@ export function FilePicker({ title, action, multiple = false, accept, maxBytes =
                 )}
                 {!shown.folders.length && !shown.files.length && (
                   <div className="tm-fp-note">
-                    <p>{query.trim() ? `Nothing here is called “${query.trim()}”.` : isRecent ? "No recent files." : accept ? `No .${accept.join(" or .")} files here.` : "This folder is empty."}</p>
+                    <p>{query.trim() ? `Nothing here is called “${query.trim()}”.` : onFolder ? "No folders in here." : isRecent ? "No recent files." : accept ? `No .${accept.join(" or .")} files here.` : "This folder is empty."}</p>
                   </div>
                 )}
                 {folder.cut && <p className="tm-fp-cut">Only the newest {folder.entries.length.toLocaleString()} are shown. Find works on these.</p>}
@@ -353,11 +355,11 @@ export function FilePicker({ title, action, multiple = false, accept, maxBytes =
 
           <footer className="tm-fp-foot">
             <p aria-live="polite">
-              {chosen.length === 0 ? (multiple ? "Choose one or more files" : "Choose a file") : chosen.length === 1 ? chosen[0]!.name : `${chosen.length} files, ${sizeText(total)}`}
+              {onFolder ? (trail.at(-1)?.name ?? "Open a folder") : chosen.length === 0 ? (multiple ? "Choose one or more files" : "Choose a file") : chosen.length === 1 ? chosen[0]!.name : `${chosen.length} files, ${sizeText(total)}`}
             </p>
             {chosen.length > 1 && <button type="button" className="tm-btn-text" onClick={() => setPicked(new Map())}>Clear</button>}
             <button type="button" className="tm-btn-subtle" onClick={onClose}>Cancel</button>
-            <button type="button" className="tm-btn-accent" disabled={!chosen.length} data-testid="file-picker-take" onClick={() => onPick(chosen)}>
+            <button type="button" className="tm-btn-accent" disabled={onFolder ? !folder?.path : !chosen.length} data-testid="file-picker-take" onClick={() => (onFolder ? onFolder(folder!.path) : onPick?.(chosen))}>
               {chosen.length > 1 ? `${action} ${chosen.length} files` : action}
             </button>
           </footer>

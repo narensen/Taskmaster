@@ -77,6 +77,7 @@ pub mod job_recovery;
 pub mod log;
 pub mod jobs;
 pub mod live;
+pub mod long_memory;
 pub mod lsp;
 pub mod mcp_http;
 pub mod mcp_registry;

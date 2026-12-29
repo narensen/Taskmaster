@@ -606,7 +606,7 @@ pub(crate) fn local_reply_claims_action(reply: &str) -> bool {
     CLAIMS.iter().any(|p| low.contains(p))
 }
 
-fn ollama_base_url() -> String {
+pub(crate) fn ollama_base_url() -> String {
     std::env::var("TM_OLLAMA_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -1340,6 +1340,14 @@ fn trim_history(order: &mut Vec<String>, sessions: &mut HashMap<String, Computer
     });
 }
 
+/// A chat the person deletes also leaves the long memory. What only grew too old for the list stays there.
+fn forget_for_good(ids: &[String]) {
+    if let Some(memory) = crate::long_memory::LongMemory::global() {
+        let ids = ids.to_vec();
+        std::thread::spawn(move || memory.forget_sessions(&ids));
+    }
+}
+
 /// Sessions saved before `origin` existed show a scheduler's prompt as the person's words.
 fn mark_scheduled(s: &mut ComputerSession) {
     if s.origin == "user" && s.task.starts_with("[SCHEDULED ") {
@@ -1676,6 +1684,10 @@ impl ComputerTeamManager {
             }
         }
         drop(sessions);
+        // Only what changed since the last save, and of that only what ended. Tests have no long memory.
+        if let Some(memory) = crate::long_memory::LongMemory::global() {
+            memory.keep_sessions(dirty.iter().map(|d| &d.4));
+        }
         for (idx, id, rev, fp, clean) in dirty {
             if let Ok(mut val) = serde_json::to_value(&clean) {
                 crate::redact::redact_json(&mut val);
@@ -1726,6 +1738,7 @@ impl ComputerTeamManager {
         if let Some(ref store) = self.tasks_store {
             store.stop_for_sessions(&removed);
         }
+        forget_for_good(&removed);
         self.bump_list_rev();
         self.persist_history();
     }
@@ -1774,6 +1787,7 @@ impl ComputerTeamManager {
             }
             order.retain(|id| !del_set.contains(id.as_str()));
         }
+        forget_for_good(&to_delete);
         self.bump_list_rev();
         self.persist_history();
         count
@@ -1836,6 +1850,7 @@ impl ComputerTeamManager {
             }
             order.retain(|oid| !to_delete.contains(oid));
         }
+        forget_for_good(&to_delete);
         self.bump_list_rev();
         self.persist_history();
         crate::log::note(&format!("computer: deleted thread `{id}` ({} turn(s))", to_delete.len()));
@@ -3749,6 +3764,26 @@ impl ComputerTeamManager {
         })
     }
 
+    /// The turns this bot has in front of it anyway.
+    fn in_view(&self, bot_id: &str) -> Vec<String> {
+        let sessions = self.sessions.lock().unwrap();
+        self.order.lock().unwrap().iter().filter(|id| sessions.get(*id).is_some_and(|s| s.bot_id == bot_id)).take(HISTORY_TURNS + 1).cloned().collect()
+    }
+
+    /// Everything that ended and is still in the chats, for the long memory.
+    pub fn for_long_memory(&self) -> Vec<crate::long_memory::Entry> {
+        self.sessions.lock().unwrap().values().flat_map(crate::long_memory::entries).collect()
+    }
+
+    /// Passages from the long memory that surely belong to `task`. One search a turn, off the async threads.
+    async fn recalled(&self, bot: &crate::bots::Bot, task: &str) -> String {
+        let Some(memory) = crate::long_memory::LongMemory::global().filter(|m| m.is_on() && bot.has_capability("memory")) else {
+            return String::new();
+        };
+        let (task, seen) = (task.to_string(), self.in_view(&bot.id));
+        tokio::task::spawn_blocking(move || memory.for_task(&task, seen)).await.unwrap_or_default()
+    }
+
     pub(crate) fn build_history_context(&self, bot_id: &str, parent_session_id: Option<&str>, current_id: &str) -> String {
         let order = self.order.lock().unwrap().clone();
         let sessions = self.sessions.lock().unwrap();
@@ -4338,7 +4373,8 @@ impl ComputerTeamManager {
             let memory = if bot.has_capability("memory") {
                 crate::user_memory::UserMemoryStore::global().render_prompt_block(8).chars().take(1200).collect()
             } else { String::new() };
-            let sys = format!("{bot_bio} You are talking with someone you know. Reply warmly in one to three short natural sentences, plain words, no lists or headings, unless they ask for more. You are more than this chat: with your tools you use a computer, a browser, files and reminders, so never say you are only a chatbot or cannot do such things. In this one reply you have no tools: never say you did, are doing, will do or will check something, and never invent facts, plans or messages. {memory}");
+            let recalled: String = self.recalled(&bot, &task).await.chars().take(2400).collect();
+            let sys = format!("{bot_bio} You are talking with someone you know. Reply warmly in one to three short natural sentences, plain words, no lists or headings, unless they ask for more. You are more than this chat: with your tools you use a computer, a browser, files and reminders, so never say you are only a chatbot or cannot do such things. In this one reply you have no tools: never say you did, are doing, will do or will check something, and never invent facts, plans or messages. {memory}{recalled}");
             let tail: String = history_ctx.chars().rev().take(3200).collect::<String>().chars().rev().collect();
             let prompt = format!("{tail}\nUser: {task}");
             turn_timing.note_prompt_built();
@@ -4757,6 +4793,9 @@ impl ComputerTeamManager {
         }
         if bot.has_capability("memory") {
             extensions.push(crate::user_memory::UserMemoryTools::for_bot(Arc::clone(crate::user_memory::UserMemoryStore::global()), &bot.id));
+            if let Some(memory) = crate::long_memory::LongMemory::global() {
+                extensions.push(crate::long_memory::LongMemoryTools::new(Arc::clone(memory), session_id));
+            }
         }
         if bot.has_capability("docs") {
             extensions.push(doc_tools);
@@ -4838,6 +4877,7 @@ impl ComputerTeamManager {
         } else {
             (String::new(), "")
         };
+        let recalled_block = self.recalled(&bot, &task).await;
         let bot_persona_block = bot.prompt_persona_block();
         let workspace_rule = if t3_turn && t3_enabled {
             "T3 Code MCP turn: use `t3_code_*` directly; do not access T3 via any other route; report exact connection/permission errors if a tool fails.".to_string()
@@ -4914,6 +4954,7 @@ impl ComputerTeamManager {
             playbook_block: &playbook_block,
             attachments_block: &attachments_block,
             user_memory_block: &user_memory_block,
+            recalled_block: &recalled_block,
             lessons_block: &lessons_block,
             lesson_hint,
             history_block: &history_block,
@@ -7276,6 +7317,7 @@ struct BotPromptInput<'a> {
     playbook_block: &'a str,
     attachments_block: &'a str,
     user_memory_block: &'a str,
+    recalled_block: &'a str,
     lessons_block: &'a str,
     lesson_hint: &'a str,
     history_block: &'a str,
@@ -7496,7 +7538,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
 
     let hint = if p.lesson_hint.is_empty() { String::new() } else { format!("\n\n{}", p.lesson_hint) };
     let dynamic_suffix = format!(
-        "{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}{}{}",
+        "{}{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}{}{}",
         job_rules,
         p.live_desktop_ctx,
         p.awareness_block,
@@ -7505,6 +7547,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
         p.attachments_block,
         p.delivered_skills_block,
         p.history_block,
+        p.recalled_block,
         p.lessons_block,
         p.task,
         hint,
@@ -7516,7 +7559,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
     // A resumed session has the rules, tools and persona. The environment is one line and can
     // change between turns, for example when the Chrome extension connects.
     let resumed_message = format!(
-        "Continue under the same rules and tools.{}{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}{}",
+        "Continue under the same rules and tools.{}{}{}{}{}{}{}{}{}{}{}\n\nUser request:\n{}{}",
         mode_block,
         job_rules,
         p.live_desktop_ctx,
@@ -7525,6 +7568,7 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
         p.attachments_block,
         p.delivered_skills_block,
         p.missed_history,
+        p.recalled_block,
         p.lessons_block,
         p.handover,
         p.task,
@@ -11512,6 +11556,7 @@ for line in sys.stdin:
                 playbook_block: "",
                 attachments_block: "",
                 user_memory_block: mem,
+                recalled_block: "",
                 lessons_block: "",
                 lesson_hint: "",
                 history_block: hist,
@@ -11574,6 +11619,7 @@ for line in sys.stdin:
             playbook_block: "",
             attachments_block: "",
             user_memory_block: "",
+            recalled_block: "",
             lessons_block: "\n\nLESSONS",
             lesson_hint: "HINT",
             history_block: "",

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import { MoreHorizontal, X } from "lucide-react";
 import { api, type Bot, type BotPage } from "../../api";
 import { store, useStore } from "../store/clientStore";
@@ -12,7 +12,9 @@ import { CHARACTERS } from "../ui/characters";
 const SHAPES: BotShape[] = ["chad", "lumi", "pip", "nova", "bolt", "hex", "rex", "orb", "milo", "ink", "cap", "fin", "dune"];
 const SWATCHES = ["#E65A24", "#2563EB", "#159957", "#7C4DFF", "#D62E49", "#C99600", "#0F9680", "#4C6A7B"];
 
-type SubPanel = null | "rename" | "look" | "job" | "pages" | "signin" | "clear" | "delete";
+const ShareBot = lazy(() => import("../everyday/ShareBot").then((m) => ({ default: m.ShareBot })));
+
+type SubPanel = null | "share" | "rename" | "look" | "job" | "pages" | "signin" | "clear" | "delete";
 
 const NO_PAGES: BotPage[] = [];
 
@@ -226,6 +228,8 @@ function BotMenuBody({
     }
   };
 
+  if (panel === "share") return <Suspense fallback={null}><ShareBot bot={bot} onClose={close} /></Suspense>;
+
   return (
         <div className="tm-menu" role={panel ? "dialog" : "menu"} aria-label={`${bot.name} menu`}>
           {panel === null && (
@@ -259,6 +263,9 @@ function BotMenuBody({
                 onClick={() => setPanel("signin")}
               >
                 Sign in to websites
+              </button>
+              <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("share")} data-testid="bot-menu-share">
+                Give to a friend
               </button>
               {pages.length > 0 && (
                 <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("pages")}>

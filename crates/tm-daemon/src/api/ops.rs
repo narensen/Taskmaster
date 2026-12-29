@@ -3186,7 +3186,7 @@ pub(crate) async fn delete_user_memory(
 
 static BOTS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn bump_bots_rev() {
+pub(super) fn bump_bots_rev() {
     BOTS_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 

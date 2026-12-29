@@ -359,7 +359,7 @@ fn collect_search_matches(
     }
 }
 
-fn handle_files_sync(args: &Value) -> Result<Value> {
+pub(crate) fn handle_files_sync(args: &Value) -> Result<Value> {
     let action = args
         .get("action")
         .and_then(Value::as_str)

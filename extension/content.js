@@ -4,7 +4,7 @@
  */
 (function initTaskmasterContent(globalScope) {
   // Loaded again before every command. Starting over would forget the numbered elements.
-  const VERSION = "2.3.0";
+  const VERSION = "2.4.0";
   if (globalScope.__taskmasterExt && globalScope.__taskmasterExt.version === VERSION) {
     return;
   }

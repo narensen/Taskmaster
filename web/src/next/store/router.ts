@@ -5,6 +5,7 @@ import { DEFAULT_BOT_ID } from "./selectors";
 export type NextLocation =
   | { view: "room"; botId: string | null; sessionId: string | null; pageId: string | null; focusSeq: number }
   | { view: "needs" }
+  | { view: "history" }
   | { view: "promises"; focusRoutineId: string | null }
   | { view: "settings"; section: string | null };
 
@@ -30,6 +31,8 @@ function parseLocation(): NextLocation {
 
   if (path === "/needs") {
     cachedLoc = { view: "needs" };
+  } else if (path === "/history") {
+    cachedLoc = { view: "history" };
   } else if (path === "/promises") {
     cachedLoc = { view: "promises", focusRoutineId: params.get("id") };
   } else if (path === "/settings") {

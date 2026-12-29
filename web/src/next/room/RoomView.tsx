@@ -8,6 +8,7 @@ import { go } from "../store/router";
 import { CardAsk, HandoffAsk } from "../ui/AskView";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { LiveWindow } from "../window/LiveWindow";
+import { FirstRun } from "../everyday/FirstRun";
 import { SentFiles } from "./Files";
 import { LiveScreenClient } from "../window/screenStream";
 import { BotMenu } from "./BotMenu";
@@ -437,6 +438,33 @@ export function RoomView({
 
   const suggestions = useMemo(() => (bot ? welcomeCards(bot).slice(0, 4) : []), [bot]);
 
+  const welcome = (
+    <>
+      <p className="tm-empty-greeting">
+        {bot?.greeting?.trim() || `Ask ${botName} to take something off your plate.`}
+      </p>
+      {bot?.tagline && <p className="tm-empty-sub">{bot.tagline}</p>}
+      {suggestions.length > 0 && (
+        <div className="tm-suggestions" role="list" aria-label="Things you can ask">
+          {suggestions.map((item, idx) => (
+            <button
+              key={idx}
+              type="button"
+              role="listitem"
+              className="tm-suggestion-row"
+              onClick={() => {
+                fillDraftRef.current?.(item.prompt);
+                composerRef.current?.focus();
+              }}
+            >
+              {item.prompt}
+            </button>
+          ))}
+        </div>
+      )}
+    </>
+  );
+
   const roomVars = useMemo(
     () =>
       ({
@@ -579,28 +607,7 @@ export function RoomView({
               </div>
             ) : visibleIds.length === 0 && !pendingPrompt && queuedMessages.length === 0 ? (
               <div className="tm-empty-room" data-testid="empty-room">
-                <p className="tm-empty-greeting">
-                  {bot?.greeting?.trim() || `Ask ${botName} to take something off your plate.`}
-                </p>
-                {bot?.tagline && <p className="tm-empty-sub">{bot.tagline}</p>}
-                {suggestions.length > 0 && (
-                  <div className="tm-suggestions" role="list" aria-label="Things you can ask">
-                    {suggestions.map((item, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        role="listitem"
-                        className="tm-suggestion-row"
-                        onClick={() => {
-                          fillDraftRef.current?.(item.prompt);
-                          composerRef.current?.focus();
-                        }}
-                      >
-                        {item.prompt}
-                      </button>
-                    ))}
-                  </div>
-                )}
+                {bot?.builtin ? <FirstRun botId={bot.id} botName={bot.name}>{welcome}</FirstRun> : welcome}
               </div>
             ) : (
               <div className="tm-transcript" role="log" aria-label="Conversation">

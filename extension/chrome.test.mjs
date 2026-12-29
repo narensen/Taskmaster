@@ -39,6 +39,7 @@ const PAGES = {
   "/two": `<section id=a><textarea aria-label="Message Anna"></textarea><button>Send</button><div role=status></div></section><section id=b><textarea aria-label="Message Ben"></textarea><button>Send</button><div role=status></div></section><script src=/two.js></script>`,
   "/form": `<form><input aria-label="Reply"><button>Post</button></form><script src=/form.js></script>`,
   "/plain": `<form method=post action=/plain><input name=t aria-label="Comment"><button>Post</button></form>`,
+  "/show": `<input aria-label="Client"><select aria-label="Month"><option>May<option>June</select><input type=password aria-label="Key phrase"><input aria-label="One-time code"><button>Send bill</button>`,
   "/dead": `<textarea aria-label="Message"></textarea><button>Send</button>`,
   "/other": `<h1>Something private</h1><textarea aria-label="Message">my diary</textarea><button>Send</button>`,
 };
@@ -69,6 +70,7 @@ test("the extension in a real Chrome", { skip: !chrome && "no Chrome here", time
 
   let stream = null;
   let hello = null;
+  const seen = [];
   const waiting = new Map();
   const [daemon, daemonPort] = await serve(async (req, res) => {
     const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "*" };
@@ -81,6 +83,7 @@ test("the extension in a real Chrome", { skip: !chrome && "no Chrome here", time
     }
     const json = JSON.parse((await body(req)) || "{}");
     if (req.url === "/api/extension/hello") hello = json;
+    if (req.url === "/api/extension/seen") seen.push(json);
     if (req.url === "/api/extension/reply") waiting.get(json.id)?.(json);
     res.writeHead(200, { "content-type": "application/json", ...cors }).end("{}");
   });
@@ -198,6 +201,32 @@ test("the extension in a real Chrome", { skip: !chrome && "no Chrome here", time
     assert.equal(after.hash, before.hash);
   });
 
+  await t.test("what a person shows is told as words, a secret is only named, and it ends when it ends", async () => {
+    const { tab_id } = await call("tabs.open", { url: url("/show") });
+    await call("record.start");
+    await until("the page is seen", () => seen.some((s) => s.kind === "open" && s.url === url("/show")));
+    const { targetInfos } = await cdp("Target.getTargets");
+    const { sessionId } = await cdp("Target.attachToTarget", { targetId: targetInfos.find((x) => x.url === url("/show")).targetId, flatten: true });
+    const act = (expression) => cdp("Runtime.evaluate", { expression }, sessionId);
+    await act(`(() => { const [a, p, o] = document.querySelectorAll("input"); const m = document.querySelector("select");
+      const put = (el, v) => { el.focus(); el.value = v; el.dispatchEvent(new Event("change", { bubbles: true })); };
+      put(a, "Kim Larsen"); put(m, "June"); put(p, "hunter2"); put(o, "123456"); document.querySelector("button").click(); })()`);
+    await until("the button is seen", () => seen.some((s) => s.kind === "press"));
+    assert.deepEqual(seen.filter((s) => s.kind !== "open").map((s) => [s.kind, s.name, s.text]), [
+      ["type", "Client", "Kim Larsen"],
+      ["pick", "Month", "June"],
+      ["secret", "Key phrase", undefined],
+      ["secret", "One-time code", undefined],
+      ["press", "Send bill", undefined],
+    ]);
+    const count = seen.length;
+    await call("record.stop");
+    await act(`document.querySelector("button").click()`);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(seen.length, count);
+    await call("tabs.close", { tab_id });
+  });
+
   await t.test("a tab in the background is never pictured, and Taskmaster's own tab is never used", async () => {
     const work = await call("tabs.open", { url: url("/two") });
     await call("tabs.open", { url: url("/other") });
@@ -211,5 +240,5 @@ test("the extension in a real Chrome", { skip: !chrome && "no Chrome here", time
     assert.equal(dom.url, url("/other"));
   });
 
-  assert.equal(hello?.version, "2.3.0");
+  assert.equal(hello?.version, "2.4.0");
 });

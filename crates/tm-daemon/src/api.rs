@@ -227,6 +227,7 @@ pub(crate) mod duplex;
 pub(crate) mod auth_api;
 pub(crate) mod connect;
 pub(crate) mod desk;
+mod everyday;
 mod extension;
 mod hosts;
 pub(crate) mod ops;
@@ -926,6 +927,20 @@ fn router(app: Arc<App>) -> Router {
             post(ops::upload_computer_file)
                 .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024)),
         )
+        .route("/api/computer/activity", get(everyday::activity))
+        .route("/api/computer/activity/{id}", get(everyday::activity_one))
+        .route("/api/computer/activity/{id}/undo", post(everyday::undo))
+        .route("/api/computer/first", get(everyday::first))
+        .route("/api/computer/first/sort", post(everyday::sort))
+        .route("/api/setup/local-model", get(everyday::local_model).post(everyday::fetch_local_model))
+        .route("/api/computer/demo", get(everyday::demo))
+        .route("/api/computer/demo/{step}", post(everyday::demo_step))
+        .route("/api/computer/recipes", get(everyday::list_recipes).post(everyday::save_recipe))
+        .route("/api/computer/recipes/{id}", axum::routing::delete(everyday::remove_recipe))
+        .route("/api/computer/recipes/{id}/run", post(everyday::run_recipe))
+        .route("/api/bots/import", post(everyday::import_bot))
+        .route("/api/bots/{id}/share", get(everyday::share_bot))
+        .route("/api/extension/seen", post(everyday::seen_in_chrome))
         .route("/api/computer/browse", get(ops::browse_files))
         .route("/api/computer/browse/thumb", get(ops::browse_thumb))
         .route("/api/computer/browse/json", get(ops::browse_json))

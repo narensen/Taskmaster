@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { ArrowUp, ChevronUp, Mic, MicOff, Moon, Paperclip, Square } from "lucide-react";
+import { ArrowUp, ChevronUp, GraduationCap, Mic, MicOff, Moon, Paperclip, Square } from "lucide-react";
 import type { BrowseEntry } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
 import { store, useStore } from "../store/clientStore";
@@ -7,6 +7,8 @@ import { filesAreHere } from "../ui/filesHere";
 import { FileCards, MAX_FILE_BYTES, useFiles } from "./Files";
 
 const FilePicker = lazy(() => import("../ui/FilePicker").then((m) => ({ default: m.FilePicker })));
+
+const Teach = lazy(() => import("../everyday/Teach").then((m) => ({ default: m.Teach })));
 
 const DRAFT_PREFIX = "taskmaster.next.draft.v1:";
 const DRAFT_SAVE_DEBOUNCE_MS = 300;
@@ -39,6 +41,7 @@ const ComposerBar = memo(function ComposerBar({
   afk,
   onAfk,
   onPickFile,
+  onTeach,
   onToggleVoice,
   onStop,
 }: {
@@ -49,6 +52,7 @@ const ComposerBar = memo(function ComposerBar({
   afk: boolean;
   onAfk: () => void;
   onPickFile: () => void;
+  onTeach: () => void;
   onToggleVoice: () => void;
   onStop: () => void;
 }) {
@@ -77,6 +81,9 @@ const ComposerBar = memo(function ComposerBar({
           ) : (
             <Mic size={16} strokeWidth={1.7} aria-hidden />
           )}
+        </button>
+        <button type="button" className="tm-icon-btn" aria-label="Show it once" data-tip="Show it once, and it does it for you" disabled={isRunning} onClick={onTeach} data-testid="teach-open">
+          <GraduationCap size={17} strokeWidth={1.7} aria-hidden />
         </button>
         <button
           type="button"
@@ -300,6 +307,8 @@ export const Composer = memo(function Composer({
   };
 
   const [picking, setPicking] = useState(false);
+  const [teaching, setTeaching] = useState(false);
+  const onTeach = useCallback(() => setTeaching(true), []);
   const closePicker = useCallback(() => {
     setPicking(false);
     // The page behind a window takes focus only once the window is gone.
@@ -343,6 +352,7 @@ export const Composer = memo(function Composer({
   const canSend = !sending && draft.trim().length > 0;
 
   return (
+    <>
     <form
       className="tm-composer"
       data-over={over || undefined}
@@ -403,6 +413,7 @@ export const Composer = memo(function Composer({
           afk={afk}
           onAfk={onAfk}
           onPickFile={onPickFile}
+          onTeach={onTeach}
           onToggleVoice={onToggleVoice}
           onStop={onStop}
         />
@@ -413,5 +424,7 @@ export const Composer = memo(function Composer({
         </Suspense>
       )}
     </form>
+    {teaching && <Suspense fallback={null}><Teach botId={botId} botName={botName} onClose={() => setTeaching(false)} /></Suspense>}
+    </>
   );
 });

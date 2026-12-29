@@ -6242,7 +6242,27 @@ impl SteerAware {
             Some((browser, _)) if tool == "computer_act" => browser.control_under(args).await,
             _ => None,
         };
+        let began = std::time::SystemTime::now();
+        let records = crate::file_changes::Records::global();
+        let pending = match (&records, tool) {
+            (Some(r), "computer_files") => {
+                let (r, id, args) = (r.clone(), self.session_id.clone(), args.clone());
+                crate::virtual_desktop::spawn_blocking(move || r.before(&id, &args)).await.ok()
+            }
+            _ => None,
+        };
         let mut out = self.inner.call(grant, name, &send_args).await?;
+        if let Some(records) = &records {
+            if let Some(pending) = pending {
+                records.after(&self.session_id, pending);
+            } else if (tool == "browser_download" || tool.starts_with("doc_"))
+                && let Some(answer) = out.pointer("/content/0/text").and_then(Value::as_str).and_then(|t| serde_json::from_str::<Value>(t).ok())
+            {
+                for path in ["path", "desktop_path"].iter().filter_map(|k| answer[k].as_str()).map(std::path::Path::new).filter(|p| p.is_absolute() && !p.components().any(|c| c.as_os_str() == ".taskmaster")) {
+                    records.made(&self.session_id, path, began);
+                }
+            }
+        }
         if let Some(note) = on_page
             && let Some(content) = out.get_mut("content").and_then(Value::as_array_mut)
         {

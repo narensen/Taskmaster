@@ -780,6 +780,7 @@ pub fn cleanup_deleted_bot_resources(
         Some(path) => crate::scheduler::close_routines_for_bot_at(path, bot_id).unwrap_or(0),
         None => 0,
     };
+    crate::recipes::Book::global().forget_bot(bot_id);
     let notifications_removed = crate::notify::remove_for_bot(bot_id);
     let _ = crate::checkins::CheckinStore::global().remove_held_for_bot(bot_id);
     DeletedBotCleanup {

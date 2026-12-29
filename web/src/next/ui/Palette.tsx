@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Bell, CalendarClock, Code2, MessageSquareText, Plus, Search, Send, Settings, SunMoon } from "lucide-react";
+import { Bell, CalendarClock, History, Code2, MessageSquareText, Plus, Search, Send, Settings, SunMoon } from "lucide-react";
 import { api, type SaidHit } from "../../api";
 import { isMac } from "../../desktop";
 import { store, useStore } from "../store/clientStore";
@@ -112,6 +112,14 @@ function PaletteDialog({
         keywords: "promises routines schedules watches follow-ups",
         icon: <CalendarClock size={15} strokeWidth={1.7} aria-hidden />,
         run: () => { onClose(); go("/promises"); },
+      },
+      {
+        id: "nav:history",
+        label: "History",
+        hint: "What your bots did, and undo",
+        keywords: "history activity undo files changed trust log timeline",
+        icon: <History size={15} strokeWidth={1.7} aria-hidden />,
+        run: () => { onClose(); go("/history"); },
       },
       {
         id: "nav:settings",

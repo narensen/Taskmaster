@@ -452,3 +452,4 @@
 .tm-crash p { margin: 0 0 6px; color: var(--ink-secondary); }
 .tm-crash details { font-size: var(--text-sm); color: var(--muted); }
 .tm-crash pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tm-new-bot-friend { align-self: flex-start; }

@@ -292,6 +292,18 @@ async function executeCommand(method, params = {}) {
       const dom = await runContentMethod(tab.id, "snapshotDom", params);
       return { ...dom, tab_id: tab.id };
     }
+    // The person shows how something is done. Kept across a restart of this worker, never longer than they show.
+    case "record.start":
+      await chrome.storage.session.set({ showing: Date.now() });
+      await watchTab((await resolveTargetTab()).id).catch(() => {});
+      return { ok: true };
+    case "record.stop": {
+      await chrome.storage.session.remove("showing");
+      for (const t of await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] })) {
+        chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, func: () => window.__taskmasterShow?.stop() }).catch(() => {});
+      }
+      return { ok: true };
+    }
     case "page.read": {
       const tab = await resolveTargetTab(params.tab_id);
       assertAutomatableUrl(tab.url);
@@ -750,7 +762,20 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.tabs.onCreated.addListener(scheduleTabSync);
 chrome.tabs.onRemoved.addListener(scheduleTabSync);
 chrome.tabs.onActivated.addListener(scheduleTabSync);
-chrome.tabs.onUpdated.addListener((_id, info) => {
+const LONGEST_SHOW_MS = 20 * 60 * 1000;
+
+/** Only the tab in front, and only while something is shown. Taskmaster's own page is left out. */
+async function watchTab(tabId) {
+  const { showing } = await chrome.storage.session.get("showing");
+  if (!showing || Date.now() - showing > LONGEST_SHOW_MS) return;
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab.active || tab.incognito || !/^https?:/i.test(tab.url || "") || new URL(tab.url).host === new URL((await loadSettings()).daemonUrl).host) return;
+  await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["show.js"] });
+}
+chrome.tabs.onActivated.addListener(({ tabId }) => void watchTab(tabId).catch(() => {}));
+
+chrome.tabs.onUpdated.addListener((id, info) => {
+  if (info.status === "complete") void watchTab(id).catch(() => {});
   if (info.status === "complete" || info.title || info.url) {
     scheduleTabSync();
   }
@@ -784,6 +809,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         tabs,
         remoteStatus,
       });
+    } else if (msg.type === "seen") {
+      const { showing } = await chrome.storage.session.get("showing");
+      if (showing) await postJson("/api/extension/seen", msg.seen, cfg);
+      sendResponse({ ok: true });
     } else if (msg.type === "pair") {
       const res = await pairWithCodeOrLink(msg.daemonUrl, msg.credential);
       sendResponse(res);

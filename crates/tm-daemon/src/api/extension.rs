@@ -31,7 +31,7 @@ use crate::chrome_extension::{
 
 use super::{App, Reply, fail, ok};
 
-fn check_origin(headers: &HeaderMap) -> Result<(), super::ApiError> {
+pub(super) fn check_origin(headers: &HeaderMap) -> Result<(), super::ApiError> {
     let origin = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok());

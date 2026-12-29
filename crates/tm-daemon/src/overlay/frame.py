@@ -552,6 +552,8 @@ class TopPill(Gtk.Window):
         if stage.mode == 'needs_human':
             return f"{WHO['name']} needs you · reply below or press Done"
         t = int(stage.now)
+        if stage.mode == 'watching':
+            return f"{WHO['name']} is learning from you · {t // 60}:{t % 60:02d}"
         parts = [WHO['name'], f'{t // 60}:{t % 60:02d}']
         if self.step:
             parts.insert(1, f'Step {self.step}')
@@ -727,7 +729,7 @@ class TopPill(Gtk.Window):
             cr.set_source_rgba(1, 1, 1, 0.30 if self.btn_hover else 0.18)
         cr.fill()
         ink = (1, 1, 1)
-        label = 'Done' if done else 'Stop'
+        label = 'Done' if done or stage.mode == 'watching' else 'Stop'
         lw = words(cr, -999, -999, label, 14, ink, 0.0, True)[0]
         if done:
             words(cr, bx + (bw - lw) / 2.0, by + 8, label, 14, ink, 1.0, True)
@@ -827,6 +829,9 @@ class BottomPromptBar(Gtk.Window):
         if mode == 'needs_human':
             self.entry.set_placeholder_text(f"Answer {WHO['name']}…")
             self.send_btn.set_label('Reply')
+        elif mode == 'watching':
+            self.entry.set_placeholder_text('Say why, or what is different each time…')
+            self.send_btn.set_label('Add')
         else:
             self.entry.set_placeholder_text(f"Tell {WHO['name']} something…")
             self.send_btn.set_label('Send')

@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Bell, CalendarClock, Plus, Search, Settings, X } from "lucide-react";
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Bell, CalendarClock, History, Plus, Search, Settings, X } from "lucide-react";
 import type { Bot } from "../api";
 import { typing } from "../keys";
 import { MOD } from "../desktop";
@@ -25,6 +25,8 @@ import { CrashGuard } from "./ui/CrashGuard";
 import { Palette } from "./ui/Palette";
 import { skyFor } from "./world/sky";
 import "./shell.css";
+
+const HistoryPage = lazy(() => import("./everyday/HistoryPage").then((m) => ({ default: m.HistoryPage })));
 
 /** Shared 1 s clock active only while visible and at least one working bot is shown in the rail. */
 const clockListeners = new Set<() => void>();
@@ -130,7 +132,7 @@ const Rail = memo(function Rail({
   onPick,
 }: {
   activeBotId: string | null;
-  activeView: "room" | "needs" | "promises" | "settings";
+  activeView: "room" | "needs" | "promises" | "history" | "settings";
   addingBot: boolean;
   newBotBtnRef: React.RefObject<HTMLButtonElement | null>;
   onToggleAddBot: (next: boolean) => void;
@@ -241,6 +243,17 @@ const Rail = memo(function Rail({
           {activePromises > 0 && (
             <span className="tm-rail-count tm-tabular">{activePromises}</span>
           )}
+        </button>
+
+        <button
+          type="button"
+          className={`tm-rail-link ${activeView === "history" ? "is-current" : ""}`}
+          aria-current={activeView === "history" ? "page" : undefined}
+          onClick={() => { onPick(); go("/history"); }}
+          data-testid="rail-history"
+        >
+          <History size={15} strokeWidth={1.7} aria-hidden />
+          <span className="tm-rail-link-label">History</span>
         </button>
       </nav>
 
@@ -456,6 +469,12 @@ export function Shell() {
               focusRoutineId={loc.focusRoutineId}
               onMobileBack={openMobileList}
             />
+          )}
+
+          {loc.view === "history" && (
+            <Suspense fallback={<section className="tm-page" aria-busy="true" />}>
+              <HistoryPage onMobileBack={openMobileList} />
+            </Suspense>
           )}
 
           {loc.view === "settings" && (

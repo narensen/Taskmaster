@@ -1,10 +1,12 @@
-import { useState, type FormEvent } from "react";
+import { lazy, Suspense, useState, type FormEvent } from "react";
 import { X } from "lucide-react";
 import { store, useStore } from "./store/clientStore";
 import { go } from "./store/router";
 import type { BotShape } from "./store/types";
 import { BotMark } from "./ui/BotMark";
 import { CHARACTERS } from "./ui/characters";
+
+const AddBot = lazy(() => import("./everyday/ShareBot").then((m) => ({ default: m.AddBot })));
 
 const SHAPES: BotShape[] = ["lumi", "pip", "nova", "bolt", "hex", "rex", "orb", "milo", "ink", "cap", "fin", "dune"];
 const COLORS = ["#2563EB", "#D9531E", "#159957", "#7C4DFF", "#D62E49", "#C99600", "#0F9680", "#4C6A7B"];
@@ -22,6 +24,7 @@ export function NewBotInline({
   const [shape, setShape] = useState<BotShape>(() => SHAPES[Math.floor(Math.random() * SHAPES.length)]!);
   const [color, setColor] = useState(() => COLORS[Math.floor(Math.random() * COLORS.length)]!);
   const [job, setJob] = useState("");
+  const [fromFriend, setFromFriend] = useState(false);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -46,6 +49,8 @@ export function NewBotInline({
       go(`/bot/${encodeURIComponent(created.id)}`);
     }
   };
+
+  if (fromFriend) return <Suspense fallback={null}><AddBot onClose={onCreated} /></Suspense>;
 
   return (
     <form className="tm-new-bot" onSubmit={submit} data-testid="new-bot-form">
@@ -110,6 +115,7 @@ export function NewBotInline({
         data-testid="new-bot-job"
       />
 
+      <button type="button" className="tm-btn-text tm-new-bot-friend" onClick={() => setFromFriend(true)} data-testid="new-bot-friend">I have a link from a friend</button>
       <div className="tm-new-bot-foot">
         <button type="button" className="tm-btn-text" onClick={onClose}>Cancel</button>
         <button type="submit" className="tm-btn-accent" disabled={busy || !name.trim()} data-testid="new-bot-submit">

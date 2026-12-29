@@ -2323,6 +2323,7 @@ export interface ComputerSettings {
   capture_settle_ms: number;
   strict_verification: boolean;
   allow_terminal?: boolean;
+  screen_without_asking?: boolean;
   voice_send_enabled?: boolean;
   voice_milestone_narration?: boolean;
   voice_cloud_fallback?: boolean;

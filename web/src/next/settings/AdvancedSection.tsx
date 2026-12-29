@@ -17,6 +17,7 @@ import {
 import { APPROVAL_MODES } from "../../format";
 import { store } from "../store/clientStore";
 import { BackgroundSection } from "./BackgroundSection";
+import { ScreenSection } from "./ScreenSection";
 import {
   SectionEmpty,
   SectionError,
@@ -337,6 +338,7 @@ export function AdvancedSection() {
   return (
     <div className="tm-settings-section-body" data-testid="settings-advanced">
       <BackgroundSection />
+      <ScreenSection />
       {drawingMode && (
         <div className="tm-setting-group" data-testid="advanced-drawing-section">
           <div className="tm-setting-row">

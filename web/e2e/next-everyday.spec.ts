@@ -127,3 +127,21 @@ test("a bot goes to a friend as a link, and is read before it is added", async (
   const added = bots.bots.filter((b) => b.name.startsWith("Invoice Fox") && b.id !== botId);
   expect(added.map((b) => b.harness)).toEqual([""]);
 });
+
+test("the screen is used without GNOME's question only after the switch, and it is kept", async ({ open, page }) => {
+  await page.route("**/api/computer/status", async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: { ...(await res.json()), wayland: "wayland-0" } });
+  });
+  await open("/settings/advanced");
+  const given = page.getByTestId("screen-without-asking");
+  await expect(given).toHaveAttribute("aria-checked", "false");
+  await given.scrollIntoViewIfNeeded();
+  await given.click();
+  await expect(given).toHaveAttribute("aria-checked", "true");
+  await shot(page, "screen");
+  await page.reload();
+  await expect(given).toHaveAttribute("aria-checked", "true");
+  await given.click();
+  await expect(given).toHaveAttribute("aria-checked", "false");
+});

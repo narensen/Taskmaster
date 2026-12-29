@@ -10,6 +10,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
@@ -35,7 +36,8 @@ NEEDS_APPROVAL = (
     "The person has not allowed Taskmaster to see and control this screen yet. No dialog is open, so there is nothing "
     "for them to approve until you open it: 1. call `request_human_intervention(category='blocked')` asking them to say when they are at this "
     "computer; 2. right after they answer, call `computer_screen(ask_permission=true)`. GNOME then shows a Remote Desktop "
-    "dialog for 45 seconds: they click their display card, turn on Allow Remote Interaction, and click Share."
+    "dialog for 45 seconds: they click their display card, turn on Allow Remote Interaction, and click Share. If they do not want to be asked "
+    "at all, they can turn on Settings > Advanced > Your screen > Use it without asking."
 )
 APP_ID = 'Taskmaster'
 _registered = False
@@ -109,10 +111,146 @@ def cursor_mode():
     offered = portal_offers(FRONT, 'org.freedesktop.portal.ScreenCast', 'AvailableCursorModes')
     return 1 if offered and not offered & 2 else 2
 
+# The person turned on "without asking": GNOME's own service is used, the one its Remote Desktop runs on.
+DIRECT = False
+# They pressed GNOME's sharing mark. Nothing takes the screen again until a request made on purpose.
+stopped_by_person = False
+STOPPED = (
+    "The person stopped screen control with GNOME's sharing mark in the top bar. Leave their screen alone and say so. "
+    "Only when they ask for it again, call `computer_screen(ask_permission=true)` first."
+)
+LOCKED = "This computer's screen is locked, so its screen cannot be used until the person unlocks it."
+
+def screen_locked():
+    try:
+        obj = bus.get_object('org.gnome.ScreenSaver', '/org/gnome/ScreenSaver', introspect=False)
+        return bool(dbus.Interface(obj, 'org.gnome.ScreenSaver').GetActive(timeout=2))
+    except Exception:
+        return False
+
+class DirectRemote:
+    """GNOME's compositor service behind the portal's own method names. It has no dialog, so it is used only
+    when the person chose that. GNOME still shows its sharing mark in the top bar, and pressing it ends this."""
+    BASE = 'org.gnome.Mutter.'
+
+    def __init__(self):
+        self.session = self.obj = self.path = self.node = None
+        self.size = (0, 0)
+
+    def start(self):
+        def service(kind):
+            obj = bus.get_object(self.BASE + kind, '/org/gnome/Mutter/' + kind, introspect=False)
+            return dbus.Interface(obj, self.BASE + kind)
+        def at(kind, path):
+            return bus.get_object(self.BASE + kind.split('.')[0], path, introspect=False)
+        dc = bus.get_object('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig', introspect=False)
+        _serial, _monitors, logical, _props = dbus.Interface(dc, 'org.gnome.Mutter.DisplayConfig').GetCurrentState()
+        main = next((m for m in logical if bool(m[4])), logical[0])
+        path = service('RemoteDesktop').CreateSession()
+        obj = self.obj = at('RemoteDesktop', path)
+        self.session = dbus.Interface(obj, self.BASE + 'RemoteDesktop.Session')
+        try:
+            sid = dbus.Interface(obj, 'org.freedesktop.DBus.Properties').Get(self.BASE + 'RemoteDesktop.Session', 'SessionId')
+            cast_path = service('ScreenCast').CreateSession({'remote-desktop-session-id': dbus.String(str(sid), variant_level=1)})
+            cast = dbus.Interface(at('ScreenCast', cast_path), self.BASE + 'ScreenCast.Session')
+            self.path = cast.RecordMonitor(str(main[5][0][0]), {'cursor-mode': dbus.UInt32(1, variant_level=1)})
+            stream = at('ScreenCast', self.path)
+            loop = GLib.MainLoop()
+            def added(node):
+                self.node = int(node)
+                loop.quit()
+            sig = dbus.Interface(stream, self.BASE + 'ScreenCast.Stream').connect_to_signal('PipeWireStreamAdded', added)
+            timer = GLib.timeout_add_seconds(8, loop.quit)
+            self.session.Start()
+            if self.node is None:
+                loop.run()
+            sig.remove()
+            if self.node is None:
+                raise RuntimeError('GNOME started no picture of the screen')
+            GLib.source_remove(timer)
+            params = dbus.Interface(stream, 'org.freedesktop.DBus.Properties').Get(self.BASE + 'ScreenCast.Stream', 'Parameters')
+            self.size = tuple(int(x) for x in params.get('size', (0, 0)))
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        try:
+            self.session.Stop()
+        except Exception:
+            pass
+
+    def ended(self):
+        """Why GNOME ended this session, or None while it runs."""
+        global stopped_by_person
+        try:
+            dbus.Interface(self.obj, 'org.freedesktop.DBus.Properties').Get(self.BASE + 'RemoteDesktop.Session', 'SessionId', timeout=3)
+            return None
+        except dbus.DBusException as exc:
+            # Only a session that is gone while GNOME itself answers was ended on purpose.
+            gone = exc.get_dbus_name().rsplit('.', 1)[-1] in ('UnknownObject', 'UnknownMethod', 'UnknownInterface')
+        drop_session()
+        if screen_locked():
+            return LOCKED
+        stopped_by_person = gone
+        return STOPPED if gone else 'GNOME ended screen control. Try once more.'
+
+    def call(self, name, *args):
+        try:
+            getattr(self.session, name)(*args)
+        except dbus.DBusException as exc:
+            raise RuntimeError(self.ended() or exc.get_dbus_message())
+
+    def NotifyPointerMotionAbsolute(self, _s, _o, _stream, x, y):
+        self.call('NotifyPointerMotionAbsolute', dbus.String(self.path), x, y)
+
+    def NotifyPointerButton(self, _s, _o, button, state):
+        self.call('NotifyPointerButton', button, dbus.Boolean(bool(state)))
+
+    def NotifyPointerAxisDiscrete(self, _s, _o, axis, steps):
+        self.call('NotifyPointerAxisDiscrete', axis, steps)
+
+    def NotifyKeyboardKeycode(self, _s, _o, code, state):
+        self.call('NotifyKeyboardKeycode', dbus.UInt32(int(code)), dbus.Boolean(bool(state)))
+
+    def NotifyKeyboardKeysym(self, _s, _o, sym, state):
+        self.call('NotifyKeyboardKeysym', dbus.UInt32(int(sym)), dbus.Boolean(bool(state)))
+
+def connect_direct():
+    """None where this desktop has no such service; the portal is asked then."""
+    global rd, session_handle, stream_id, stream_w, stream_h, cur_x, cur_y
+    direct = DirectRemote()
+    try:
+        direct.start()
+    except Exception as exc:
+        print(f'wayland: no direct control, asking the portal: {exc}', file=sys.stderr)
+        return None
+    _pw_grabber.stop()
+    rd = direct
+    session_handle, stream_id = 'direct', dbus.UInt32(direct.node)
+    stream_w, stream_h = direct.size
+    cur_x, cur_y = stream_w / 2.0, stream_h / 2.0
+    return {'ok': True, 'connected': True, 'stream': direct.node, 'width': stream_w, 'height': stream_h}
+
+def drop_session():
+    global session_handle, stream_id
+    _pw_grabber.stop()
+    if isinstance(rd, DirectRemote):
+        rd.close()
+    elif session_handle is not None:
+        close_portal_session(str(session_handle))
+    session_handle = stream_id = None
+
+def may_connect():
+    return DIRECT or load_saved() is not None
+
 def open_pipewire_fd(session_path):
     """Borrow the already-approved screencast node on the same D-Bus connection.
     Must use `bus` (the SessionBus that created `session_path`) — a separate Gio
-    bus connection has a different unique sender name and is rejected by the portal."""
+    bus connection has a different unique sender name and is rejected by the portal.
+    A direct session has no fd of its own (-1): its picture is on the person's PipeWire."""
+    if isinstance(rd, DirectRemote):
+        return -1
     ufd = sc.OpenPipeWireRemote(
         dbus.ObjectPath(str(session_path)),
         dbus.Dictionary({}, signature='sv'),
@@ -133,6 +271,9 @@ class PipeWireGrabber:
         self.sink = None
         if self.pipeline is not None:
             try:
+                # Without this import the stop failed silently, and letting go of a running pipeline
+                # crashed the helper on every reconnect.
+                from gi.repository import Gst
                 self.pipeline.set_state(Gst.State.NULL)
             except Exception:
                 pass
@@ -184,7 +325,8 @@ class PipeWireGrabber:
             except Exception:
                 pass
             raise RuntimeError('failed to link persistent PipeWire pipeline')
-        src.set_property('fd', int(fd))
+        if int(fd) >= 0:
+            src.set_property('fd', int(fd))
         ret = pipeline.set_state(Gst.State.PLAYING)
         if ret == Gst.StateChangeReturn.FAILURE:
             pipeline.set_state(Gst.State.NULL)
@@ -273,7 +415,8 @@ def grab_pipewire_frame(fd, node_id, out_path):
             pass
         return False, 'failed to link GStreamer pipeline'
     # Hand ownership of fd to pipewiresrc (`pw_context_connect_fd` closes it on NULL).
-    src.set_property('fd', int(fd))
+    if int(fd) >= 0:
+        src.set_property('fd', int(fd))
     ret = pipeline.set_state(Gst.State.PLAYING)
     if ret == Gst.StateChangeReturn.FAILURE:
         pipeline.set_state(Gst.State.NULL)
@@ -298,7 +441,7 @@ def take_portal_screenshot(fmt='png', wait_ms=0):
     # Frames come from the screencast the user already approved for cursor control.
     global session_handle, stream_id
     if session_handle is None or stream_id is None:
-        if load_saved():
+        if may_connect():
             res = connect()
             if not res.get('ok'):
                 return {'ok': False, 'error': res.get('error') or 'Wayland session is not connected'}
@@ -336,9 +479,8 @@ def take_portal_screenshot(fmt='png', wait_ms=0):
                     os.remove(p)
             except Exception:
                 pass
-        if attempt == 0 and load_saved():
-            session_handle = None
-            stream_id = None
+        if attempt == 0 and may_connect():
+            drop_session()
             res = connect()
             if res.get('ok'):
                 continue
@@ -934,6 +1076,14 @@ def connect(wait_sec=45):
     if session_handle is not None and stream_id is not None:
         return {'ok': True, 'connected': True, 'stream': int(stream_id), 'width': int(stream_w), 'height': int(stream_h)}
 
+    if DIRECT:
+        if stopped_by_person:
+            return {'ok': False, 'error': STOPPED}
+        if screen_locked():
+            return {'ok': False, 'error': LOCKED}
+        res = connect_direct()
+        if res:
+            return res
     ensure_portal()
     if not mend_portal():
         return {'ok': False, 'error': "This computer's screen sharing service offers no screens to any app, and restarting it did not help. The person has to log out and in again. Nothing they can click in a dialog fixes it."}
@@ -1018,6 +1168,10 @@ def connect(wait_sec=45):
     devices = int(res.get('devices', 0) or 0)
     if (devices & 3) != 3:
         close_portal_session(sh)
+        # GNOME gives a kept permission back as it was, without a dialog. Kept, this one would answer
+        # every later request with "no control" and the person could never turn it on.
+        if TOKEN_PATH and os.path.exists(TOKEN_PATH):
+            os.remove(TOKEN_PATH)
         return {'ok': False, 'error': 'Screen sharing started without remote control. Ask again, then click your display card, turn on "Allow Remote Interaction", then click Share.'}
 
     _pw_grabber.stop()
@@ -1163,8 +1317,18 @@ def press_keysym(ks):
     rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(ks), dbus.UInt32(0))
 
 def handle(req):
-    global _pw_action_ts
+    global _pw_action_ts, DIRECT, stopped_by_person
     cmd = req.get('cmd')
+    if bool(req.get('direct')) != DIRECT:
+        DIRECT = bool(req.get('direct'))
+        # Turned off: the control taken without asking ends now, not at the next start.
+        stopped_by_person = False
+        if not DIRECT and isinstance(rd, DirectRemote):
+            drop_session()
+    if session_handle is not None and isinstance(rd, DirectRemote):
+        why = rd.ended()
+        if why and cmd not in ('status', 'connect'):
+            return {'ok': False, 'error': why}
     if cmd == 'screenshot':
         fmt = str(req.get('format') or 'png').lower()
         wait_ms = int(req.get('wait_ms') or 0)
@@ -1226,12 +1390,13 @@ def handle(req):
             'width': stream_w,
             'height': stream_h,
             'scale': get_logical_scale(),
-            'has_saved_token': load_saved() is not None,
+            'has_saved_token': may_connect(),
         }
     if cmd == 'connect':
+        stopped_by_person = False
         return connect(int(req.get('wait_sec') or 45))
     if session_handle is None or stream_id is None:
-        if load_saved() is not None:
+        if may_connect():
             res = connect()
             if not res.get('ok'):
                 return res
@@ -1480,7 +1645,23 @@ fn token_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".taskmaster").join("wayland-remote.token"))
 }
 
-fn send_req(req: Value) -> Result<Value> {
+/// The person chose control of their screen without GNOME's dialog.
+static DIRECT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_direct(on: bool) {
+    // Read with every settings load, so it does nothing but when it changes.
+    let was = DIRECT.swap(on, Ordering::Relaxed);
+    if was && !on && HELPER.get().is_some_and(|h| h.lock().unwrap().is_some()) {
+        let _ = send_req(json!({ "cmd": "status" }));
+    }
+}
+
+fn may_connect() -> bool {
+    DIRECT.load(Ordering::Relaxed) || token_path().is_some_and(|p| p.is_file())
+}
+
+fn send_req(mut req: Value) -> Result<Value> {
+    req["direct"] = json!(DIRECT.load(Ordering::Relaxed));
     let slot = HELPER.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock().unwrap();
     if guard.is_none() {
@@ -1524,7 +1705,7 @@ pub fn status() -> WaylandInputStatus {
     let slot = HELPER.get_or_init(|| Mutex::new(None));
     let has_running = slot.lock().unwrap().is_some();
     if !has_running {
-        let has_saved = token_path().is_some_and(|p| p.is_file());
+        let has_saved = may_connect();
         return WaylandInputStatus {
             available: true,
             connected: false,
@@ -1567,7 +1748,7 @@ pub fn connect(wait_sec: u32) -> Result<WaylandInputStatus> {
         connected: true,
         width: resp.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
         height: resp.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
-        has_saved_token: token_path().is_some_and(|p| p.is_file()),
+        has_saved_token: may_connect(),
     })
 }
 
@@ -1755,6 +1936,22 @@ os.rmdir(os.path.dirname(TOKEN_PATH))
             return;
         };
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Without the dialog only when the person chose it, and a grant without control is not kept.
+    #[test]
+    fn control_without_asking_is_a_choice_and_a_useless_grant_is_forgotten() {
+        assert!(!crate::computer_team::ComputerSettings::default().screen_without_asking);
+        assert!(HELPER_SCRIPT.contains("\nDIRECT = False\n"));
+        // Never after the person stopped the bot, and never behind a locked screen.
+        let direct = &HELPER_SCRIPT[HELPER_SCRIPT.find("\n    if DIRECT:\n").unwrap()..];
+        let ways = ["if stopped_by_person:", "if screen_locked():", "res = connect_direct()", "\n    ensure_portal()"].map(|w| direct.find(w).unwrap());
+        assert!(ways.is_sorted(), "{ways:?}");
+        let refused = &HELPER_SCRIPT[HELPER_SCRIPT.find("if (devices & 3) != 3:").unwrap()..];
+        assert!(refused.find("os.remove(TOKEN_PATH)").unwrap() < refused.find("return {'ok': False").unwrap());
+        // A pipeline let go while it runs takes the helper down with it.
+        let stop = &HELPER_SCRIPT[HELPER_SCRIPT.find("    def stop(self):").unwrap()..];
+        assert!(stop.find("from gi.repository import Gst").unwrap() < stop.find("set_state(Gst.State.NULL)").unwrap());
     }
 
     /// A grant belongs to one app. Without a name it is lost whenever Taskmaster is started another way.

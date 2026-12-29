@@ -167,6 +167,9 @@ pub struct ComputerSettings {
     pub strict_verification: bool,
     #[serde(default = "default_true")]
     pub allow_terminal: bool,
+    /// See and control the person's own GNOME screen without its permission dialog. Off until they say so.
+    #[serde(default)]
+    pub screen_without_asking: bool,
     /// Voice assistant: require explicit read-back + PTT + "send it now" when true; default off (tap-to-send).
     #[serde(default)]
     pub voice_send_enabled: bool,
@@ -222,6 +225,7 @@ impl Default for ComputerSettings {
             capture_settle_ms: default_settle_ms(),
             strict_verification: true,
             allow_terminal: true,
+            screen_without_asking: false,
             voice_send_enabled: false,
             voice_milestone_narration: false,
             voice_cloud_fallback: true,
@@ -800,7 +804,9 @@ pub fn load_computer_settings() -> ComputerSettings {
     let Some(path) = computer_settings_path() else {
         return ComputerSettings::default();
     };
-    load_computer_settings_at(&path)
+    let cfg = load_computer_settings_at(&path);
+    crate::wayland_input::set_direct(cfg.screen_without_asking);
+    cfg
 }
 
 pub fn load_computer_settings_at(path: &std::path::Path) -> ComputerSettings {
@@ -823,7 +829,9 @@ pub fn load_computer_settings_at(path: &std::path::Path) -> ComputerSettings {
 
 pub fn save_computer_settings(cfg: ComputerSettings) -> Result<ComputerSettings> {
     let path = computer_settings_path().context("HOME is not set")?;
-    save_computer_settings_at(&path, cfg)
+    let saved = save_computer_settings_at(&path, cfg)?;
+    crate::wayland_input::set_direct(saved.screen_without_asking);
+    Ok(saved)
 }
 
 pub fn save_computer_settings_at(path: &std::path::Path, cfg: ComputerSettings) -> Result<ComputerSettings> {

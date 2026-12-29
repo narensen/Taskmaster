@@ -5,9 +5,7 @@
   margin: auto; padding: 0; border: 0; border-radius: var(--radius-lg); overflow: hidden;
   background: var(--paper); color: var(--ink); box-shadow: var(--lift), 0 40px 90px -30px rgba(0, 0, 0, 0.5);
 }
-.tm-fp[open] { animation: tm-fp-in 260ms var(--ease-out); }
 .tm-fp::backdrop { background: color-mix(in srgb, var(--sky-low) 30%, rgba(12, 8, 6, 0.55)); animation: tm-fp-dim 200ms ease-out; }
-@keyframes tm-fp-in { from { opacity: 0; transform: translateY(18px) scale(0.97); } }
 @keyframes tm-fp-dim { from { opacity: 0; } }
 .tm-fp-frame { height: 100%; display: grid; grid-template-columns: 196px minmax(0, 1fr); }
 

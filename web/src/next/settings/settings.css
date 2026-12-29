@@ -78,8 +78,9 @@
   color: var(--ink);
 }
 
-.tm-settings-item.is-current {
-  background: var(--surface-subtle);
+.tm-settings-item.is-current,
+.tm-settings-item.is-current:hover {
+  background: transparent;
   color: var(--ink);
 }
 

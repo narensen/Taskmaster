@@ -39,7 +39,8 @@ test("talk screen pauses background marks, and stops drawing in silence", async 
 
   const talk = page.getByTestId("talk-view");
   await expect(talk).toBeVisible();
-  expect(await page.evaluate(() => document.documentElement.dataset.talkOpen)).toBe("true");
+  // Set once the bot's colour has covered the room.
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.talkOpen)).toBe("true");
 
   await page.waitForTimeout(250);
   const before = await page.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);

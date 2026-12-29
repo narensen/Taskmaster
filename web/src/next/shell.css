@@ -100,10 +100,7 @@
   transition: background-color var(--dur-fast) var(--ease-out);
 }
 .tm-rail-bot:hover { background: var(--surface-hover); }
-.tm-rail-bot.is-current {
-  background: var(--paper);
-  box-shadow: var(--lift);
-}
+.tm-rail-bot.is-current:hover { background: transparent; }
 
 .tm-rail-bot-copy {
   min-width: 0;
@@ -170,9 +167,9 @@
   background: var(--surface-hover);
   color: var(--ink);
 }
-.tm-rail-link.is-current {
-  background: var(--paper);
-  box-shadow: var(--lift);
+.tm-rail-link.is-current,
+.tm-rail-link.is-current:hover {
+  background: transparent;
   color: var(--ink);
 }
 

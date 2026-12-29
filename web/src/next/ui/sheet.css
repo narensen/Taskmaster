@@ -13,8 +13,6 @@
 .tm-sheet .tm-field { display: flex; flex-direction: column; gap: 6px; font-size: var(--text-sm); font-weight: 500; }
 .tm-sheet .tm-problem { margin: 0; color: var(--danger); font-size: var(--text-sm); line-height: 1.5; }
 @media (prefers-reduced-motion: no-preference) {
-  :root:not([data-motion="reduced"]) .tm-sheet[open] { animation: tm-sheet-in 260ms var(--ease-out); }
   :root:not([data-motion="reduced"]) .tm-sheet::backdrop { animation: tm-sheet-dim 200ms ease-out; }
 }
-@keyframes tm-sheet-in { from { opacity: 0; transform: translateY(16px) scale(0.97); } }
 @keyframes tm-sheet-dim { from { opacity: 0; } }

@@ -2,6 +2,7 @@ import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, 
 import { ArrowUp, ChevronUp, GraduationCap, Mic, MicOff, Moon, Paperclip, Square } from "lucide-react";
 import type { BrowseEntry } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
+import { still } from "../motion/move";
 import { store, useStore } from "../store/clientStore";
 import { filesAreHere } from "../ui/filesHere";
 import { FileCards, MAX_FILE_BYTES, useFiles } from "./Files";
@@ -265,6 +266,13 @@ export const Composer = memo(function Composer({
 
   const submit = async () => {
     if (!draft.trim() || sending) return;
+    if (!still()) {
+      // The arrow goes with the message, and a new one comes up from below.
+      inputRef.current?.form?.querySelector(".tm-send-btn svg")?.animate(
+        [{ transform: "none" }, { transform: "translateY(-26px)", offset: 0.4, easing: "steps(1)" }, { transform: "translateY(26px)", offset: 0.41, easing: "cubic-bezier(0.2, 1.4, 0.4, 1)" }, { transform: "none" }],
+        { duration: 420, easing: "cubic-bezier(0.5, 0, 0.9, 0.4)" },
+      );
+    }
     setSending(true);
     // The message goes when its files are there, and never without one of them.
     const ids = files.length ? await landed() : [];

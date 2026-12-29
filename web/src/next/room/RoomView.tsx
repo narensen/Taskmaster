@@ -2,6 +2,8 @@ import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo,
 import { ArrowLeft, AudioLines, Monitor, Orbit, X } from "lucide-react";
 import type { BotPage } from "../../api";
 import { welcomeCards } from "../../components/botWelcome";
+import { flySent, rise, timing, useShuffle, way } from "../motion/move";
+import { SOFT } from "../motion/spring";
 import { store, useStore } from "../store/clientStore";
 import { botPalette, formatElapsed } from "../store/humanize";
 import { go } from "../store/router";
@@ -223,15 +225,22 @@ export function RoomView({
 
   // The sheet swings in as the camera reaches the next island. One composited move per visit.
   const lastBot = useRef(botId);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (lastBot.current === botId) return;
     lastBot.current = botId;
     setOverview(false);
-    if (prefersReducedMotion()) return;
-    roomRef.current?.animate?.(
-      [{ transform: "perspective(1600px) translateX(34px) rotateY(-7deg)" }, { transform: "perspective(1600px) translateX(0) rotateY(0deg)" }],
-      { duration: 520, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+    const room = roomRef.current;
+    if (!room || prefersReducedMotion()) return;
+    // It leans the way the person went in the list, and what is on it settles a moment later.
+    room.animate(
+      [{ transform: `perspective(1600px) translate(30px, ${way.dir * 26}px) rotateX(${way.dir * -3}deg) rotateY(-7deg)` }, { transform: "perspective(1600px) translate(0, 0) rotateX(0deg) rotateY(0deg)" }],
+      timing(SOFT),
     );
+    const parts = [".tm-room-id", ".tm-room-head-actions", ".tm-room-scroll > .tm-room-column", ".tm-composer-dock > .tm-room-column"];
+    parts.forEach((part, i) => {
+      const el = room.querySelector(part);
+      if (el) rise(el, 0, way.dir * (14 + i * 5), i * 22);
+    });
   }, [botId]);
 
   const palette = useMemo(() => botPalette(bot), [bot]);
@@ -244,6 +253,10 @@ export function RoomView({
   const hasOlder = turnList.hasOlder && unfolded;
   const { activeSessionId, session: activeWindowSession, frame: windowFrame, hasWindowFrame, windowOpen, watchId } =
     windowInfo;
+
+  // When the bot's window opens or closes, the chat walks over to its new place.
+  const layoutRef = useRef<HTMLDivElement>(null);
+  useShuffle(layoutRef, String(windowOpen), { first: false, from: [44, 0] });
 
   // When a bot starts using a browser or screen before `latest_screen` arrives, open the stream
   // just long enough to seed the first frame; once `LiveWindow` mounts, it owns the stream directly.
@@ -377,6 +390,16 @@ export function RoomView({
     useCallback((s) => selectTrailingAsks(s, botId, endId), [botId, endId]),
     sameRefArray,
   );
+  const flown = useRef(pendingPrompt);
+  useLayoutEffect(() => {
+    const was = flown.current;
+    flown.current = pendingPrompt;
+    const [column, scroller, box] = [columnRef.current, scrollRef.current, composerRef.current];
+    if (!pendingPrompt || was || !column || !scroller || !box) return;
+    const turn = column.querySelector<HTMLElement>('[data-testid="pending-turn"] .tm-user-turn');
+    if (turn) flySent(turn, box, column, scroller, ".tm-user-turn");
+  }, [pendingPrompt, composerRef]);
+
   const shownBot = useRef<string | null>(null);
   const wroteRef = useRef({ focusSessionId, pendingPrompt, queuedCount });
   useEffect(() => {
@@ -498,6 +521,7 @@ export function RoomView({
 
   return (
     <div
+      ref={layoutRef}
       className={`tm-room-layout ${windowOpen ? "has-window" : ""} ${overview && !windowOpen ? "is-overview" : ""}`}
       style={roomVars}
       onTouchStart={onTouchStart}

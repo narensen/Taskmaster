@@ -1,0 +1,55 @@
+/* How the app moves. The curves are real springs, worked out by motion/spring.ts, so CSS and script agree. */
+:root {
+  --spring: linear(0, 0.0492, 0.1652, 0.311, 0.4614, 0.6011, 0.7215, 0.8194, 0.8948, 0.9498, 0.9876, 1.0115, 1.0248, 1.0306, 1.0313, 1.0289, 1.0249, 1.0201, 1.0155, 1.0112, 1.0077, 1.0048, 1.0027, 1.001, 1);
+  --glide: linear(0, 0.049, 0.1568, 0.2841, 0.41, 0.5242, 0.6225, 0.7043, 0.7708, 0.8238, 0.8655, 0.898, 0.923, 0.9422, 0.9568, 0.9678, 0.976, 0.9822, 0.9869, 0.9903, 0.9929, 0.9948, 0.9962, 0.9972, 1);
+}
+
+/* The choice in a list is one thing that moves, not a colour that jumps. */
+.tm-flow { position: relative; }
+.tm-flow-mark { position: absolute; left: 0; top: 0; z-index: -1; pointer-events: none; opacity: 0; transition: none; will-change: transform; }
+.tm-flow-mark > i { position: absolute; inset: 0; border-radius: var(--radius-md); background: var(--paper); box-shadow: var(--lift); }
+.tm-settings-list { isolation: isolate; }
+.tm-settings-list .tm-flow-mark > i { border-radius: var(--radius-sm); background: var(--surface-subtle); box-shadow: none; }
+
+.tm-wave { position: absolute; width: 320px; height: 320px; margin: -160px 0 0 -160px; border-radius: 50%; pointer-events: none; }
+.tm-sky { overflow: hidden; }
+
+/* The words are in the air, so the message waits for them. */
+[data-flying] .tm-turn:nth-last-child(1 of .tm-turn) .tm-user-turn { opacity: 0; }
+
+/* A press goes in at once and springs back. */
+.tm-shell :is(.tm-btn-subtle, .tm-btn-text, .tm-btn-accent, .tm-icon-btn, .tm-afk-btn, .tm-select, .tm-work-above, .tm-look-choice, .tm-swatch),
+:is(.tm-sheet, .tm-fp) :is(.tm-btn-subtle, .tm-btn-text, .tm-btn-accent, .tm-icon-btn) {
+  transition: transform 470ms var(--spring), background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), filter var(--dur-fast) var(--ease-out);
+}
+.tm-shell :is(.tm-btn-subtle, .tm-btn-text, .tm-btn-accent, .tm-afk-btn, .tm-select, .tm-work-above):active:not(:disabled),
+:is(.tm-sheet, .tm-fp) :is(.tm-btn-subtle, .tm-btn-text, .tm-btn-accent):active:not(:disabled) { transform: scale(0.955); transition-duration: 70ms; }
+.tm-shell :is(.tm-icon-btn, .tm-look-choice, .tm-swatch):active:not(:disabled),
+:is(.tm-sheet, .tm-fp) .tm-icon-btn:active:not(:disabled) { transform: scale(0.86); transition-duration: 70ms; }
+/* A word in a row of the list gives way, the row itself stays where the marker is. */
+:is(.tm-rail-bot-copy, .tm-rail-link-label, .tm-rail-link > svg, .tm-settings-copy) { transition: transform 470ms var(--spring); }
+:is(.tm-rail-bot:active .tm-rail-bot-copy, .tm-rail-link:active > svg, .tm-rail-link:active .tm-rail-link-label, .tm-settings-item:active .tm-settings-copy) { transform: translateX(3px) scale(0.985); transition-duration: 70ms; }
+.tm-switch-thumb { transition: transform 470ms var(--spring), background-color var(--dur-fast) var(--ease-out); }
+.tm-switch:active .tm-switch-thumb { transform: scale(1.18, 0.88); }
+.tm-switch.is-on:active .tm-switch-thumb { transform: translateX(14px) scale(1.18, 0.88); }
+.tm-send-btn { overflow: hidden; }
+
+/* A page comes from where its row stands in the list. */
+.tm-page:not([aria-busy="true"]), .tm-settings-shell { animation: tm-arrive 510ms var(--glide) backwards; }
+@keyframes tm-arrive { from { transform: translateY(calc(var(--way, 1) * 54px)); } }
+
+/* A settings page comes from the side its row is on. */
+.tm-settings-detail-head-inner > *, .tm-settings-detail-col > * { animation: tm-drift 510ms var(--glide) backwards; }
+.tm-settings-detail-col > * { animation-delay: 40ms; }
+@keyframes tm-drift { from { opacity: 0; transform: translateY(calc(var(--dir, 1) * 22px)); } }
+.tm-ed-detail { animation: tm-unroll 420ms var(--glide); }
+@keyframes tm-unroll { from { opacity: 0; transform: translateY(-10px); } }
+.tm-rail-count { animation: tm-pop 470ms var(--spring); }
+@keyframes tm-pop { from { transform: scale(0.3); } }
+
+.tm-toast { touch-action: pan-y; cursor: grab; }
+.tm-toast:active { cursor: grabbing; }
+
+/* Day turns to night outwards from the hand that asked for it. */
+:root[data-turning]::view-transition-old(root) { animation: none; }
+:root[data-turning]::view-transition-new(root) { animation: none; mix-blend-mode: normal; }

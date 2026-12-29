@@ -105,11 +105,9 @@ button.tm-select:focus-visible { outline: 2px solid var(--bot-accent-ink); outli
 .tm-pick-list {
   position: fixed; inset: auto; margin: 0; padding: 0; max-width: min(460px, calc(100vw - 20px)); border: 0; border-radius: var(--radius-md); overflow: hidden;
   background: color-mix(in srgb, var(--ink) 4%, var(--paper)); color: var(--ink); font-size: var(--text-sm); line-height: 1.4;
-  box-shadow: 0 0 0 1px var(--rule), var(--lift); transform-origin: 50% 0; animation: tm-pick-in 150ms var(--ease-out);
+  box-shadow: 0 0 0 1px var(--rule), var(--lift);
 }
 .tm-pick-list:popover-open { display: flex; flex-direction: column; }
-.tm-pick-list[data-side="top"] { transform-origin: 50% 100%; }
-@keyframes tm-pick-in { from { opacity: 0; transform: scale(0.97, 0.93); } }
 .tm-pick-find { display: flex; align-items: center; gap: 8px; flex-shrink: 0; padding: 10px 14px 9px; border-bottom: 1px solid var(--rule); color: var(--muted); }
 .tm-pick-find input { flex: 1; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--ink); }
 .tm-pick-find input:focus { outline: none; }

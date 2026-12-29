@@ -1,5 +1,8 @@
 import { useFacesOnPhone } from "./faces";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, useLayoutEffect } from "react";
+import { rise, travel } from "../src/next/motion/move";
+import { Dock } from "./Dock";
+import { Toast } from "./Toast";
 import { createRoot } from "react-dom/client";
 import { ChevronRight } from "lucide-react";
 import type { ApprovalItem, ComputerSessionSummary, MachineProfile, MobileRoutineSummary, RunSummary } from "../../mobile/src/types";
@@ -441,6 +444,18 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
   useBack(Boolean(chat) && tab === "Bots", closeChat);
   useBack(tab !== "Bots", () => setTab("Bots"));
 
+  // A screen comes from the side its place on the dock is on, and its rows a moment after each other.
+  const tabWas = useRef(tab);
+  useLayoutEffect(() => {
+    const dir = Math.sign(tabs.indexOf(tab) - tabs.indexOf(tabWas.current));
+    tabWas.current = tab;
+    if (!dir) return;
+    const paper = document.querySelector(".cloud-app > .ph-paper");
+    if (!paper) return;
+    travel(paper, dir * 64, 0);
+    paper.querySelectorAll(":scope > h1, li").forEach((row, i) => { if (i < 10) rise(row, dir * 26, 0, 24 + i * 22); });
+  }, [tab]);
+
   const [voice, setVoice] = useState(false);
   const [calling, setCalling] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -548,7 +563,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
           </div>
         )}
         {banner && !inChat && <p className="cloud-banner">{banner}</p>}
-        {notice && <button type="button" className="cloud-toast" role="status" data-tone={noticeError ? "error" : undefined} onClick={() => { setNotice(""); if (noticeOpens) openBot(noticeOpens.bot, noticeOpens.session); }}>{notice}</button>}
+        {notice && <Toast key={notice} text={notice} bad={noticeError} gone={() => setNotice("")} tap={() => { setNotice(""); if (noticeOpens) openBot(noticeOpens.bot, noticeOpens.session); }} />}
 
         {tab === "Bots" && (chat ? (
           <Chat
@@ -596,27 +611,17 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
         )}
 
         {!inChat && (
-          <nav className="cloud-nav" aria-label="Screens" style={{ "--at": tabs.indexOf(tab) } as CSSProperties}>
-            {tabs.map((t) => (
-              <button
-                type="button"
-                key={t}
-                aria-current={t === tab ? "page" : undefined}
-                onClick={() => {
-                  if (t !== tab) touch("tick");
-                  setTab(t);
-                  setChat(undefined);
-                  setNotice("");
-                }}
-              >
+          <Dock tabs={tabs} tab={tab} go={(t) => { setTab(t); setChat(undefined); setNotice(""); }}>
+            {(t) => (
+              <>
                 <span className="cloud-nav-icon">
                   {t === "Bots" ? <Face bot={portrait(front)} size={34} /> : t === "Inbox" ? <InboxPic /> : t === "History" ? <HistoryPic /> : <RoutinesPic />}
-                  {t === "Inbox" && inboxCount > 0 && <b aria-label={inboxCount + " waiting"}>{inboxCount}</b>}
+                  {t === "Inbox" && inboxCount > 0 && <b key={inboxCount} aria-label={inboxCount + " waiting"}>{inboxCount}</b>}
                 </span>
                 {t}
-              </button>
-            ))}
-          </nav>
+              </>
+            )}
+          </Dock>
         )}
         {voice && <TaskVoice client={client} bot={portrait(front)} busyWith={sessions.find((s) => botOf(s) === front && s.status === "running")} close={() => setVoice(false)} />}
         {calling && <PersonaCall client={client} end={(reason) => { setCalling(false); if (reason) { setNoticeError(true); setNotice(reason); } }} />}

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Play, Search } from "lucide-react";
 import type { ComputerRoutine } from "../src/api";
 import type { ApprovalItem, ChatHit, ComputerSessionSummary, MobileRoutineSummary, RunSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
+import { useShuffle } from "../src/next/motion/move";
 import { formatNextTime, humanizeSchedule } from "../src/next/store/humanize";
 import { Face, moodOf, type Portrait } from "./Face";
 import { Handoff } from "./Handoff";
@@ -23,6 +24,8 @@ export function Inbox({ needs, approvals, face, open, act, client, online, busy,
   t3: { verified: boolean; words: string; connect?: () => void };
 }) {
   const off = !online || busy;
+  const list = useRef<HTMLUListElement>(null);
+  useShuffle(list, [...needs, ...approvals].map((x) => x.id).join(), { first: false, out: { transform: "translateX(110px) rotate(3deg)", opacity: 0 } });
   return (
     <>
       {!needs.length && !approvals.length && (
@@ -32,7 +35,7 @@ export function Inbox({ needs, approvals, face, open, act, client, online, busy,
           <p>Questions and approvals from your bots land here.</p>
         </div>
       )}
-      <ul className="cloud-list">
+      <ul ref={list} className="cloud-list">
         {needs.map((s) => {
           const bot = face(botOf(s));
           return (

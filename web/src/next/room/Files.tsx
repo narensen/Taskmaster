@@ -186,7 +186,7 @@ function FileCard({ file, waiting, onRetry, onDrop }: { file: Going; waiting: bo
         <span className="tm-file-tick" aria-hidden><Check size={11} strokeWidth={3.4} /></span>
       </span>
       <span className="tm-file-words">
-        <span className="tm-file-name" title={file.name}>{file.name}</span>
+        <span className="tm-file-name" data-tip={file.name}>{file.name}</span>
         <span className="tm-file-line" role={file.problem ? "alert" : undefined}>{line}</span>
       </span>
       {file.problem && !file.never && (

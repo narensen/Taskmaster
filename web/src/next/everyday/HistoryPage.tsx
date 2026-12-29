@@ -1,5 +1,6 @@
 import { ArrowLeft, ArrowRight, ChevronRight, FolderInput, Undo2 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useShuffle } from "../motion/move";
 import { store, useStore } from "../store/clientStore";
 import { go } from "../store/router";
 import { BotMark } from "../ui/BotMark";
@@ -41,12 +42,24 @@ function FileRow({ change, busy, onUndo }: { change: FileChange; busy: boolean; 
     <li className={change.undone ? "is-undone" : ""}>
       <span className="tm-ed-did">{DID[change.what]}</span>
       <span className="tm-ed-path">
-        {change.from && <><span title={change.from}>{change.from}</span><ArrowRight size={12} aria-label="to" /></>}
-        <span title={change.path}>{change.path}</span>
+        {change.from && <><span data-tip={change.from}>{change.from}</span><ArrowRight size={12} aria-label="to" /></>}
+        <span data-tip={change.path}>{change.path}</span>
         {change.stuck && <small>No way back: {change.stuck.replace(/\.$/, "")}</small>}
       </span>
       {change.undone ? <span className="tm-ed-back">Put back</span> : !change.stuck && <button type="button" className="tm-btn-text" disabled={busy} onClick={onUndo} aria-label={`Put back ${change.path}`}>Undo</button>}
     </li>
+  );
+}
+
+/** One day. Its jobs come in one after the other and close up when the filter takes some away. */
+function Day({ day, jobs, onFiles }: { day: string; jobs: Job[]; onFiles: (id: string, count: FileCount) => void }) {
+  const list = useRef<HTMLUListElement>(null);
+  useShuffle(list, jobs.map((j) => j.id).join(), { out: { transform: "scale(0.96)", opacity: 0 } });
+  return (
+    <section className="tm-ed-day">
+      <h2>{day}</h2>
+      <ul ref={list}>{jobs.map((j) => <JobRow key={j.id} job={j} onFiles={onFiles} />)}</ul>
+    </section>
   );
 }
 
@@ -160,12 +173,7 @@ export function HistoryPage({ onMobileBack }: { onMobileBack: () => void }) {
           </div>
           {error && <p className="tm-problem" role="alert">{error} <button type="button" className="tm-btn-text" onClick={() => void load()}>Try again</button></p>}
           {jobs && !days.length && !error && <div className="tm-page-empty"><p>{filter === "files" ? "No files were changed yet." : "Nothing yet."}</p><p className="tm-page-empty-sub">What a bot does appears here, with an Undo beside every file.</p></div>}
-          {days.map((d) => (
-            <section key={d.day} className="tm-ed-day">
-              <h2>{d.day}</h2>
-              <ul>{d.jobs.map((j) => <JobRow key={j.id} job={j} onFiles={onFiles} />)}</ul>
-            </section>
-          ))}
+          {days.map((d) => <Day key={d.day} day={d.day} jobs={d.jobs} onFiles={onFiles} />)}
           {more && jobs && <button type="button" className="tm-btn-subtle" onClick={() => void load(jobs.at(-1)!.at)}>Show earlier</button>}
         </div>
       </div>

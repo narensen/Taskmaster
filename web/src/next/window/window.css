@@ -12,18 +12,6 @@
   border-radius: var(--radius-lg);
   box-shadow: var(--lift);
   overflow: hidden;
-  animation: tm-window-in var(--dur-mid) var(--ease-out);
-}
-
-@keyframes tm-window-in {
-  from {
-    opacity: 0;
-    transform: translateX(18px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
 }
 
 .tm-window-head {

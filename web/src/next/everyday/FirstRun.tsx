@@ -56,7 +56,7 @@ function Tidy({ plan }: { plan: NonNullable<First["plan"]> }) {
       <ul>
         {plan.groups.map((g) => (
           <li key={g.name}>
-            <button type="button" aria-pressed={!off.has(g.name)} disabled={state !== "ask"} data-kind={kindOf(KIND[g.name] ?? "a")} title={g.samples.join("\n")} onClick={() => setOff((was) => { const next = new Set(was); if (!next.delete(g.name)) next.add(g.name); return next; })}>
+            <button type="button" aria-pressed={!off.has(g.name)} disabled={state !== "ask"} data-kind={kindOf(KIND[g.name] ?? "a")} data-tip={g.samples.join(", ")} onClick={() => setOff((was) => { const next = new Set(was); if (!next.delete(g.name)) next.add(g.name); return next; })}>
               <span className="tm-ed-folder" aria-hidden><i /><i /><i /><b /></span>
               <strong>{g.name}</strong>
               <small>{g.count} · {sizeText(g.bytes)}</small>

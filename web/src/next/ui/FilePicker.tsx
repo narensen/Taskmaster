@@ -1,6 +1,7 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Check, ChevronRight, Clock, Download, Eye, EyeOff, FileText, Film, HardDrive, House, Image, LayoutGrid, List, Monitor, Music, Search, X } from "lucide-react";
 import { api, type BrowseEntry, type BrowseFolder } from "../../api";
+import { Grow } from "../motion/move";
 import { Select } from "./Select";
 import { arrange, crumbs, extOf, kindOf, mayHavePicture, sizeText, whenText, type SortBy } from "./files";
 import "./file-picker.css";
@@ -163,10 +164,14 @@ export function FilePicker({ title, action, multiple = false, accept, maxBytes =
     setPictures(p);
     return () => p.dispose();
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = box.current;
     if (el && !el.open) el.showModal();
     find.current?.focus();
+  }, []);
+  // Closed only after its last look has been taken.
+  useEffect(() => {
+    const el = box.current;
     return () => el?.close();
   }, []);
 
@@ -266,6 +271,7 @@ export function FilePicker({ title, action, multiple = false, accept, maxBytes =
       onPointerDown={(e) => { if (e.target === box.current) onClose(); }}
       onKeyDown={onKeyDown}
     >
+      <Grow of={box} small={0.8} dim={() => getComputedStyle(box.current!, "::backdrop").backgroundColor} />
       <div className="tm-fp-frame">
         <nav className="tm-fp-places" aria-label="Places">
           <h2>{title}</h2>

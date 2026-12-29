@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { api, type Bot } from "../../api";
 import { VoiceController, type VoicePhase } from "../../voice";
 import { getBotSessions, useRoomStore } from "../room/roomSelectors";
+import { everywhere, lastPress, leaveColour, still, timing } from "../motion/move";
+import { SOFT } from "../motion/spring";
 import { store } from "../store/clientStore";
 import { catchUpText, formatPosted, humanizeFailure, humanizeStep, isBotFirst, isNonUserSession, nonUserSessionLabel } from "../store/humanize";
 import type { BotMoodState } from "../store/types";
@@ -189,9 +191,10 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
   const heardRef = useRef(onHeard);
   heardRef.current = onHeard;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true;
-    document.documentElement.dataset.talkOpen = "true";
+    // The room is let go once the colour has covered it.
+    const covered = window.setTimeout(() => { document.documentElement.dataset.talkOpen = "true"; }, still() || !lastPress() ? 0 : timing(SOFT).duration);
     const vc = new VoiceController({
       onPhase: setPhase,
       onInterim: setInterim,
@@ -222,11 +225,34 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
     void vc.startListening({ autoVad: true });
     return () => {
       alive.current = false;
+      window.clearTimeout(covered);
       delete document.documentElement.dataset.talkOpen;
       vc.dispose();
       voice.current = null;
-      el?.close();
-      opener?.focus?.();
+      window.setTimeout(() => {
+        el?.close();
+        opener?.focus?.();
+      });
+    };
+  }, []);
+
+  // The bot's colour fills the window from the button that was pressed, and goes back into it.
+  useLayoutEffect(() => {
+    const el = dialog.current;
+    const from = lastPress();
+    if (!el || !from) return;
+    let colour = "";
+    const at = `at ${from.x}px ${from.y}px`;
+    const far = Math.hypot(Math.max(from.x, window.innerWidth - from.x), Math.max(from.y, window.innerHeight - from.y));
+    const open = { clipPath: `circle(${far}px ${at})` };
+    const shut = { clipPath: `circle(18px ${at})` };
+    // The dialog opens in the effect above, in this same commit.
+    queueMicrotask(() => {
+      colour = getComputedStyle(el).background;
+      if (!still()) el.animate([shut, open], timing(SOFT));
+    });
+    return () => {
+      if (el.isConnected && colour && !still()) leaveColour(colour, everywhere(), [open, { ...shut, opacity: 1, offset: 0.92 }, { ...shut, opacity: 0 }], 340);
     };
   }, []);
 

@@ -676,3 +676,131 @@ test("Talk opens with the bot in front, by its name", async ({ page }) => {
   await page.getByRole("button", { name: "Talk to Scout" }).click();
   await expect.poll(() => p.of("voice")).toEqual([["tester", "Scout"]]);
 });
+
+const FILM = process.env.PHONE_FILM;
+const still = async (page: Page, name: string) => void (FILM && await page.screenshot({ path: `${FILM}/${name}.png` }));
+const shiftOf = (page: Page, css: string) => page.locator(css).evaluate((el) => { const m = new DOMMatrixReadOnly(getComputedStyle(el).transform); return { x: m.m41, y: m.m42, s: m.m11 }; });
+
+test("the dock's drop is slid under the finger, ticks at every screen and lands where a throw takes it", async ({ page }) => {
+  const p = await phone(page, [turn("one"), turn("two", { bot_id: "taskmaster-pa", bot_name: "Taskmaster" })], { listRuns: () => [], listRoutines: () => [] }, "no-preference");
+  const dock = (await page.locator(".cloud-nav").boundingBox())!;
+  const [one, y] = [(dock.width - 10) / 4, dock.y + 34];
+  const x = (n: number) => dock.x + 5 + one * (n + 0.5);
+  await page.mouse.move(x(0), y);
+  await page.mouse.down();
+  await page.mouse.move(x(0) + 10, y);
+  await page.mouse.move(x(0) + 10 + one * 1.4, y, { steps: 6 });
+  expect((await shiftOf(page, ".cloud-drop")).x).toBeCloseTo(one * 1.4, 0);
+  await still(page, "dock-held");
+  await page.mouse.move(x(0) + 10 + one * 2, y, { steps: 4 });
+  await page.waitForTimeout(90);
+  await page.mouse.up();
+  await still(page, "dock-page");
+  await expect(page.getByRole("button", { name: /History$/ })).toHaveAttribute("aria-current", "page");
+  await expect.poll(async () => (await shiftOf(page, ".cloud-drop")).x).toBeCloseTo(one * 2, 0);
+  expect(p.of("haptic").filter(([k]) => k === "tick")).toHaveLength(2);
+  // Past the last screen it gives way less and less, and comes back.
+  await page.mouse.move(x(2), y);
+  await page.mouse.down();
+  await page.mouse.move(x(2) + 300, y, { steps: 5 });
+  const over = (await shiftOf(page, ".cloud-drop")).x - one * 3;
+  expect(over).toBeGreaterThan(5);
+  expect(over).toBeLessThan(70);
+  await page.waitForTimeout(90);
+  await page.mouse.up();
+  await expect(page.getByRole("button", { name: /Routines$/ })).toHaveAttribute("aria-current", "page");
+  // A plain tap still works.
+  await page.getByRole("button", { name: /Bots$/ }).click();
+  await expect.poll(async () => (await shiftOf(page, ".cloud-drop")).x).toBeCloseTo(0, 0);
+  expect(p.errors).toEqual([]);
+});
+
+test("a chat is pulled down by its head, comes back from a small pull and closes from a long one", async ({ page }) => {
+  const p = await phone(page, [turn("one", { final_reply: "Three big stories.", job: { milestones: [] } })], {}, "no-preference");
+  await p.open();
+  const chat = page.getByRole("region", { name: "Chat with Scout" });
+  const name = (await chat.getByRole("heading", { name: "Scout" }).boundingBox())!;
+  const [x, y] = [name.x + 30, name.y + 10];
+  await page.waitForTimeout(600);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + 10);
+  await page.mouse.move(x, y + 90, { steps: 5 });
+  expect((await shiftOf(page, ".ph-talk")).y).toBeCloseTo(80, 0);
+  await page.waitForTimeout(90);
+  await page.mouse.up();
+  await expect.poll(async () => Math.abs((await shiftOf(page, ".ph-talk")).y)).toBeLessThan(0.5);
+  await expect(chat).toBeVisible();
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + 10);
+  await page.mouse.move(x, y + 250, { steps: 6 });
+  await still(page, "pull-held");
+  await page.waitForTimeout(90);
+  await page.mouse.up();
+  await still(page, "pull-gone");
+  await expect(chat).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Chat with Scout/ })).toBeVisible();
+  expect(p.errors).toEqual([]);
+});
+
+test("the app steps back behind a sheet, follows the finger, and is whole again after it", async ({ page }) => {
+  const p = await phone(page, [turn("one", { final_reply: "Done.", job: { milestones: [] } })], {}, "no-preference");
+  await p.open();
+  const app = () => shiftOf(page, ".cloud-app");
+  await page.getByRole("button", { name: "Chat options" }).click();
+  const sheet = page.getByRole("dialog");
+  await expect.poll(async () => (await app()).s).toBeCloseTo(0.94, 2);
+  await still(page, "sheet-open");
+  const head = (await sheet.locator(".sheet-grip").boundingBox())!;
+  const at = [head.x + head.width / 2, head.y + head.height / 2] as const;
+  await page.mouse.move(...at);
+  await page.mouse.down();
+  await page.mouse.move(at[0], at[1] + 60, { steps: 5 });
+  const s = (await app()).s;
+  expect(s).toBeGreaterThan(0.945);
+  expect(s).toBeLessThan(0.995);
+  await still(page, "sheet-held");
+  await page.waitForTimeout(90);
+  await page.mouse.up();
+  await expect.poll(async () => (await app()).s).toBeCloseTo(0.94, 2);
+  await sheet.getByRole("button", { name: "Close" }).click();
+  await expect(sheet).toHaveCount(0);
+  await expect.poll(() => page.locator(".cloud-app").evaluate((el) => (el as HTMLElement).style.transform + (el as HTMLElement).style.borderRadius)).toBe("");
+  expect(p.errors).toEqual([]);
+});
+
+test("what was written flies from the box into the chat, and leaves nothing behind", async ({ page }) => {
+  const p = await phone(page, [turn("one", { final_reply: "Done.", job: { milestones: [] } })], {
+    startComputerSession: async (req: Row) => { await new Promise((r) => setTimeout(r, 250)); return turn("two", { task: req.task, status: "running", created_at: now(), job: { milestones: [] } }); },
+  }, "no-preference");
+  await p.open();
+  await page.getByLabel("Task", { exact: true }).fill("Find a table for four on Friday");
+  await page.waitForTimeout(500);
+  await page.getByLabel("Send task").click();
+  await expect(page.locator("[data-flying]")).toHaveCount(1);
+  await still(page, "send-fly");
+  await expect(page.locator("[data-flying]")).toHaveCount(0);
+  const mine = page.locator(".cloud-msg-user", { hasText: "Find a table for four on Friday" });
+  await expect(mine).toHaveCount(1);
+  await expect(mine).toHaveCSS("opacity", "1");
+  expect(p.errors).toEqual([]);
+});
+
+test("a flick sends the short word at the top away", async ({ page }) => {
+  const p = await phone(page, [turn("one", { status: "running", job: { milestones: [] } })], {}, "no-preference");
+  p.state.sessions = [turn("one", { status: "done", finished_at: now(), final_reply: "Done.", job: { milestones: [] } })];
+  await p.again();
+  const word = page.getByRole("status").filter({ hasText: "Scout is done" });
+  await expect(word).toBeVisible();
+  await page.waitForTimeout(500);
+  await still(page, "toast");
+  const b = (await word.boundingBox())!;
+  await page.mouse.move(b.x + 60, b.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(b.x + 60, b.y - 45, { steps: 5 });
+  await page.mouse.up();
+  await expect(word).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Chat with Scout" })).toHaveCount(0);
+  expect(p.errors).toEqual([]);
+});

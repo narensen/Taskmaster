@@ -5,6 +5,7 @@ import "@fontsource-variable/gabarito/wght.css";
 import "@fontsource/ubuntu-mono/latin-400.css";
 import "./styles/tokens.css";
 import "./ui/ui.css";
+import "./motion/motion.css";
 import { AuthGate } from "./ui/AuthGate";
 import { CrashGuard } from "./ui/CrashGuard";
 import { installTips } from "./ui/tip";

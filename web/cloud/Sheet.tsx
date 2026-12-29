@@ -13,8 +13,8 @@ export function Sheet({ title, close, children, className = "", action }: {
 }) {
   const sheet = useRef<HTMLElement>(null);
   const veil = useRef<HTMLDivElement>(null);
-  useSheetDismiss(sheet, veil, close);
-  useBack(true, close);
+  const away = useSheetDismiss(sheet, veil, close, true);
+  useBack(true, away);
   return createPortal(
     <div className="cloud-veil" ref={veil}>
       <section className={"cloud-sheet " + className} role="dialog" aria-label={title} aria-modal="true" ref={sheet}>
@@ -22,7 +22,7 @@ export function Sheet({ title, close, children, className = "", action }: {
         <header>
           <h2>{title}</h2>
           {action}
-          <button type="button" className="ph-quiet" onClick={close}>Close</button>
+          <button type="button" className="ph-quiet" onClick={away}>Close</button>
         </header>
         <div className="ph-sheet-body">{children}</div>
       </section>

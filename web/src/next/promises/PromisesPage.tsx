@@ -1,7 +1,8 @@
 import { Select } from "../ui/Select";
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowUpRight, ExternalLink, Pause, Play, Trash2, X } from "lucide-react";
 import type { Bot, ComputerRoutine, FollowUp } from "../../api";
+import { useShuffle } from "../motion/move";
 import { store, useStore } from "../store/clientStore";
 import {
   followUpPlace,
@@ -247,6 +248,8 @@ export function PromisesPage({
     () => routines.filter((r) => r.enabled && !r.watch?.backoff?.paused_reason).length,
     [routines],
   );
+  const list = useRef<HTMLUListElement>(null);
+  useShuffle(list, [...openWaits, ...routines].map((x) => x.id).join(), { out: { transform: "translateX(70px) scale(0.94)", opacity: 0 } });
   const activeCount = activeRoutineCount + openWaits.length;
 
   const endedCount = useMemo(() => routines.filter((r) => r.follow_up && !r.enabled).length, [routines]);
@@ -347,7 +350,7 @@ export function PromisesPage({
               </p>
             </div>
           ) : (
-            <ul className="tm-promises-list" data-testid="promises-list">
+            <ul ref={list} className="tm-promises-list" data-testid="promises-list">
               {openWaits.map((w) => {
                 const botId = normalizeBotId(w.bot_id);
                 return (

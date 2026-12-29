@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { dayTurns } from "../motion/move";
 import { prefs, setPrefs, usePrefs } from "../../prefs";
 
 export type NextThemePref = "system" | "light" | "dark";
@@ -33,6 +34,12 @@ export function getNextThemePref(): NextThemePref {
 }
 
 export function setNextThemePref(next: NextThemePref) {
+  const dark = getSystemDark();
+  if (resolveTheme(next, dark) === resolveTheme(currentThemePref, dark)) applyTheme(next);
+  else dayTurns(() => applyTheme(next));
+}
+
+function applyTheme(next: NextThemePref) {
   currentThemePref = next;
   try {
     localStorage.setItem(THEME_KEY, next);

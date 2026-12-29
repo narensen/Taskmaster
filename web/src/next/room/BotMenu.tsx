@@ -1,9 +1,10 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { MoreHorizontal, X } from "lucide-react";
 import { api, type Bot, type BotPage } from "../../api";
 import { store, useStore } from "../store/clientStore";
 import { botPalette, resolveBotShape } from "../store/humanize";
 import { go } from "../store/router";
+import { Grow } from "../motion/move";
 import { onBotMenu, type MenuAt } from "../ui/botMenuAt";
 import type { BotShape } from "../store/types";
 import { BotMark } from "../ui/BotMark";
@@ -78,7 +79,11 @@ export const BotMenu = memo(function BotMenu({ bot, pages, onOpenPage }: { bot: 
       >
         <MoreHorizontal size={17} strokeWidth={1.7} aria-hidden />
       </button>
-      {open && <BotMenuBody bot={bot} pages={pages} onOpenPage={onOpenPage} panelRef={panel} close={() => setOpen(false)} />}
+      {open && (
+        <BotMenuBody bot={bot} pages={pages} onOpenPage={onOpenPage} panelRef={panel} close={() => setOpen(false)}>
+          <Grow of={() => wrapRef.current?.querySelector<HTMLElement>(".tm-menu") ?? null} by={0.5} small={0.5} />
+        </BotMenuBody>
+      )}
     </div>
   );
 });
@@ -126,6 +131,7 @@ export const BotMenuHost = memo(function BotMenuHost() {
   if (!at || !bot) return null;
   return (
     <div ref={box} popover="manual" className="tm-menu-at" onContextMenu={(e) => e.preventDefault()} data-testid="bot-menu-at">
+      <Grow of={box} by={0.5} small={0.5} />
       <div className="tm-menu-who">
         <BotMark bot={bot} size={26} />
         <span>{bot.name}</span>
@@ -141,12 +147,14 @@ function BotMenuBody({
   onOpenPage,
   panelRef,
   close,
+  children,
 }: {
   bot: Bot;
   pages: BotPage[];
   onOpenPage: (page: BotPage) => void;
   panelRef: RefObject<SubPanel>;
   close: () => void;
+  children?: ReactNode;
 }) {
   const [panel, setPanel] = useState<SubPanel>(null);
   panelRef.current = panel;
@@ -232,6 +240,7 @@ function BotMenuBody({
 
   return (
         <div className="tm-menu" role={panel ? "dialog" : "menu"} aria-label={`${bot.name} menu`}>
+          {children}
           {panel === null && (
             <>
               <button type="button" role="menuitem" className="tm-menu-item" onClick={() => setPanel("rename")}>

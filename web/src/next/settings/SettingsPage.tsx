@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useSyncExternalStore, type ComponentType } from "react";
+import { lazy, Suspense, useEffect, useRef, useSyncExternalStore, type ComponentType, type CSSProperties } from "react";
 import { ArrowLeft, ChevronRight } from "lucide-react";
+import { useMarker } from "../motion/move";
 import { go } from "../store/router";
 import { SectionGuard, SectionLoading } from "./sectionShared";
 import "./settings.css";
@@ -129,6 +130,13 @@ export function SettingsPage({
     }
   }, [section, requested, isPhone]);
 
+  const list = useRef<HTMLElement>(null);
+  const mark = useRef<HTMLDivElement>(null);
+  useMarker(list, mark, activeDef?.id ?? "");
+  const at = SECTIONS.findIndex((x) => x.id === activeDef?.id);
+  const was = useRef({ at, dir: 1 });
+  if (was.current.at !== at) was.current = { at, dir: at > was.current.at ? 1 : -1 };
+
   const ActiveComponent = activeDef?.component ?? null;
   const mobileModeClass = isPhone
     ? activeDef
@@ -158,7 +166,8 @@ export function SettingsPage({
           </header>
 
           <div className="tm-settings-nav-scroll">
-            <nav className="tm-settings-list" aria-label="Settings sections">
+            <nav ref={list} className="tm-settings-list tm-flow" aria-label="Settings sections">
+              <div ref={mark} className="tm-flow-mark" aria-hidden><i /></div>
               {SECTIONS.map((item) => {
                 const isCurrent = activeDef?.id === item.id;
                 return (
@@ -182,7 +191,7 @@ export function SettingsPage({
           </div>
         </div>
 
-        <div className="tm-settings-detail-pane" data-testid="settings-detail">
+        <div className="tm-settings-detail-pane" style={{ "--dir": was.current.dir } as CSSProperties} data-testid="settings-detail">
           {activeDef && ActiveComponent && (
             <>
               <header className="tm-settings-detail-head">
@@ -196,7 +205,7 @@ export function SettingsPage({
                   >
                     <ArrowLeft size={18} strokeWidth={1.7} aria-hidden />
                   </button>
-                  <div className="tm-settings-detail-titles">
+                  <div key={activeDef.id} className="tm-settings-detail-titles">
                     {isPhone ? <h1>{activeDef.label}</h1> : <h2>{activeDef.label}</h2>}
                     <p className="tm-settings-detail-sub">{activeDef.description}</p>
                   </div>

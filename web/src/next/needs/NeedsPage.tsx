@@ -1,5 +1,6 @@
-import { useMemo, type CSSProperties } from "react";
+import { useMemo, useRef, type CSSProperties } from "react";
 import { ArrowLeft, ArrowUpRight } from "lucide-react";
+import { useShuffle } from "../motion/move";
 import { useAppearance } from "../store/appearance";
 import { useStore } from "../store/clientStore";
 import { botPalette, formatRelativeUnix } from "../store/humanize";
@@ -15,6 +16,9 @@ export function NeedsPage({ onMobileBack }: { onMobileBack: () => void }) {
   const bots = useStore((s) => s.bots);
   const needs = useStore(selectNeeds);
   const botMap = useMemo(() => selectBotMap(bots), [bots]);
+
+  const list = useRef<HTMLUListElement>(null);
+  useShuffle(list, needs.map((n) => n.key).join(), { from: [0, 22], out: { transform: "translateX(70px) scale(0.94)", opacity: 0 } });
 
   const openRoom = (botId: string, sessionId?: string | null) => {
     const base = botId === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(botId)}`;
@@ -56,7 +60,7 @@ export function NeedsPage({ onMobileBack }: { onMobileBack: () => void }) {
               </p>
             </div>
           ) : (
-            <ul className="tm-needs-list" data-testid="needs-list">
+            <ul ref={list} className="tm-needs-list" data-testid="needs-list">
               {needs.map((item) => {
                 const bot = botMap.get(item.botId) ?? null;
                 const name = selectBotName(botMap, item.botId, ready);

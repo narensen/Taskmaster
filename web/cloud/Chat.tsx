@@ -1,5 +1,7 @@
 import { ArrowDown, ArrowLeft, ArrowUp, AudioLines, Ellipsis, Monitor, Moon, Paperclip } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flySent } from "../src/next/motion/move";
+import { usePull } from "./pull";
 import type { BotProvider, ComputerSessionSummary } from "../../mobile/src/types";
 import type { TaskmasterClient } from "../../mobile/src/transport/client";
 import { handoffView } from "../../mobile/src/handoff";
@@ -193,6 +195,17 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
     }
   }
 
+  const root = useRef<HTMLElement>(null);
+  usePull(root, back);
+  const wrote = useRef("");
+  useLayoutEffect(() => {
+    const was = wrote.current;
+    wrote.current = sending;
+    const [column, view, box] = [inner.current, scroller.current, root.current?.querySelector("textarea")];
+    const bubble = column?.querySelector<HTMLElement>(".is-sending .cloud-msg-user");
+    if (sending && !was && bubble && column && view && box) flySent(bubble, box, column, view, ".cloud-msg-user");
+  }, [sending]);
+
   async function send() {
     const text = draft.trim() || (beside.length ? "Have a look at this." : "");
     if (!text || blocked || opening || sending) return;
@@ -240,7 +253,7 @@ export function Chat({ bot, thread, client, act, online, busy, direct, back, fre
   const shown = all ? thread : thread.slice(-SHOWN);
   const ready = Boolean(draft.trim() || beside.length);
   return (
-    <section className="ph-chat" aria-label={"Chat with " + bot.name}>
+    <section ref={root} className="ph-chat" aria-label={"Chat with " + bot.name}>
       <header className="ph-chat-head">
         <button type="button" className="ph-round" aria-label="All bots" onClick={back}><ArrowLeft size={21} /></button>
         <Face bot={bot} size={42} state={moodOf(last)} travels />

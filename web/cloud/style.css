@@ -7,6 +7,11 @@
 
 html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: transparent; }
 
+/* The same springs as on the computer, see src/next/motion. */
+:root {
+  --spring: linear(0, 0.0492, 0.1652, 0.311, 0.4614, 0.6011, 0.7215, 0.8194, 0.8948, 0.9498, 0.9876, 1.0115, 1.0248, 1.0306, 1.0313, 1.0289, 1.0249, 1.0201, 1.0155, 1.0112, 1.0077, 1.0048, 1.0027, 1.001, 1);
+  --glide: linear(0, 0.049, 0.1568, 0.2841, 0.41, 0.5242, 0.6225, 0.7043, 0.7708, 0.8238, 0.8655, 0.898, 0.923, 0.9422, 0.9568, 0.9678, 0.976, 0.9822, 0.9869, 0.9903, 0.9929, 0.9948, 0.9962, 0.9972, 1);
+}
 .cloud {
   --edge: 20px;
   --soft: color-mix(in srgb, var(--bot-accent) 12%, var(--paper));
@@ -20,7 +25,7 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 }
 .cloud *, .cloud *::before, .cloud *::after { -webkit-tap-highlight-color: transparent; }
 .cloud :is(button, input, textarea, select) { font: inherit; color: inherit; }
-.cloud button { padding: 0; border: 0; background: none; cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; transition: transform 160ms var(--ease-out), background-color 120ms linear, opacity 120ms linear; }
+.cloud button { padding: 0; border: 0; background: none; cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; transition: transform 470ms var(--spring), background-color 120ms linear, opacity 120ms linear; }
 .cloud button:active:not(:disabled) { transform: scale(0.96); transition-duration: 60ms; }
 .cloud button:disabled { opacity: 0.45; cursor: default; }
 .cloud :is(h1, h2, h3, p, ul, ol) { margin: 0; }
@@ -50,7 +55,7 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .cloud-error { color: var(--danger); overflow-wrap: anywhere; }
 
 /* The screen */
-.cloud-app { position: relative; display: flex; flex-direction: column; height: 100%; max-width: 720px; margin: 0 auto; overflow: hidden; padding-top: env(safe-area-inset-top); }
+.cloud-app { transform-origin: 50% 0; position: relative; display: flex; flex-direction: column; height: 100%; max-width: 720px; margin: 0 auto; overflow: hidden; padding-top: env(safe-area-inset-top); }
 .cloud-top { position: relative; z-index: 3; display: flex; justify-content: center; padding: 8px var(--edge) 0; }
 .cloud .cloud-switch { display: flex; align-items: center; gap: 8px; min-height: 40px; max-width: 100%; padding: 0 14px; border-radius: 20px; font-size: 15px; font-weight: 550; }
 .cloud-switch span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -65,9 +70,8 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .cloud .cloud-toast {
   position: fixed; z-index: 40; inset-inline: 20px; margin-inline: auto; top: calc(max(12px, env(safe-area-inset-top)) + 44px); width: fit-content; padding: 11px 18px;
   border-radius: 20px; background: var(--ink); color: var(--paper); font-size: 14.5px; font-weight: 550; box-shadow: var(--lift); text-align: left; user-select: text;
-  animation: ph-drop 320ms var(--ease-out);
+  touch-action: none;
 }
-@keyframes ph-drop { from { opacity: 0; transform: translateY(-14px) scale(0.94); } }
 
 /* The bot in front, on its island */
 .ph-front { position: relative; flex: 0 0 46%; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; margin-top: -48px; }
@@ -89,7 +93,7 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .ph-list-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; padding: 12px 10px 4px var(--edge); background: var(--paper); }
 .cloud :is(.ph-list-head, .ph-page) h1 { flex: 1; font-family: var(--font-display); font-size: 24px; font-weight: 700; line-height: 1.2; letter-spacing: -0.02em; }
 .ph-list-head input { flex: 1; min-width: 0; height: 44px; padding: 0; border: 0; outline: 0; background: none; }
-.ph-page { overflow-y: auto; overscroll-behavior: contain; margin-top: 12px; padding: 22px 0 calc(var(--nav-h) + 24px); animation: ph-rise 260ms var(--ease-out); }
+.ph-page { overflow-y: auto; overscroll-behavior: contain; margin-top: 12px; padding: 22px 0 calc(var(--nav-h) + 24px); }
 .ph-page > h1 { display: flex; align-items: center; gap: 10px; padding: 0 var(--edge) 14px; font-size: 27px; }
 
 .cloud .ph-row { display: flex; align-items: center; gap: 14px; width: 100%; min-height: 68px; padding: 8px var(--edge); text-align: left; }
@@ -121,7 +125,7 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 /* The four screens: a dock in the bot's own colour, floating over the paper. */
 .cloud-nav {
   --dock: color-mix(in srgb, var(--bot-accent) 20%, var(--paper));
-  position: absolute; z-index: 5; inset: auto 14px calc(10px + env(safe-area-inset-bottom)); display: flex; height: 68px; padding: 5px; border-radius: 34px;
+  position: absolute; z-index: 5; inset: auto 14px calc(10px + env(safe-area-inset-bottom)); display: flex; height: 68px; padding: 5px; border-radius: 34px; touch-action: none;
   background: linear-gradient(color-mix(in srgb, #fff 12%, var(--dock)), var(--dock));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 14px 28px -12px rgba(30, 14, 6, 0.45), 0 2px 6px rgba(30, 14, 6, 0.12);
   transition: transform 380ms cubic-bezier(0.32, 0.72, 0, 1);
@@ -130,14 +134,17 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .cloud-app:has(> .cloud-nav)::after { content: ""; position: absolute; z-index: 4; inset: auto 0 0; height: calc(var(--nav-h) + 24px); background: linear-gradient(transparent, var(--paper) 62%); pointer-events: none; transition: opacity 260ms linear; }
 .cloud-app:has(.ph-front[data-map])::after { opacity: 0; }
 .cloud-app:has(.ph-front[data-map]) .cloud-switch { background: color-mix(in srgb, var(--paper) 80%, transparent); }
-.cloud-nav::before { content: ""; position: absolute; left: 5px; top: 5px; bottom: 5px; width: calc((100% - 10px) / 4); border-radius: 29px; background: var(--paper); box-shadow: 0 3px 10px -4px rgba(30, 14, 6, 0.35); transform: translateX(calc(var(--at) * 100%)); transition: transform 420ms cubic-bezier(0.3, 1.25, 0.5, 1); }
+.cloud-drop { position: absolute; left: 5px; top: 5px; bottom: 5px; width: calc((100% - 10px) / 4); border-radius: 29px; background: var(--paper); box-shadow: 0 3px 10px -4px rgba(30, 14, 6, 0.35); will-change: transform; }
 [data-theme="dark"] .cloud-nav { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 14px 28px -12px rgba(0, 0, 0, 0.7); }
-[data-theme="dark"] .cloud-nav::before { background: color-mix(in srgb, var(--bot-accent) 44%, var(--paper)); }
+[data-theme="dark"] .cloud-drop { background: color-mix(in srgb, var(--bot-accent) 44%, var(--paper)); }
 [data-theme="dark"] .ph-road-line { stroke-opacity: 0.16; }
 .cloud .cloud-nav button { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 1px; padding-bottom: 6px; font-size: 12px; font-weight: 600; line-height: 1.3; color: var(--ink-secondary); }
-.cloud-nav-icon { position: relative; display: grid; place-items: center; width: 40px; height: 34px; transition: transform 420ms cubic-bezier(0.3, 1.5, 0.5, 1); }
+.cloud-nav-icon { position: relative; display: grid; place-items: center; width: 40px; height: 34px; transition: transform 470ms var(--spring); }
 .cloud .cloud-nav [aria-current="page"] { color: var(--ink); }
-.cloud-nav [aria-current="page"] .cloud-nav-icon { transform: translateY(-3px) scale(1.14); }
+.cloud-nav:not([data-held]) [aria-current="page"] .cloud-nav-icon { transform: translateY(-3px) scale(1.14); }
+.cloud-nav [data-near] .cloud-nav-icon { transform: translateY(-7px) scale(1.3); }
+.cloud-nav-icon b { animation: ph-pop 470ms var(--spring); }
+@keyframes ph-pop { from { transform: scale(0.2); } }
 .cloud-nav-icon b { position: absolute; top: -3px; right: -6px; min-width: 19px; height: 19px; padding: 0 5px; border-radius: 10px; background: var(--danger); color: var(--paper); font-size: 11px; line-height: 19px; text-align: center; box-shadow: 0 0 0 2px var(--paper); }
 .ph-pic { display: block; flex: none; }
 
@@ -209,7 +216,8 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 
 /* Chat */
 .ph-chat { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.ph-chat-head { display: flex; align-items: center; gap: 8px; padding: 8px 8px 12px; }
+.ph-paper.ph-talk { transition: none; }
+.ph-chat-head { touch-action: none; display: flex; align-items: center; gap: 8px; padding: 8px 8px 12px; }
 .ph-chat-head > div { flex: 1; min-width: 0; }
 .ph-chat-head :is(h2, p) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ph-chat-head h2 { font-family: var(--font-display); font-size: 20px; font-weight: 700; line-height: 1.2; letter-spacing: -0.015em; }
@@ -222,8 +230,10 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .cloud-turn:not(:last-child) { content-visibility: auto; contain-intrinsic-size: auto 260px; }
 .cloud-msg-user { align-self: flex-end; width: fit-content; max-width: 86%; margin-left: auto !important; padding: 10px 16px; border-radius: 22px 22px 7px 22px; background: color-mix(in srgb, var(--bot-accent) 17%, var(--paper)); white-space: pre-wrap; }
 .cloud-msg-user.is-small { padding: 7px 13px; border-radius: 18px 18px 6px 18px; font-size: 15px; }
-.is-sending .cloud-msg-user { animation: ph-send 340ms var(--ease-out); }
-@keyframes ph-send { from { opacity: 0; transform: translateY(46px) scale(0.96); } }
+/* The words are in the air, so the message waits for them. */
+.cloud-thread[data-flying] .cloud-turn:nth-last-child(1 of .cloud-turn) .cloud-msg-user { opacity: 0; }
+.cloud-send > svg { animation: ph-key 470ms var(--spring); }
+@keyframes ph-key { from { opacity: 0; transform: scale(0.3) rotate(-70deg); } }
 .cloud-msg-bot { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .cloud-reply .tm-md { font-size: 16px; }
 .cloud-reply .tm-md a:not([href^="http"]) { color: inherit; text-decoration: none; }
@@ -387,14 +397,16 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .ph-routine:not([data-on]) .ph-row-copy { opacity: 0.62; }
 .cloud .ph-toggle { display: grid; place-items: center; width: 60px; height: 44px; }
 .ph-switch { position: relative; flex: none; width: 46px; height: 28px; border-radius: 14px; background: var(--rule-strong); transition: background-color 180ms linear; }
-.ph-switch::after { content: ""; position: absolute; left: 3px; top: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); transition: transform 240ms var(--ease-out); }
+.ph-switch::after { content: ""; position: absolute; left: 3px; top: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); transition: transform 470ms var(--spring); }
+.cloud button:active .ph-switch::after { width: 27px; }
+.cloud button[aria-checked="true"]:active .ph-switch::after { margin-left: -5px; }
 [aria-checked="true"] > .ph-switch { background: var(--bot-btn-bg); }
 [aria-checked="true"] > .ph-switch::after { transform: translateX(18px); }
 
 /* What comes up from the edge */
-.cloud-veil { position: fixed; z-index: 30; inset: 0; display: grid; align-items: end; background-color: rgba(0, 0, 0, 0.53); animation: ph-veil 220ms ease-out; }
-@keyframes ph-veil { from { background-color: rgba(0, 0, 0, 0); } }
-.cloud-sheet, .phone-call { position: relative; display: flex; flex-direction: column; width: min(100%, 560px); max-height: 88dvh; margin: 0 auto; padding: 20px 0 max(20px, env(safe-area-inset-bottom)); border-radius: 28px 28px 0 0; background: var(--paper); box-shadow: var(--lift); animation: ph-sheet 380ms cubic-bezier(0.32, 0.72, 0, 1); }
+.cloud-veil { position: fixed; z-index: 30; inset: 0; display: grid; align-items: end; background-color: rgba(0, 0, 0, 0.53); }
+.cloud-sheet, .phone-call { position: relative; display: flex; flex-direction: column; width: min(100%, 560px); max-height: 88dvh; margin: 0 auto; padding: 20px 0 max(20px, env(safe-area-inset-bottom)); border-radius: 28px 28px 0 0; background: var(--paper); box-shadow: var(--lift); }
+.phone-call { animation: ph-sheet 510ms var(--glide); }
 @keyframes ph-sheet { from { transform: translate3d(0, 100%, 0); } }
 :is(.cloud-sheet, .phone-call).is-dragging { will-change: transform; }
 .sheet-grip { position: absolute; z-index: 1; top: 0; left: 50%; width: 96px; height: 26px; transform: translateX(-50%); touch-action: none; }

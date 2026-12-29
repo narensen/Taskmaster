@@ -17,6 +17,7 @@
   outline: none;
   animation: tm-talk-in var(--dur-mid) var(--ease-out);
 }
+.tm-talk::backdrop { background: transparent; }
 @keyframes tm-talk-in { from { opacity: 0; } }
 
 .tm-talk-close {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Grow } from "../motion/move";
 import { Check, ChevronDown, Search } from "lucide-react";
 
 export interface Choice {
@@ -159,6 +160,7 @@ export function Select({
       {open && (
         // A label around this would press the button again, so clicks stop here.
         <div ref={pop} popover="manual" className="tm-pick-list" onClick={(e) => e.preventDefault()}>
+          <Grow of={pop} by={0.12} small={0.86} />
           {long && (
             <div className="tm-pick-find">
               <Search size={14} strokeWidth={1.8} aria-hidden />

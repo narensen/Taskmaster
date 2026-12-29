@@ -26,6 +26,12 @@ test("the first job sorts a real folder without any AI, and one press puts it ba
     writeFileSync(join(dir, n), "x".repeat(900 * (i + 1)));
     utimesSync(join(dir, n), old, old);
   }
+  // The tests share one home, and another one may have talked to the bot already.
+  await page.route("**/api/computer/sessions", (r) => r.fulfill({ json: { sessions: [] } }));
+  await page.route("**/api/computer/first", async (r) => {
+    const answer = await r.fetch();
+    await r.fulfill({ response: answer, json: { ...(await answer.json()), fresh: true } });
+  });
   await open("/");
   const first = page.getByTestId("first-run");
   await expect(first).toContainText("Your Downloads folder has 11 loose files. Shall I sort them?");

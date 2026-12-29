@@ -1,5 +1,5 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Bell, CalendarClock, History, Plus, Search, Settings, X } from "lucide-react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Bell, CalendarClock, History, Plus, Search, Settings } from "lucide-react";
 import type { Bot } from "../api";
 import { typing } from "../keys";
 import { MOD } from "../desktop";
@@ -7,6 +7,7 @@ import { NeedsView } from "./needs/NeedsView";
 import { NewBotInline } from "./NewBotInline";
 import { PromisesView } from "./promises/PromisesView";
 import { BotMenuHost } from "./room/BotMenu";
+import { travel, useMarker, useShuffle, wave, way } from "./motion/move";
 import { RoomView } from "./room/RoomView";
 import { SettingsView } from "./settings/SettingsView";
 import { useAppearance } from "./store/appearance";
@@ -22,6 +23,7 @@ import {
 import { LivingMark } from "./ui/LivingMark";
 import { botMenuFrom } from "./ui/botMenuAt";
 import { CrashGuard } from "./ui/CrashGuard";
+import { Notices } from "./ui/Notices";
 import { Palette } from "./ui/Palette";
 import { skyFor } from "./world/sky";
 import "./shell.css";
@@ -143,6 +145,13 @@ const Rail = memo(function Rail({
   const needsCount = useStore(selectNeedsCount);
   const activePromises = useStore(selectActivePromisesCount);
 
+  const rail = useRef<HTMLElement>(null);
+  const mark = useRef<HTMLDivElement>(null);
+  const rows = useRef<HTMLElement>(null);
+  const order = bots.map((b) => b.id).join();
+  useMarker(rail, mark, `${activeView}/${activeBotId}/${addingBot}/${order}`);
+  useShuffle(rows, order, { from: [-18, 0], out: { transform: "translateX(-40px) scale(0.92)", opacity: 0 } });
+
   const openBot = useCallback(
     (id: string) => {
       onPick();
@@ -152,7 +161,8 @@ const Rail = memo(function Rail({
   );
 
   return (
-    <aside className="tm-rail" aria-label="Taskmaster navigation" data-testid="shell-rail">
+    <aside ref={rail} className="tm-rail" aria-label="Taskmaster navigation" data-testid="shell-rail">
+      <div ref={mark} className="tm-flow-mark" aria-hidden><i /></div>
       <div className="tm-rail-head">
         <button
           type="button"
@@ -201,7 +211,7 @@ const Rail = memo(function Rail({
         />
       )}
 
-      <nav className="tm-rail-bots" aria-label="Bots">
+      <nav ref={rows} className="tm-rail-bots" aria-label="Bots">
         {bots.map((bot) => (
           <RailBotRow
             key={bot.id}
@@ -225,7 +235,7 @@ const Rail = memo(function Rail({
           <Bell size={15} strokeWidth={1.7} aria-hidden />
           <span className="tm-rail-link-label">Needs you</span>
           {needsCount > 0 && (
-            <span className="tm-rail-count tm-tabular" data-testid="rail-needs-count">
+            <span key={needsCount} className="tm-rail-count tm-tabular" data-testid="rail-needs-count">
               {needsCount}
             </span>
           )}
@@ -274,10 +284,16 @@ const Rail = memo(function Rail({
 });
 
 /** The air behind everything. Two layers and one fade, so only the compositor works. */
-const SkyLayers = memo(function SkyLayers({ top, low }: { top: string; low: string }) {
+const SkyLayers = memo(function SkyLayers({ top, low, bot, accent }: { top: string; low: string; bot: string; accent: string }) {
   const [layers, setLayers] = useState([{ id: 0, top, low }]);
   const newest = layers[layers.length - 1]!;
   if (newest.top !== top || newest.low !== low) setLayers([newest, { id: newest.id + 1, top, low }]);
+  const drops = useRef<HTMLDivElement>(null);
+  const shown = useRef(bot);
+  useEffect(() => {
+    if (shown.current !== bot && drops.current) wave(drops.current, accent);
+    shown.current = bot;
+  }, [bot, accent]);
   return (
     <div className="tm-sky" aria-hidden>
       {layers.map((l, i) => (
@@ -288,6 +304,7 @@ const SkyLayers = memo(function SkyLayers({ top, low }: { top: string; low: stri
           onAnimationEnd={() => setLayers((all) => all.filter((x) => x.id >= l.id))}
         />
       ))}
+      <div ref={drops} />
     </div>
   );
 });
@@ -298,7 +315,6 @@ export function Shell() {
   const defaultBotId = useStore((s) => s.defaultBotId);
   const error = useStore((s) => s.error);
   const reconnecting = useStore((s) => s.reconnecting);
-  const notices = useStore((s) => s.notices);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [addingBot, setAddingBot] = useState(false);
@@ -376,7 +392,25 @@ export function Shell() {
   const lastRoom = useRef(DEFAULT_BOT_ID);
   if (activeBotId) lastRoom.current = activeBotId;
   const airBot = useStore((s) => s.bots.find((b) => b.id === lastRoom.current) ?? null);
-  const sky = skyFor(botPalette(airBot).accent, appearance.resolvedTheme);
+  const { accent } = botPalette(airBot);
+  const sky = skyFor(accent, appearance.resolvedTheme);
+
+  // A place further down the list comes from below, one further up from above.
+  const stage = useRef<HTMLElement>(null);
+  const railAt = useStore((s) => (activeBotId ? s.bots.findIndex((b) => b.id === activeBotId) : 1000 + ["needs", "promises", "history", "settings"].indexOf(loc.view)));
+  const railWas = useRef(railAt);
+  if (railWas.current !== railAt) {
+    way.dir = railAt > railWas.current ? 1 : -1;
+    railWas.current = railAt;
+  }
+  const viewWas = useRef(loc.view);
+  useLayoutEffect(() => {
+    if (viewWas.current === loc.view) return;
+    viewWas.current = loc.view;
+    // The pages do this in CSS, because their code may arrive a moment later than the press.
+    const room = stage.current?.querySelector(".tm-room");
+    if (room) travel(room, 0, way.dir * 54);
+  }, [loc.view]);
 
   // The desktop's own shortcut, or the app's icon, asks to talk: with the bot of the last room.
   const [talkAsked, setTalkAsked] = useState(false);
@@ -416,7 +450,7 @@ export function Shell() {
       style={{ "--sky-top": sky.top, "--sky-low": sky.low, "--paper": sky.paper } as React.CSSProperties}
       data-testid="next-shell"
     >
-      <SkyLayers top={sky.top} low={sky.low} />
+      <SkyLayers top={sky.top} low={sky.low} bot={lastRoom.current} accent={accent} />
       <BotMenuHost />
       <Rail
         activeBotId={activeBotId}
@@ -428,7 +462,7 @@ export function Shell() {
         onPick={pickFromRail}
       />
 
-      <main className="tm-stage" id="main-content">
+      <main ref={stage} className="tm-stage" style={{ "--way": way.dir } as React.CSSProperties} id="main-content">
         {reconnecting && (
           <div className="tm-reconnect-bar" role="status" aria-live="polite" data-testid="reconnecting-bar">
             Reconnecting…
@@ -493,23 +527,7 @@ export function Shell() {
         onNewBot={openNewBotFromPalette}
       />
 
-      {notices.length > 0 && (
-        <div className="tm-notices" role="status" aria-live="polite">
-          {notices.map((n) => (
-            <div key={n.id} className={`tm-toast ${n.tone === "error" ? "is-error" : ""}`}>
-              <span>{n.text}</span>
-              <button
-                type="button"
-                className="tm-icon-btn"
-                aria-label="Dismiss notice"
-                onClick={() => store.dismissNotice(n.id)}
-              >
-                <X size={13} aria-hidden />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      <Notices />
     </div>
   );
 }

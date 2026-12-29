@@ -3,7 +3,9 @@
 // past the top edge, hands release velocity into a critically damped spring,
 // and decides dismiss or settle from the projected resting position.
 
-import { useEffect, useRef, type RefObject } from "react";
+import { useLayoutEffect, useRef, type RefObject } from "react";
+import { stepBack, stepUp } from "./depth";
+import { touch } from "./feel";
 
 interface Sample {
   y: number;
@@ -34,14 +36,16 @@ export function useSheetDismiss(
   sheetRef: RefObject<HTMLElement | null>,
   veilRef: RefObject<HTMLElement | null>,
   onClose: () => void,
-  active = true,
-) {
+  /** The app behind it steps back as it comes up, and it comes up on the same spring it goes down on. */
+  deep = false,
+): () => void {
+  const away = useRef<() => void>(() => close.current());
   const close = useRef(onClose);
   close.current = onClose;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const sheet = sheetRef.current;
-    if (!active || !sheet) return;
+    if (!sheet) return;
     const veil = veilRef.current;
 
     let height = sheet.getBoundingClientRect().height || window.innerHeight * 0.8;
@@ -58,6 +62,7 @@ export function useSheetDismiss(
 
     const apply = (y: number) => {
       liveY = y;
+      if (deep) stepBack(sheet, Math.max(0, Math.min(1, 1 - y / height)));
       sheet.style.transform = `translate3d(0, ${y}px, 0)`;
       if (!veil) return;
       const progress = Math.max(0, Math.min(1, 1 - y / (height * 0.92)));
@@ -112,6 +117,8 @@ export function useSheetDismiss(
       }, 80);
     };
 
+    let leaving = false;
+    let ticked = false;
     const finish = () => {
       // Leave the sheet where the spring parked it; the effect cleanup clears
       // inline styles once React removes it, so it never flashes back to rest.
@@ -223,6 +230,11 @@ export function useSheetDismiss(
       // Pulling up past the resting position resists instead of tearing away.
       const y = raw < 0 ? -rubber(-raw, height) : Math.min(raw, height * 1.15);
       apply(y);
+      // One tick in the hand where letting go starts to mean closing, and where it stops.
+      if (y > height * DISMISS_FRACTION !== ticked) {
+        ticked = !ticked;
+        touch("tick");
+      }
       const now = e.timeStamp;
       samples.push({ y: e.clientY, t: now });
       while (samples.length > 2 && now - samples[0]!.t > 150) samples.shift();
@@ -237,6 +249,7 @@ export function useSheetDismiss(
       const v = cancelled ? 0 : velocityY(e.timeStamp);
       const projected = liveY + (cancelled ? 0 : project(v));
       const dismiss = !cancelled && projected > height * DISMISS_FRACTION;
+      leaving = dismiss;
       const target = dismiss ? height * 1.08 : 0;
       resetTracking();
       if (sheet!.hasPointerCapture?.(e.pointerId)) sheet!.releasePointerCapture(e.pointerId);
@@ -253,13 +266,24 @@ export function useSheetDismiss(
     }
 
     function onVeilClick(e: MouseEvent) {
-      if (e.target === veil && activeId === null) close.current();
+      if (e.target === veil && activeId === null) away.current();
     }
 
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && activeId === null) close.current();
+      if (e.key === "Escape" && activeId === null) away.current();
     }
 
+    away.current = () => {
+      if (leaving) return;
+      if (!deep || reducedMotion() || document.hidden) return finish();
+      leaving = true;
+      height = sheet.getBoundingClientRect().height || height;
+      settle(height * 1.08, 0, true);
+    };
+    if (deep && !reducedMotion() && !document.hidden) {
+      apply(height);
+      settle(0, 0, false);
+    } else if (deep) stepBack(sheet, 1);
     sheet.addEventListener("pointerdown", onPointerDown);
     veil?.addEventListener("click", onVeilClick);
     document.addEventListener("keydown", onKeyDown);
@@ -273,6 +297,8 @@ export function useSheetDismiss(
       swallow = null;
       swallowTimer = 0;
       clearInline();
+      if (deep) stepUp(sheet);
     };
-  }, [active, sheetRef, veilRef]);
+  }, [deep, sheetRef, veilRef]);
+  return useRef(() => away.current()).current;
 }

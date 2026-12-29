@@ -2,6 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 
 import { Bell, CalendarClock, History, Code2, MessageSquareText, Plus, Search, Send, Settings, SunMoon } from "lucide-react";
 import { api, type SaidHit } from "../../api";
 import { isMac } from "../../desktop";
+import { Grow } from "../motion/move";
 import { store, useStore } from "../store/clientStore";
 import { formatPosted } from "../store/humanize";
 import { go } from "../store/router";
@@ -205,6 +206,7 @@ function PaletteDialog({
     if (activeId) document.getElementById(`tm-palette-opt-${activeId}`)?.scrollIntoView({ block: "nearest" });
   }, [activeId]);
 
+  const card = useRef<HTMLDivElement>(null);
   return (
     <div
       className="tm-palette-backdrop"
@@ -213,7 +215,8 @@ function PaletteDialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="tm-palette" role="dialog" aria-modal="true" aria-label="Find">
+      <div ref={card} className="tm-palette" role="dialog" aria-modal="true" aria-label="Find">
+        <Grow of={card} by={0.2} small={0.8} dim={() => getComputedStyle(card.current!.parentElement!).backgroundColor} />
         <div className="tm-palette-head">
           <Search size={15} strokeWidth={1.7} aria-hidden />
           <input

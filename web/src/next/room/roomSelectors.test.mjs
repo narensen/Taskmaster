@@ -66,6 +66,7 @@ function makeState(overrides = {}) {
     windowForcedFor: {},
     takingOver: false,
     pendingPromptByBot: {},
+    pendingFilesByBot: {},
     busyAction: {},
     notices: [],
     ...overrides,

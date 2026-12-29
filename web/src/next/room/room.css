@@ -172,8 +172,6 @@
   padding: 10px 14px; background: var(--room-tint-strong); border-radius: 18px 18px 6px 18px; color: var(--ink);
 }
 .tm-user-text { white-space: pre-wrap; overflow-wrap: break-word; }
-.tm-user-files { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
-.tm-user-file { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-xs); color: var(--muted); }
 .tm-bot-turn { display: flex; flex-direction: column; gap: 10px; }
 .tm-notice-line { margin: 0; font-size: var(--text-sm); color: var(--muted); }
 
@@ -313,8 +311,6 @@ button.tm-checked:hover { color: var(--ink); }
 .tm-composer-dock { flex-shrink: 0; padding: 0 0 max(16px, env(safe-area-inset-bottom)); contain: layout style; }
 .tm-composer { display: flex; flex-direction: column; gap: 6px; }
 .tm-composer-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: var(--text-xs); color: var(--muted); }
-.tm-attached-item { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-secondary); }
-.tm-attached-item button { display: inline-flex; padding: 2px; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
 .tm-voice-note { color: var(--bot-accent-ink); }
 .tm-composer-box {
   background: var(--room-surface); border: 1px solid var(--rule-strong); border-radius: 20px;

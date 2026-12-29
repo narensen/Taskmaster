@@ -26,6 +26,7 @@ import { askedFor } from "./again";
 import { withoutYou } from "./away";
 import { CheckedFoot } from "./CheckedFoot";
 import { restWhenFar } from "./farTurns";
+import { SentFiles } from "./Files";
 import { LiveWork, StreamingReply } from "./LiveWork";
 import { RoutineForm } from "./RoutineForm";
 import { getSessionByIdMap, sameTurnSlice, selectTurnSlice, useRoomStore } from "./roomSelectors";
@@ -227,14 +228,7 @@ export const TurnItem = memo(function TurnItem({
       ) : (
         <div className="tm-user-turn">
           {turn?.attachments && turn.attachments.length > 0 && (
-            <div className="tm-user-files">
-              {turn.attachments.map((att) => (
-                <span key={att.id} className="tm-user-file">
-                  <FileText size={12} aria-hidden />
-                  <span>{att.filename}</span>
-                </span>
-              ))}
-            </div>
+            <SentFiles files={turn.attachments} />
           )}
           <div className="tm-user-text">{turn?.task ?? summary.task}</div>
         </div>

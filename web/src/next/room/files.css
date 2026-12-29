@@ -1,0 +1,84 @@
+/* Files on their way into a message, and in it. */
+.tm-files { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.tm-files.is-sent { margin: 0 -4px 8px; }
+.tm-files.is-sent > li { display: flex; min-width: 0; max-width: 100%; }
+
+.tm-file {
+  --kind: #8b8175;
+  position: relative; display: flex; align-items: center; gap: 10px; min-width: 0; width: 230px; max-width: 100%;
+  padding: 7px 6px 7px 8px; overflow: hidden; text-align: left; color: var(--ink);
+  background: var(--room-surface); border: 1px solid var(--rule); border-radius: 16px;
+}
+.tm-file[data-state="going"] { border-color: color-mix(in srgb, var(--bot-accent) 46%, transparent); }
+.tm-file[data-state="failed"] { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 7%, var(--room-surface)); }
+.tm-file[data-kind="picture"] { --kind: #3f8f8a; }
+.tm-file[data-kind="video"] { --kind: #7d5bb8; }
+.tm-file[data-kind="sound"] { --kind: #c2578b; }
+.tm-file[data-kind="sheet"] { --kind: #2f8f57; }
+.tm-file[data-kind="slides"] { --kind: #d8702a; }
+.tm-file[data-kind="pdf"] { --kind: #cf3f3a; }
+.tm-file[data-kind="text"] { --kind: #3d76c2; }
+.tm-file[data-kind="archive"] { --kind: #a67c2d; }
+.tm-file[data-kind="code"] { --kind: #56677d; }
+
+.tm-file-face { position: relative; flex: none; width: 38px; height: 46px; border-radius: 8px; }
+.tm-file-face img { display: block; width: 38px; height: 46px; object-fit: cover; border-radius: 8px; }
+.tm-file-sheet {
+  position: relative; display: flex; align-items: flex-end; justify-content: center; width: 38px; height: 46px; padding-bottom: 8px;
+  background: linear-gradient(color-mix(in oklab, var(--kind) 82%, #fff), var(--kind)); clip-path: polygon(0 0, 68% 0, 100% 26%, 100% 100%, 0 100%); border-radius: 8px;
+}
+.tm-file-sheet::before { content: ""; position: absolute; top: 0; right: 0; width: 32%; height: 26%; background: color-mix(in oklab, var(--kind) 45%, #fff); border-bottom-left-radius: 4px; }
+.tm-file-sheet b { font-size: 10.5px; font-weight: 700; line-height: 1; letter-spacing: 0.02em; color: #fff; }
+
+.tm-file-ghost, .tm-file-rise { position: absolute; inset: 0; border-radius: 8px; overflow: hidden; }
+.tm-file-ghost { opacity: 0.2; filter: grayscale(1); }
+.tm-file-rise, .tm-file-rise > span, .tm-file-edge { transition: transform 520ms var(--ease-out); }
+.tm-file-rise { transform: translateY(calc((1 - var(--part)) * 100%)); }
+.tm-file-rise > span { display: block; transform: translateY(calc((1 - var(--part)) * -100%)); }
+.tm-file[data-state="there"] :is(.tm-file-rise, .tm-file-rise > span) { transform: none; }
+.tm-file[data-state="there"] .tm-file-ghost, .tm-file[data-state="failed"] :is(.tm-file-rise, .tm-file-edge) { opacity: 0; }
+
+/* The line of light it rises through. */
+.tm-file-edge { position: absolute; inset: 0 -5px; transform: translateY(calc((1 - var(--part)) * 100%)); pointer-events: none; }
+.tm-file-edge i { position: absolute; inset: -2px 0 auto; height: 3px; border-radius: 2px; background: var(--bot-accent); box-shadow: 0 0 10px 2px color-mix(in srgb, var(--bot-accent) 62%, transparent); }
+.tm-file[data-state="there"] .tm-file-edge { opacity: 0; transition: opacity 200ms; }
+
+.tm-file-tick {
+  position: absolute; right: -5px; bottom: -4px; display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--bot-btn-bg); color: var(--bot-btn-ink); box-shadow: 0 0 0 2px var(--room-surface); opacity: 0; transform: scale(0.3);
+}
+.tm-file[data-state="there"] .tm-file-tick { opacity: 1; transform: none; }
+
+.tm-file-words { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tm-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); font-weight: 500; line-height: 19px; }
+.tm-file-line { font-size: var(--text-xs); line-height: 17px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.tm-file[data-state="failed"] .tm-file-line { color: var(--danger); }
+.tm-file-btn { flex: none; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer; }
+.tm-file-btn + .tm-file-btn { margin-left: -8px; }
+.tm-file-btn:hover { background: var(--surface-hover); color: var(--ink); }
+.tm-file-btn:disabled { opacity: 0.4; cursor: default; }
+
+.tm-file.is-sent { width: auto; min-width: 168px; max-width: 260px; padding-right: 14px; font: inherit; cursor: pointer; transition: border-color var(--dur-fast) var(--ease-out); }
+.tm-file.is-sent:hover { border-color: var(--bot-accent-ink); }
+
+.tm-composer[data-over] .tm-composer-box { border-color: var(--bot-accent-ink); background: color-mix(in srgb, var(--bot-accent) 9%, var(--room-surface)); }
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduced"]) .tm-files > .tm-file { animation: tm-file-in 340ms cubic-bezier(0.3, 1.35, 0.5, 1) backwards; }
+  :root:not([data-motion="reduced"]) .tm-file[data-state="going"] .tm-file-edge i { animation: tm-file-glow 900ms ease-in-out infinite alternate; }
+  :root:not([data-motion="reduced"]) .tm-files:not(.is-sent) .tm-file[data-state="there"] .tm-file-tick { animation: tm-file-tick 420ms cubic-bezier(0.3, 1.7, 0.5, 1); }
+  :root:not([data-motion="reduced"]) .tm-files:not(.is-sent) .tm-file[data-state="there"] .tm-file-face { animation: tm-file-land 460ms var(--ease-out); }
+  /* A shine in the bot's colour runs over the card once it is there. */
+  .tm-files:not(.is-sent) .tm-file::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 90px; pointer-events: none; transform: translateX(-110px) skewX(-18deg); background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--bot-accent) 30%, transparent), transparent); }
+  :root:not([data-motion="reduced"]) .tm-files:not(.is-sent) .tm-file[data-state="there"]::after { animation: tm-file-shine 720ms ease-out; }
+  /* From the message box up into the message. */
+  :root:not([data-motion="reduced"]) .tm-file.is-sent[data-fresh] { animation: tm-file-sent 440ms cubic-bezier(0.22, 1.2, 0.4, 1) backwards; }
+  :root:not([data-motion="reduced"]) li:nth-child(2) > .tm-file.is-sent { animation-delay: 50ms; }
+  :root:not([data-motion="reduced"]) li:nth-child(3) > .tm-file.is-sent { animation-delay: 100ms; }
+}
+@keyframes tm-file-in { from { opacity: 0; transform: translateY(14px) scale(0.92); } }
+@keyframes tm-file-glow { from { opacity: 0.55; } to { opacity: 1; } }
+@keyframes tm-file-tick { from { opacity: 0; transform: scale(0.2) rotate(-40deg); } }
+@keyframes tm-file-land { 35% { transform: translateY(-5px) rotate(-3deg) scale(1.06); } }
+@keyframes tm-file-shine { to { transform: translateX(270px) skewX(-18deg); } }
+@keyframes tm-file-sent { from { opacity: 0; transform: translateY(56px) scale(0.9); } }

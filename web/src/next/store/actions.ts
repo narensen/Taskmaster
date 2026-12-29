@@ -54,6 +54,7 @@ export class NextStore extends StoreCore {
       this.setState((prev) => ({
         ...prev,
         pendingPromptByBot: { ...prev.pendingPromptByBot, [id]: text },
+        pendingFilesByBot: { ...prev.pendingFilesByBot, [id]: attachmentIds },
       }));
     }
     try {
@@ -80,6 +81,7 @@ export class NextStore extends StoreCore {
         this.setState((prev) => ({
           ...prev,
           pendingPromptByBot: { ...prev.pendingPromptByBot, [id]: null },
+          pendingFilesByBot: { ...prev.pendingFilesByBot, [id]: undefined },
         }));
       }
     }

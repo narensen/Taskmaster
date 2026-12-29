@@ -104,6 +104,7 @@ const INITIAL_STATE: StoreState = {
   windowForcedFor: {},
   takingOver: false,
   pendingPromptByBot: {},
+  pendingFilesByBot: {},
   queuedMessages: [],
   busyAction: {},
   notices: [],

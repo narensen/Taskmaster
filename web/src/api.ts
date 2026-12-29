@@ -2904,8 +2904,28 @@ export const api = {
     call<{ ok: boolean; bot: Bot }>("POST", `/api/bots/${enc(id)}/reset`, {}),
   deleteBot: (id: string) =>
     call<{ ok: boolean; id: string }>("POST", `/api/bots/${enc(id)}/delete`, {}),
-  uploadComputerFile: (body: { name: string; data_base64: string }) =>
-    call<DocArtifact>("POST", "/api/computer/files", body),
+  /** `onPart` hears how much has left, from 0 to 1. Only XMLHttpRequest can tell. */
+  uploadComputerFile: (body: { name: string; data_base64: string }, onPart?: (part: number) => void) =>
+    new Promise<DocArtifact>((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      x.open("POST", `${server()}/api/computer/files`);
+      const bearer = token();
+      if (bearer) x.setRequestHeader("authorization", `Bearer ${bearer}`);
+      x.setRequestHeader("content-type", "application/json");
+      x.upload.onprogress = (e) => { if (e.lengthComputable) onPart?.(e.loaded / e.total); };
+      x.onerror = () => {
+        void checkReachability();
+        reject(new ApiError(0, "The file did not reach Taskmaster. Try again."));
+      };
+      x.onload = () => {
+        let data: (DocArtifact & { error?: string }) | null = null;
+        try { data = JSON.parse(x.responseText); } catch { /* No answer to read. The status says enough. */ }
+        if (x.status >= 200 && x.status < 300 && data) return resolve(data);
+        if (x.status === 401 && bearer) setToken(null);
+        reject(new ApiError(x.status, data?.error ?? "The file could not be saved. Try again.", data));
+      };
+      x.send(JSON.stringify(body));
+    }),
   /** A folder on the computer the daemon runs on. `recent:` lists the files used lately. */
   browse: (path: string, hidden = false) =>
     call<BrowseFolder>("GET", `/api/computer/browse?path=${enc(path)}&hidden=${hidden}`),

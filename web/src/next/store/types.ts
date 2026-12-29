@@ -112,6 +112,8 @@ export interface StoreState {
   windowForcedFor: Record<string, string>;
   takingOver: boolean;
   pendingPromptByBot: Record<string, string | null>;
+  /** The files that go with it. */
+  pendingFilesByBot: Record<string, string[] | undefined>;
   queuedMessages: QueuedMessage[];
   busyAction: Record<string, boolean>;
   notices: StoreNotice[];

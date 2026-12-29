@@ -1,12 +1,12 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { ArrowUp, ChevronUp, Mic, MicOff, Moon, Paperclip, Square, X } from "lucide-react";
-import { api, type BrowseEntry, type DocArtifact } from "../../api";
+import { ArrowUp, ChevronUp, Mic, MicOff, Moon, Paperclip, Square } from "lucide-react";
+import type { BrowseEntry } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
 import { store, useStore } from "../store/clientStore";
 import { filesAreHere } from "../ui/filesHere";
+import { FileCards, MAX_FILE_BYTES, useFiles } from "./Files";
 
 const FilePicker = lazy(() => import("../ui/FilePicker").then((m) => ({ default: m.FilePicker })));
-const MAX_FILE_BYTES = 25 * 1024 * 1024;
 
 const DRAFT_PREFIX = "taskmaster.next.draft.v1:";
 const DRAFT_SAVE_DEBOUNCE_MS = 300;
@@ -32,7 +32,6 @@ function writeSavedDraft(botId: string, value: string): void {
 }
 
 const ComposerBar = memo(function ComposerBar({
-  uploading,
   isRunning,
   runningSessionId,
   voicePhase,
@@ -43,7 +42,6 @@ const ComposerBar = memo(function ComposerBar({
   onToggleVoice,
   onStop,
 }: {
-  uploading: boolean;
   isRunning: boolean;
   runningSessionId: string | null;
   voicePhase: VoicePhase;
@@ -62,7 +60,7 @@ const ComposerBar = memo(function ComposerBar({
           className="tm-icon-btn"
           aria-label="Attach file"
           data-tip="Attach file"
-          disabled={uploading || isRunning}
+          disabled={isRunning}
           onClick={onPickFile}
         >
           <Paperclip size={16} strokeWidth={1.7} aria-hidden />
@@ -153,8 +151,8 @@ export const Composer = memo(function Composer({
 }) {
   const [draft, setDraft] = useState(() => readSavedDraft(botId));
   const [sending, setSending] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [attached, setAttached] = useState<DocArtifact[]>([]);
+  const { files, addFiles, addPicked, retryFile, dropFile, landed, settle } = useFiles();
+  const [over, setOver] = useState(false);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
   const [interim, setInterim] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
@@ -258,47 +256,22 @@ export const Composer = memo(function Composer({
     return vc;
   };
 
-  const uploadFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    setUploading(true);
-    try {
-      for (const file of Array.from(files)) {
-        if (file.size > MAX_FILE_BYTES) {
-          store.pushNotice(`${file.name} is over the 25 MB limit.`, "error");
-          continue;
-        }
-        const b64 = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const raw = String(reader.result ?? "");
-            const idx = raw.indexOf(",");
-            resolve(idx >= 0 ? raw.slice(idx + 1) : raw);
-          };
-          reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
-          reader.readAsDataURL(file);
-        });
-        const uploaded = await api.uploadComputerFile({ name: file.name, data_base64: b64 });
-        setAttached((prev) => [...prev.filter((d) => d.id !== uploaded.id), uploaded]);
-      }
-    } catch (err) {
-      store.pushNotice(err instanceof Error ? err.message : "Could not attach file.", "error");
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
-    }
-  };
-
   const submit = async () => {
-    const text = draft.trim();
-    if (!text || sending) return;
+    if (!draft.trim() || sending) return;
     setSending(true);
-    const ids = attached.map((d) => d.id);
+    // The message goes when its files are there, and never without one of them.
+    const ids = files.length ? await landed() : [];
+    const text = (files.length ? draftRef.current : draft).trim();
+    if (!ids || !text || botIdRef.current !== botId) {
+      settle(false);
+      return setSending(false);
+    }
     setDraft("");
     writeSavedDraft(botId, "");
     const ok = await store.sendMessage(botId, text, ids);
     // The box stays open while a message goes out, so keep what was written or added meanwhile.
-    if (ok) setAttached((now) => now.filter((d) => !ids.includes(d.id)));
-    else {
+    settle(ok);
+    if (!ok) {
       const here = botIdRef.current === botId;
       const since = (here ? draftRef.current : readSavedDraft(botId)).trim();
       const back = since ? `${text}\n${since}` : text;
@@ -340,19 +313,10 @@ export const Composer = memo(function Composer({
     if (filesAreHere()) setPicking(true);
     else fileRef.current?.click();
   }, []);
-  const attachPicked = useCallback(async (files: BrowseEntry[]) => {
+  const attachPicked = useCallback((files: BrowseEntry[]) => {
     closePicker();
-    setUploading(true);
-    for (const file of files) {
-      try {
-        const doc = await api.pickComputerFile(file.path);
-        setAttached((prev) => [...prev.filter((d) => d.id !== doc.id), doc]);
-      } catch (err) {
-        store.pushNotice(err instanceof Error ? err.message : `Could not attach ${file.name}.`, "error");
-      }
-    }
-    setUploading(false);
-  }, [closePicker]);
+    addPicked(files);
+  }, [closePicker, addPicked]);
 
   const voicePhaseRef = useRef(voicePhase);
   voicePhaseRef.current = voicePhase;
@@ -379,21 +343,27 @@ export const Composer = memo(function Composer({
   const canSend = !sending && draft.trim().length > 0;
 
   return (
-    <form className="tm-composer" onSubmit={onFormSubmit} data-testid="room-composer">
-      {(attached.length > 0 || voicePhase !== "idle" || interim) && (
+    <form
+      className="tm-composer"
+      data-over={over || undefined}
+      onSubmit={onFormSubmit}
+      onDragOver={(e) => {
+        if (isRunning || !e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        setOver(true);
+      }}
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false); }}
+      onDrop={(e) => {
+        setOver(false);
+        if (isRunning || !e.dataTransfer.files.length) return;
+        e.preventDefault();
+        addFiles(e.dataTransfer.files);
+      }}
+      data-testid="room-composer"
+    >
+      <FileCards files={files} onRetry={retryFile} onDrop={dropFile} waiting={sending} />
+      {(voicePhase !== "idle" || interim) && (
         <div className="tm-composer-strip">
-          {attached.map((doc) => (
-            <span key={doc.id} className="tm-attached-item">
-              <span>{doc.filename}</span>
-              <button
-                type="button"
-                aria-label={`Remove ${doc.filename}`}
-                onClick={() => setAttached((prev) => prev.filter((d) => d.id !== doc.id))}
-              >
-                <X size={12} aria-hidden />
-              </button>
-            </span>
-          ))}
           {voicePhase === "listening" && <span className="tm-voice-note">Listening… {interim}</span>}
           {voicePhase === "processing" && <span className="tm-voice-note">Transcribing…</span>}
         </div>
@@ -414,14 +384,18 @@ export const Composer = memo(function Composer({
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
+          onPaste={(e) => {
+            if (isRunning || !e.clipboardData.files.length) return;
+            e.preventDefault();
+            addFiles(e.clipboardData.files);
+          }}
           aria-label={isRunning ? `Add to what ${botName} is doing` : `Message ${botName}`}
           placeholder={isRunning ? `Add something while ${botName} works…` : afk ? "What should be done when you’re back?" : `Message ${botName}…`}
           data-testid="composer-input"
         />
 
-        <input ref={fileRef} type="file" multiple hidden onChange={(e) => void uploadFiles(e.target.files)} />
+        <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} />
         <ComposerBar
-          uploading={uploading}
           isRunning={isRunning}
           runningSessionId={runningSessionId}
           voicePhase={voicePhase}
@@ -435,7 +409,7 @@ export const Composer = memo(function Composer({
       </div>
       {picking && (
         <Suspense fallback={null}>
-          <FilePicker title="Attach files" action="Attach" multiple maxBytes={MAX_FILE_BYTES} onPick={(files) => void attachPicked(files)} onClose={closePicker} onSystem={systemPicker} />
+          <FilePicker title="Attach files" action="Attach" multiple maxBytes={MAX_FILE_BYTES} onPick={attachPicked} onClose={closePicker} onSystem={systemPicker} />
         </Suspense>
       )}
     </form>

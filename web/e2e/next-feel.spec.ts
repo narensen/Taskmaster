@@ -186,8 +186,8 @@ test("files are chosen in the app's own window and attached", async ({ openFixtu
   await expect(win.getByTestId("file-picker-take")).toHaveText("Attach 2 files");
   await win.getByTestId("file-picker-take").click();
   await expect(win).toHaveCount(0);
-  await expect(page.locator(".tm-attached-item")).toHaveText(["budget.xlsx", "plan.pdf"]);
-  expect(picked).toEqual(["/home/alex/Documents/budget.xlsx", "/home/alex/Documents/plan.pdf"]);
+  await expect(page.locator(".tm-file-name")).toHaveText(["budget.xlsx", "plan.pdf"]);
+  await expect.poll(() => picked).toEqual(["/home/alex/Documents/budget.xlsx", "/home/alex/Documents/plan.pdf"]);
 
   // It opens again where it was, and Escape closes it without choosing.
   await page.getByRole("button", { name: "Attach file" }).click();
@@ -195,6 +195,53 @@ test("files are chosen in the app's own window and attached", async ({ openFixtu
   await page.keyboard.press("Escape");
   await expect(win).toHaveCount(0);
   await expect(page.getByTestId("composer-input")).toBeFocused();
+});
+
+test("a dropped file is seen arriving, the message waits for it, and it stands in the message", async ({ openFixture, page }) => {
+  await longRoom(page, ["a"]);
+  let arrive = () => {};
+  const there = new Promise<void>((done) => { arrive = done; });
+  let tries = 0;
+  await page.route("**/api/computer/files", async (r) => {
+    const { name } = r.request().postDataJSON() as { name: string };
+    if (name === "notes.txt" && ++tries === 1) return r.fulfill({ status: 500, json: { error: "The disk is full." } });
+    if (name === "plan.pdf") await there;
+    return r.fulfill({ json: { id: `doc-${name}`, filename: name, kind: "file", title: name, size_bytes: 2048, created_at: 1 } });
+  });
+  const sent: string[][] = [];
+  await page.route("**/api/computer/sessions", (r) => {
+    if (r.request().method() !== "POST") return r.fallback();
+    sent.push(r.request().postDataJSON().attachments);
+    return new Promise<void>((done) => setTimeout(() => done(r.fulfill({ status: 400, json: { error: "Not now." } })), 900));
+  });
+  await openFixture("/");
+  const drop = (names: string[]) => page.locator(".tm-composer").evaluate((el, all) => {
+    const data = new DataTransfer();
+    for (const n of all) data.items.add(new File(["x".repeat(2048)], n));
+    el.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }));
+  }, names);
+  await drop(["notes.txt", "plan.pdf"]);
+  const cards = page.getByTestId("attached-file");
+  await expect(cards.nth(0)).toContainText("The disk is full.");
+  await expect(cards.nth(1).getByRole("progressbar", { name: "Adding plan.pdf" })).toBeVisible();
+
+  // Sent while one is on its way and one failed: nothing goes, and nothing is lost.
+  await page.getByTestId("composer-input").fill("Read both");
+  await page.getByRole("button", { name: "Add notes.txt again" }).click();
+  await page.keyboard.press("Tab");
+  await page.getByTestId("composer-input").press("Enter");
+  await page.waitForTimeout(300);
+  expect(sent).toEqual([]);
+  arrive();
+  await expect(page.getByTestId("pending-turn").locator(".tm-file-name")).toHaveText(["notes.txt", "plan.pdf"]);
+  await expect(cards).toHaveCount(0);
+  expect(sent).toEqual([["doc-notes.txt", "doc-plan.pdf"]]);
+
+  // The message was refused, so the words and the files are back.
+  await expect(cards).toHaveCount(2);
+  await expect(page.getByTestId("composer-input")).toHaveValue("Read both");
+  await page.getByRole("button", { name: "Remove plan.pdf" }).click();
+  await expect(cards).toHaveCount(1);
 });
 
 test("words appear while they are still being said, and quiet is never sent", async ({ openFixture, page }) => {

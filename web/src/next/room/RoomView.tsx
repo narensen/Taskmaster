@@ -8,6 +8,7 @@ import { go } from "../store/router";
 import { CardAsk, HandoffAsk } from "../ui/AskView";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { LiveWindow } from "../window/LiveWindow";
+import { SentFiles } from "./Files";
 import { LiveScreenClient } from "../window/screenStream";
 import { BotMenu } from "./BotMenu";
 import { Composer } from "./Composer";
@@ -135,6 +136,7 @@ export function RoomView({
   const loadingOlder = useStore(useCallback((s) => Boolean(s.loadingOlderByBot[botId]), [botId]));
   const pages = useStore(useCallback((s) => s.pagesByBot[botId] ?? EMPTY_PAGES, [botId]));
   const pendingPrompt = useStore(useCallback((s) => s.pendingPromptByBot[botId] ?? null, [botId]));
+  const pendingFiles = useStore(useCallback((s) => s.pendingFilesByBot[botId], [botId]));
 
   const turnList = useRoomStore(
     useCallback((s) => selectRoomTurnList(s, botId), [botId]),
@@ -629,6 +631,7 @@ export function RoomView({
                 {pendingPrompt && (
                   <div className="tm-turn is-active" data-testid="pending-turn">
                     <div className="tm-user-turn">
+                      <SentFiles ids={pendingFiles} />
                       <div className="tm-user-text">{pendingPrompt}</div>
                     </div>
                     <div className="tm-bot-turn">
@@ -640,6 +643,7 @@ export function RoomView({
                 {queuedMessages.map((q) => (
                   <div key={q.id} className="tm-turn is-active" data-testid="queued-turn">
                     <div className="tm-user-turn">
+                      <SentFiles ids={q.attachmentIds} />
                       <div className="tm-user-text">{q.text}</div>
                     </div>
                     <div className="tm-bot-turn">

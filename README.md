@@ -37,7 +37,9 @@ The island is not decoration. It only shows what is true:
 
 All of it is also there in words, for screen readers and for anyone who turns the 3D off.
 
-**Taskmaster** is always there. Add others with **+**: say in a sentence what the bot is for, then pick its shape and colour. Right-click a bot in the list for its settings.
+**Taskmaster** is always there. Add others with **+**: say in a sentence what the bot is for, then pick its shape and colour. Right-click a bot in the list for its settings, or to **give it to a friend** as a link. The friend presses **+** and pastes it. Your chats, memory and sign-ins are not in the link.
+
+The first time you open it, Taskmaster looks at your Downloads folder and offers to sort it. That needs no account and no AI, and one press puts every file back.
 
 ### What to use them for
 
@@ -54,7 +56,11 @@ All of it is also there in words, for screen readers and for anyone who turns th
 - **Your engines, one picked for each bot.** Claude Code, Codex, Grok Build, Antigravity, OpenCode, OpenRouter, or local models through Ollama, LM Studio and vLLM. Give a bot a backup for when its engine reaches a limit. A local bot stays local unless you choose a cloud backup.
 - **A computer of its own.** On Linux a bot can work on a separate virtual desktop with its own browser, while you keep using your screen. You can watch its window live. This is off until you turn on computer use.
 - **The yes is in the code, not in the prompt.** Paying and deleting always ask. Sending asks unless you dictated or were already shown those words. The check sits at the button itself, whichever way the bot tries to press it.
+- **Your own screen too, if you ask.** On GNOME a bot can use the screen in front of you. **Settings → Advanced → Your screen** has a switch that skips GNOME's permission question. Paying and deleting still ask.
 - **"Done" is checked.** What a job touched is looked at again without asking a model, and marked confirmed, missing or unclear.
+- **History, with Undo.** Everything the bots did, with the files each job changed. Put back one file or a whole job, for 30 days. A file you changed since stays as it is. What a command changed cannot be undone, and the page says so.
+- **Show it once.** Do something the way you always do and the bot writes down the steps. You read and correct them, then it does the job for you, also with other values. It sees the names of buttons and fields, takes no pictures, and never reads passwords.
+- **Measured, not promised.** 50 everyday jobs on throwaway files and a test website, each judged by what is really there afterwards: **49 of 50** on 29 December 2026 with Antigravity, half of them in under 21 seconds. The jobs and how to run them are in [bench/](bench/README.md).
 - **It learns from corrections.** Say it once and the bot keeps it for next time. The lesson is shown where it was learned, with **Forget** beside it.
 - **Work you can repeat.** Finished work offers **Do it again** and **Make it a routine**.
 - **Talk that stays open.** Speak over a bot to stop its voice. Keep talking while it works: it answers, passes it on to the job, or does it next. Speech is turned into text on your computer.
@@ -84,7 +90,7 @@ Turn on **Settings → Devices → Reach this computer from anywhere** and scan 
 - **Far away:** straight when the networks allow it, else through a relay that cannot read it.
 - **Your computer does the work,** so it has to be on and awake. Wi-Fi, Tailscale and your own Supabase project also still work.
 
-The app is built from source for now: see [mobile/README.md](mobile/README.md).
+The APK is in the [latest release](https://github.com/narensen/Taskmaster/releases/latest). To build it yourself, see [mobile/README.md](mobile/README.md).
 
 ---
 

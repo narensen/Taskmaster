@@ -31,3 +31,25 @@ What one sample of each can and cannot say:
   Taskmaster rows. One run is not enough to make it the default, so it stays off.
 
 Run them again with `scripts/bench.sh` (see the comment at its top).
+
+# Everyday jobs
+
+`everyday/run.py` gives a bot 50 ordinary jobs (files, tables, documents, pictures, web pages,
+reminders), each in a throwaway home with its own daemon and a small local website. A job counts
+only when the files, the site or the reminders are right afterwards, not when the bot says so.
+
+    cargo build --release -p tm-daemon --bins
+    python3 bench/everyday/run.py --daemon target/release/tm-daemon --engine agy --workers 3
+
+| Day | Engine | Done | False claims | Median |
+| --- | --- | --- | --- | --- |
+| 2026-12-29, first run | `agy` | 41 of 50 | 2 | 30.5 s |
+| 2026-12-29, after the fixes | `agy` | 49 of 50 | 0 | 20.5 s |
+
+- Seven of the first nine failures had one cause in Taskmaster: with computer use off, a bot was
+  told that it could only read files. Another sent a form 51 times through curl's redirects.
+- The jobs were used to find those faults, so the second number shows that the faults are gone.
+  It is not a promise for jobs that are not in the list. One run each; a model varies.
+- The one left is a download that never finishes. The bot stopped and said so, was told to try
+  again by the script, and ran out of its 240 seconds.
+- One engine was measured. The others can differ.

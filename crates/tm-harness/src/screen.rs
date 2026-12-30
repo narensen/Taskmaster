@@ -5,11 +5,13 @@
 //! and in display, and the alternate screen. Colours and every other control sequence are
 //! dropped. Lines are kept up to a limit, oldest first out.
 
+use std::collections::VecDeque;
+
 const KEEP_LINES: usize = 2000;
 
 #[derive(Debug, Clone)]
 pub struct Screen {
-    lines: Vec<Vec<char>>,
+    lines: VecDeque<Vec<char>>,
     row: usize,
     col: usize,
     /// Rows of the visible screen, for absolute cursor positions.
@@ -18,13 +20,13 @@ pub struct Screen {
     /// Bytes of a control sequence or a UTF-8 character not yet complete.
     pending: Vec<u8>,
     /// The main screen's lines while a program uses the alternate one.
-    saved: Option<(Vec<Vec<char>>, usize, usize)>,
+    saved: Option<(VecDeque<Vec<char>>, usize, usize)>,
 }
 
 impl Screen {
     pub fn new(height: u16, width: u16) -> Screen {
         Screen {
-            lines: vec![Vec::new()],
+            lines: VecDeque::from([Vec::new()]),
             row: 0,
             col: 0,
             height: height.max(1) as usize,
@@ -35,8 +37,16 @@ impl Screen {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut data = std::mem::take(&mut self.pending);
-        data.extend_from_slice(bytes);
+        if self.pending.is_empty() {
+            self.feed_slice(bytes);
+        } else {
+            let mut data = std::mem::take(&mut self.pending);
+            data.extend_from_slice(bytes);
+            self.feed_slice(&data);
+        }
+    }
+
+    fn feed_slice(&mut self, data: &[u8]) {
         let mut i = 0;
         while i < data.len() {
             let b = data[i];
@@ -84,18 +94,41 @@ impl Screen {
 
     /// Every line, trailing spaces and trailing empty lines removed.
     pub fn text(&self) -> String {
-        let mut lines: Vec<String> = self.lines.iter().map(|line| line.iter().collect::<String>().trim_end().to_string()).collect();
-        while lines.last().is_some_and(|line| line.is_empty()) {
-            lines.pop();
-        }
-        lines.join("\n")
+        let end = self.trimmed_line_count();
+        self.format_range(0, end)
     }
 
     /// The last `n` lines of [`Screen::text`].
     pub fn tail(&self, n: usize) -> String {
-        let text = self.text();
-        let lines: Vec<&str> = text.lines().collect();
-        lines[lines.len().saturating_sub(n)..].join("\n")
+        if n == 0 {
+            return String::new();
+        }
+        let end = self.trimmed_line_count();
+        let start = end.saturating_sub(n);
+        self.format_range(start, end)
+    }
+
+    fn trimmed_line_count(&self) -> usize {
+        let mut end = self.lines.len();
+        while end > 0 && self.lines[end - 1].iter().all(|c| c.is_whitespace()) {
+            end -= 1;
+        }
+        end
+    }
+
+    fn format_range(&self, start: usize, end: usize) -> String {
+        let mut out = String::new();
+        for (idx, line) in self.lines.range(start..end).enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let mut line_end = line.len();
+            while line_end > 0 && line[line_end - 1].is_whitespace() {
+                line_end -= 1;
+            }
+            out.extend(line[..line_end].iter().copied());
+        }
+        out
     }
 
     fn put(&mut self, ch: char) {
@@ -118,12 +151,11 @@ impl Screen {
         self.row += 1;
         self.col = 0;
         if self.row >= self.lines.len() {
-            self.lines.push(Vec::new());
+            self.lines.push_back(Vec::new());
         }
-        if self.lines.len() > KEEP_LINES {
-            let drop = self.lines.len() - KEEP_LINES;
-            self.lines.drain(..drop);
-            self.row -= drop;
+        while self.lines.len() > KEEP_LINES {
+            self.lines.pop_front();
+            self.row = self.row.saturating_sub(1);
         }
     }
 
@@ -134,7 +166,7 @@ impl Screen {
 
     fn goto_row(&mut self, row: usize) {
         while self.lines.len() <= row {
-            self.lines.push(Vec::new());
+            self.lines.push_back(Vec::new());
         }
         self.row = row;
     }
@@ -218,21 +250,21 @@ impl Screen {
                 }
                 1 => {
                     let (top, row) = (self.top(), self.row);
-                    for line in &mut self.lines[top..row] {
+                    for line in self.lines.range_mut(top..row) {
                         line.clear();
                     }
                 }
                 _ => {
                     let top = self.top();
                     self.lines.truncate(top);
-                    self.lines.push(Vec::new());
+                    self.lines.push_back(Vec::new());
                     self.row = self.lines.len() - 1;
                     self.col = 0;
                 }
             },
             b'h' | b'l' if private && nums.iter().any(|v| matches!(v, 1049 | 1047 | 47)) => {
                 if op == b'h' && self.saved.is_none() {
-                    let saved = std::mem::replace(&mut self.lines, vec![Vec::new()]);
+                    let saved = std::mem::replace(&mut self.lines, VecDeque::from([Vec::new()]));
                     self.saved = Some((saved, self.row, self.col));
                     self.row = 0;
                     self.col = 0;

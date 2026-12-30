@@ -1,6 +1,6 @@
 import { Select, type Choice } from "../ui/Select";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ChevronDown, ExternalLink, RefreshCw, Square } from "lucide-react";
+import { AlertCircle, Check, ChevronDown, ExternalLink, Loader2, RefreshCw, Square } from "lucide-react";
 import {
   api,
   followJob,
@@ -114,27 +114,50 @@ function formatLimitSentence(usage?: ProviderUsageEntry): string | null {
   return null;
 }
 
-function SignInJobPanel({
+function setupJobTitle(engineName: string, job: SetupJob): string {
+  if (job.action === "install") {
+    if (job.state === "running") return `Installing ${engineName}…`;
+    if (job.state === "done") return `${engineName} is installed.`;
+    if (job.state === "cancelled") return "Install stopped.";
+    return "Install didn’t finish.";
+  }
+  if (job.action === "update") {
+    if (job.state === "running") return `Updating ${engineName}…`;
+    if (job.state === "done") return `${engineName} updated.`;
+    if (job.state === "cancelled") return "Update stopped.";
+    return "Update didn’t finish.";
+  }
+  if (job.state === "running") return `Signing in to ${engineName}…`;
+  if (job.state === "done") return `Signed in to ${engineName}.`;
+  if (job.state === "cancelled") return "Sign-in stopped.";
+  return "Sign-in did not finish.";
+}
+
+function SetupJobPanel({
   engineName,
   initialJob,
   onDone,
+  onCheck,
   onClose,
+  onRetry,
 }: {
   engineName: string;
   initialJob: SetupJob;
-  onDone: () => void;
+  onDone: (job: SetupJob) => void;
+  onCheck?: () => void;
   onClose: () => void;
+  onRetry?: () => void;
 }) {
   const [job, setJob] = useState<SetupJob>(initialJob);
   const [reply, setReply] = useState("");
   const [sending, setSending] = useState(false);
-  const settledRef = useRef(false);
+  const settledJobIdRef = useRef<string | null>(initialJob.state !== "running" ? initialJob.id : null);
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
 
   useEffect(() => {
     setJob(initialJob);
-    settledRef.current = initialJob.state !== "running";
+    settledJobIdRef.current = initialJob.state !== "running" ? initialJob.id : null;
   }, [initialJob]);
 
   const jobId = job.id;
@@ -146,13 +169,19 @@ function SignInJobPanel({
       jobId,
       (next) => {
         setJob(next);
-        if (next.state !== "running" && !settledRef.current) {
-          settledRef.current = true;
-          onDoneRef.current();
+        if (next.state !== "running" && settledJobIdRef.current !== next.id) {
+          settledJobIdRef.current = next.id;
+          onDoneRef.current(next);
         }
       },
       () => {
-        void api.job(jobId).then(setJob).catch(() => undefined);
+        void api.job(jobId).then((next) => {
+          setJob(next);
+          if (next.state !== "running" && settledJobIdRef.current !== next.id) {
+            settledJobIdRef.current = next.id;
+            onDoneRef.current(next);
+          }
+        }).catch(() => undefined);
       },
     );
   }, [jobId, isRunning]);
@@ -171,26 +200,23 @@ function SignInJobPanel({
     }
   };
 
+  const showSteps = (job.action === "install" || job.action === "update") && job.steps.length > 0;
+  const canRetry = (job.state === "failed" || job.state === "cancelled") && Boolean(onRetry);
+
   return (
     <div className="tm-settings-panel" data-testid={`engine-job-${job.target}`}>
       <div className="tm-setting-row-top">
         <div className="tm-setting-copy">
-          <div className="tm-setting-label">
-            {job.state === "running"
-              ? `Signing in to ${engineName}…`
-              : job.state === "done"
-                ? `Signed in to ${engineName}.`
-                : job.state === "cancelled"
-                  ? "Sign-in stopped."
-                  : "Sign-in did not finish."}
-          </div>
+          <div className="tm-setting-label">{setupJobTitle(engineName, job)}</div>
         </div>
         <div className="tm-setting-actions">
           {job.state === "running" ? (
             <>
-              <button type="button" className="tm-btn-text" onClick={onDone}>
-                Check sign-in
-              </button>
+              {job.action === "login" && onCheck && (
+                <button type="button" className="tm-btn-text" onClick={onCheck}>
+                  Check sign-in
+                </button>
+              )}
               <button
                 type="button"
                 className="tm-btn-text"
@@ -201,12 +227,40 @@ function SignInJobPanel({
               </button>
             </>
           ) : (
-            <button type="button" className="tm-btn-text" onClick={onClose}>
-              Hide
-            </button>
+            <>
+              {canRetry && (
+                <button type="button" className="tm-btn-subtle" onClick={onRetry}>
+                  Try again
+                </button>
+              )}
+              <button type="button" className="tm-btn-text" onClick={onClose}>
+                Hide
+              </button>
+            </>
           )}
         </div>
       </div>
+
+      {showSteps && (
+        <ol className="tm-setup-steps">
+          {job.steps.map((s, idx) => (
+            <li key={`${idx}-${s.label}`} className={`tm-setup-step is-${s.state}`}>
+              <span className="tm-setup-step-icon" aria-hidden>
+                {s.state === "done" ? (
+                  <Check size={13} strokeWidth={2.2} />
+                ) : s.state === "running" ? (
+                  <Loader2 size={13} className="tm-spin" />
+                ) : s.state === "failed" ? (
+                  <AlertCircle size={13} />
+                ) : (
+                  <span className="tm-setup-step-dot" />
+                )}
+              </span>
+              <span>{s.label}</span>
+            </li>
+          ))}
+        </ol>
+      )}
 
       {job.state === "running" && (job.prompt.code || job.prompt.url) && (
         <div className="tm-settings-sub">
@@ -241,6 +295,8 @@ function SignInJobPanel({
         </div>
       )}
 
+      {job.state === "failed" && job.error && <p className="tm-setting-desc">{job.error}</p>}
+
       {job.output && <pre className="tm-settings-pre">{job.output}</pre>}
 
       {job.state === "running" && job.accepts_input && (
@@ -266,14 +322,157 @@ function SignInJobPanel({
   );
 }
 
+function formatRuntimeName(id: string): string {
+  const lower = id.trim().toLowerCase();
+  if (lower === "node" || lower === "nodejs") return "Node.js";
+  if (lower === "python" || lower === "python3") return "Python";
+  if (lower === "git") return "Git";
+  return id;
+}
+
+function missingEngineDescription(entry: EngineEntry): string | null {
+  if (entry.id === "ollama") return "Free, private AI that runs on this computer";
+  if (entry.id === "lmstudio") return "Desktop app for running local models";
+  if (entry.id === "vllm") return "High-speed local model server";
+  const missing = entry.status?.missing_runtimes?.filter(Boolean) ?? [];
+  if (missing.length > 0) {
+    return `Includes automatic setup of ${missing.map(formatRuntimeName).join(", ")}`;
+  }
+  return null;
+}
+
+function MissingEngineRow({
+  entry,
+  onInstalled,
+}: {
+  entry: EngineEntry;
+  onInstalled: (entry: EngineEntry) => void;
+}) {
+  const [job, setJob] = useState<SetupJob | null>(entry.activeJob ?? null);
+  const [showJob, setShowJob] = useState<boolean>(entry.activeJob?.state === "running");
+  const [starting, setStarting] = useState(false);
+  const [rowError, setRowError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (entry.activeJob) {
+      setJob(entry.activeJob);
+      if (entry.activeJob.state === "running") {
+        setShowJob(true);
+      }
+    }
+  }, [entry.activeJob]);
+
+  const cmd = entry.catalog?.install?.trim() || "";
+  const isPlainHint = entry.local && cmd.includes("Start ");
+  const desc = missingEngineDescription(entry);
+  const isRunning = job?.state === "running";
+
+  const startInstall = async () => {
+    if (starting || isRunning) return;
+    setStarting(true);
+    setRowError(null);
+    try {
+      const started = await api.startProviderJob(entry.id, "install");
+      setJob(started);
+      setShowJob(true);
+      if (started.state === "done") {
+        onInstalled(entry);
+      }
+    } catch {
+      setRowError(`Couldn’t start installing ${entry.name}. Check your connection and try again.`);
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  return (
+    <div className="tm-setting-row-block" data-testid={`engine-missing-${entry.id}`}>
+      <div className="tm-setting-row-top">
+        <div className="tm-setting-copy">
+          <div className="tm-setting-label">
+            <ProviderLogo id={entry.id} size={15} />
+            <span>{entry.name}</span>
+          </div>
+          {desc && <p className="tm-setting-desc">{desc}</p>}
+        </div>
+        <div className="tm-setting-actions">
+          {entry.canInstall && (
+            <button
+              type="button"
+              className="tm-btn-accent"
+              disabled={starting || isRunning}
+              onClick={() => void startInstall()}
+              data-testid={`engine-install-${entry.id}`}
+            >
+              {starting ? "Starting…" : isRunning ? "Installing…" : "Install"}
+            </button>
+          )}
+          {entry.id === "lmstudio" && (
+            <a
+              className="tm-btn-subtle"
+              href="https://lmstudio.ai"
+              target="_blank"
+              rel="noreferrer noopener"
+            >
+              <ExternalLink size={13} aria-hidden />
+              <span>Download LM Studio</span>
+            </a>
+          )}
+        </div>
+      </div>
+
+      {rowError && <SectionError message={rowError} />}
+
+      {showJob && job && (
+        <SetupJobPanel
+          engineName={entry.name}
+          initialJob={job}
+          onDone={(finished) => {
+            if (finished.state === "done") {
+              onInstalled(entry);
+            }
+          }}
+          onClose={() => setShowJob(false)}
+          onRetry={() => void startInstall()}
+        />
+      )}
+
+      {cmd ? (
+        isPlainHint ? (
+          !desc && <p className="tm-setting-desc">{cmd}</p>
+        ) : (
+          <div className="tm-settings-cmd-line">
+            <code className="tm-settings-code">{cmd}</code>
+            <CopyAction
+              text={cmd}
+              label="Copy command"
+              ariaLabel={`Copy command for ${entry.name}`}
+              onCopied={() => store.pushNotice(`${entry.name} command copied.`)}
+              testId={`engine-copy-${entry.id}`}
+            />
+          </div>
+        )
+      ) : !entry.canInstall && !desc ? (
+        <p className="tm-setting-desc">
+          {entry.local
+            ? "Start this local server on this computer, then check again."
+            : "No install command reported for this engine."}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function InstalledEngineRow({
   entry,
   computerSettings,
+  justInstalled,
   onSavedSettings,
   onReload,
 }: {
   entry: EngineEntry;
   computerSettings: ComputerSettings | null;
+  justInstalled?: boolean;
   onSavedSettings: (next: ComputerSettings) => void;
   onReload: () => void;
 }) {
@@ -288,7 +487,7 @@ function InstalledEngineRow({
     : null;
   const defaultModelLabel = savedModelName || catalogDefault?.name || catalogDefault?.id || null;
 
-  const [panel, setPanel] = useState<"none" | "model" | "key" | "login">("none");
+  const [panel, setPanel] = useState<"none" | "model" | "key" | "job">("none");
   const [selectedModel, setSelectedModel] = useState(savedModelId || catalogDefault?.id || "");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [job, setJob] = useState<SetupJob | null>(entry.activeJob ?? null);
@@ -302,12 +501,13 @@ function InstalledEngineRow({
   useEffect(() => {
     if (entry.activeJob) {
       setJob(entry.activeJob);
-      if (entry.activeJob.state === "running") setPanel("login");
+      if (entry.activeJob.state === "running") setPanel("job");
     }
   }, [entry.activeJob]);
 
   const limitSentence = formatLimitSentence(entry.usage);
   const needsSignIn = !entry.local && (signedIn === false || (isApiKeyEngine && signedIn !== true));
+  const hasUpdate = !entry.local && entry.status?.update_available === true;
   const chosenModelObj = models.find((m) => m.id === selectedModel);
   const chosenChatOnly = isChatOnlyModel(chosenModelObj);
 
@@ -322,9 +522,27 @@ function InstalledEngineRow({
     try {
       const started = await api.startProviderJob(entry.id, "login");
       setJob(started);
-      setPanel("login");
+      setPanel("job");
     } catch {
       setRowError(`Couldn’t start sign-in for ${entry.name}. Check your connection and try again.`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startUpdate = async () => {
+    setBusy(true);
+    setRowError(null);
+    try {
+      const started = await api.startProviderJob(entry.id, "update");
+      setJob(started);
+      setPanel("job");
+      if (started.state === "done") {
+        store.pushNotice(`${entry.name} updated.`);
+        onReload();
+      }
+    } catch {
+      setRowError(`Couldn’t start updating ${entry.name}. Check your connection and try again.`);
     } finally {
       setBusy(false);
     }
@@ -404,12 +622,28 @@ function InstalledEngineRow({
               {limitSentence}
             </p>
           )}
+          {justInstalled && needsSignIn && (
+            <p className="tm-setting-meta">
+              Just installed — sign in to finish setting up {entry.name}.
+            </p>
+          )}
           {entry.catalog?.error && !models.length && (
             <p className="tm-setting-desc">Couldn’t read the model list for this engine.</p>
           )}
         </div>
 
         <div className="tm-setting-actions">
+          {hasUpdate && (
+            <button
+              type="button"
+              className="tm-btn-subtle"
+              disabled={busy || job?.state === "running"}
+              onClick={() => void startUpdate()}
+              data-testid={`engine-update-${entry.id}`}
+            >
+              {job?.action === "update" && job.state === "running" ? "Updating…" : "Update"}
+            </button>
+          )}
           {needsSignIn ? (
             <button
               type="button"
@@ -519,12 +753,19 @@ function InstalledEngineRow({
         </form>
       )}
 
-      {panel === "login" && job && (
-        <SignInJobPanel
+      {panel === "job" && job && (
+        <SetupJobPanel
           engineName={entry.name}
           initialJob={job}
-          onDone={onReload}
+          onCheck={onReload}
+          onDone={(finished) => {
+            if (finished.state === "done" && finished.action === "update") {
+              store.pushNotice(`${entry.name} updated.`);
+            }
+            onReload();
+          }}
           onClose={() => setPanel("none")}
+          onRetry={() => void (job.action === "update" ? startUpdate() : startSignIn())}
         />
       )}
     </div>
@@ -684,6 +925,7 @@ export function EnginesSection() {
   const [jobs, setJobs] = useState<SetupJob[]>([]);
   const [usageList, setUsageList] = useState<ProviderUsageEntry[]>([]);
   const [computerSettings, setComputerSettings] = useState<ComputerSettings | null>(null);
+  const [justInstalledId, setJustInstalledId] = useState<string | null>(null);
   const loadGenRef = useRef(0);
 
   const highlightedBotId = useMemo(() => {
@@ -832,7 +1074,7 @@ export function EnginesSection() {
         {installed.length === 0 ? (
           <SectionEmpty
             title="No AI engines are installed yet."
-            detail="Copy an install command below to add one to this computer."
+            detail="Click Install on any engine below to set it up automatically."
             testId="engines-none-installed"
           />
         ) : (
@@ -842,6 +1084,7 @@ export function EnginesSection() {
                 key={entry.id}
                 entry={entry}
                 computerSettings={computerSettings}
+                justInstalled={justInstalledId === entry.id}
                 onSavedSettings={setComputerSettings}
                 onReload={() => load(true)}
               />
@@ -878,44 +1121,21 @@ export function EnginesSection() {
       {notInstalled.length > 0 && (
         <SettingSubsection
           title="Not installed"
-          description="Run an engine’s install or start command in a terminal, then check again."
+          description="Install an engine with one click. Taskmaster downloads and sets it up for you."
           testId="engines-not-installed"
         >
           <div className="tm-setting-group">
-            {notInstalled.map((entry) => {
-              const cmd = entry.catalog?.install?.trim() || "";
-              const isPlainHint = entry.local && cmd.includes("Start ");
-              return (
-                <div key={entry.id} className="tm-setting-row-block" data-testid={`engine-missing-${entry.id}`}>
-                  <div className="tm-setting-label">
-                    <ProviderLogo id={entry.id} size={15} />
-                    <span>{entry.name}</span>
-                  </div>
-                  {cmd ? (
-                    isPlainHint ? (
-                      <p className="tm-setting-desc">{cmd}</p>
-                    ) : (
-                      <div className="tm-settings-cmd-line">
-                        <code className="tm-settings-code">{cmd}</code>
-                        <CopyAction
-                          text={cmd}
-                          label="Copy command"
-                          ariaLabel={`Copy command for ${entry.name}`}
-                          onCopied={() => store.pushNotice(`${entry.name} command copied.`)}
-                          testId={`engine-copy-${entry.id}`}
-                        />
-                      </div>
-                    )
-                  ) : (
-                    <p className="tm-setting-desc">
-                      {entry.local
-                        ? "Start this local server on this computer, then check again."
-                        : "No install command reported for this engine."}
-                    </p>
-                  )}
-                </div>
-              );
-            })}
+            {notInstalled.map((entry) => (
+              <MissingEngineRow
+                key={entry.id}
+                entry={entry}
+                onInstalled={(doneEntry) => {
+                  store.pushNotice(`${doneEntry.name} installed.`);
+                  setJustInstalledId(doneEntry.id);
+                  load(true);
+                }}
+              />
+            ))}
           </div>
         </SettingSubsection>
       )}

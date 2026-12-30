@@ -108,9 +108,12 @@ pub struct Launch<'a> {
     pub existing_token: Option<&'a str>,
 }
 
+/// Loopback HTTP timeout for local daemon health and token checks.
+const LOOPBACK_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Check whether `url` answers `/api/health` with `{"ok": true}`.
-fn health_ok(url: &str) -> bool {
-    let Ok(resp) = ureq::get(&format!("{url}/api/health")).timeout(Duration::from_secs(2)).call() else {
+pub fn health_ok(url: &str) -> bool {
+    let Ok(resp) = ureq::get(&format!("{url}/api/health")).timeout(LOOPBACK_TIMEOUT).call() else {
         return false;
     };
     if resp.status() != 200 {
@@ -124,9 +127,9 @@ fn token_matches(url: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
-    ureq::get(&format!("{url}/api/runs"))
+    ureq::get(&format!("{url}/api/devices"))
         .set("authorization", &format!("Bearer {token}"))
-        .timeout(Duration::from_secs(2))
+        .timeout(LOOPBACK_TIMEOUT)
         .call()
         .is_ok_and(|resp| resp.status() == 200)
 }
@@ -397,8 +400,8 @@ mod tests {
                         let req = String::from_utf8_lossy(&buf[..n]);
                         let (status, body) = if req.starts_with("GET /api/health ") {
                             ("200 OK", r#"{"ok":true}"#)
-                        } else if req.starts_with("GET /api/runs ") && req.to_ascii_lowercase().contains("authorization: bearer secret-token") {
-                            ("200 OK", r#"[]"#)
+                        } else if req.starts_with("GET /api/devices ") && req.to_ascii_lowercase().contains("authorization: bearer secret-token") {
+                            ("200 OK", r#"{"devices":[]}"#)
                         } else {
                             ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
                         };

@@ -102,7 +102,6 @@ export function ComputerScreen({
   const [typed, setTyped] = useState("");
   const [previewLayout, setPreviewLayout] = useState({ width: 0, height: 0 });
   const [frameAt, setFrameAt] = useState(0);
-  const [imageVersion, setImageVersion] = useState(0);
   const [imageSize, setImageSize] = useState<{ width: number; height: number } | null>(null);
   const [takeoverPendingFor, setTakeoverPendingFor] = useState<string | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -229,7 +228,6 @@ export function ComputerScreen({
           setScreenShot({ ...frame, source: targetSource });
           frameAtRef.current = requested;
           setFrameAt(requested);
-          setImageVersion(n => n + 1);
           setImageSize(null);
           setArmed(false);
         } else {
@@ -1029,7 +1027,6 @@ export function ComputerScreen({
                 onLayout={({ nativeEvent: { layout: { width, height } } }) => setPreviewLayout({ width, height })}
               >
                 <Image
-                  key={imageVersion}
                   source={{ uri: screenUri }}
                   fadeDuration={0}
                   onLoad={({ nativeEvent: { source: { width, height } } }) => {

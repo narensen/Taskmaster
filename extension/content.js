@@ -37,15 +37,15 @@
   }
 
   function isVisible(el) {
-    if (!el || !el.getBoundingClientRect) return false;
+    if (!el || !el.getBoundingClientRect) return { visible: false, rect: null };
     const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
     if (style) {
       if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-        return false;
+        return { visible: false, rect: null };
       }
     }
     const rect = el.getBoundingClientRect();
-    return rect.width >= 2 && rect.height >= 2;
+    return { visible: rect.width >= 2 && rect.height >= 2, rect };
   }
 
   function collectRoots(rootDoc) {
@@ -137,7 +137,7 @@
     return tag;
   }
 
-  function detectChallenge(doc) {
+  function detectChallenge(doc, cachedBodyText) {
     try {
       const iframes = Array.from(doc.querySelectorAll("iframe"));
       for (const f of iframes) {
@@ -153,7 +153,8 @@
           return { detected: true, kind: "turnstile", detail: "Cloudflare verification widget detected" };
         }
       }
-      const bodyText = normalizeText(doc.body?.innerText || "").toLowerCase().slice(0, 4000);
+      const rawBody = cachedBodyText !== undefined ? cachedBodyText : (doc.body?.innerText || "");
+      const bodyText = normalizeText(rawBody).toLowerCase().slice(0, 4000);
       if (
         bodyText.includes("verify you are human") ||
         bodyText.includes("checking your browser before accessing") ||
@@ -162,7 +163,7 @@
         return { detected: true, kind: "anti_bot", detail: "Human verification prompt detected" };
       }
       const otpInput = doc.querySelector("input[autocomplete='one-time-code']");
-      if (otpInput && isVisible(otpInput)) {
+      if (otpInput && isVisible(otpInput).visible) {
         return { detected: true, kind: "two_factor", detail: "One-time verification code input detected" };
       }
     } catch {
@@ -202,66 +203,73 @@
   }
 
   function flashHighlight(el, actionText) {
-    try {
-      const doc = el.ownerDocument;
-      const rect = el.getBoundingClientRect();
-      const left = Math.max(2, rect.left - 4);
-      const top = Math.max(2, rect.top - 4);
-      const width = Math.max(12, rect.width + 8);
-      const height = Math.max(12, rect.height + 8);
+    const schedule =
+      typeof globalScope.requestAnimationFrame === "function"
+        ? globalScope.requestAnimationFrame.bind(globalScope)
+        : (fn) => setTimeout(fn, 0);
+    schedule(() => {
+      try {
+        if (!el || !el.isConnected) return;
+        const doc = el.ownerDocument;
+        const rect = el.getBoundingClientRect();
+        const left = Math.max(2, rect.left - 4);
+        const top = Math.max(2, rect.top - 4);
+        const width = Math.max(12, rect.width + 8);
+        const height = Math.max(12, rect.height + 8);
 
-      const ring = doc.createElement("div");
-      ring.setAttribute("data-tm-ext-highlight", "1");
-      ring.style.cssText = [
-        "position:fixed",
-        `left:${left}px`,
-        `top:${top}px`,
-        `width:${width}px`,
-        `height:${height}px`,
-        "border:1.5px solid #f4f4f6",
-        "box-shadow:0 0 0 1px rgba(10,10,12,0.9), 0 0 18px rgba(255,255,255,0.16)",
-        "border-radius:6px",
-        "pointer-events:none",
-        "z-index:2147483647",
-        "transition:opacity 260ms ease, transform 220ms ease",
-      ].join(";");
-      doc.documentElement.appendChild(ring);
-
-      let tagEl = null;
-      const label = normalizeText(actionText || "");
-      if (label) {
-        tagEl = doc.createElement("div");
-        tagEl.setAttribute("data-tm-ext-highlight", "1");
-        tagEl.textContent = label.slice(0, 48);
-        const tagTop = top >= 28 ? top - 24 : top + height + 6;
-        tagEl.style.cssText = [
+        const ring = doc.createElement("div");
+        ring.setAttribute("data-tm-ext-highlight", "1");
+        ring.style.cssText = [
           "position:fixed",
           `left:${left}px`,
-          `top:${tagTop}px`,
-          "padding:2px 8px",
-          "background:#0c0c0e",
-          "color:#f4f4f6",
-          "border:1px solid rgba(255,255,255,0.24)",
-          "border-radius:5px",
-          "font:500 11px/1.35 system-ui,-apple-system,sans-serif",
+          `top:${top}px`,
+          `width:${width}px`,
+          `height:${height}px`,
+          "border:1.5px solid #f4f4f6",
+          "box-shadow:0 0 0 1px rgba(10,10,12,0.9), 0 0 18px rgba(255,255,255,0.16)",
+          "border-radius:6px",
           "pointer-events:none",
           "z-index:2147483647",
-          "transition:opacity 260ms ease",
+          "transition:opacity 260ms ease, transform 220ms ease",
         ].join(";");
-        doc.documentElement.appendChild(tagEl);
-      }
+        doc.documentElement.appendChild(ring);
 
-      setTimeout(() => {
-        ring.style.opacity = "0";
-        if (tagEl) tagEl.style.opacity = "0";
-      }, 620);
-      setTimeout(() => {
-        ring.remove();
-        if (tagEl) tagEl.remove();
-      }, 920);
-    } catch {
-      // Ignore overlay errors on restricted documents.
-    }
+        let tagEl = null;
+        const label = normalizeText(actionText || "");
+        if (label) {
+          tagEl = doc.createElement("div");
+          tagEl.setAttribute("data-tm-ext-highlight", "1");
+          tagEl.textContent = label.slice(0, 48);
+          const tagTop = top >= 28 ? top - 24 : top + height + 6;
+          tagEl.style.cssText = [
+            "position:fixed",
+            `left:${left}px`,
+            `top:${tagTop}px`,
+            "padding:2px 8px",
+            "background:#0c0c0e",
+            "color:#f4f4f6",
+            "border:1px solid rgba(255,255,255,0.24)",
+            "border-radius:5px",
+            "font:500 11px/1.35 system-ui,-apple-system,sans-serif",
+            "pointer-events:none",
+            "z-index:2147483647",
+            "transition:opacity 260ms ease",
+          ].join(";");
+          doc.documentElement.appendChild(tagEl);
+        }
+
+        setTimeout(() => {
+          ring.style.opacity = "0";
+          if (tagEl) tagEl.style.opacity = "0";
+        }, 620);
+        setTimeout(() => {
+          ring.remove();
+          if (tagEl) tagEl.remove();
+        }, 920);
+      } catch {
+        // Ignore overlay errors on restricted documents.
+      }
+    });
   }
 
   function snapshotDom(options = {}) {
@@ -285,7 +293,9 @@
         continue;
       }
       for (const el of candidates) {
-        if (seen.has(el) || !isVisible(el)) continue;
+        if (seen.has(el)) continue;
+        const vis = isVisible(el);
+        if (!vis.visible) continue;
         seen.add(el);
         const label = labelFor(el);
         const tag = (el.tagName || "").toLowerCase();
@@ -306,7 +316,7 @@
           if (!hay.includes(filter)) continue;
         }
 
-        const rect = el.getBoundingClientRect();
+        const rect = vis.rect;
         const cx = rect.left + offsetX + rect.width / 2;
         const cy = rect.top + offsetY + rect.height / 2;
         if (cy < -300 || cy > vh + 2400) continue;
@@ -339,7 +349,8 @@
       if (elements.length >= maxElements) break;
     }
 
-    const challenge = detectChallenge(document);
+    const normalizedBodyText = normalizeText(document.body?.innerText || "");
+    const challenge = detectChallenge(document, normalizedBodyText);
     return {
       url: String(globalScope.location?.href || ""),
       title: String(document.title || ""),
@@ -347,7 +358,7 @@
       scroll_y: Math.round(globalScope.scrollY || 0),
       element_count: elements.length,
       elements,
-      page_text: includeText ? normalizeText(document.body?.innerText || "").slice(0, maxTextChars) : undefined,
+      page_text: includeText ? normalizedBodyText.slice(0, maxTextChars) : undefined,
       challenge_detected: challenge,
     };
   }
@@ -358,12 +369,21 @@
       const ref = lastElementRefs.get(idx);
       if (ref && ref.isConnected) return ref;
     }
+    let cachedRoots = null;
+    const getRoots = () => (cachedRoots || (cachedRoots = collectRoots(document)));
+
     const selector = normalizeText(options.selector || "");
     if (selector) {
-      for (const { root } of collectRoots(document)) {
+      try {
+        const direct = document.querySelector(selector);
+        if (direct && isVisible(direct).visible) return direct;
+      } catch {
+        // Ignore malformed selector.
+      }
+      for (const { root } of getRoots().slice(1)) {
         try {
           const found = root.querySelector(selector);
-          if (found && isVisible(found)) return found;
+          if (found && isVisible(found).visible) return found;
         } catch {
           // Ignore malformed selector in a subroot.
         }
@@ -373,19 +393,20 @@
     const named = inputsOnly ? options.label || options.placeholder : options.text || options.label || options.placeholder;
     const needle = normalizeText(named || "").toLowerCase();
     if (needle) {
+      const query = inputsOnly
+        ? "input,textarea,select,[contenteditable='true'],[role='textbox'],[role='searchbox']"
+        : INTERACTIVE_SELECTOR;
       let best = null;
       let bestScore = 0;
-      for (const { root } of collectRoots(document)) {
+      const scanRoot = (root) => {
         let candidates = [];
         try {
-          candidates = root.querySelectorAll(
-            inputsOnly ? "input,textarea,select,[contenteditable='true'],[role='textbox'],[role='searchbox']" : INTERACTIVE_SELECTOR
-          );
+          candidates = root.querySelectorAll(query);
         } catch {
-          continue;
+          return;
         }
         for (const el of candidates) {
-          if (!isVisible(el)) continue;
+          if (!isVisible(el).visible) continue;
           const lbl = labelFor(el).toLowerCase();
           if (!lbl) continue;
           let score = 0;
@@ -395,7 +416,15 @@
           if (score > bestScore) {
             bestScore = score;
             best = el;
+            if (bestScore === 3) return;
           }
+        }
+      };
+      scanRoot(document);
+      if (bestScore < 3) {
+        for (const { root } of getRoots().slice(1)) {
+          scanRoot(root);
+          if (bestScore === 3) break;
         }
       }
       if (best) return best;
@@ -414,7 +443,6 @@
       // Ignore if unsupported.
     }
     const elLabel = labelFor(el);
-    flashHighlight(el, elLabel ? `Click · ${elLabel}` : "Click");
     el.focus?.();
     const opts = { bubbles: true, cancelable: true, view: el.ownerDocument?.defaultView || globalScope };
     const Pointer = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
@@ -423,6 +451,8 @@
     el.dispatchEvent(new Pointer("pointerup", opts));
     el.dispatchEvent(new MouseEvent("mouseup", opts));
     el.click();
+    const challenge = detectChallenge(document);
+    flashHighlight(el, elLabel ? `Click · ${elLabel}` : "Click");
     return {
       ok: true,
       clicked: {
@@ -431,7 +461,7 @@
         selector: buildSelector(el),
       },
       url: String(globalScope.location?.href || ""),
-      challenge_detected: detectChallenge(document),
+      challenge_detected: challenge,
     };
   }
 
@@ -575,7 +605,6 @@
       // Ignore.
     }
     const elLabel = labelFor(el);
-    flashHighlight(el, elLabel ? `Type · ${elLabel}` : "Type");
     el.focus?.();
 
     const tag = (el.tagName || "").toLowerCase();
@@ -602,6 +631,9 @@
     // Enter in a text box is only a new line unless the page says otherwise. Submit was asked for.
     if (submit && !strike(el, "Enter") && el.form?.requestSubmit) el.form.requestSubmit();
 
+    const challenge = detectChallenge(document);
+    flashHighlight(el, elLabel ? `Type · ${elLabel}` : "Type");
+
     return {
       ok: true,
       filled: {
@@ -611,7 +643,7 @@
         submitted: submit,
       },
       url: String(globalScope.location?.href || ""),
-      challenge_detected: detectChallenge(document),
+      challenge_detected: challenge,
     };
   }
 
@@ -788,7 +820,7 @@
       const seen = new Set();
       const links = [];
       for (const a of (root || document).querySelectorAll("a[href]")) {
-        if (!isVisible(a)) continue;
+        if (!isVisible(a).visible) continue;
         const href = a.href || a.getAttribute("href") || "";
         if (!href || seen.has(href)) continue;
         seen.add(href);
@@ -801,7 +833,7 @@
     if (mode === "tables") {
       const tables = [];
       for (const tbl of (root || document).querySelectorAll("table")) {
-        if (!isVisible(tbl)) continue;
+        if (!isVisible(tbl).visible) continue;
         const rows = Array.from(tbl.querySelectorAll("tr")).slice(0, 60).map((tr) =>
           Array.from(tr.querySelectorAll("th,td")).map((cell) => normalizeText(cell.innerText || cell.textContent))
         );
@@ -824,6 +856,67 @@
       text,
       challenge_detected: challenge,
     };
+  }
+
+  function waitForText(options = {}) {
+    const rawText = typeof options === "string" ? options : (options.text ?? options.needle ?? "");
+    const needle = String(rawText).trim().toLowerCase();
+    const timeoutMs = Math.min(Math.max(Number(options?.timeout_ms ?? options?.timeoutMs ?? 5000), 200), 15000);
+    if (!needle) {
+      return Promise.resolve({ ok: true, settled: true, url: String(globalScope.location?.href || "") });
+    }
+    const check = () => {
+      const body = document.body;
+      if (!body) return false;
+      // Zero-reflow pre-check on textContent before confirming with a single innerText layout pass.
+      if (!String(body.textContent || "").toLowerCase().includes(needle)) return false;
+      return normalizeText(body.innerText || "").toLowerCase().includes(needle);
+    };
+    const buildFound = () => {
+      const bodyText = normalizeText(document.body?.innerText || "");
+      return {
+        ok: true,
+        matched_text: rawText,
+        url: String(globalScope.location?.href || ""),
+        challenge_detected: detectChallenge(document, bodyText),
+      };
+    };
+    if (check()) {
+      return Promise.resolve(buildFound());
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      let debounceTimer = null;
+      let observer = null;
+      let pollTimer = null;
+      const finish = (result) => {
+        if (done) return;
+        done = true;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        if (pollTimer) clearInterval(pollTimer);
+        clearTimeout(timeoutTimer);
+        if (observer) observer.disconnect();
+        resolve(result);
+      };
+      const runCheck = () => {
+        debounceTimer = null;
+        if (!done && check()) finish(buildFound());
+      };
+      const timeoutTimer = setTimeout(() => {
+        if (check()) finish(buildFound());
+        else finish({ ok: false, matched_text: rawText, timed_out: true });
+      }, timeoutMs);
+      const target = document.body || document.documentElement;
+      if (target && typeof MutationObserver === "function") {
+        observer = new MutationObserver(() => {
+          if (done || debounceTimer) return;
+          debounceTimer = setTimeout(runCheck, 150);
+        });
+        observer.observe(target, { childList: true, subtree: true, characterData: true });
+      } else {
+        pollTimer = setInterval(runCheck, 150);
+      }
+    });
   }
 
   // Skydive-style global double-Escape kill switch in active Chrome tabs.
@@ -857,6 +950,7 @@
     readReceipt,
     scrollPage,
     readPage,
+    waitForText,
     detectChallenge,
     annotateElement: (options = {}) => {
       const el = locateElement(options, false);

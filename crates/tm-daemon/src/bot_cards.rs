@@ -123,6 +123,7 @@ struct CardsDisk {
 pub struct BotCardsStore {
     path: Option<PathBuf>,
     cards: Mutex<Vec<Card>>,
+    persist_lock: Mutex<()>,
     rev: AtomicU64,
 }
 
@@ -145,6 +146,7 @@ impl BotCardsStore {
         Self {
             path,
             cards: Mutex::new(cards),
+            persist_lock: Mutex::new(()),
             rev: AtomicU64::new(1),
         }
     }
@@ -157,10 +159,11 @@ impl BotCardsStore {
         Self::open(Some(path))
     }
 
-    fn persist_locked(&self, list: &[Card]) {
+    fn persist_snapshot(&self, list: Vec<Card>) {
         self.rev.fetch_add(1, Ordering::Release);
         if let Some(ref path) = self.path {
-            write_json_atomic(path, &CardsDisk { cards: list.to_vec() });
+            let _io = self.persist_lock.lock().unwrap();
+            write_json_atomic(path, &CardsDisk { cards: list });
         }
     }
 
@@ -228,8 +231,10 @@ impl BotCardsStore {
                 closed += 1;
             }
         }
-        if closed > 0 {
-            self.persist_locked(&guard);
+        let snapshot = (closed > 0).then(|| guard.clone());
+        drop(guard);
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
         closed
     }
@@ -300,7 +305,9 @@ impl BotCardsStore {
                 false
             });
         }
-        self.persist_locked(&guard);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.persist_snapshot(snapshot);
         card
     }
 
@@ -341,7 +348,9 @@ impl BotCardsStore {
                     transcript: None,
                 });
                 let out = card.clone();
-                self.persist_locked(&guard);
+                let snapshot = guard.clone();
+                drop(guard);
+                self.persist_snapshot(snapshot);
                 return Ok(out);
             }
             if req.skipped || action == "discard" || action == "cancel" {
@@ -361,7 +370,9 @@ impl BotCardsStore {
                     transcript: None,
                 });
                 let out = card.clone();
-                self.persist_locked(&guard);
+                let snapshot = guard.clone();
+                drop(guard);
+                self.persist_snapshot(snapshot);
                 return Ok(out);
             }
             bail!("draft cards cannot be sent via `answer`; use `POST /api/bots/{bot_id}/cards/{card_id}/send`");
@@ -389,7 +400,9 @@ impl BotCardsStore {
             "action": (!action.is_empty()).then_some(action),
         }));
         let out = card.clone();
-        self.persist_locked(&guard);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.persist_snapshot(snapshot);
         Ok(out)
     }
 
@@ -432,7 +445,9 @@ impl BotCardsStore {
                 text: preview,
                 transcript: None,
             });
-            self.persist_locked(&guard);
+            let snapshot = guard.clone();
+            drop(guard);
+            self.persist_snapshot(snapshot);
             bail!("Sending needs a tap on the card or verified voice");
         }
 
@@ -459,23 +474,34 @@ impl BotCardsStore {
                     text: preview,
                     transcript: (!transcript.is_empty()).then(|| transcript.to_string()),
                 });
-                self.persist_locked(&guard);
+                let snapshot = guard.clone();
+                drop(guard);
+                self.persist_snapshot(snapshot);
                 bail!("Sending needs a tap on the card");
             }
         }
         card.status = "sending".into();
         let out = card.clone();
-        self.persist_locked(&guard);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.persist_snapshot(snapshot);
         Ok(out)
     }
 
     pub fn cancel_draft_sending(&self, bot_id: &str, card_id: &str) {
-        let mut guard = self.cards.lock().unwrap();
-        if let Some(card) = guard.iter_mut().find(|c| c.id == card_id && c.bot_id == bot_id)
-            && card.status == "sending"
-        {
-            card.status = "open".into();
-            self.persist_locked(&guard);
+        let snapshot = {
+            let mut guard = self.cards.lock().unwrap();
+            if let Some(card) = guard.iter_mut().find(|c| c.id == card_id && c.bot_id == bot_id)
+                && card.status == "sending"
+            {
+                card.status = "open".into();
+                Some(guard.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
     }
 
@@ -514,7 +540,9 @@ impl BotCardsStore {
             transcript: req.transcript.clone(),
         });
         let out = card.clone();
-        self.persist_locked(&guard);
+        let snapshot = guard.clone();
+        drop(guard);
+        self.persist_snapshot(snapshot);
         Ok(out)
     }
 
@@ -522,26 +550,29 @@ impl BotCardsStore {
     pub fn expire_old_drafts(&self, max_age_secs: u64) -> usize {
         let now = unix_now();
         let mut expired = 0usize;
-        let mut guard = self.cards.lock().unwrap();
-        for card in guard.iter_mut() {
-            if card.kind == "draft"
-                && card.status == "open"
-                && now.saturating_sub(card.created_at) > max_age_secs
-            {
-                card.status = "expired".into();
-                card.audit_log.push(DraftAuditEntry {
-                    at: now,
-                    action: "expired".into(),
-                    via: "system".into(),
-                    channel: card.payload["server"].as_str().unwrap_or("mcp").to_string(),
-                    text: card.payload["preview"].as_str().unwrap_or(&card.prompt).to_string(),
-                    transcript: None,
-                });
-                expired += 1;
+        let snapshot = {
+            let mut guard = self.cards.lock().unwrap();
+            for card in guard.iter_mut() {
+                if card.kind == "draft"
+                    && card.status == "open"
+                    && now.saturating_sub(card.created_at) > max_age_secs
+                {
+                    card.status = "expired".into();
+                    card.audit_log.push(DraftAuditEntry {
+                        at: now,
+                        action: "expired".into(),
+                        via: "system".into(),
+                        channel: card.payload["server"].as_str().unwrap_or("mcp").to_string(),
+                        text: card.payload["preview"].as_str().unwrap_or(&card.prompt).to_string(),
+                        transcript: None,
+                    });
+                    expired += 1;
+                }
             }
-        }
-        if expired > 0 {
-            self.persist_locked(&guard);
+            (expired > 0).then(|| guard.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
         expired
     }
@@ -582,6 +613,7 @@ struct PagesDisk {
 pub struct BotPagesStore {
     path: Option<PathBuf>,
     pages: Mutex<Vec<BotPage>>,
+    persist_lock: Mutex<()>,
     rev: AtomicU64,
 }
 
@@ -604,6 +636,7 @@ impl BotPagesStore {
         Self {
             path,
             pages: Mutex::new(pages),
+            persist_lock: Mutex::new(()),
             rev: AtomicU64::new(1),
         }
     }
@@ -616,10 +649,11 @@ impl BotPagesStore {
         Self::open(Some(path))
     }
 
-    fn persist_locked(&self, list: &[BotPage]) {
+    fn persist_snapshot(&self, list: Vec<BotPage>) {
         self.rev.fetch_add(1, Ordering::Release);
         if let Some(ref path) = self.path {
-            write_json_atomic(path, &PagesDisk { pages: list.to_vec() });
+            let _io = self.persist_lock.lock().unwrap();
+            write_json_atomic(path, &PagesDisk { pages: list });
         }
     }
 
@@ -645,13 +679,16 @@ impl BotPagesStore {
             citations,
             created_at: unix_now(),
         };
-        let mut guard = self.pages.lock().unwrap();
-        guard.push(page.clone());
-        if guard.len() > 250 {
-            let drain = guard.len() - 250;
-            guard.drain(..drain);
-        }
-        self.persist_locked(&guard);
+        let snapshot = {
+            let mut guard = self.pages.lock().unwrap();
+            guard.push(page.clone());
+            if guard.len() > 250 {
+                let drain = guard.len() - 250;
+                guard.drain(..drain);
+            }
+            guard.clone()
+        };
+        self.persist_snapshot(snapshot);
         page
     }
 
@@ -719,6 +756,7 @@ struct TasksDisk {
 pub struct BotTasksStore {
     path: Option<PathBuf>,
     tasks: Mutex<Vec<BotTask>>,
+    persist_lock: Mutex<()>,
 }
 
 static GLOBAL_TASKS: OnceLock<Arc<BotTasksStore>> = OnceLock::new();
@@ -740,6 +778,7 @@ impl BotTasksStore {
         Self {
             path,
             tasks: Mutex::new(tasks),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -747,9 +786,10 @@ impl BotTasksStore {
         Self::open(Some(path))
     }
 
-    fn persist_locked(&self, list: &[BotTask]) {
+    fn persist_snapshot(&self, list: Vec<BotTask>) {
         if let Some(ref path) = self.path {
-            write_json_atomic(path, &TasksDisk { tasks: list.to_vec() });
+            let _io = self.persist_lock.lock().unwrap();
+            write_json_atomic(path, &TasksDisk { tasks: list });
         }
     }
 
@@ -784,23 +824,25 @@ impl BotTasksStore {
             updated_at: now,
             result_ref: None,
         };
-        let mut guard = self.tasks.lock().unwrap();
-        if let Some(existing) = guard.iter_mut().find(|t| t.session_id == session_id) {
-            existing.title = task.title.clone();
-            existing.status = "working".into();
-            existing.body = task.body.clone();
-            existing.updated_at = now;
-            let out = existing.clone();
-            self.persist_locked(&guard);
-            return out;
-        }
-        guard.push(task.clone());
-        if guard.len() > 300 {
-            let drain = guard.len() - 300;
-            guard.drain(..drain);
-        }
-        self.persist_locked(&guard);
-        task
+        let (out, snapshot) = {
+            let mut guard = self.tasks.lock().unwrap();
+            if let Some(existing) = guard.iter_mut().find(|t| t.session_id == session_id) {
+                existing.title = task.title.clone();
+                existing.status = "working".into();
+                existing.body = task.body.clone();
+                existing.updated_at = now;
+                (existing.clone(), guard.clone())
+            } else {
+                guard.push(task.clone());
+                if guard.len() > 300 {
+                    let drain = guard.len() - 300;
+                    guard.drain(..drain);
+                }
+                (task, guard.clone())
+            }
+        };
+        self.persist_snapshot(snapshot);
+        out
     }
 
     pub fn update_for_session(
@@ -810,19 +852,26 @@ impl BotTasksStore {
         body: Option<&str>,
         result_ref: Option<&str>,
     ) {
-        let mut guard = self.tasks.lock().unwrap();
-        if let Some(t) = guard.iter_mut().find(|t| t.session_id == session_id) {
-            if let Some(st) = status {
-                t.status = st.to_string();
+        let snapshot = {
+            let mut guard = self.tasks.lock().unwrap();
+            if let Some(t) = guard.iter_mut().find(|t| t.session_id == session_id) {
+                if let Some(st) = status {
+                    t.status = st.to_string();
+                }
+                if let Some(b) = body {
+                    t.body = b.to_string();
+                }
+                if let Some(r) = result_ref {
+                    t.result_ref = Some(r.to_string());
+                }
+                t.updated_at = unix_now();
+                Some(guard.clone())
+            } else {
+                None
             }
-            if let Some(b) = body {
-                t.body = b.to_string();
-            }
-            if let Some(r) = result_ref {
-                t.result_ref = Some(r.to_string());
-            }
-            t.updated_at = unix_now();
-            self.persist_locked(&guard);
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
     }
 
@@ -871,8 +920,10 @@ impl BotTasksStore {
                 closed += 1;
             }
         }
-        if closed > 0 {
-            self.persist_locked(&guard);
+        let snapshot = (closed > 0).then(|| guard.clone());
+        drop(guard);
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
         closed
     }
@@ -885,18 +936,21 @@ impl BotTasksStore {
         let ids: HashSet<&str> = session_ids.iter().map(String::as_str).collect();
         let now = unix_now();
         let mut stopped = 0usize;
-        let mut guard = self.tasks.lock().unwrap();
-        for task in guard.iter_mut() {
-            if ids.contains(task.session_id.as_str())
-                && matches!(task.status.as_str(), "working" | "waiting")
-            {
-                task.status = "stopped".into();
-                task.updated_at = now;
-                stopped += 1;
+        let snapshot = {
+            let mut guard = self.tasks.lock().unwrap();
+            for task in guard.iter_mut() {
+                if ids.contains(task.session_id.as_str())
+                    && matches!(task.status.as_str(), "working" | "waiting")
+                {
+                    task.status = "stopped".into();
+                    task.updated_at = now;
+                    stopped += 1;
+                }
             }
-        }
-        if stopped > 0 {
-            self.persist_locked(&guard);
+            (stopped > 0).then(|| guard.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
         stopped
     }
@@ -911,36 +965,39 @@ impl BotTasksStore {
     ) -> usize {
         let now = unix_now();
         let mut changed = 0usize;
-        let mut guard = self.tasks.lock().unwrap();
-        for task in guard.iter_mut() {
-            if !matches!(task.status.as_str(), "working" | "waiting") {
-                continue;
+        let snapshot = {
+            let mut guard = self.tasks.lock().unwrap();
+            for task in guard.iter_mut() {
+                if !matches!(task.status.as_str(), "working" | "waiting") {
+                    continue;
+                }
+                let session_status = session_statuses.get(&task.session_id).map(String::as_str);
+                let is_live = live_session_ids.contains(&task.session_id);
+                // A job that is just starting has its task before it has a worker.
+                if !is_live
+                    && matches!(session_status, None | Some("running"))
+                    && now.saturating_sub(task.created_at) < 10
+                    && !live_session_ids.is_empty()
+                {
+                    continue;
+                }
+                let desired = match (session_status, is_live) {
+                    (Some("running"), true) => "working",
+                    (Some("paused" | "needs_human"), true) => "waiting",
+                    (Some("done"), _) => "done",
+                    (Some("failed"), _) => "failed",
+                    _ => "stopped",
+                };
+                if task.status != desired {
+                    task.status = desired.into();
+                    task.updated_at = now;
+                    changed += 1;
+                }
             }
-            let session_status = session_statuses.get(&task.session_id).map(String::as_str);
-            let is_live = live_session_ids.contains(&task.session_id);
-            // A job that is just starting has its task before it has a worker.
-            if !is_live
-                && matches!(session_status, None | Some("running"))
-                && now.saturating_sub(task.created_at) < 10
-                && !live_session_ids.is_empty()
-            {
-                continue;
-            }
-            let desired = match (session_status, is_live) {
-                (Some("running"), true) => "working",
-                (Some("paused" | "needs_human"), true) => "waiting",
-                (Some("done"), _) => "done",
-                (Some("failed"), _) => "failed",
-                _ => "stopped",
-            };
-            if task.status != desired {
-                task.status = desired.into();
-                task.updated_at = now;
-                changed += 1;
-            }
-        }
-        if changed > 0 {
-            self.persist_locked(&guard);
+            (changed > 0).then(|| guard.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
         changed
     }
@@ -971,6 +1028,7 @@ struct ToolClassDisk {
 pub struct ToolClassStore {
     path: Option<PathBuf>,
     entries: Mutex<BTreeMap<String, ToolClassEntry>>,
+    persist_lock: Mutex<()>,
 }
 
 static GLOBAL_TOOL_CLASSES: OnceLock<Arc<ToolClassStore>> = OnceLock::new();
@@ -992,6 +1050,7 @@ impl ToolClassStore {
         Self {
             path,
             entries: Mutex::new(entries),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -1003,9 +1062,10 @@ impl ToolClassStore {
         format!("{}:{}", server.trim().to_ascii_lowercase(), tool.trim())
     }
 
-    fn persist_locked(&self, map: &BTreeMap<String, ToolClassEntry>) {
+    fn persist_snapshot(&self, map: BTreeMap<String, ToolClassEntry>) {
         if let Some(ref path) = self.path {
-            write_json_atomic(path, &ToolClassDisk { entries: map.clone() });
+            let _io = self.persist_lock.lock().unwrap();
+            write_json_atomic(path, &ToolClassDisk { entries: map });
         }
     }
 
@@ -1046,9 +1106,12 @@ impl ToolClassStore {
             set_by: norm_by.into(),
             schema_hash,
         };
-        let mut guard = self.entries.lock().unwrap();
-        guard.insert(Self::key(server, tool), entry.clone());
-        self.persist_locked(&guard);
+        let snapshot = {
+            let mut guard = self.entries.lock().unwrap();
+            guard.insert(Self::key(server, tool), entry.clone());
+            guard.clone()
+        };
+        self.persist_snapshot(snapshot);
         Ok(entry)
     }
 
@@ -1070,38 +1133,41 @@ impl ToolClassStore {
         tools: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
         current_schema_hash: Option<&str>,
     ) -> Vec<ToolClassEntry> {
-        let mut guard = self.entries.lock().unwrap();
-        let mut changed = false;
-        let mut classes = Vec::new();
-        for (tool, preset) in tools {
-            let key = Self::key(server, tool);
-            if let Some(existing) = guard.get_mut(&key) {
-                if let (Some(prev), Some(cur)) = (existing.schema_hash.as_deref(), current_schema_hash)
-                    && !prev.is_empty() && prev != cur
-                {
-                    existing.class = "unknown".into();
-                    existing.set_by = "default".into();
-                    existing.schema_hash = Some(cur.to_owned());
+        let (classes, snapshot) = {
+            let mut guard = self.entries.lock().unwrap();
+            let mut changed = false;
+            let mut classes = Vec::new();
+            for (tool, preset) in tools {
+                let key = Self::key(server, tool);
+                if let Some(existing) = guard.get_mut(&key) {
+                    if let (Some(prev), Some(cur)) = (existing.schema_hash.as_deref(), current_schema_hash)
+                        && !prev.is_empty() && prev != cur
+                    {
+                        existing.class = "unknown".into();
+                        existing.set_by = "default".into();
+                        existing.schema_hash = Some(cur.to_owned());
+                        changed = true;
+                    }
+                    classes.push(existing.clone());
+                    continue;
+                }
+                let entry = ToolClassEntry {
+                    server: server.trim().to_owned(),
+                    tool: tool.trim().to_owned(),
+                    class: preset.unwrap_or("unknown").into(),
+                    set_by: if preset.is_some() { "preset" } else { "default" }.into(),
+                    schema_hash: current_schema_hash.map(str::to_owned),
+                };
+                if preset.is_some() && current_schema_hash.is_some_and(|h| !h.is_empty()) {
+                    guard.insert(key, entry.clone());
                     changed = true;
                 }
-                classes.push(existing.clone());
-                continue;
+                classes.push(entry);
             }
-            let entry = ToolClassEntry {
-                server: server.trim().to_owned(),
-                tool: tool.trim().to_owned(),
-                class: preset.unwrap_or("unknown").into(),
-                set_by: if preset.is_some() { "preset" } else { "default" }.into(),
-                schema_hash: current_schema_hash.map(str::to_owned),
-            };
-            if preset.is_some() && current_schema_hash.is_some_and(|h| !h.is_empty()) {
-                guard.insert(key, entry.clone());
-                changed = true;
-            }
-            classes.push(entry);
-        }
-        if changed {
-            self.persist_locked(&guard);
+            (classes, changed.then(|| guard.clone()))
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
         classes
     }
@@ -1109,18 +1175,21 @@ impl ToolClassStore {
     /// On schema hash change during probe/pin, reset all saved tools for `server` to `"unknown"`.
     pub fn reset_server_on_schema_change(&self, server: &str, new_schema_hash: &str) {
         let prefix = format!("{}:", server.trim().to_ascii_lowercase());
-        let mut guard = self.entries.lock().unwrap();
-        let mut changed = false;
-        for (k, entry) in guard.iter_mut() {
-            if k.starts_with(&prefix) {
-                entry.class = "unknown".into();
-                entry.set_by = "default".into();
-                entry.schema_hash = Some(new_schema_hash.to_string());
-                changed = true;
+        let snapshot = {
+            let mut guard = self.entries.lock().unwrap();
+            let mut changed = false;
+            for (k, entry) in guard.iter_mut() {
+                if k.starts_with(&prefix) {
+                    entry.class = "unknown".into();
+                    entry.set_by = "default".into();
+                    entry.schema_hash = Some(new_schema_hash.to_string());
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            self.persist_locked(&guard);
+            changed.then(|| guard.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
     }
 }

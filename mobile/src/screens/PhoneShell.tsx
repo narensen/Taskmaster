@@ -57,7 +57,7 @@ const touches: Record<string, () => Promise<void>> = {
 };
 const colour = /^#[0-9a-f]{6}$/i;
 
-export function PhoneShell({
+export const PhoneShell = React.memo(function PhoneShell({
   client,
   machines,
   theme,
@@ -211,7 +211,7 @@ export function PhoneShell({
       "window.tmReceive?.(" + JSON.stringify({ id, value, error }) + ");true;",
     );
   }
-  // Coalesce frames to the latest one every 50 ms so a slow WebView never queues
+  // Coalesce frames to the latest one every 150 ms (~6-7 FPS) so a slow WebView never queues
   // seconds of stale screenshots in memory.
   function replyFrame(id: number, frame: ComputerScreenSnapshot | null) {
     if (!frame) {
@@ -226,7 +226,7 @@ export function PhoneShell({
       const next = pendingFrame.current;
       pendingFrame.current = null;
       if (next) reply(next.id, next.frame);
-    }, 50);
+    }, 150);
   }
   async function receive(raw: string) {
     const { action: name, args, id } = JSON.parse(raw);
@@ -349,4 +349,4 @@ export function PhoneShell({
       setSupportMultipleWindows={false}
     />
   );
-}
+});

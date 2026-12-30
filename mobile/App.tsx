@@ -154,9 +154,12 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
   }
 
   const probe = useCallback(async () => {
-    if (!active) return;
+    const curr = machinesRef.current;
+    const currentActiveId = activeIdRef.current;
+    const currentActive = curr.find((m) => m.id === currentActiveId) ?? curr[0];
+    if (!currentActive) return;
     const id = ++probeId.current;
-    const next = await Promise.all(machines.map(async (m) => {
+    const next = await Promise.all(curr.map(async (m) => {
       if (m.demo) return m;
       const prepared = await ensureSupabaseSession(m);
       const result = await probeMachineTier(prepared);
@@ -166,24 +169,25 @@ function Devices({ theme, onTint }: { theme: ThemePalette; onTint: Tint }) {
         online: result.online, lastSeenAt: result.online ? new Date().toISOString() : prepared.lastSeenAt };
     }));
     if (probeId.current !== id) return;
-    const updated = next.find((m) => m.id === active.id);
-    setFailover(detectLidCloseFailover(updated, active.online, next));
+    const updated = next.find((m) => m.id === currentActive.id);
+    setFailover(detectLidCloseFailover(updated, currentActive.online, next));
     setMachines(next);
-    void saveMachines(next, active.id);
-  }, [active, machines]);
+    void saveMachines(next, currentActive.id);
+  }, []);
 
+  const activeMachineId = active?.id;
   const probedHost = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!active) return;
-    if (probedHost.current !== active.id) {
-      probedHost.current = active.id;
+    if (!activeMachineId) return;
+    if (probedHost.current !== activeMachineId) {
+      probedHost.current = activeMachineId;
       void probe().catch(() => {});
     }
     const sub = AppState.addEventListener("change", (state) => {
       if (state === "active") void probe().catch(() => {});
     });
     return () => sub.remove();
-  }, [active, probe]);
+  }, [activeMachineId, probe]);
 
   if (!loaded) return <View style={ui.list}><Notice theme={theme} title="Opening Taskmaster…" loading /></View>;
   if (!active || pairingOpen) {
@@ -255,7 +259,19 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const [menu, setMenu] = useState(false);
   const [privacy, setPrivacy] = useState(false);
   const [prompt, setPrompt] = useState("");
-  const client = useMemo(() => active.demo ? demoClient(active) : new TaskmasterClient(active, fetch, streamFetch, onSession), [active, onSession]);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const client = useMemo(
+    () => activeRef.current.demo
+      ? demoClient(activeRef.current)
+      : new TaskmasterClient(activeRef.current, fetch, streamFetch, onSession),
+    // Keep client identity stable across foreground probe latency updates; apply profile changes in place.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [active.id, active.demo, onSession]
+  );
+  if (!active.demo && client instanceof TaskmasterClient) {
+    client.updateProfile(active);
+  }
   const update = useUpdates(client, !!assistant);
   async function setBotAlerts(enabled: boolean) {
     try {

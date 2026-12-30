@@ -116,16 +116,28 @@ impl Job {
     }
 }
 
+pub type ProviderDoneHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct Jobs {
     planner: Planner,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     /// The running job of each target, by `kind/target`.
     running: Mutex<HashMap<String, String>>,
+    on_provider_done: Mutex<Option<ProviderDoneHook>>,
 }
 
 impl Jobs {
     pub fn new(planner: Planner) -> Jobs {
-        Jobs { planner, jobs: Mutex::new(HashMap::new()), running: Mutex::new(HashMap::new()) }
+        Jobs {
+            planner,
+            jobs: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
+            on_provider_done: Mutex::new(None),
+        }
+    }
+
+    pub fn set_on_provider_done(&self, hook: ProviderDoneHook) {
+        *self.on_provider_done.lock().unwrap() = Some(hook);
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Job>> {
@@ -215,6 +227,10 @@ impl Jobs {
             };
             if done_kind == "provider" {
                 tm_harness::setup::forget_provider_status(&done_target);
+                let hook = jobs.on_provider_done.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(&done_target);
+                }
             } else if done_kind == "runtime" {
                 tm_harness::setup::forget_runtime_statuses();
             }
@@ -237,7 +253,7 @@ enum Stop {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    tm_harness::setup::home_dir().unwrap_or_else(std::env::temp_dir)
 }
 
 fn env() -> Vec<(&'static str, std::ffi::OsString)> {
@@ -392,9 +408,14 @@ struct Running {
 
 fn start(step: &Step, tx: mpsc::Sender<Vec<u8>>) -> anyhow::Result<Running> {
     let cwd = home();
+    let program = if std::path::Path::new(&step.program).components().count() == 1 {
+        tm_harness::sandbox::resolve_binary(&step.program).unwrap_or_else(|_| PathBuf::from(&step.program))
+    } else {
+        PathBuf::from(&step.program)
+    };
     // Without a terminal, a terminal step falls back to pipes.
     if step.terminal && pty::AVAILABLE {
-        let mut child = pty::spawn(std::path::Path::new(&step.program), &step.args.iter().map(String::as_str).collect::<Vec<_>>(), &cwd, env(), ROWS, COLS)?;
+        let mut child = pty::spawn(&program, &step.args.iter().map(String::as_str).collect::<Vec<_>>(), &cwd, env(), ROWS, COLS)?;
         let mut output = std::mem::replace(&mut child.output, mpsc::channel(1).1);
         tokio::spawn(async move {
             while let Some(bytes) = output.recv().await {
@@ -405,8 +426,13 @@ fn start(step: &Step, tx: mpsc::Sender<Vec<u8>>) -> anyhow::Result<Running> {
         });
         return Ok(Running { process: JobProcess::Pty(child.child), writer: Some(child.writer), _guard: Some(child.guard) });
     }
-    let mut cmd = tokio::process::Command::new(&step.program);
+    let mut cmd = tokio::process::Command::new(&program);
     cmd.args(&step.args).current_dir(&cwd).envs(env()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let (mut process, guard) = tm_harness::spawn_grouped(&mut cmd)?;
     for pipe in [process.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), process.stderr.take().map(|p| Box::new(p) as _)]
         .into_iter()

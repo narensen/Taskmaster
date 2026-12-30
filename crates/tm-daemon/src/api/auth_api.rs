@@ -169,15 +169,21 @@ pub async fn setup(
         )
         .into_response();
     }
-    let grant = match app.owner_auth.setup_owner(
-        &body.username,
-        &body.password,
-        &body.label,
-        &body.kind,
-        false,
-    ) {
-        Ok(g) => g,
-        Err(err) => return fail(StatusCode::BAD_REQUEST, format!("{err:#}")).into_response(),
+    let app_bg = app.clone();
+    let username = body.username;
+    let password = body.password;
+    let label = body.label;
+    let kind = body.kind;
+    let grant = match tokio::task::spawn_blocking(move || {
+        app_bg
+            .owner_auth
+            .setup_owner(&username, &password, &label, &kind, false)
+    })
+    .await
+    {
+        Ok(Ok(g)) => g,
+        Ok(Err(err)) => return fail(StatusCode::BAD_REQUEST, format!("{err:#}")).into_response(),
+        Err(err) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
     };
     if let Some(url) = body.public_url
         && let Err(err) = app.owner_auth.set_public_url(Some(url))
@@ -217,10 +223,22 @@ pub async fn login(
     Json(body): Json<LoginBody>,
 ) -> Response {
     let client_key = client_rate_key(&headers);
-    match app
-        .owner_auth
-        .login(&body.username, &body.password, &body.label, &body.kind, &client_key)
+    let app_bg = app.clone();
+    let username = body.username;
+    let password = body.password;
+    let label = body.label;
+    let kind = body.kind;
+    let login_res = match tokio::task::spawn_blocking(move || {
+        app_bg
+            .owner_auth
+            .login(&username, &password, &label, &kind, &client_key)
+    })
+    .await
     {
+        Ok(res) => res,
+        Err(err) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    };
+    match login_res {
         Ok(grant) => {
             let secure = is_https_request(&headers, &app);
             let cookie = format_session_cookie(&grant.cookie_value, SESSION_TTL.as_secs(), secure);
@@ -296,15 +314,19 @@ pub async fn change_password(
     Json(body): Json<PasswordBody>,
 ) -> Reply {
     let keep = identify_request(&app, &headers).and_then(|(_, id)| id.map(|s| s.session_id));
-    app.owner_auth
-        .change_password(
+    let app_bg = app.clone();
+    tokio::task::spawn_blocking(move || {
+        app_bg.owner_auth.change_password(
             &body.current_password,
             body.new_username.as_deref(),
             &body.new_password,
             body.revoke_other_sessions,
             keep.as_deref(),
         )
-        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     ok(json!({ "ok": true, "status": app.owner_auth.status() }))
 }
 

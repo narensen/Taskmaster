@@ -558,47 +558,65 @@ impl Run {
     /// share a wave up to `max_parallel` and are never starved by blocked units sitting in the
     /// daemon's pending queue waiting on earlier dependencies.
     fn settle(&mut self, out: &mut Vec<Command>) {
-        let Some(plan) = self.plan.clone() else { return };
-        let is_unblocked = |page: &crate::types::PagePlan, pages: &BTreeMap<PageId, PageRun>| {
-            page.depends_on.iter().all(|dep| {
-                dep == &page.id
-                    || pages.get(dep).is_none_or(|st| st.state == PageState::Passed)
-            })
-        };
+        let (
+            mut unblocked_building,
+            mut active_globs,
+            mut all_building_globs,
+            mut unblocked,
+            mut blocked,
+            has_interface_contracts,
+        ) = {
+            let Some(plan) = self.plan.as_ref() else { return };
+            let is_unblocked = |page: &crate::types::PagePlan, pages: &BTreeMap<PageId, PageRun>| {
+                page.depends_on.iter().all(|dep| {
+                    dep == &page.id
+                        || pages.get(dep).is_none_or(|st| st.state == PageState::Passed)
+                })
+            };
 
-        let mut unblocked_building = 0usize;
-        let mut active_globs: Vec<String> = Vec::new();
-        let mut all_building_globs: Vec<String> = Vec::new();
-        for p in &plan.pages {
-            if self.pages.get(&p.id).is_some_and(|st| st.state == PageState::Building) {
-                all_building_globs.push(p.owned_glob.clone());
-                if is_unblocked(p, &self.pages) {
-                    unblocked_building += 1;
-                    active_globs.push(p.owned_glob.clone());
+            let mut unblocked_building = 0usize;
+            let mut active_globs: Vec<String> = Vec::new();
+            let mut all_building_globs: Vec<String> = Vec::new();
+            for p in &plan.pages {
+                if self.pages.get(&p.id).is_some_and(|st| st.state == PageState::Building) {
+                    all_building_globs.push(p.owned_glob.clone());
+                    if is_unblocked(p, &self.pages) {
+                        unblocked_building += 1;
+                        active_globs.push(p.owned_glob.clone());
+                    }
                 }
             }
-        }
 
-        let downstream = downstream_chain_lengths(&plan);
-        let mut unblocked: Vec<(usize, usize, usize, PageId, String)> = Vec::new();
-        let mut blocked: Vec<(usize, usize, usize, PageId, String)> = Vec::new();
-        // Units of a later phase wait for theirs; a repair of an earlier one may run.
-        for (idx, p) in plan.pages.iter().enumerate() {
-            if p.phase > self.phase_at {
-                continue;
+            let downstream = downstream_chain_lengths(plan);
+            let mut unblocked: Vec<(usize, usize, usize, PageId, String)> = Vec::new();
+            let mut blocked: Vec<(usize, usize, usize, PageId, String)> = Vec::new();
+            // Units of a later phase wait for theirs; a repair of an earlier one may run.
+            for (idx, p) in plan.pages.iter().enumerate() {
+                if p.phase > self.phase_at {
+                    continue;
+                }
+                if !self.pages.get(&p.id).is_some_and(|st| st.state == PageState::Queued) {
+                    continue;
+                }
+                let chain = downstream.get(&p.id).copied().unwrap_or(0);
+                let size = estimated_unit_size(p);
+                let item = (chain, size, idx, p.id.clone(), p.owned_glob.clone());
+                if is_unblocked(p, &self.pages) {
+                    unblocked.push(item);
+                } else {
+                    blocked.push(item);
+                }
             }
-            if !self.pages.get(&p.id).is_some_and(|st| st.state == PageState::Queued) {
-                continue;
-            }
-            let chain = downstream.get(&p.id).copied().unwrap_or(0);
-            let size = estimated_unit_size(p);
-            let item = (chain, size, idx, p.id.clone(), p.owned_glob.clone());
-            if is_unblocked(p, &self.pages) {
-                unblocked.push(item);
-            } else {
-                blocked.push(item);
-            }
-        }
+            let has_interface_contracts = plan.contracts.iter().any(|c| !c.is_test());
+            (
+                unblocked_building,
+                active_globs,
+                all_building_globs,
+                unblocked,
+                blocked,
+                has_interface_contracts,
+            )
+        };
         let sort_key = |a: &(usize, usize, usize, PageId, String), b: &(usize, usize, usize, PageId, String)| {
             b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2))
         };
@@ -633,7 +651,6 @@ impl Run {
         // hand non-overlapping blocked units to the daemon so contract-only dependents can start
         // in parallel with their upstream. Because Pass 1 counts only `unblocked_building`, these
         // speculative entries never starve newly-unblocked independent units later.
-        let has_interface_contracts = plan.contracts.iter().any(|c| !c.is_test());
         let mut total_building = self.count(PageState::Building);
         if has_interface_contracts && total_building < self.max_parallel {
             for (_, _, _, id, glob) in &blocked {

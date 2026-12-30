@@ -88,7 +88,7 @@ export function Select({
     };
     const away = () => close(false);
     window.addEventListener("pointerdown", outside, true);
-    window.addEventListener("scroll", outside, true);
+    window.addEventListener("scroll", outside, { capture: true, passive: true });
     window.addEventListener("resize", away);
     window.addEventListener("blur", away);
     return () => {

@@ -4,6 +4,7 @@ import { api, type Bot, type BotPage } from "../../api";
 import { store, useStore } from "../store/clientStore";
 import { botPalette, resolveBotShape } from "../store/humanize";
 import { go } from "../store/router";
+import { selectBotMap } from "../store/selectors";
 import { Grow } from "../motion/move";
 import { onBotMenu, type MenuAt } from "../ui/botMenuAt";
 import type { BotShape } from "../store/types";
@@ -93,7 +94,7 @@ const EDGE = 10;
 /** The same menu where a bot was right-clicked: in the list, on its island or on its name. */
 export const BotMenuHost = memo(function BotMenuHost() {
   const [at, setAt] = useState<MenuAt | null>(null);
-  const bot = useStore(useCallback((s) => (at ? s.bots.find((b) => b.id === at.id) ?? null : null), [at]));
+  const bot = useStore(useCallback((s) => (at ? selectBotMap(s.bots).get(at.id) ?? null : null), [at]));
   const box = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const panel = useRef<SubPanel>(null);
@@ -339,7 +340,7 @@ function BotMenuBody({
                     className={`tm-look-choice ${shape === s ? "is-picked" : ""}`}
                     onClick={() => setShape(s)}
                   >
-                    <BotMark shape={s} color={s === "chad" ? "#FF692C" : color} size={32} />
+                    <BotMark shape={s} color={s === "chad" ? "#FF692C" : color} size={32} flat />
                   </button>
                 ))}
               </div>

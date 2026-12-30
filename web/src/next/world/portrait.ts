@@ -18,23 +18,56 @@ const wide = new PerspectiveCamera((360 / Math.PI) * Math.atan(1.5 * Math.tan(Ma
 wide.position.set(0, 1.35, 6.35);
 wide.lookAt(0, 1.0, 0);
 
+const PRESS_IDLE_MS = 15_000;
+const MAX_TAKEN_FOR = 64;
 let worker: Worker | null = null;
+let workerIdleTimer = 0;
+
+function clearPressIdleTimer() {
+  if (workerIdleTimer) {
+    window.clearTimeout(workerIdleTimer);
+    workerIdleTimer = 0;
+  }
+}
+
+function terminatePressWorker() {
+  clearPressIdleTimer();
+  if (worker) {
+    worker.terminate();
+    worker = null;
+  }
+}
+
+function schedulePressIdleTerminate() {
+  clearPressIdleTimer();
+  workerIdleTimer = window.setTimeout(() => {
+    workerIdleTimer = 0;
+    terminatePressWorker();
+  }, PRESS_IDLE_MS);
+}
+
 /**
- * Pixels to a picture file. The very pixels that were checked go in, and every picture has a canvas of its own:
- * one that is used again can still hold the bot before, and hand that one out.
+ * Pixels to a picture file. Transfers the RGBA buffer zero-copy to the press worker,
+ * and falls back to a main-thread canvas when OffscreenCanvas is unavailable.
  */
 async function press(img: ImageData): Promise<Blob | null> {
   if (typeof OffscreenCanvas !== "undefined" && !("tmHost" in globalThis)) {
     try {
+      clearPressIdleTimer();
       worker ??= new Worker(new URL("./press.worker.ts", import.meta.url), { type: "module" });
       const w = worker;
-      return await new Promise<Blob>((ok, no) => {
+      const buffer = img.data.buffer;
+      const blob = await new Promise<Blob>((ok, no) => {
         w.onmessage = (e: MessageEvent<Blob>) => ok(e.data);
         w.onerror = no;
-        w.postMessage(img);
+        w.postMessage({ width: img.width, height: img.height, buffer }, [buffer]);
       });
+      schedulePressIdleTerminate();
+      return blob;
     } catch {
-      // Done here instead.
+      terminatePressWorker();
+      // Done here instead (if buffer was not detached).
+      if (img.data.byteLength === 0) return null;
     }
   }
   return new Promise((r) => canvasOf(img).toBlob(r, "image/webp", 0.92));
@@ -48,7 +81,7 @@ function canvasOf(img: ImageData): HTMLCanvasElement {
 
 function makeTarget(w: number, h: number): WebGLRenderTarget {
   const rt = new WebGLRenderTarget(w, h, {
-    samples: 4,
+    samples: w <= 128 && h <= 128 ? 0 : 4,
     depthBuffer: true,
     stencilBuffer: false,
     colorSpace: SRGBColorSpace,
@@ -87,7 +120,13 @@ function readBack(gl: WebGLRenderer, rt: WebGLRenderTarget, w: number, h: number
   // A driver that is still starting up can leave parts out.
   if (solid < (w * h) / 7 * 0.04) return false;
   const first = takenFor.get(sum);
-  if (first === undefined) takenFor.set(sum, look);
+  if (first === undefined) {
+    if (takenFor.size >= MAX_TAKEN_FOR) {
+      const oldest = takenFor.keys().next().value;
+      if (oldest !== undefined) takenFor.delete(oldest);
+    }
+    takenFor.set(sum, look);
+  }
   return first === undefined || first === look;
 }
 
@@ -100,8 +139,11 @@ function upright(buf: Uint8Array, w: number, h: number): ImageData {
 }
 
 async function waitForCalm(): Promise<void> {
-  while (isWorldBusy()) {
-    await new Promise((r) => setTimeout(r, 100));
+  let delay = 120;
+  const deadline = performance.now() + 12_000;
+  while (isWorldBusy() && performance.now() < deadline) {
+    await new Promise((r) => setTimeout(r, delay));
+    delay = Math.min(1000, delay * 2);
   }
 }
 
@@ -294,6 +336,11 @@ export class Studio {
     this.stripRT?.dispose();
     this.stripRT = null;
     this.stripBuf = null;
+    if (keeper) {
+      keeper.dispose();
+      keeper = null;
+    }
+    terminatePressWorker();
     this.scene.environment = null;
     if (this.ownEnv) this.ownEnv.dispose();
     if (this.ownsGl) {

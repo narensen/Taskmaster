@@ -126,6 +126,82 @@ export const TurnItem = memo(function TurnItem({
 
   // Once per finished turn: at most four O(1) map look-ups among the sessions already loaded.
   const again = useMemo(() => (isSettled && summary ? askedFor(summary, getSessionByIdMap(store.getState().sessions)) : null), [isSettled, summary]);
+  const decided = useMemo(() => withoutYou(turn?.job?.milestones), [turn?.job?.milestones]);
+  const visibleCards = useMemo(
+    () => (atEnd ? cards : cards.filter((c) => c.kind === "result" || c.kind === "team")),
+    [atEnd, cards],
+  );
+
+  const finalReply = turn?.final_reply ?? "";
+  const summaryTaskTrimmed = summary?.task.trim() ?? "";
+
+  const copyReply = useCallback(() => {
+    if (!finalReply) return;
+    void navigator.clipboard?.writeText(finalReply).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
+  }, [finalReply]);
+
+  const doAgain = useCallback(async () => {
+    if (!again || sendingAgain) return;
+    if (store.getState().sessions.some((s) => s.bot_id === botId && s.status === "running")) {
+      store.pushNotice(`${bot?.name ?? "The bot"} is still working. Try again when that is done.`);
+      return;
+    }
+    setSendingAgain(true);
+    try {
+      const files = again === summaryTaskTrimmed ? turn?.attachments?.map((a) => a.id) : undefined;
+      await store.sendMessage(botId, again, files?.length ? files : undefined);
+    } finally {
+      setSendingAgain(false);
+    }
+  }, [again, sendingAgain, botId, bot?.name, summaryTaskTrimmed, turn?.attachments]);
+
+  const togglePlanning = useCallback(() => setPlanning((v) => !v), []);
+
+  // Keep CheckedFoot's React.memo effective when TurnItem re-renders for unrelated state.
+  const replyFootActions = useMemo(
+    () => (
+      <>
+        <button
+          type="button"
+          className="tm-btn-text tm-reply-copy"
+          aria-label="Copy reply"
+          onClick={copyReply}
+        >
+          {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
+          <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+        {again && (
+          <>
+            <button
+              type="button"
+              className="tm-btn-text tm-reply-copy"
+              disabled={sendingAgain}
+              data-tip={again === summaryTaskTrimmed ? undefined : again.slice(0, 90)}
+              onClick={() => void doAgain()}
+              data-testid="do-again"
+            >
+              <Repeat2 size={13} aria-hidden />
+              <span>Do it again</span>
+            </button>
+            <button
+              type="button"
+              className="tm-btn-text tm-reply-copy"
+              aria-expanded={planning}
+              onClick={togglePlanning}
+              data-testid="make-routine"
+            >
+              <CalendarClock size={12} aria-hidden />
+              <span>Make it a routine</span>
+            </button>
+          </>
+        )}
+      </>
+    ),
+    [copied, copyReply, again, sendingAgain, summaryTaskTrimmed, doAgain, planning, togglePlanning],
+  );
 
   if (!summary) return null;
 
@@ -139,36 +215,11 @@ export const TurnItem = memo(function TurnItem({
   const said = turn?.job?.said ?? EMPTY_SAID;
   // An errand for another bot reaches no goal of the person.
   const goal = peer ? null : turn?.job?.goal;
-  const decided = withoutYou(turn?.job?.milestones);
   const learned = turn?.job?.learned ?? EMPTY_LEARNED;
   const unconfirmed = status === "done" ? unconfirmedNote(verification) : null;
-  const finalReply = turn?.final_reply ?? "";
   const handoff = turn?.handoff ?? summary.handoff ?? null;
   const limit = turn?.limit ?? summary.limit ?? null;
   const rawError = turn?.error ?? summary.error ?? null;
-
-  const copyReply = () => {
-    if (!finalReply) return;
-    void navigator.clipboard?.writeText(finalReply).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    });
-  };
-
-  const doAgain = async () => {
-    if (!again || sendingAgain) return;
-    if (store.getState().sessions.some((s) => s.bot_id === botId && s.status === "running")) {
-      store.pushNotice(`${bot?.name ?? "The bot"} is still working. Try again when that is done.`);
-      return;
-    }
-    setSendingAgain(true);
-    try {
-      const files = again === summary.task.trim() ? turn?.attachments?.map((a) => a.id) : undefined;
-      await store.sendMessage(botId, again, files?.length ? files : undefined);
-    } finally {
-      setSendingAgain(false);
-    }
-  };
 
   const forgetLesson = async (id: string) => {
     try {
@@ -279,29 +330,7 @@ export const TurnItem = memo(function TurnItem({
           <div className="tm-reply" data-testid="bot-reply">
             <NextMarkdown text={botFirst ? catchUpText(finalReply) : finalReply} />
             {unconfirmed && <p className="tm-unconfirmed" data-testid="unconfirmed-note">{unconfirmed}</p>}
-            <CheckedFoot items={checks}>
-              <button
-                type="button"
-                className="tm-btn-text tm-reply-copy"
-                aria-label="Copy reply"
-                onClick={copyReply}
-              >
-                {copied ? <Check size={12} aria-hidden /> : <Copy size={12} aria-hidden />}
-                <span>{copied ? "Copied" : "Copy"}</span>
-              </button>
-              {again && (
-                <>
-                  <button type="button" className="tm-btn-text tm-reply-copy" disabled={sendingAgain} data-tip={again === summary.task.trim() ? undefined : again.slice(0, 90)} onClick={() => void doAgain()} data-testid="do-again">
-                    <Repeat2 size={13} aria-hidden />
-                    <span>Do it again</span>
-                  </button>
-                  <button type="button" className="tm-btn-text tm-reply-copy" aria-expanded={planning} onClick={() => setPlanning((v) => !v)} data-testid="make-routine">
-                    <CalendarClock size={12} aria-hidden />
-                    <span>Make it a routine</span>
-                  </button>
-                </>
-              )}
-            </CheckedFoot>
+            <CheckedFoot items={checks}>{replyFootActions}</CheckedFoot>
             {planning && again && (
               <RoutineForm botId={botId} botName={bot?.name ?? "Taskmaster"} task={again} askedAt={summary.created_at} onClose={() => setPlanning(false)} />
             )}
@@ -421,7 +450,7 @@ export const TurnItem = memo(function TurnItem({
           <p className="tm-notice-line">Stopped before finishing.</p>
         )}
 
-        {cards.filter((c) => atEnd || c.kind === "result" || c.kind === "team").map((card) => (
+        {visibleCards.map((card) => (
           <CardAsk key={card.id} botId={botId} card={card} />
         ))}
       </div>

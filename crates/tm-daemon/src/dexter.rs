@@ -85,6 +85,8 @@ static DEXTER_SERVER: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static DEXTER_BRIDGE: OnceLock<Mutex<Option<DexterBridgeProcess>>> = OnceLock::new();
 static LAST_DEXTER_USE: OnceLock<Mutex<Instant>> = OnceLock::new();
 static IDLE_REAPER_STARTED: OnceLock<()> = OnceLock::new();
+const SERVER_PROBE_TTL: Duration = Duration::from_secs(10);
+static SERVER_PROBE_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
 
 fn touch_last_use() {
     let slot = LAST_DEXTER_USE.get_or_init(|| Mutex::new(Instant::now()));
@@ -218,8 +220,8 @@ pub fn is_installed() -> bool {
     venv_server_bin().is_file() && venv_python().is_file()
 }
 
-pub fn is_server_running() -> bool {
-    if cfg!(test) {
+fn probe_server_running_uncached() -> bool {
+    if cfg!(test) || !is_installed() {
         return false;
     }
     let Some((host, port)) = parse_host_port(&server_url()) else {
@@ -231,7 +233,23 @@ pub fn is_server_running() -> bool {
     let Some(addr) = addrs.next() else {
         return false;
     };
-    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+    let running = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok();
+    let cache = SERVER_PROBE_CACHE.get_or_init(|| Mutex::new(None));
+    *cache.lock().unwrap() = Some((Instant::now(), running));
+    running
+}
+
+pub fn is_server_running() -> bool {
+    if cfg!(test) || !is_installed() {
+        return false;
+    }
+    let cache = SERVER_PROBE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, running)) = *cache.lock().unwrap()
+        && at.elapsed() < SERVER_PROBE_TTL
+    {
+        return running;
+    }
+    probe_server_running_uncached()
 }
 
 pub fn status() -> DexterStatus {
@@ -341,7 +359,7 @@ pub fn ensure_server_running() -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(35);
     while Instant::now() < deadline {
-        if is_server_running() {
+        if probe_server_running_uncached() {
             return Ok(());
         }
         {
@@ -373,6 +391,9 @@ pub fn ensure_server_running() -> Result<()> {
 
 /// Stop the managed `dexter-server` child process and resident bridge (frees GPU VRAM).
 pub fn stop_server() -> bool {
+    if let Some(cache) = SERVER_PROBE_CACHE.get() {
+        *cache.lock().unwrap() = Some((Instant::now(), false));
+    }
     {
         let mut bg = bridge_slot().lock().unwrap();
         if let Some(mut b) = bg.take() {

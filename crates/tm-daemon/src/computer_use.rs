@@ -66,6 +66,7 @@ struct CaptureState {
     ocr: Mutex<Option<Vec<CachedOcrWord>>>,
     space: Mutex<Option<ScreenCoordSpace>>,
     agent_frame_hash: Mutex<Option<String>>,
+    agent_luma_thumb: Mutex<Option<Vec<u8>>>,
     scale: Mutex<Option<(bool, f64)>>,
     dims: Mutex<Option<(u32, u32)>>,
     stale: AtomicBool,
@@ -92,6 +93,7 @@ fn seen_on(target: &crate::virtual_desktop::ComputerTarget) -> &'static CaptureS
         ocr: Mutex::default(),
         space: Mutex::default(),
         agent_frame_hash: Mutex::default(),
+        agent_luma_thumb: Mutex::default(),
         scale: Mutex::default(),
         dims: Mutex::default(),
         stale: AtomicBool::new(true),
@@ -153,6 +155,7 @@ pub fn reset_capture_session_for(target: &crate::virtual_desktop::ComputerTarget
     *s.ocr.lock().unwrap() = None;
     *s.space.lock().unwrap() = None;
     *s.agent_frame_hash.lock().unwrap() = None;
+    *s.agent_luma_thumb.lock().unwrap() = None;
     *s.scale.lock().unwrap() = None;
     *s.dims.lock().unwrap() = None;
 }
@@ -372,6 +375,50 @@ fn make_cmd(program: &str) -> Command {
         crate::virtual_desktop::apply_virtual_env(&mut cmd, &vdisp);
     }
     cmd
+}
+
+/// Lightweight cached screenshot backend probe (caches static binary/env probes in `OnceLock`
+/// and only checks the active virtual desktop target dynamically).
+fn detect_screenshot_backend() -> Option<String> {
+    static VIRTUAL_BACKEND: OnceLock<Option<&'static str>> = OnceLock::new();
+    static HOST_BACKEND: OnceLock<Option<&'static str>> = OnceLock::new();
+
+    if crate::virtual_desktop::active_virtual_display().is_some() {
+        let b = *VIRTUAL_BACKEND.get_or_init(|| {
+            if has_bin("scrot") {
+                Some("scrot")
+            } else if has_bin("import") {
+                Some("import")
+            } else {
+                None
+            }
+        });
+        return b.map(str::to_string);
+    }
+
+    let b = *HOST_BACKEND.get_or_init(|| {
+        let wayland = std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if cfg!(target_os = "macos") {
+            Some("screencapture")
+        } else if cfg!(target_os = "windows") {
+            Some("powershell-gdi")
+        } else if wayland.is_some() && has_bin("grim") {
+            Some("grim")
+        } else if wayland.is_some() && has_bin("python3") && has_bin("gdbus") {
+            Some("xdg-desktop-portal")
+        } else if has_bin("scrot") {
+            Some("scrot")
+        } else if has_bin("import") {
+            Some("import")
+        } else if !is_gnome_desktop() && has_bin("gnome-screenshot") {
+            Some("gnome-screenshot")
+        } else {
+            None
+        }
+    });
+    b.map(str::to_string)
 }
 
 /// Probe which desktop screenshot, pointer, keyboard, window, and clipboard backends are
@@ -666,9 +713,10 @@ impl ComputerTools {
                 Err(err) => return mcp_err(&format!("computer_screen panicked: {err}")),
             }
         }
-        let caps = detect_capabilities(self.enabled);
-        let Some(backend) = caps.screenshot_backend.clone() else {
-            let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
+        let Some(backend) = detect_screenshot_backend() else {
+            let hint = detect_capabilities(self.enabled)
+                .install_hint
+                .unwrap_or_else(|| "install scrot or grim".into());
             return mcp_err(&format!("No screenshot tool installed. Install with: {hint}"));
         };
         self.audit(grant, "screenshot", json!({ "backend": backend, "region": region, "full": force_full }));
@@ -762,7 +810,6 @@ impl ComputerTools {
             obj.insert("coord_space".into(), json!("normalized"));
         }
         let action_owned = action.to_string();
-        let enabled = self.enabled;
         let settle_after = args_owned.get("settle").and_then(Value::as_bool).unwrap_or(wait_after >= 0.4);
         let force_full = args_owned.get("full").and_then(Value::as_bool).unwrap_or(false);
         let target_hint: Option<(i64, i64)> = if matches!(action, "click" | "move")
@@ -781,20 +828,17 @@ impl ComputerTools {
         // or on `click_text`, avoiding two extra screenshot captures + 120ms sleep per keypress/scroll/click.
         let verify_change = args_owned.get("verify").and_then(Value::as_bool).unwrap_or(false);
         let res = crate::virtual_desktop::spawn_blocking(move || -> anyhow::Result<(String, Option<AgentShot>, Option<bool>)> {
-            let caps_before = if verify_change || capture_after || again {
-                Some(detect_capabilities(enabled))
+            let backend_before = if verify_change || capture_after || again {
+                detect_screenshot_backend()
             } else {
                 None
             };
             let before_luma = if verify_change {
-                caps_before
-                    .as_ref()
-                    .and_then(|c| c.screenshot_backend.as_deref())
-                    .and_then(sample_luma_vec)
+                backend_before.as_deref().and_then(sample_luma_vec)
             } else {
                 None
             };
-            let backend_now = || caps_before.as_ref().and_then(|c| c.screenshot_backend.as_deref());
+            let backend_now = || backend_before.as_deref();
             let before = if again { backend_now().and_then(|b| capture_screen_bytes_fast(b).ok()) } else { None };
             let mut msg = run_computer_action(&action_owned, &args_owned)?;
             if wait_after > 0.05 {
@@ -810,9 +854,7 @@ impl ComputerTools {
             }
             if let (Some(before), Some(backend)) = (
                 before_luma.as_deref(),
-                caps_before
-                    .as_ref()
-                    .and_then(|c| c.screenshot_backend.as_deref()),
+                backend_before.as_deref(),
             ) && let Some(after) = sample_luma_vec(backend)
                 && let Some(ver) = compute_luma_change_ratio(before, &after)
             {
@@ -836,9 +878,7 @@ impl ComputerTools {
                 Some(backend_now().and_then(|b| capture_screen_bytes_fast(b).ok())? != before)
             });
             let shot = if capture_after {
-                let backend = caps_before
-                    .and_then(|c| c.screenshot_backend)
-                    .or_else(|| detect_capabilities(enabled).screenshot_backend);
+                let backend = backend_before.or_else(detect_screenshot_backend);
                 if let Some(backend) = backend {
                     capture_screen_for_agent_opts(&backend, None, force_full, target_hint)
                         .map_err(|err| msg.push_str(&format!(" [no screenshot: {err:#}]")))
@@ -896,9 +936,10 @@ fn unique_tmp_png(prefix: &str) -> PathBuf {
 }
 
 fn capture_screen_with_backend_bytes() -> anyhow::Result<(&'static str, String, Vec<u8>)> {
-    let caps = detect_capabilities(true);
-    let Some(backend) = caps.screenshot_backend else {
-        let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
+    let Some(backend) = detect_screenshot_backend() else {
+        let hint = detect_capabilities(true)
+            .install_hint
+            .unwrap_or_else(|| "install scrot or grim".into());
         bail!("No screenshot tool installed. Install with: {hint}");
     };
     let static_name = match backend.as_str() {
@@ -973,6 +1014,18 @@ fn encode_preview_from_bytes_with(
     since_hash: Option<&str>,
     use_vision_worker: bool,
 ) -> (ScreenPreview, Option<(u32, u32)>) {
+    if let Some(enc) = crate::preview_codec::encode_preview_fallback(bytes, since_hash) {
+        return (
+            ScreenPreview {
+                mime: enc.mime,
+                data: enc.data,
+                info,
+                hash: enc.hash,
+                unchanged: enc.unchanged,
+            },
+            Some((enc.out_w, enc.out_h)),
+        );
+    }
     if use_vision_worker
         && let Some(res) = preview_via_vision_worker(bytes, since_hash)
     {
@@ -986,18 +1039,6 @@ fn encode_preview_from_bytes_with(
                 unchanged: res.unchanged,
             },
             dims,
-        );
-    }
-    if let Some(enc) = crate::preview_codec::encode_preview_fallback(bytes, since_hash) {
-        return (
-            ScreenPreview {
-                mime: enc.mime,
-                data: enc.data,
-                info,
-                hash: enc.hash,
-                unchanged: enc.unchanged,
-            },
-            Some((enc.out_w, enc.out_h)),
         );
     }
     let hash = crate::preview_codec::sha256_short(bytes);
@@ -1170,9 +1211,10 @@ pub fn last_capture_at() -> u64 {
 }
 
 pub fn capture_screen_now() -> anyhow::Result<(String, String)> {
-    let caps = detect_capabilities(true);
-    let Some(backend) = caps.screenshot_backend else {
-        let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
+    let Some(backend) = detect_screenshot_backend() else {
+        let hint = detect_capabilities(true)
+            .install_hint
+            .unwrap_or_else(|| "install scrot or grim".into());
         bail!("No screenshot tool installed. Install with: {hint}");
     };
     capture_screen(&backend)
@@ -2142,6 +2184,37 @@ fn capture_screen_for_agent_opts(
         bail!(EMPTY_BOT_SCREEN);
     }
     let scale = detect_session_scale(in_virtual);
+    let own_rects = own_overlay_rects();
+    let mut cur_luma = crate::preview_codec::fast_luma_thumb_32x18(&raw_bytes, &own_rects);
+
+    // Pre-OCR native unchanged-frame short-circuit: avoids running 0.3-2.8s OCR twice on static frames.
+    if region.is_none()
+        && !force_full
+        && let Some(ref luma) = cur_luma
+    {
+        let prev_luma = seen().agent_luma_thumb.lock().unwrap().clone();
+        if prev_luma.as_deref() == Some(luma.as_slice()) {
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            if let Ok(retry_bytes) = capture_screen_bytes_fast(backend) {
+                let retry_luma = crate::preview_codec::fast_luma_thumb_32x18(&retry_bytes, &own_rects);
+                if retry_luma.as_deref() == prev_luma.as_deref() {
+                    let space = last_coord_space();
+                    seen().stale.store(false, Ordering::Relaxed);
+                    record_capture_time();
+                    return Ok(AgentShot {
+                        images: Vec::new(),
+                        text: format!(
+                            "No visual change since previous frame (image: {}x{}, screen: {}x{}, scale: {scale:.2}x). Pass `full: true` if you want a fresh frame.",
+                            space.image_w, space.image_h, space.screen_w, space.screen_h
+                        ),
+                    });
+                }
+                raw_bytes = retry_bytes;
+                cur_luma = retry_luma;
+            }
+        }
+    }
+
     let mut res_opt = annotate_grid_and_ocr(&raw_bytes, region, !raw_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), force_full, action_target);
 
     // Skip unchanged full frames cleanly — but retry once after 160ms so slow page transitions aren't missed.
@@ -2196,11 +2269,14 @@ fn capture_screen_for_agent_opts(
 
     if let Some(clean_j) = res_opt.as_ref().and_then(|r| r.clean_b64.clone()) {
         *seen().shot.lock().unwrap() = Some((clean_j, clean_info.clone()));
-    } else if let Some(prev) = preview_via_vision_worker(&raw_bytes, None).and_then(|p| p.data) {
+    } else if let Some(prev) = crate::preview_codec::encode_preview_fallback(&raw_bytes, None).and_then(|p| p.data) {
         *seen().shot.lock().unwrap() = Some((prev, clean_info.clone()));
     } else if is_png {
         let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
         *seen().shot.lock().unwrap() = Some((clean_b64, clean_info.clone()));
+    }
+    if cur_luma.is_some() {
+        *seen().agent_luma_thumb.lock().unwrap() = cur_luma;
     }
 
     let (images, encoded_len, elements_text, out_w, out_h, used_region) = match res_opt {
@@ -2636,9 +2712,7 @@ fn capture_fresh_raw_screenshot(settle_ms: u64) -> anyhow::Result<Vec<u8>> {
     if settle_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(settle_ms));
     }
-    let caps = detect_capabilities(true);
-    let backend = caps
-        .screenshot_backend
+    let backend = detect_screenshot_backend()
         .context("no screenshot backend available for OCR grounding")?;
     let raw = capture_screen_bytes_fast(&backend)?;
     let dims = image_dimensions(&raw)
@@ -2652,7 +2726,7 @@ fn capture_fresh_raw_screenshot(settle_ms: u64) -> anyhow::Result<Vec<u8>> {
     if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
         *seen().shot.lock().unwrap() = Some((clean_b64, info));
-    } else if let Some(prev) = preview_via_vision_worker(&raw, None).and_then(|p| p.data) {
+    } else if let Some(prev) = crate::preview_codec::encode_preview_fallback(&raw, None).and_then(|p| p.data) {
         *seen().shot.lock().unwrap() = Some((prev, info));
     }
     clear_cached_ocr();
@@ -2809,7 +2883,11 @@ fn own_overlay_rects() -> Vec<[i64; 4]> {
 
 fn sample_luma_vec(backend: &str) -> Option<Vec<u8>> {
     let bytes = capture_screen_bytes_fast(backend).ok()?;
-    let parsed = vision_worker_call(&bytes, json!({ "mode": "luma_hash", "own": own_overlay_rects() }))?;
+    let own = own_overlay_rects();
+    if let Some(native) = crate::preview_codec::fast_luma_thumb_32x18(&bytes, &own) {
+        return Some(native);
+    }
+    let parsed = vision_worker_call(&bytes, json!({ "mode": "luma_hash", "own": own }))?;
     if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }
@@ -2822,8 +2900,7 @@ fn sample_luma_vec(backend: &str) -> Option<Vec<u8>> {
 /// Wait until two consecutive downscaled desktop frames ~120ms apart stabilize
 /// (mean luma delta <= 1.8), stopping early on fast screens or capping at `max_ms`.
 fn wait_until_visually_settled(max_ms: u64) -> u64 {
-    let caps = detect_capabilities(true);
-    let Some(backend) = caps.screenshot_backend else {
+    let Some(backend) = detect_screenshot_backend() else {
         std::thread::sleep(std::time::Duration::from_millis(max_ms.min(600)));
         return max_ms.min(600);
     };

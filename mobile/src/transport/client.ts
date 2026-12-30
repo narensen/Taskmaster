@@ -129,6 +129,7 @@ export class TaskmasterClient {
   private machine: MachineProfile;
   private fetchImpl: typeof fetch;
   private onProfile?: (machine: MachineProfile) => void;
+  private sessionDetailCache = new Map<string, { key: string; detail: ComputerSessionSummary }>();
 
   private fetchStream: StreamFetch;
 
@@ -171,6 +172,10 @@ export class TaskmasterClient {
 
   setProject(projectPath: string | undefined): void {
     this.machine = { ...this.machine, activeProject: projectPath };
+  }
+
+  updateProfile(machine: MachineProfile): void {
+    this.machine = { ...machine };
   }
 
   async refreshTier(): Promise<MachineProfile> {
@@ -392,13 +397,20 @@ export class TaskmasterClient {
     }
 
     const deadline = Date.now() + timeoutMs;
-    // One outstanding sign-in × one GET per tick. Keep the first check
-    // fast, then cap slow T3 requests at one check every two seconds.
+    // One outstanding command × one GET per tick with exponential backoff.
     const signIn = kind === "t3_code.status" || kind === "t3_code.auth.start" || kind === "t3_code.auth.finish";
+    const backoffSteps = [450, 900, 1500, 2000];
+    let step = 0;
     let interval = 450;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, signIn ? Math.min(interval, deadline - Date.now()) : 450));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const waitMs = signIn
+        ? Math.min(interval, remaining)
+        : Math.min(backoffSteps[Math.min(step, backoffSteps.length - 1)]!, remaining);
+      await new Promise((r) => setTimeout(r, waitMs));
       if (signIn) interval = Math.min(2000, interval * 2);
+      else step += 1;
       const pollRes = await this.fetchImpl(
         `${base}/rest/v1/tm_commands?id=eq.${encodeURIComponent(
           commandId
@@ -1406,7 +1418,28 @@ export class TaskmasterClient {
       const summaries = knownSessions ?? (await this.listComputerSessions());
       const matching = summaries.filter((x) => (x.bot_id || "taskmaster-pa") === botId).slice(0, 12);
       const detailed = await Promise.all(
-        matching.map((s) => this.getComputerSession(s.id).catch(() => s))
+        matching.map(async (s) => {
+          const isTerminal = s.status === "done" || s.status === "failed" || s.status === "cancelled";
+          const cacheKey = `${s.status}:${s.finished_at ?? ""}:${s.step_count ?? ""}`;
+          if (isTerminal) {
+            const cached = this.sessionDetailCache.get(s.id);
+            if (cached && cached.key === cacheKey) {
+              return cached.detail;
+            }
+          }
+          const detail = await this.getComputerSession(s.id).catch(() => s);
+          if (detail.status === "done" || detail.status === "failed" || detail.status === "cancelled") {
+            this.sessionDetailCache.set(s.id, {
+              key: `${detail.status}:${detail.finished_at ?? ""}:${detail.step_count ?? ""}`,
+              detail,
+            });
+            if (this.sessionDetailCache.size > 100) {
+              const oldest = this.sessionDetailCache.keys().next().value;
+              if (oldest !== undefined) this.sessionDetailCache.delete(oldest);
+            }
+          }
+          return detail;
+        })
       );
       const rows: BotMessageRow[] = [];
       let seq = 1;

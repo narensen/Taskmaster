@@ -361,7 +361,14 @@ pub(super) async fn checkpoints(
     UrlPath(id): UrlPath<String>,
 ) -> Reply {
     app.known(&id)?;
-    let list = collect_checkpoints(&app, &id);
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let id_bg = id.clone();
+    let list = tokio::task::spawn_blocking(move || {
+        super::SCOPED_PROJECT.sync_scope(ctx, || collect_checkpoints(&app_bg, &id_bg))
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     let turns = crate::checkpoints::list_async(&app.project(), &id).await;
     ok(json!({ "checkpoints": list, "turn_checkpoints": turns }))
 }
@@ -414,25 +421,38 @@ pub(crate) async fn fork_run(
     }
 
     // Resolve optional checkpoint SHA or turn checkpoint commit so the fork actually branches from it.
-    let mut base_sha: Option<String> = None;
-    if let Some(raw_sha) = body.checkpoint_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if raw_sha.starts_with('-') || crate::git::git(&app.project(), &["rev-parse", "--verify", "--quiet", &format!("{raw_sha}^{{commit}}")]).is_err() {
-            return Err(fail(StatusCode::BAD_REQUEST, format!("checkpoint commit `{raw_sha}` was not found in repository")));
+    let project = app.project();
+    let ckpt_sha = body.checkpoint_sha.clone();
+    let from_turn = body.from_turn;
+    let id_for_git = id.clone();
+    let base_sha: Option<String> = tokio::task::spawn_blocking(move || {
+        if let Some(raw_sha) = ckpt_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if raw_sha.starts_with('-')
+                || crate::git::git(&project, &["rev-parse", "--verify", "--quiet", &format!("{raw_sha}^{{commit}}")]).is_err()
+            {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    format!("checkpoint commit `{raw_sha}` was not found in repository"),
+                ));
+            }
+            return Ok(Some(raw_sha.to_string()));
         }
-        base_sha = Some(raw_sha.to_string());
-    } else if let Some(turn) = body.from_turn.filter(|&t| t >= 1) {
-        let project = app.project();
-        let b_ref = crate::checkpoints::branch_ref(&id, turn);
-        let t_ref = crate::checkpoints::turn_ref(&id, turn);
-        if let Ok(sha) = crate::git::git(&project, &["rev-parse", "--verify", "--quiet", &b_ref])
-            .or_else(|_| crate::git::git(&project, &["rev-parse", "--verify", "--quiet", &t_ref]))
-        {
-            let trimmed = sha.trim().to_string();
-            if !trimmed.is_empty() {
-                base_sha = Some(trimmed);
+        if let Some(turn) = from_turn.filter(|&t| t >= 1) {
+            let b_ref = crate::checkpoints::branch_ref(&id_for_git, turn);
+            let t_ref = crate::checkpoints::turn_ref(&id_for_git, turn);
+            if let Ok(sha) = crate::git::git(&project, &["rev-parse", "--verify", "--quiet", &b_ref])
+                .or_else(|_| crate::git::git(&project, &["rev-parse", "--verify", "--quiet", &t_ref]))
+            {
+                let trimmed = sha.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Ok(Some(trimmed));
+                }
             }
         }
-    }
+        Ok(None)
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
     if let Some(ref sha) = base_sha {
         req.base_ref = Some(sha.clone());
     }
@@ -635,7 +655,14 @@ pub(super) async fn bundle(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply {
-    ok(build_redacted_bundle(&app, &id)?)
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        super::SCOPED_PROJECT.sync_scope(ctx, || build_redacted_bundle(&app_bg, &id))
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
+    ok(built)
 }
 
 #[derive(Deserialize, Default)]
@@ -653,23 +680,29 @@ pub(super) async fn create_share_link(
     body: Option<Json<CreateShareBody>>,
 ) -> Reply {
     let body = body.map(|Json(b)| b).unwrap_or_default();
-    let bundle = build_redacted_bundle(&app, &id)?;
-    let meta = crate::share::create_share(
-        &app.project(),
-        &app.owner_auth,
-        &id,
-        body.title.as_deref(),
-        bundle,
-        body.ttl_secs,
-    )
-    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
-    if let Some(inter) = body.interactive {
-        let _ = crate::share::set_share_interactive(&app.project(), &meta.id, inter);
-    }
-    let mut meta = meta;
-    if let Some(inter) = body.interactive {
-        meta.interactive = inter;
-    }
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let meta = tokio::task::spawn_blocking(move || -> Result<crate::share::ShareMeta, super::ApiError> {
+        super::SCOPED_PROJECT.sync_scope(ctx, || {
+            let bundle = build_redacted_bundle(&app_bg, &id)?;
+            let mut meta = crate::share::create_share(
+                &app_bg.project(),
+                &app_bg.owner_auth,
+                &id,
+                body.title.as_deref(),
+                bundle,
+                body.ttl_secs,
+            )
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+            if let Some(inter) = body.interactive {
+                let _ = crate::share::set_share_interactive(&app_bg.project(), &meta.id, inter);
+                meta.interactive = inter;
+            }
+            Ok(meta)
+        })
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
     let path = format!("/share/{}?sig={}", meta.id, meta.signature);
     let base = app
         .owner_auth
@@ -820,67 +853,76 @@ pub(super) async fn session_tree(
     UrlPath(id): UrlPath<String>,
 ) -> Reply {
     app.known(&id)?;
-    let project = app.project();
-    let records = app.records();
-    let all_ids = records.run_ids().unwrap_or_else(|_| vec![id.clone()]);
-    let mut nodes = Vec::new();
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        super::SCOPED_PROJECT.sync_scope(ctx, || {
+            let project = app_bg.project();
+            let records = app_bg.records();
+            let all_ids = records.run_ids().unwrap_or_else(|_| vec![id.clone()]);
+            let mut nodes = Vec::new();
 
-    for rid in all_ids {
-        let lineage = read_lineage(&project, &rid);
-        let req = records.request(&rid).ok().flatten();
-        let status = records.status(&rid).ok().flatten().unwrap_or_default();
-        let compactions = read_compactions(&project, &rid).len();
-        let has_handoff = records.handoff(&rid).ok().flatten().is_some();
-        let phase = status["phase"].as_str().unwrap_or("unknown").to_string();
-        let created_at = lineage
-            .as_ref()
-            .map(|l| l.created_at.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| status["updated_at"].as_str().map(str::to_string))
-            .unwrap_or_default();
-        let label = lineage
-            .as_ref()
-            .map(|l| l.label.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                req.as_ref()
-                    .and_then(|r| r.prompt.as_deref())
-                    .map(|p| p.lines().next().unwrap_or("").chars().take(60).collect())
+            for rid in all_ids {
+                let lineage = read_lineage(&project, &rid);
+                let req = records.request(&rid).ok().flatten();
+                let status = records.status(&rid).ok().flatten().unwrap_or_default();
+                let compactions = read_compactions(&project, &rid).len();
+                let has_handoff = records.handoff(&rid).ok().flatten().is_some();
+                let phase = status["phase"].as_str().unwrap_or("unknown").to_string();
+                let created_at = lineage
+                    .as_ref()
+                    .map(|l| l.created_at.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| status["updated_at"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                let label = lineage
+                    .as_ref()
+                    .map(|l| l.label.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        req.as_ref()
+                            .and_then(|r| r.prompt.as_deref())
+                            .map(|p| p.lines().next().unwrap_or("").chars().take(60).collect())
+                    })
+                    .unwrap_or_else(|| rid.clone());
+                let harness = req
+                    .as_ref()
+                    .map(|r| r.roles.master.clone())
+                    .unwrap_or_default();
+                let model = req.as_ref().and_then(|r| r.models.master.clone());
+
+                nodes.push(tm_core::SessionNode {
+                    id: rid.clone(),
+                    parent_id: lineage.as_ref().and_then(|l| l.parent_run_id.clone()),
+                    root_id: lineage
+                        .as_ref()
+                        .map(|l| l.root_run_id.clone())
+                        .unwrap_or(rid),
+                    fork_turn: lineage.as_ref().and_then(|l| l.fork_turn),
+                    fork_checkpoint: lineage.as_ref().and_then(|l| l.fork_checkpoint.clone()),
+                    label,
+                    harness,
+                    model,
+                    phase,
+                    created_at,
+                    compactions,
+                    has_handoff,
+                });
+            }
+
+            let tree = tm_core::SessionTree::build(nodes, &id);
+            let pending_handoff = crate::handoff::peek(&records, &id);
+            let compactions = read_compactions(&project, &id);
+            json!({
+                "tree": tree,
+                "handoff": pending_handoff,
+                "compactions": compactions,
             })
-            .unwrap_or_else(|| rid.clone());
-        let harness = req
-            .as_ref()
-            .map(|r| r.roles.master.clone())
-            .unwrap_or_default();
-        let model = req.as_ref().and_then(|r| r.models.master.clone());
-
-        nodes.push(tm_core::SessionNode {
-            id: rid.clone(),
-            parent_id: lineage.as_ref().and_then(|l| l.parent_run_id.clone()),
-            root_id: lineage
-                .as_ref()
-                .map(|l| l.root_run_id.clone())
-                .unwrap_or(rid),
-            fork_turn: lineage.as_ref().and_then(|l| l.fork_turn),
-            fork_checkpoint: lineage.as_ref().and_then(|l| l.fork_checkpoint.clone()),
-            label,
-            harness,
-            model,
-            phase,
-            created_at,
-            compactions,
-            has_handoff,
-        });
-    }
-
-    let tree = tm_core::SessionTree::build(nodes, &id);
-    let pending_handoff = crate::handoff::peek(&records, &id);
-    let compactions = read_compactions(&project, &id);
-    ok(json!({
-        "tree": tree,
-        "handoff": pending_handoff,
-        "compactions": compactions,
-    }))
+        })
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    ok(payload)
 }
 
 #[derive(Deserialize, Default)]

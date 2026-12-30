@@ -2,9 +2,9 @@
 // Offers both a Zero-CLI path (OpenRouter API key, local Ollama / LM Studio, or custom endpoint)
 // and quick CLI installers without forcing terminal setup first.
 
-import { useEffect, useState, type FormEvent } from "react";
-import { Copy, ExternalLink, KeyRound, RefreshCw, Server, Sparkles } from "lucide-react";
-import { api, type Provider } from "../api";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { AlertCircle, Check, Copy, ExternalLink, KeyRound, Loader2, RefreshCw, Server, Sparkles, Square } from "lucide-react";
+import { api, followJob, type Provider, type SetupJob } from "../api";
 import { toast } from "../overlay";
 import { ProviderLogo } from "../providers/logos";
 import { keys, queryClient } from "../query";
@@ -45,6 +45,10 @@ export function ProviderSetup({
   const [showCustomUrl, setShowCustomUrl] = useState(false);
   const [saving, setSaving] = useState(false);
   const [localLlms, setLocalLlms] = useState<{ id: string; name: string; base_url: string }[]>([]);
+  const [jobs, setJobs] = useState<Record<string, SetupJob>>({});
+  const [startingId, setStartingId] = useState<string | null>(null);
+  const settledJobsRef = useRef<Set<string>>(new Set());
+  const activeStreamsRef = useRef<Map<string, () => void>>(new Map());
 
   useEffect(() => {
     let alive = true;
@@ -60,7 +64,7 @@ export function ProviderSetup({
     };
   }, []);
 
-  const refreshProvidersAndAutoSeed = async () => {
+  const refreshProvidersAndAutoSeed = useCallback(async () => {
     const fresh = await queryClient.fetchQuery({
       queryKey: keys.providers,
       queryFn: () => api.providers(undefined, true),
@@ -72,6 +76,59 @@ export function ProviderSetup({
     }
     onConfigured?.(fresh);
     return true;
+  }, [onConfigured]);
+
+  const refreshRef = useRef(refreshProvidersAndAutoSeed);
+  refreshRef.current = refreshProvidersAndAutoSeed;
+
+  useEffect(() => {
+    const streams = activeStreamsRef.current;
+    return () => {
+      for (const close of streams.values()) close();
+      streams.clear();
+    };
+  }, []);
+
+  const attachJobStream = useCallback((providerId: string, providerName: string, job: SetupJob) => {
+    if (job.state !== "running") return;
+    if (activeStreamsRef.current.has(job.id)) return;
+    const handleUpdate = (next: SetupJob) => {
+      setJobs((prev) => ({ ...prev, [providerId]: next }));
+      if (next.state !== "running") {
+        activeStreamsRef.current.get(job.id)?.();
+        activeStreamsRef.current.delete(job.id);
+        if (next.state === "done" && !settledJobsRef.current.has(next.id)) {
+          settledJobsRef.current.add(next.id);
+          toast(`${providerName} installed`);
+          void refreshRef.current();
+        }
+      }
+    };
+    const close = followJob(job.id, handleUpdate, () => {
+      void api.job(job.id).then(handleUpdate).catch(() => undefined);
+    });
+    activeStreamsRef.current.set(job.id, close);
+  }, []);
+
+  const startInstall = async (provider: Provider) => {
+    const existing = jobs[provider.id];
+    if (startingId === provider.id || existing?.state === "running") return;
+    setStartingId(provider.id);
+    try {
+      const started = await api.startProviderJob(provider.id, "install");
+      setJobs((prev) => ({ ...prev, [provider.id]: started }));
+      if (started.state === "done") {
+        settledJobsRef.current.add(started.id);
+        toast(`${provider.name} installed`);
+        await refreshProvidersAndAutoSeed();
+      } else if (started.state === "running") {
+        attachJobStream(provider.id, provider.name, started);
+      }
+    } catch {
+      toast(`Couldn’t start installing ${provider.name}`, "Check your connection and try again.");
+    } finally {
+      setStartingId(null);
+    }
   };
 
   const saveApiKey = async (e: FormEvent) => {
@@ -186,27 +243,75 @@ export function ProviderSetup({
         Install a provider on this machine and sign in. Then check again.
       </p>
       <ul className="setup-first-list">
-        {providers.filter((p) => p.id !== "openrouter" && p.install).map((p) => (
-          <li key={p.id}>
-            <span className="setup-first-name">
-              <ProviderLogo id={p.id} size={15} />
-              {p.name}
-            </span>
-            <code className="setup-first-cmd clip" title={p.install}>
-              {p.install}
-            </code>
-            <span className="setup-first-acts">
-              <button type="button" className="icon" aria-label={`Copy the ${p.name} install command`} onClick={() => copy(p.install)}>
-                <Copy size={13} />
-              </button>
-              {GUIDES[p.id] && (
-                <a className="icon" href={GUIDES[p.id]} target="_blank" rel="noreferrer" aria-label={`${p.name} install guide`}>
-                  <ExternalLink size={13} />
-                </a>
+        {providers.filter((p) => p.id !== "openrouter" && p.install).map((p) => {
+          const job = jobs[p.id];
+          const isRunning = job?.state === "running";
+          const isStarting = startingId === p.id;
+          return (
+            <li key={p.id}>
+              <span className="setup-first-name">
+                <ProviderLogo id={p.id} size={15} />
+                {p.name}
+              </span>
+              <code className="setup-first-cmd clip" title={p.install}>
+                {p.install}
+              </code>
+              <span className="setup-first-acts">
+                {isRunning ? (
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={() => void api.cancelJob(job.id).catch(() => undefined)}
+                  >
+                    <Square size={12} aria-hidden /> Stop
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="primary small"
+                    disabled={isStarting}
+                    data-testid={`setup-install-${p.id}`}
+                    onClick={() => void startInstall(p)}
+                  >
+                    {isStarting ? "Starting…" : job?.state === "failed" || job?.state === "cancelled" ? "Retry" : "Install"}
+                  </button>
+                )}
+                <button type="button" className="icon" aria-label={`Copy the ${p.name} install command`} onClick={() => copy(p.install)}>
+                  <Copy size={13} />
+                </button>
+                {GUIDES[p.id] && (
+                  <a className="icon" href={GUIDES[p.id]} target="_blank" rel="noreferrer" aria-label={`${p.name} install guide`}>
+                    <ExternalLink size={13} />
+                  </a>
+                )}
+              </span>
+              {job && (
+                <div className="setup-first-job" style={{ gridColumn: "1 / -1", width: "100%", marginTop: 8 }} data-testid={`setup-job-${p.id}`}>
+                  {job.steps.length > 0 && (
+                    <ol className="job-steps">
+                      {job.steps.map((s, idx) => (
+                        <li key={`${idx}-${s.label}`} className={`job-step ${s.state}`}>
+                          <span className="job-step-mark" aria-hidden>
+                            {s.state === "done" ? (
+                              <Check size={12} />
+                            ) : s.state === "failed" ? (
+                              <AlertCircle size={12} />
+                            ) : s.state === "running" ? (
+                              <Loader2 size={12} className="spin-icon" />
+                            ) : null}
+                          </span>
+                          <span>{s.label}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                  {job.state === "failed" && job.error && <p className="small muted">{job.error}</p>}
+                  {job.output && <pre className="job-output">{job.output}</pre>}
+                </div>
               )}
-            </span>
-          </li>
-        ))}
+            </li>
+          );
+        })}
       </ul>
       <div className="setup-first-foot">
         <Link to="/providers" className="button small">

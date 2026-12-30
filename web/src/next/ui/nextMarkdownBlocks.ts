@@ -232,7 +232,14 @@ export function parseMarkdownIncremental(
     prev !== null &&
     prev.frozenEnd > 0 &&
     text.length >= prev.frozenEnd &&
+    text.charCodeAt(prev.frozenEnd - 1) === prev.frozenPrefix.charCodeAt(prev.frozenEnd - 1) &&
+    text.charCodeAt(0) === prev.frozenPrefix.charCodeAt(0) &&
     text.startsWith(prev.frozenPrefix);
+
+  if (!canReuse && prev) {
+    const hit = staticCache.get(text);
+    if (hit) return hit;
+  }
 
   const from = canReuse ? prev.frozenEnd : 0;
   const baseFrozen = canReuse ? prev.frozen : EMPTY_BLOCKS;

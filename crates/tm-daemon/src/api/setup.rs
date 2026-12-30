@@ -56,7 +56,7 @@ fn started(result: Result<crate::jobs::JobView, StartError>) -> Reply {
 }
 
 pub async fn provider_action(State(app): State<Arc<App>>, UrlPath((id, action)): UrlPath<(String, String)>) -> Reply {
-    if !tm_harness::HARNESSES.contains(&id.as_str()) {
+    if !tm_harness::HARNESSES.contains(&id.as_str()) && !tm_harness::setup::can_install_provider(&id) {
         return Err(fail(StatusCode::NOT_FOUND, format!("no provider `{id}`")));
     }
     let Some(action) = Action::parse(&action) else {

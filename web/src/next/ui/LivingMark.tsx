@@ -3,25 +3,88 @@ import type { Bot } from "../../api";
 import { useAppearance } from "../store/appearance";
 import { botPalette } from "../store/humanize";
 import type { BotMoodState } from "../store/types";
-import { useReel, wantReel, type ReelKind } from "../world/portraits";
+import { hasReel, useReel, wantReel, type ReelKind } from "../world/portraits";
 import { BotMark } from "./BotMark";
 import "./living-mark.css";
 
-/** The bots at rest that may look around. One timer, one bot at a time: the list never moves all at once. */
-const idlers = new Map<HTMLElement, () => void>();
+interface IdlerEntry {
+  visible: boolean;
+  look: (() => void) | null;
+}
+
+/** The bots at rest that may look around, plus shared visibility tracking for pausing offscreen reels. */
+const tracked = new Map<HTMLElement, IdlerEntry>();
 let timer = 0;
+let observer: IntersectionObserver | null = null;
+let visibilityBound = false;
+
+function stopIdleTimer() {
+  if (timer) {
+    window.clearTimeout(timer);
+    timer = 0;
+  }
+}
+
+function hasIdlers(): boolean {
+  for (const entry of tracked.values()) {
+    if (entry.look) return true;
+  }
+  return false;
+}
+
 function idle() {
+  if (timer || document.hidden || !hasIdlers()) return;
   timer = window.setTimeout(() => {
     timer = 0;
+    if (document.hidden) return;
     const root = document.documentElement.dataset;
-    if (!document.hidden && root.talkOpen !== "true") {
-      const all = [...idlers];
-      const [el, look] = all[Math.floor(Math.random() * all.length)] ?? [];
-      const box = el?.getBoundingClientRect();
-      if (box && box.width > 0 && box.top >= 0 && box.bottom <= window.innerHeight) look!();
+    if (root.talkOpen !== "true") {
+      const visibleIdlers: (() => void)[] = [];
+      for (const entry of tracked.values()) {
+        if (entry.visible && entry.look) visibleIdlers.push(entry.look);
+      }
+      const look = visibleIdlers[Math.floor(Math.random() * visibleIdlers.length)];
+      look?.();
     }
-    if (idlers.size) idle();
+    if (hasIdlers()) idle();
   }, 4200 + Math.random() * 3600);
+}
+
+function onVisibilityChange() {
+  if (document.hidden) stopIdleTimer();
+  else if (hasIdlers()) idle();
+}
+
+function ensureRuntime() {
+  if (typeof window === "undefined") return;
+  if (!visibilityBound) {
+    visibilityBound = true;
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  if (!observer && typeof IntersectionObserver !== "undefined") {
+    observer = new IntersectionObserver((entries) => {
+      for (const item of entries) {
+        const el = item.target as HTMLElement;
+        const entry = tracked.get(el);
+        if (!entry) continue;
+        entry.visible = item.isIntersecting;
+        el.classList.toggle("is-offscreen", !item.isIntersecting);
+      }
+    });
+  }
+}
+
+function cleanupRuntimeIfEmpty() {
+  if (tracked.size > 0) return;
+  stopIdleTimer();
+  if (observer) {
+    observer.disconnect();
+    observer = null;
+  }
+  if (visibilityBound) {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    visibilityBound = false;
+  }
 }
 
 /**
@@ -65,16 +128,26 @@ export const LivingMark = memo(function LivingMark({ bot, state, size = 34 }: { 
 
   useEffect(() => {
     const el = root.current;
-    if (!el || state !== "rest" || reducedMotion) return;
-    idlers.set(el, () => setOnce((now) => now ?? "glance"));
-    if (!timer) idle();
+    if (!el) return;
+    ensureRuntime();
+    const canGlance = state === "rest" && !reducedMotion;
+    const look = canGlance
+      ? () => {
+          // Only play cached glance reels; never bake uncached 3D strips in the background while idle.
+          if (hasReel(shape, body, "glance")) setOnce((now) => now ?? "glance");
+        }
+      : null;
+    tracked.set(el, { visible: true, look });
+    observer?.observe(el);
+    if (look) idle();
     return () => {
-      idlers.delete(el);
-      if (idlers.size || !timer) return;
-      window.clearTimeout(timer);
-      timer = 0;
+      el.classList.remove("is-offscreen");
+      tracked.delete(el);
+      observer?.unobserve(el);
+      if (!hasIdlers()) stopIdleTimer();
+      cleanupRuntimeIfEmpty();
     };
-  }, [state, reducedMotion]);
+  }, [state, reducedMotion, shape, body]);
 
   // A move that never came, because there is no 3D here, must not hold up the next one.
   useEffect(() => {

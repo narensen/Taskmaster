@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { memo, useCallback, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -11,6 +11,18 @@ import {
 } from "react-native";
 import type { ThemePalette } from "../theme";
 import type { TaskmasterClient } from "../transport/client";
+
+const CHUNK_LINES = 50;
+
+const FileChunk = memo(function FileChunk({ text, color }: { text: string; color: string }) {
+  return (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+      <Text selectable style={[styles.codeText, { color }]}>
+        {text}
+      </Text>
+    </ScrollView>
+  );
+});
 
 interface FilesScreenProps {
   theme: ThemePalette;
@@ -38,6 +50,26 @@ export function FilesScreen({
     if (!q) return files.slice(0, 200);
     return files.filter((f) => f.toLowerCase().includes(q)).slice(0, 200);
   }, [files, query]);
+
+  const contentChunks = useMemo(() => {
+    if (!content) return [];
+    const lines = content.split("\n");
+    const chunks: Array<{ key: string; text: string }> = [];
+    for (let i = 0; i < lines.length; i += CHUNK_LINES) {
+      chunks.push({
+        key: `${selectedPath ?? ""}:${i}`,
+        text: lines.slice(i, i + CHUNK_LINES).join("\n"),
+      });
+    }
+    return chunks;
+  }, [content, selectedPath]);
+
+  const renderChunk = useCallback(
+    ({ item }: { item: { key: string; text: string } }) => (
+      <FileChunk text={item.text} color={theme.ink} />
+    ),
+    [theme.ink]
+  );
 
   async function openFile(path: string) {
     setSelectedPath(path);
@@ -82,13 +114,16 @@ export function FilesScreen({
             <Text style={{ color: theme.ink, fontSize: 13 }}>{error}</Text>
           </View>
         ) : (
-          <ScrollView style={styles.codeScroll} contentContainerStyle={styles.codeInner}>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-              <Text selectable style={[styles.codeText, { color: theme.ink }]}>
-                {content}
-              </Text>
-            </ScrollView>
-          </ScrollView>
+          <FlatList
+            style={styles.codeScroll}
+            contentContainerStyle={styles.codeInner}
+            data={contentChunks}
+            keyExtractor={(chunk) => chunk.key}
+            renderItem={renderChunk}
+            initialNumToRender={4}
+            maxToRenderPerBatch={6}
+            windowSize={5}
+          />
         )}
       </View>
     );

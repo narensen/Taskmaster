@@ -1,9 +1,20 @@
+type QualityNavigator = Navigator & { connection?: { saveData?: boolean }; deviceMemory?: number };
+
+function isConstrainedHardware(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const nav = navigator as QualityNavigator;
+  if (nav.connection?.saveData) return true;
+  if (typeof nav.deviceMemory === "number" && nav.deviceMemory <= 2) return true;
+  const cores = nav.hardwareConcurrency;
+  return typeof cores === "number" && cores > 0 && cores <= 2;
+}
+
 /**
- * A phone draws the same world with fewer triangles and a smaller shadow. On its screen the two look alike,
- * and its graphics chip has a fraction of a computer's power.
+ * A phone or constrained device draws the same world with fewer triangles and a smaller shadow.
+ * On its screen the two look alike, and its graphics chip has a fraction of a computer's power.
  */
 export const LIGHT = typeof window !== "undefined"
-  && ("tmHost" in window || (window.matchMedia?.("(pointer: coarse)").matches === true && Math.min(screen.width, screen.height) < 600));
+  && ("tmHost" in window || (window.matchMedia?.("(pointer: coarse)").matches === true && Math.min(screen.width, screen.height) < 600) || isConstrainedHardware());
 
 /**
  * How many refreshes one picture of the resting world lasts. Breathing and drifting move less than a pixel
@@ -25,6 +36,10 @@ export class RefreshClock {
   late = false;
   private usual = 16.7;
   private tick = 0;
+
+  reset() {
+    this.tick = 0;
+  }
 
   at(now: number) {
     const gap = now - this.tick;

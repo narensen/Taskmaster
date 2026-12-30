@@ -251,7 +251,10 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 15px 0;
+  margin-inline: -4px;
+  padding: 15px 4px;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 72px;
 }
 
 .tm-setting-group > .tm-setting-row + .tm-setting-row,
@@ -966,4 +969,74 @@
   .tm-bot-engine-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* Inline setup job steps (install / update progress) */
+.tm-setup-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tm-setup-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.tm-setup-step.is-running {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.tm-setup-step.is-done {
+  color: var(--ink-secondary);
+}
+
+.tm-setup-step.is-failed {
+  color: var(--danger);
+}
+
+.tm-setup-step-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.tm-setup-step.is-done .tm-setup-step-icon {
+  color: var(--ok);
+}
+
+.tm-setup-step.is-running .tm-setup-step-icon {
+  color: var(--bot-accent-ink);
+}
+
+.tm-setup-step.is-failed .tm-setup-step-icon {
+  color: var(--danger);
+}
+
+.tm-setup-step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--rule-strong);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduced"]) .tm-spin {
+    animation: tm-spin 0.9s linear infinite;
+  }
+}
+
+@keyframes tm-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
 }

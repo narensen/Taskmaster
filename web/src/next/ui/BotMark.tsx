@@ -190,6 +190,7 @@ export const BotMark = memo(function BotMark({
   size = 32,
   label,
   deleted = false,
+  flat = false,
   markRef,
   mouthRef,
 }: {
@@ -200,13 +201,19 @@ export const BotMark = memo(function BotMark({
   size?: number;
   label?: string;
   deleted?: boolean;
+  flat?: boolean;
   markRef?: RefObject<HTMLSpanElement | null>;
   mouthRef?: RefObject<HTMLSpanElement | null>;
 }) {
   const rootRef = useRef<HTMLSpanElement>(null);
   const eyesRef = useRef<HTMLSpanElement>(null);
-  const active = !deleted && state !== "stopped";
-  const isRest = !deleted && state === "rest";
+  const palette = botPalette(bot);
+  const shape = shapeProp ?? palette.shape;
+  const fill = colorProp ?? palette.body;
+  // Small bots in lists are 3D stills. Flat marks and large moving marks render the SVG directly.
+  const portrait = usePortrait(shape, fill, state, deleted || flat || size >= 40 || Boolean(markRef));
+  const active = !deleted && !portrait && state !== "stopped";
+  const isRest = !deleted && !portrait && state === "rest";
 
   useEffect(() => {
     const el = rootRef.current;
@@ -214,12 +221,6 @@ export const BotMark = memo(function BotMark({
     registerMark(el, isRest, isRest ? eyesRef.current : null);
     return () => unregisterMark(el);
   }, [active, isRest]);
-
-  const palette = botPalette(bot);
-  const shape = shapeProp ?? palette.shape;
-  const fill = colorProp ?? palette.body;
-  // Small bots in lists are 3D stills. The large ones move, so they keep their parts.
-  const portrait = usePortrait(shape, fill, state, deleted || size >= 40 || Boolean(markRef));
 
   const setRootRef = (el: HTMLSpanElement | null) => {
     rootRef.current = el;

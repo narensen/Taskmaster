@@ -159,6 +159,8 @@ pub struct ListenerHandle {
 impl Drop for ListenerHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Self-connect once to unblock the listener thread's blocking `accept()`.
+        let _ = wire::connect(&self.path);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -205,7 +207,6 @@ pub fn acquire_at(path: PathBuf, ask: Ask) -> std::io::Result<AcquireResult> {
     }
     match wire::bind(&path) {
         Ok(listener) => {
-            listener.set_nonblocking(true)?;
             Ok(AcquireResult::Primary(InstanceGuard { listener: Some(listener), path }))
         }
         // Another instance won the bind race.
@@ -229,8 +230,9 @@ impl InstanceGuard {
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        // Windows hands the listener's mode on to its connections.
-                        let _ = stream.set_nonblocking(false);
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                         let mut line = String::new();
@@ -245,9 +247,7 @@ impl InstanceGuard {
                             let _ = stream.flush();
                         }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }

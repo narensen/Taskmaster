@@ -27,23 +27,64 @@ interface Going {
 }
 
 interface Kept { name: string; size: number; picture?: string; at: number }
+const MAX_KEPT = 60;
+const MAX_PICTURES = 80;
 /** What a file looked like here, so a message shows it at once. Sixty at most, the oldest goes first. */
 const kept = new Map<string, Kept>();
-function keep(id: string, file: Kept) {
-  kept.set(id, file);
-  if (kept.size <= 60) return;
-  const [oldest, was] = kept.entries().next().value!;
-  kept.delete(oldest);
-  if (was.picture && ![...kept.values()].some((k) => k.picture === was.picture)) URL.revokeObjectURL(was.picture);
+const pictures = new Map<string, Promise<string | undefined>>();
+const pictureUrls = new Map<string, string>();
+
+function isPictureStillReferenced(url: string): boolean {
+  for (const k of kept.values()) {
+    if (k.picture === url) return true;
+  }
+  for (const u of pictureUrls.values()) {
+    if (u === url) return true;
+  }
+  return false;
 }
 
-const pictures = new Map<string, Promise<string | undefined>>();
-/** The small picture of a file on Taskmaster's computer. Asked for once. */
+function keep(id: string, file: Kept) {
+  if (kept.has(id)) kept.delete(id);
+  kept.set(id, file);
+  if (kept.size <= MAX_KEPT) return;
+  const [oldest, was] = kept.entries().next().value!;
+  kept.delete(oldest);
+  if (was.picture && !isPictureStillReferenced(was.picture)) URL.revokeObjectURL(was.picture);
+}
+
+/** The small picture of a file on Taskmaster's computer. Asked for once, LRU-capped. */
 function pictureAt(path: string): Promise<string | undefined> {
   let had = pictures.get(path);
-  if (!had) {
-    had = api.browseThumb(path).then((blob) => (blob ? URL.createObjectURL(blob) : undefined)).catch(() => undefined);
+  if (had) {
+    pictures.delete(path);
     pictures.set(path, had);
+    return had;
+  }
+  had = api
+    .browseThumb(path)
+    .then((blob) => {
+      if (!blob) return undefined;
+      const url = URL.createObjectURL(blob);
+      if (pictures.get(path) === had) {
+        pictureUrls.set(path, url);
+      } else if (!isPictureStillReferenced(url)) {
+        URL.revokeObjectURL(url);
+      }
+      return url;
+    })
+    .catch(() => undefined);
+  pictures.set(path, had);
+  if (pictures.size > MAX_PICTURES) {
+    const oldestPath = pictures.keys().next().value;
+    if (oldestPath !== undefined) {
+      pictures.delete(oldestPath);
+      const evictedUrl = pictureUrls.get(oldestPath);
+      pictureUrls.delete(oldestPath);
+      if (evictedUrl && !isPictureStillReferenced(evictedUrl)) {
+        URL.revokeObjectURL(evictedUrl);
+      }
+    }
   }
   return had;
 }
@@ -113,7 +154,10 @@ export function useFiles() {
   }, [change, start]);
 
   const addFiles = useCallback((list: FileList | null) => {
-    for (const file of [...(list ?? [])]) {
+    if (!list) return;
+    for (let i = 0; i < list.length; i += 1) {
+      const file = list[i];
+      if (!file) continue;
       queue(file.name || "Pasted file", file.size, async (key) => {
         change(key, { part: 0 });
         return api.uploadComputerFile({ name: file.name || "pasted", data_base64: await asBase64(file) }, (part) => change(key, { part }));

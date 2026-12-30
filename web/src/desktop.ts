@@ -17,6 +17,7 @@ export interface AvailableUpdate {
   current: string;
   date: string | null;
   notes: string | null;
+  ready?: boolean;
 }
 
 function tauri(): TauriGlobal | null {
@@ -37,6 +38,34 @@ export async function checkForUpdate(): Promise<AvailableUpdate | null> {
   const t = tauri();
   if (!t) return null;
   return t.core.invoke<AvailableUpdate | null>("check_update");
+}
+
+/** An update already discovered or prepared in the background by the desktop app, or null. */
+export async function getPendingUpdate(): Promise<AvailableUpdate | null> {
+  const t = tauri();
+  if (!t) return null;
+  return t.core.invoke<AvailableUpdate | null>("get_pending_update").catch(() => null);
+}
+
+/** Whether the desktop app checks for updates automatically, or null when unsupported. */
+export async function getAutoUpdate(): Promise<boolean | null> {
+  const t = tauri();
+  if (!t) return null;
+  return t.core.invoke<boolean>("get_auto_update").catch(() => null);
+}
+
+/** Toggle desktop automatic update checks, or null when unsupported. */
+export async function setAutoUpdate(enabled: boolean): Promise<boolean | null> {
+  const t = tauri();
+  if (!t) return null;
+  return t.core.invoke<boolean>("set_auto_update", { enabled }).catch(() => null);
+}
+
+/** Subscribe to background update-available events from the desktop app. */
+export async function onUpdateAvailable(cb: (info: AvailableUpdate) => void): Promise<() => void> {
+  const t = tauri();
+  if (!t?.event) return () => {};
+  return t.event.listen<AvailableUpdate>("update-available", (e) => cb(e.payload)).catch(() => () => {});
 }
 
 /** Download, check the signature, install and restart. Resolves only on failure. */

@@ -8,11 +8,25 @@
 //! The file is kept under [`MAX_BYTES`]: past that it becomes `daemon.log.1`, replacing
 //! the one before, and a new file is started.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+struct CachedLogWriter {
+    path: PathBuf,
+    writer: BufWriter<std::fs::File>,
+    bytes: u64,
+}
 
 static WRITE: Mutex<()> = Mutex::new(());
+static CACHED_WRITER: Mutex<Option<CachedLogWriter>> = Mutex::new(None);
+static LOG_FORMAT_JSON: OnceLock<bool> = OnceLock::new();
+
+fn log_format_is_json() -> bool {
+    *LOG_FORMAT_JSON.get_or_init(|| {
+        std::env::var("TASKMASTER_LOG_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("json"))
+    })
+}
 
 /// The size the log grows to before it is rotated.
 pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -247,9 +261,61 @@ pub fn path() -> Option<PathBuf> {
 pub fn note(line: &str) {
     let Some(path) = path() else { return };
     let _guard = WRITE.lock().unwrap();
-    append(&path, line, MAX_BYTES);
+    let mut slot = CACHED_WRITER.lock().unwrap();
+    append_cached(&mut slot, &path, line, MAX_BYTES);
 }
 
+fn format_log_line(line: &str) -> String {
+    let scrubbed = crate::redact::redact_with_runtime(line);
+    let ts = crate::time::rfc3339_now();
+    if log_format_is_json() {
+        let obj = serde_json::json!({ "at": ts, "level": "info", "msg": scrubbed });
+        format!("{obj}\n")
+    } else {
+        format!("{ts} {scrubbed}\n")
+    }
+}
+
+fn append_cached(slot: &mut Option<CachedLogWriter>, path: &Path, line: &str, max_bytes: u64) {
+    if slot
+        .as_ref()
+        .is_some_and(|w| w.path == path && w.bytes >= max_bytes)
+    {
+        *slot = None;
+        let rotated = path.with_extension("log.1");
+        let _ = std::fs::rename(path, &rotated);
+        tighten_file_mode(&rotated);
+    }
+
+    if slot.as_ref().is_none_or(|w| w.path != path) {
+        *slot = None;
+        if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= max_bytes) {
+            let rotated = path.with_extension("log.1");
+            let _ = std::fs::rename(path, &rotated);
+            tighten_file_mode(&rotated);
+        }
+        let Ok(file) = open_private_append(path) else { return };
+        let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        *slot = Some(CachedLogWriter {
+            path: path.to_path_buf(),
+            writer: BufWriter::new(file),
+            bytes,
+        });
+    }
+
+    let formatted = format_log_line(line);
+    if let Some(cached) = slot.as_mut() {
+        if cached.writer.write_all(formatted.as_bytes()).is_ok()
+            && cached.writer.flush().is_ok()
+        {
+            cached.bytes = cached.bytes.saturating_add(formatted.len() as u64);
+        } else {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(test)]
 fn append(path: &Path, line: &str, max_bytes: u64) {
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() >= max_bytes) {
         let rotated = path.with_extension("log.1");
@@ -257,14 +323,8 @@ fn append(path: &Path, line: &str, max_bytes: u64) {
         tighten_file_mode(&rotated);
     }
     let Ok(mut file) = open_private_append(path) else { return };
-    let scrubbed = crate::redact::redact_with_runtime(line);
-    let ts = crate::time::rfc3339_now();
-    if std::env::var("TASKMASTER_LOG_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("json")) {
-        let obj = serde_json::json!({ "at": ts, "level": "info", "msg": scrubbed });
-        let _ = writeln!(file, "{obj}");
-    } else {
-        let _ = writeln!(file, "{ts} {scrubbed}");
-    }
+    let formatted = format_log_line(line);
+    let _ = file.write_all(formatted.as_bytes());
 }
 
 /// The last `max_lines` lines, and the path they were read from. Only the end of the file

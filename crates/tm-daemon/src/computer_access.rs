@@ -377,12 +377,26 @@ fn collect_search_matches(
         if out.len() >= 80 {
             break;
         }
-        let p = ent.path();
         let name = ent.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || is_sensitive_segment(&p) {
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "node_modules" | "target" | ".git" | ".venv" | "dist" | "build"
+            )
+        {
             continue;
         }
-        let is_dir = p.is_dir();
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = ent.path();
+        if is_sensitive_segment(&p) {
+            continue;
+        }
+        let is_dir = ft.is_dir();
         if needle.is_empty() || name.to_ascii_lowercase().contains(needle) {
             let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
             out.push(json!({

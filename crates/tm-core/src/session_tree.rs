@@ -2,6 +2,7 @@
 //!
 //! Pure domain types and algorithms — zero I/O lives in `tm-core`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -207,7 +208,124 @@ pub fn redact_terminal_secrets(input: &str) -> (String, bool) {
     (out, redacted)
 }
 
-fn redact_line_secrets(line: &str) -> (String, bool) {
+fn line_may_have_secret(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len < 6 {
+        return false;
+    }
+    let mut has_sep = false;
+    let mut has_key_hint = false;
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b'=' => has_sep = true,
+            b':' => {
+                has_sep = true;
+                if i + 3 < len
+                    && bytes[i + 1] == b'/'
+                    && bytes[i + 2] == b'/'
+                    && bytes[i + 3..].contains(&b'@')
+                {
+                    return true;
+                }
+            }
+            b'B' | b'b' => {
+                if (i + 7 <= len
+                    && matches!(&bytes[i..i + 7], b"Bearer " | b"bearer " | b"BEARER "))
+                    || (i + 6 <= len
+                        && matches!(&bytes[i..i + 6], b"Basic " | b"basic " | b"BASIC "))
+                {
+                    return true;
+                }
+            }
+            b's' => {
+                if i + 3 <= len && matches!(&bytes[i + 1..i + 3], b"k-" | b"k_") {
+                    return true;
+                }
+                if !has_key_hint && i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"SECR") {
+                    has_key_hint = true;
+                }
+            }
+            b'S' => {
+                if !has_key_hint && i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"SECR") {
+                    has_key_hint = true;
+                }
+            }
+            b'g' => {
+                if (i + 4 <= len
+                    && matches!(&bytes[i + 1..i + 4], b"hp_" | b"ho_" | b"hu_" | b"hs_"))
+                    || (i + 11 <= len && &bytes[i + 1..i + 11] == b"ithub_pat_")
+                {
+                    return true;
+                }
+            }
+            b'x' => {
+                if i + 5 <= len && matches!(&bytes[i + 1..i + 5], b"oxb-" | b"oxp-" | b"oxa-") {
+                    return true;
+                }
+            }
+            b'A' => {
+                if i + 4 <= len && matches!(&bytes[i + 1..i + 4], b"Iza" | b"KIA" | b"SIA") {
+                    return true;
+                }
+                if !has_key_hint
+                    && i + 4 <= len
+                    && (bytes[i..i + 4].eq_ignore_ascii_case(b"API_")
+                        || bytes[i..i + 4].eq_ignore_ascii_case(b"APIK")
+                        || bytes[i..i + 4].eq_ignore_ascii_case(b"ACCE")
+                        || bytes[i..i + 4].eq_ignore_ascii_case(b"AUTH"))
+                {
+                    has_key_hint = true;
+                }
+            }
+            b'a' => {
+                if !has_key_hint
+                    && i + 4 <= len
+                    && (bytes[i..i + 4].eq_ignore_ascii_case(b"API_")
+                        || bytes[i..i + 4].eq_ignore_ascii_case(b"APIK")
+                        || bytes[i..i + 4].eq_ignore_ascii_case(b"ACCE")
+                        || bytes[i..i + 4].eq_ignore_ascii_case(b"AUTH"))
+                {
+                    has_key_hint = true;
+                }
+            }
+            b't' => {
+                if i + 7 <= len && &bytes[i + 1..i + 7] == b"m-tok-" {
+                    return true;
+                }
+                if !has_key_hint && i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"TOKE") {
+                    has_key_hint = true;
+                }
+            }
+            b'T' => {
+                if !has_key_hint && i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"TOKE") {
+                    has_key_hint = true;
+                }
+            }
+            b'P' | b'p' => {
+                if !has_key_hint
+                    && i + 4 <= len
+                    && (bytes[i..i + 4].eq_ignore_ascii_case(b"PASS")
+                        || bytes[i..i + 4].eq_ignore_ascii_case(b"PRIV"))
+                {
+                    has_key_hint = true;
+                }
+            }
+            _ => {}
+        }
+        if has_sep && has_key_hint {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn redact_line_secrets<'a>(line: &'a str) -> (Cow<'a, str>, bool) {
+    if !line_may_have_secret(line.as_bytes()) {
+        return (Cow::Borrowed(line), false);
+    }
     let mut redacted = false;
     let mut result = line.to_string();
 
@@ -378,7 +496,11 @@ fn redact_line_secrets(line: &str) -> (String, bool) {
         }
     }
 
-    (result, redacted)
+    if redacted {
+        (Cow::Owned(result), true)
+    } else {
+        (Cow::Borrowed(line), false)
+    }
 }
 
 impl FeedbackContext {

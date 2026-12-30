@@ -30,7 +30,8 @@ function lookAtPage(needle, roots) {
     const raw = String(root.body ? root.body.innerText : Array.from(root.children || []).map((c) => c.innerText || '').join('\n')).slice(0, 400000);
     shown += count(raw);
     add(lines, raw, 60);
-    for (let i = 0; i < raw.length; i++) hash = (hash * 31 + raw.charCodeAt(i)) | 0;
+    const hashLen = Math.min(raw.length, 65536);
+    for (let i = 0; i < hashLen; i++) hash = (hash * 31 + raw.charCodeAt(i)) | 0;
     for (const f of root.querySelectorAll(FIELD)) {
       const editable = f.tagName !== 'INPUT' && f.tagName !== 'TEXTAREA';
       if (editable && f.parentElement && f.parentElement.closest('[contenteditable="true"],[contenteditable=""]')) continue;

@@ -30,8 +30,11 @@ export function OrbCompanion() {
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
   const [handsFree, setHandsFree] = useState(true);
   const [voiceCloudFallback, setVoiceCloudFallback] = useState(false);
-  const [audioLevel, setAudioLevel] = useState(0);
   const voiceRef = useRef<VoiceController | null>(null);
+  const outerRingRef = useRef<HTMLSpanElement | null>(null);
+  const innerRingRef = useRef<HTMLSpanElement | null>(null);
+  const micBtnRef = useRef<HTMLButtonElement | null>(null);
+  const waveBarRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const lastSpokenId = useRef<string | null>(null);
   const pendingCancelRef = useRef(false);
   const lastReadbackAtRef = useRef<number | null>(null);
@@ -43,7 +46,6 @@ export function OrbCompanion() {
   const openCardsRef = useRef<BotCard[]>([]);
   const handsFreeRef = useRef(true);
   const prevVoicePhaseRef = useRef<VoicePhase>("idle");
-  const lastAudioLevelAtRef = useRef(0);
   const spaceHoldActiveRef = useRef(false);
 
   botRef.current = bot;
@@ -287,10 +289,19 @@ export function OrbCompanion() {
         }
       },
       onLevel: (lvl) => {
-        const now = performance.now();
-        if (lvl === 0 || now - lastAudioLevelAtRef.current >= 50) {
-          lastAudioLevelAtRef.current = now;
-          setAudioLevel(lvl);
+        const active = voicePhaseRef.current === "listening" || voicePhaseRef.current === "speaking";
+        if (outerRingRef.current) outerRingRef.current.style.transform = `scale(${(1 + lvl * 0.22).toFixed(4)})`;
+        if (innerRingRef.current) innerRingRef.current.style.transform = `scale(${(1 + lvl * 0.12).toFixed(4)})`;
+        if (micBtnRef.current) micBtnRef.current.style.transform = `scale(${(1 + lvl * 0.06).toFixed(4)})`;
+        const bars = waveBarRefs.current;
+        for (let i = 0; i < WAVE_BARS.length; i++) {
+          const bar = bars[i];
+          if (!bar) continue;
+          const weight = WAVE_BARS[i]!;
+          const amp = active
+            ? Math.max(0.18, Math.min(1, 0.16 + lvl * 1.15 * weight))
+            : 0.14 + weight * 0.08;
+          bar.style.transform = `scaleY(${amp.toFixed(3)})`;
         }
       },
       onInterim: setInterim,
@@ -433,6 +444,18 @@ export function OrbCompanion() {
                 : "idle";
   const waveActive = voicePhase === "listening" || voicePhase === "speaking";
 
+  useEffect(() => {
+    if (waveActive) return;
+    if (outerRingRef.current) outerRingRef.current.style.transform = "scale(1)";
+    if (innerRingRef.current) innerRingRef.current.style.transform = "scale(1)";
+    if (micBtnRef.current) micBtnRef.current.style.transform = "scale(1)";
+    const bars = waveBarRefs.current;
+    for (let i = 0; i < WAVE_BARS.length; i++) {
+      const bar = bars[i];
+      if (bar) bar.style.transform = `scaleY(${(0.14 + WAVE_BARS[i]! * 0.08).toFixed(3)})`;
+    }
+  }, [waveActive]);
+
   return (
     <div className="orb-companion" data-testid="orb-companion" data-phase={voicePhase}>
       <header className="orb-companion-top" data-tauri-drag-region>
@@ -480,14 +503,16 @@ export function OrbCompanion() {
       <main className="orb-companion-stage">
         <div className={`orb-presence-wrap is-${orbMood}`} data-bot-hover-box>
           <span
+            ref={outerRingRef}
             className="orb-acoustic-ring orb-ring-outer"
             aria-hidden
-            style={{ transform: `scale(${1 + audioLevel * 0.22})` }}
+            style={{ transform: "scale(1)" }}
           />
           <span
+            ref={innerRingRef}
             className="orb-acoustic-ring orb-ring-inner"
             aria-hidden
-            style={{ transform: `scale(${1 + audioLevel * 0.12})` }}
+            style={{ transform: "scale(1)" }}
           />
           <div className="orb-avatar-pedestal">
             <BotAvatar
@@ -499,31 +524,27 @@ export function OrbCompanion() {
               isMainPa={isPa}
               interactive
               mood={orbMood}
-              audioLevel={audioLevel}
             />
           </div>
         </div>
 
         <div className={`orb-waveform ${waveActive ? "is-active" : ""}`} aria-hidden>
-          {WAVE_BARS.map((weight, idx) => {
-            const amp = waveActive
-              ? Math.max(0.18, Math.min(1, 0.16 + audioLevel * 1.15 * weight))
-              : 0.14 + weight * 0.08;
-            return (
-              <span
-                key={idx}
-                className="orb-wave-bar"
-                style={{ transform: `scaleY(${amp.toFixed(3)})` }}
-              />
-            );
-          })}
+          {WAVE_BARS.map((weight, idx) => (
+            <span
+              key={idx}
+              ref={(el) => { waveBarRefs.current[idx] = el; }}
+              className="orb-wave-bar"
+              style={{ transform: `scaleY(${(0.14 + weight * 0.08).toFixed(3)})` }}
+            />
+          ))}
         </div>
 
         <div className="orb-stage-controls">
           <button
+            ref={micBtnRef}
             type="button"
             className={`orb-glyph-btn ${voicePhase === "listening" ? "is-live" : ""}`}
-            style={{ transform: `scale(${1 + audioLevel * 0.06})` }}
+            style={{ transform: "scale(1)" }}
             onClick={toggleMic}
             aria-label={voicePhase === "speaking" ? "Interrupt speech" : voicePhase === "listening" ? "Stop listening" : "Start speaking"}
             data-testid="orb-stage-mic"

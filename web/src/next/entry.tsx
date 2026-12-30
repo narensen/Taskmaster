@@ -32,20 +32,30 @@ function Frame() {
 
 /** Text laid out before its font is here sends WebKit looking for a stand-in, which takes it far longer than loading ours. */
 function fontsFirst(): Promise<unknown> {
-  const fonts = ['400 14px "Geist Variable"', '600 20px "Gabarito Variable"', '400 14px "Ubuntu Mono"'].map((f) => document.fonts.load(f).catch(() => undefined));
+  if (typeof document === "undefined" || !document.fonts?.load) return Promise.resolve();
+  const fonts = ['400 14px "Geist Variable"', '600 20px "Gabarito Variable"'].map((f) =>
+    document.fonts.load(f).catch(() => undefined),
+  );
   return Promise.race([Promise.all(fonts), new Promise((r) => setTimeout(r, 150))]);
 }
 
-export function mountNext(root: HTMLElement) {
+function isRoomPath(pathname: string): boolean {
+  return pathname === "/" || pathname === "" || pathname.startsWith("/bot/");
+}
+
+export function mountNext(root: HTMLElement): Promise<void> {
   // The first paint takes the page a third of a second. The bots and their chats are on their way meanwhile.
   if (token() !== null) store.start();
-  void fontsFirst().then(() => createRoot(root).render(
-    <StrictMode>
-      <Frame />
-    </StrictMode>,
-  ));
-  if (token() !== null && worldRuns()) {
+  // On room routes only, warm 3D assets in parallel with fonts/API when WebGL2 is available (0 KB on non-3D routes or no-GPU hosts).
+  if (token() !== null && isRoomPath(window.location.pathname) && worldRuns()) {
     void import("./world/engine");
     void import("./world/roomLight").then((m) => m.fetchRoomLight());
   }
+  return fontsFirst().then(() => {
+    createRoot(root).render(
+      <StrictMode>
+        <Frame />
+      </StrictMode>,
+    );
+  });
 }

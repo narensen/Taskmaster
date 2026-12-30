@@ -91,14 +91,34 @@ export function VoiceSection() {
     void load();
   }, [load]);
 
-  // One small question every 2 s, only while an install runs and this page is open.
+  // One small question every 2 s, only while an install runs, this page is open, and the tab is visible.
   const installState = voiceStatus?.install?.state;
   useEffect(() => {
     if (installState !== "installing") return;
-    const timer = window.setInterval(() => {
+    let timer: number | null = null;
+    const poll = () => {
       void api.voiceStatus().then(setVoiceStatus).catch(() => {});
-    }, 2000);
-    return () => window.clearInterval(timer);
+    };
+    const sync = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      if (timer === null) timer = window.setInterval(poll, 2000);
+    };
+    const onVis = () => {
+      sync();
+      if (!document.hidden) poll();
+    };
+    sync();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      if (timer !== null) window.clearInterval(timer);
+    };
   }, [installState]);
 
   const patchSettings = async (key: string, patch: Partial<ComputerSettings>, successNote?: string) => {

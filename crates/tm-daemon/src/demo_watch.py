@@ -1,15 +1,23 @@
 """What the person does in the apps on their own desktop, told by the apps over the accessibility bus.
 One JSON line for each thing. Only listens. The content of a password field is never read."""
-import json, os, signal, sys, threading
+import json, os, signal, sys, threading, time
 import gi
 gi.require_version('Atspi', '2.0')
 from gi.repository import Atspi, GLib
 
 SKIP = ('gnome-shell', 'taskmaster', 'mutter', 'ibus-', 'gjs', 'xdg-desktop-portal', 'update-notifier', 'gsd-', 'tm-overlay')
 PRESS = ('push button', 'button', 'toggle button', 'menu item', 'check menu item', 'radio menu item', 'link', 'page tab', 'check box', 'radio button', 'switch', 'icon', 'table cell', 'list item', 'tree item', 'combo box')
+_NON_EDITABLE_ROLES = frozenset((
+    Atspi.Role.TERMINAL, Atspi.Role.LABEL, Atspi.Role.PANEL, Atspi.Role.FILLER,
+    Atspi.Role.FRAME, Atspi.Role.MENU, Atspi.Role.MENU_ITEM, Atspi.Role.PUSH_BUTTON,
+    Atspi.Role.SCROLL_BAR, Atspi.Role.STATUS_BAR, Atspi.Role.LIST_ITEM,
+    Atspi.Role.TREE_ITEM, Atspi.Role.ICON, Atspi.Role.IMAGE, Atspi.Role.SEPARATOR,
+    Atspi.Role.TOOL_BAR,
+))
 Atspi.set_timeout(200, 400)
 last = {}
 field = None
+_text_debounce = {}
 
 
 def say(**what):
@@ -85,6 +93,29 @@ def on_event(event):
     global field
     try:
         node, kind = event.source, event.type
+        if kind.startswith('object:text-changed'):
+            if field and field[0] == node:
+                return
+            role_enum = node.get_role()
+            if role_enum in _NON_EDITABLE_ROLES:
+                return
+            now = time.monotonic()
+            prev_ts = _text_debounce.get(node, 0.0)
+            if now - prev_ts < 0.15:
+                return
+            if len(_text_debounce) > 64:
+                _text_debounce.clear()
+            _text_debounce[node] = now
+            state = node.get_state_set()
+            is_pwd = role_enum == Atspi.Role.PASSWORD_TEXT
+            if not state.contains(Atspi.StateType.FOCUSED) or not (state.contains(Atspi.StateType.EDITABLE) or is_pwd):
+                return
+            app = app_of(node)
+            if not app:
+                return
+            close_field()
+            field = (node, app, called(node), is_pwd, None)
+            return
         app = app_of(node)
         if not app:
             return
@@ -95,14 +126,6 @@ def on_event(event):
             if last.get('window') != (app, title):
                 last['window'] = (app, title)
                 say(kind='open', app=app, title=title)
-        elif kind.startswith('object:text-changed'):
-            state = node.get_state_set()
-            if not state.contains(Atspi.StateType.FOCUSED) or not (state.contains(Atspi.StateType.EDITABLE) or 'password' in role):
-                return
-            if role == 'terminal' or (field and field[0] == node):
-                return
-            close_field()
-            field = (node, app, called(node), 'password' in role, None)
         elif event.detail1 and (kind.startswith('object:state-changed:armed') or kind.startswith('object:state-changed:pressed') or kind.startswith('object:state-changed:focused') or kind.startswith('object:state-changed:checked') or kind.startswith('object:state-changed:selected')):
             if field and field[0] != node and kind.endswith('focused'):
                 close_field()

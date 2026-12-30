@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ArrowUp, ChevronUp, GraduationCap, Mic, MicOff, Moon, Paperclip, Square } from "lucide-react";
 import type { BrowseEntry } from "../../api";
 import type { VoiceController, VoicePhase } from "../../voice";
@@ -168,9 +168,6 @@ export const Composer = memo(function Composer({
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const botIdRef = useRef(botId);
-  const prevDraftRef = useRef("");
-  const lastHeightRef = useRef(0);
-  const baseHeightRef = useRef(0);
 
   // Switch drafts when changing bots and persist across webview reloads (debounced off the typing hot path).
   useEffect(() => {
@@ -207,42 +204,6 @@ export const Composer = memo(function Composer({
     voiceRef.current?.dispose();
     voiceRef.current = null;
   }, []);
-
-  // 1 mounted composer × ~25 keystrokes/sec while typing.
-  // One height read each, and no reset to "auto" while the text only grows.
-  useLayoutEffect(() => {
-    const el = inputRef.current;
-    if (!el) return;
-    const prev = prevDraftRef.current;
-    prevDraftRef.current = draft;
-
-    if (!draft) {
-      if (lastHeightRef.current !== 0) {
-        el.style.height = "";
-        lastHeightRef.current = 0;
-      }
-      return;
-    }
-
-    if (baseHeightRef.current === 0) baseHeightRef.current = el.clientHeight || 26;
-    const base = baseHeightRef.current;
-
-    const grew = draft.length >= prev.length && draft.startsWith(prev);
-    if (grew || lastHeightRef.current <= base) {
-      const next = Math.min(el.scrollHeight, 168);
-      if (next > Math.max(lastHeightRef.current, base)) {
-        el.style.height = `${next}px`;
-        lastHeightRef.current = next;
-      }
-      return;
-    }
-
-    // Expanded multi-line text may have shrunk, so measure natural height once.
-    el.style.height = "auto";
-    const next = Math.min(el.scrollHeight, 168);
-    el.style.height = `${next}px`;
-    lastHeightRef.current = next;
-  }, [draft, inputRef]);
 
   const ensureVoice = async (): Promise<VoiceController> => {
     if (voiceRef.current) return voiceRef.current;
@@ -396,21 +357,26 @@ export const Composer = memo(function Composer({
       )}
 
       <div className={`tm-composer-box ${afk ? "is-afk" : ""}`}>
-        <textarea
-          ref={inputRef}
-          rows={1}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={onKeyDown}
-          onPaste={(e) => {
-            if (isRunning || !e.clipboardData.files.length) return;
-            e.preventDefault();
-            addFiles(e.clipboardData.files);
-          }}
-          aria-label={isRunning ? `Add to what ${botName} is doing` : `Message ${botName}`}
-          placeholder={isRunning ? `Add something while ${botName} works…` : afk ? "What should be done when you’re back?" : `Message ${botName}…`}
-          data-testid="composer-input"
-        />
+        <div
+          className="tm-composer-grow"
+          data-replicated-value={draft.endsWith("\n") ? `${draft} ` : draft}
+        >
+          <textarea
+            ref={inputRef}
+            rows={1}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={onKeyDown}
+            onPaste={(e) => {
+              if (isRunning || !e.clipboardData.files.length) return;
+              e.preventDefault();
+              addFiles(e.clipboardData.files);
+            }}
+            aria-label={isRunning ? `Add to what ${botName} is doing` : `Message ${botName}`}
+            placeholder={isRunning ? `Add something while ${botName} works…` : afk ? "What should be done when you’re back?" : `Message ${botName}…`}
+            data-testid="composer-input"
+          />
+        </div>
 
         <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} />
         <ComposerBar

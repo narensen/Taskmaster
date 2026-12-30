@@ -1,5 +1,5 @@
 import { Select } from "../ui/Select";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowUpRight, ExternalLink, Pause, Play, Trash2, X } from "lucide-react";
 import type { Bot, ComputerRoutine, FollowUp } from "../../api";
 import { useShuffle } from "../motion/move";
@@ -205,6 +205,136 @@ function WaitRow({
   );
 }
 
+const RoutineRow = memo(function RoutineRow({
+  routine,
+  botId,
+  bot,
+  botName,
+  focused,
+  onOpenBotRoom,
+}: {
+  routine: ComputerRoutine;
+  botId: string;
+  bot: Bot | null;
+  botName: string;
+  focused: boolean;
+  onOpenBotRoom: (botId: string, sessionId?: string | null) => void;
+}) {
+  const toggleBusy = useStore(useCallback((s) => Boolean(s.busyAction[`routine:${routine.id}`]), [routine.id]));
+  const runBusy = useStore(useCallback((s) => Boolean(s.busyAction[`routine:run:${routine.id}`]), [routine.id]));
+  const deleteBusy = useStore(useCallback((s) => Boolean(s.busyAction[`routine:del:${routine.id}`]), [routine.id]));
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const active = routine.enabled && !routine.watch?.backoff?.paused_reason;
+  const nextText = routine.watch?.backoff?.paused_reason
+    ? "Paused after repeated failures"
+    : !routine.enabled
+      ? routine.kind === "once" && routine.run_count > 0
+        ? "Finished"
+        : "Paused"
+      : routine.next_run_at
+        ? `Next ${formatNextTime(routine.next_run_at)}`
+        : humanizeSchedule(routine);
+  const lastText = lastResultLabel(routine.last_status);
+
+  return (
+    <li
+      className={`tm-promise-row ${focused ? "is-focused" : ""} ${!active ? "is-paused" : ""}`}
+      data-routine-id={routine.id}
+      data-testid={`promise-${routine.id}`}
+    >
+      <div className="tm-promise-main">
+        <div className="tm-promise-head">
+          <BotMark bot={bot} deleted={!bot} state={active ? "asleep" : "stopped"} size={20} />
+          <span className="tm-promise-name">{routine.name || "Scheduled promise"}</span>
+          <span className="tm-promise-owner">{botName}</span>
+        </div>
+
+        {routine.prompt && routine.prompt.trim() !== routine.name.trim() && (
+          <p className="tm-promise-desc">{plainPreview(routine.prompt, 240)}</p>
+        )}
+
+        <div className="tm-promise-meta tm-tabular">
+          <span>{humanizeSchedule(routine)}</span>
+          <span>·</span>
+          <span>{nextText}</span>
+          {lastText && (
+            <>
+              <span>·</span>
+              <span>{lastText}</span>
+            </>
+          )}
+          {routine.last_run_id && bot && (
+            <>
+              <span>·</span>
+              <button
+                type="button"
+                className="tm-inline-link"
+                onClick={() => onOpenBotRoom(botId, routine.last_run_id)}
+              >
+                Open result <ArrowUpRight size={12} aria-hidden />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="tm-promise-actions">
+        <button
+          type="button"
+          className="tm-btn-text"
+          disabled={toggleBusy}
+          onClick={() => void store.toggleRoutine(routine.id, !active)}
+        >
+          {active ? <Pause size={13} aria-hidden /> : <Play size={13} aria-hidden />}
+          <span>{active ? "Pause" : "Resume"}</span>
+        </button>
+
+        <button
+          type="button"
+          className="tm-btn-text"
+          disabled={runBusy}
+          onClick={() => void store.runRoutineNow(routine.id)}
+        >
+          <span>{runBusy ? "Starting…" : "Run now"}</span>
+        </button>
+
+        {confirmDelete ? (
+          <span className="tm-promise-confirm">
+            <button
+              type="button"
+              className="tm-btn-text is-danger"
+              disabled={deleteBusy}
+              onClick={async () => {
+                await store.deleteRoutine(routine.id);
+                setConfirmDelete(false);
+              }}
+            >
+              Confirm delete
+            </button>
+            <button
+              type="button"
+              className="tm-btn-text"
+              onClick={() => setConfirmDelete(false)}
+            >
+              Cancel
+            </button>
+          </span>
+        ) : (
+          <button
+            type="button"
+            className="tm-icon-btn"
+            aria-label={`Delete ${routine.name}`}
+            onClick={() => setConfirmDelete(true)}
+          >
+            <Trash2 size={14} strokeWidth={1.7} aria-hidden />
+          </button>
+        )}
+      </div>
+    </li>
+  );
+});
+
 export function PromisesPage({
   focusRoutineId,
   onMobileBack,
@@ -217,14 +347,12 @@ export function PromisesPage({
   const defaultBotId = useStore((s) => s.defaultBotId);
   const routines = useStore((s) => s.routines);
   const waits = useStore((s) => s.waits);
-  const busyAction = useStore((s) => s.busyAction);
   const botMap = useMemo(() => selectBotMap(bots), [bots]);
 
   const [sentence, setSentence] = useState("");
   const [targetBotId, setTargetBotId] = useState(defaultBotId || DEFAULT_BOT_ID);
   const [submitting, setSubmitting] = useState(false);
   const [sentNote, setSentNote] = useState<{ botId: string; botName: string } | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     void store.refreshRoutines();
@@ -271,10 +399,10 @@ export function PromisesPage({
     }
   };
 
-  const openBotRoom = (botId: string, sessionId?: string | null) => {
+  const openBotRoom = useCallback((botId: string, sessionId?: string | null) => {
     const base = botId === DEFAULT_BOT_ID ? "/" : `/bot/${encodeURIComponent(botId)}`;
     go(sessionId ? `${base}?turn=${encodeURIComponent(sessionId)}` : base);
-  };
+  }, []);
 
   return (
     <section className="tm-page" aria-label="Promises" data-testid="promises-page">
@@ -368,17 +496,6 @@ export function PromisesPage({
                 const botId = normalizeBotId(r.bot_id);
                 const bot = botMap.get(botId) ?? null;
                 const botName = selectBotName(botMap, botId, ready);
-                const active = r.enabled && !r.watch?.backoff?.paused_reason;
-                const nextText = r.watch?.backoff?.paused_reason
-                  ? "Paused after repeated failures"
-                  : !r.enabled
-                    ? r.kind === "once" && r.run_count > 0
-                      ? "Finished"
-                      : "Paused"
-                    : r.next_run_at
-                      ? `Next ${formatNextTime(r.next_run_at)}`
-                      : humanizeSchedule(r);
-                const lastText = lastResultLabel(r.last_status);
                 const isFocused = focusRoutineId === r.id;
 
                 if (r.follow_up) {
@@ -386,101 +503,15 @@ export function PromisesPage({
                 }
 
                 return (
-                  <li
+                  <RoutineRow
                     key={r.id}
-                    className={`tm-promise-row ${isFocused ? "is-focused" : ""} ${!active ? "is-paused" : ""}`}
-                    data-routine-id={r.id}
-                    data-testid={`promise-${r.id}`}
-                  >
-                    <div className="tm-promise-main">
-                      <div className="tm-promise-head">
-                        <BotMark bot={bot} deleted={!bot} state={active ? "asleep" : "stopped"} size={20} />
-                        <span className="tm-promise-name">{r.name || "Scheduled promise"}</span>
-                        <span className="tm-promise-owner">{botName}</span>
-                      </div>
-
-                      {r.prompt && r.prompt.trim() !== r.name.trim() && (
-                        <p className="tm-promise-desc">{plainPreview(r.prompt, 240)}</p>
-                      )}
-
-                      <div className="tm-promise-meta tm-tabular">
-                        <span>{humanizeSchedule(r)}</span>
-                        <span>·</span>
-                        <span>{nextText}</span>
-                        {lastText && (
-                          <>
-                            <span>·</span>
-                            <span>{lastText}</span>
-                          </>
-                        )}
-                        {r.last_run_id && bot && (
-                          <>
-                            <span>·</span>
-                            <button
-                              type="button"
-                              className="tm-inline-link"
-                              onClick={() => openBotRoom(botId, r.last_run_id)}
-                            >
-                              Open result <ArrowUpRight size={12} aria-hidden />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="tm-promise-actions">
-                      <button
-                        type="button"
-                        className="tm-btn-text"
-                        disabled={Boolean(busyAction[`routine:${r.id}`])}
-                        onClick={() => void store.toggleRoutine(r.id, !active)}
-                      >
-                        {active ? <Pause size={13} aria-hidden /> : <Play size={13} aria-hidden />}
-                        <span>{active ? "Pause" : "Resume"}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="tm-btn-text"
-                        disabled={Boolean(busyAction[`routine:run:${r.id}`])}
-                        onClick={() => void store.runRoutineNow(r.id)}
-                      >
-                        <span>{busyAction[`routine:run:${r.id}`] ? "Starting…" : "Run now"}</span>
-                      </button>
-
-                      {confirmDeleteId === r.id ? (
-                        <span className="tm-promise-confirm">
-                          <button
-                            type="button"
-                            className="tm-btn-text is-danger"
-                            disabled={Boolean(busyAction[`routine:del:${r.id}`])}
-                            onClick={async () => {
-                              await store.deleteRoutine(r.id);
-                              setConfirmDeleteId(null);
-                            }}
-                          >
-                            Confirm delete
-                          </button>
-                          <button
-                            type="button"
-                            className="tm-btn-text"
-                            onClick={() => setConfirmDeleteId(null)}
-                          >
-                            Cancel
-                          </button>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="tm-icon-btn"
-                          aria-label={`Delete ${r.name}`}
-                          onClick={() => setConfirmDeleteId(r.id)}
-                        >
-                          <Trash2 size={14} strokeWidth={1.7} aria-hidden />
-                        </button>
-                      )}
-                    </div>
-                  </li>
+                    routine={r}
+                    botId={botId}
+                    bot={bot}
+                    botName={botName}
+                    focused={isFocused}
+                    onOpenBotRoom={openBotRoom}
+                  />
                 );
               })}
 

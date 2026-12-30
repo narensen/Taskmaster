@@ -103,16 +103,20 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+const scratchColorA = new THREE.Color();
+const scratchColorB = new THREE.Color();
+
 function hexMix(hexA: string, hexB: string, t: number): THREE.Color {
-  const c = new THREE.Color(hexA || "#F4F4F4");
-  c.lerp(new THREE.Color(hexB), t);
-  return c;
+  scratchColorA.set(hexA || "#F4F4F4");
+  scratchColorB.set(hexB);
+  scratchColorA.lerp(scratchColorB, t);
+  return scratchColorA;
 }
 
 function smartEyeHex(primaryHex: string): string {
   try {
-    const c = new THREE.Color(primaryHex || "#F4F4F4");
-    const lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    scratchColorA.set(primaryHex || "#F4F4F4");
+    const lum = 0.2126 * scratchColorA.r + 0.7152 * scratchColorA.g + 0.0722 * scratchColorA.b;
     return lum < 0.09 ? "#F5F5F5" : "#111111";
   } catch {
     return "#111111";
@@ -330,8 +334,8 @@ function buildNicheBotToken(model: Exclude<BotModel3D, "chad">, colors: BotColor
     bevelEnabled: true,
     bevelThickness: 0.24,
     bevelSize: 0.15,
-    bevelSegments: 9,
-    curveSegments: 28,
+    bevelSegments: 4,
+    curveSegments: 16,
   };
 
   let baseEyeZ = 0.44;
@@ -459,6 +463,7 @@ class SharedBotStage {
   private rigs = new Map<string, RigHandle>();
   private nextId = 1;
   private raf: number | null = null;
+  private idleDisposeTimer: number | null = null;
   private io: IntersectionObserver | null = null;
   private pointerX = window.innerWidth * 0.5;
   private pointerY = window.innerHeight * 0.45;
@@ -604,6 +609,22 @@ class SharedBotStage {
     this.ensureTick();
   }
 
+  private scheduleIdleDispose() {
+    if (this.idleDisposeTimer !== null || this.slots.size > 0) return;
+    this.idleDisposeTimer = window.setTimeout(() => {
+      this.idleDisposeTimer = null;
+      if (this.slots.size > 0) return;
+      for (const rig of this.rigs.values()) rig.dispose();
+      this.rigs.clear();
+      if (this.renderer) {
+        this.renderer.dispose();
+        this.renderer.forceContextLoss();
+        this.renderer = null;
+        this.pixelBuf = 0;
+      }
+    }, 15_000);
+  }
+
   register(canvas: HTMLCanvasElement, config: BotRenderConfig): {
     update: (next: BotRenderConfig) => void;
     setAudioLevel: (level: number) => void;
@@ -613,6 +634,10 @@ class SharedBotStage {
     poke: () => void;
     dispose: () => void;
   } {
+    if (this.idleDisposeTimer !== null) {
+      window.clearTimeout(this.idleDisposeTimer);
+      this.idleDisposeTimer = null;
+    }
     const id = this.nextId++;
     canvas.dataset.botSlotId = String(id);
     const now = performance.now();
@@ -702,9 +727,12 @@ class SharedBotStage {
         this.slots.delete(id);
         this.tracking.delete(slot);
         this.moving.delete(slot);
-        if (this.slots.size === 0 && this.raf !== null) {
-          cancelAnimationFrame(this.raf);
-          this.raf = null;
+        if (this.slots.size === 0) {
+          if (this.raf !== null) {
+            cancelAnimationFrame(this.raf);
+            this.raf = null;
+          }
+          this.scheduleIdleDispose();
         }
       },
     };

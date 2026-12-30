@@ -43,6 +43,11 @@ export function languageOf(path: string): string | null {
 
 let core: Promise<HighlighterCore> | null = null;
 const loaded = new Set<string>();
+const loading = new Map<string, Promise<void>>();
+
+const TOKEN_CACHE_MAX = 128;
+const TOKEN_CACHE_MAX_BYTES = 64 * 1024;
+const tokenCache = new Map<string, ThemedToken[][]>();
 
 function highlighter(): Promise<HighlighterCore> {
   core ??= createHighlighterCore({ themes: [theme], langs: [], engine: createJavaScriptRegexEngine({ forgiving: true }) });
@@ -55,13 +60,42 @@ export const MAX_HIGHLIGHT = 400_000;
 export async function tokenize(code: string, path: string): Promise<ThemedToken[][] | null> {
   const lang = languageOf(path);
   if (!lang || code.length > MAX_HIGHLIGHT) return null;
+
+  const cacheKey = code.length <= TOKEN_CACHE_MAX_BYTES ? `${lang}\0${code}` : null;
+  if (cacheKey !== null) {
+    const hit = tokenCache.get(cacheKey);
+    if (hit) {
+      tokenCache.delete(cacheKey);
+      tokenCache.set(cacheKey, hit);
+      return hit;
+    }
+  }
+
   const h = await highlighter();
   if (!loaded.has(lang)) {
-    const mod = (await GRAMMARS[lang]!()) as { default: Parameters<HighlighterCore["loadLanguage"]>[0] };
-    await h.loadLanguage(mod.default);
-    loaded.add(lang);
+    let pending = loading.get(lang);
+    if (!pending) {
+      pending = (async () => {
+        const mod = (await GRAMMARS[lang]!()) as { default: Parameters<HighlighterCore["loadLanguage"]>[0] };
+        await h.loadLanguage(mod.default);
+        loaded.add(lang);
+      })().finally(() => {
+        loading.delete(lang);
+      });
+      loading.set(lang, pending);
+    }
+    await pending;
   }
-  return h.codeToTokensBase(code, { lang, theme: "taskmaster" });
+
+  const tokens = h.codeToTokensBase(code, { lang, theme: "taskmaster" });
+  if (cacheKey !== null) {
+    if (tokenCache.size >= TOKEN_CACHE_MAX) {
+      const oldest = tokenCache.keys().next().value;
+      if (oldest !== undefined) tokenCache.delete(oldest);
+    }
+    tokenCache.set(cacheKey, tokens);
+  }
+  return tokens;
 }
 
 export type { ThemedToken };

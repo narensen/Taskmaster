@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import React, { memo, useCallback, useMemo, useState } from "react";
+import { FlatList, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { ThemePalette } from "../theme";
 import type { DiffFileCard, FlowLayer } from "../types";
 import { parseUnifiedDiff } from "./diffParser";
@@ -12,10 +12,80 @@ interface DiffCardViewProps {
 
 const LAYERS: Array<FlowLayer | "All"> = ["All", "Contracts", "Core", "UI", "Tests", "Config"];
 
+type DiffRow =
+  | { type: "hunk"; key: string; header: string }
+  | { type: "line"; key: string; kind: "add" | "del" | "ctx"; lineNo: number | string; text: string };
+
+const DiffRowItem = memo(function DiffRowItem({
+  item,
+  filePath,
+  theme,
+  onAskAboutFile,
+}: {
+  item: DiffRow;
+  filePath: string;
+  theme: ThemePalette;
+  onAskAboutFile?: (path: string, hunkHeader: string) => void;
+}) {
+  if (item.type === "hunk") {
+    return (
+      <View style={[styles.hunkBar, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
+        <Text style={[styles.hunkHeader, { color: theme.muted }]} numberOfLines={1}>
+          {item.header}
+        </Text>
+        {onAskAboutFile ? (
+          <Pressable
+            onPress={() => onAskAboutFile(filePath, item.header)}
+            style={[styles.askBtn, { borderColor: theme.line }]}
+          >
+            <Text style={[styles.askBtnText, { color: theme.ink }]}>Steer</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  }
+  const bg =
+    item.kind === "add"
+      ? theme.diffAddBg
+      : item.kind === "del"
+        ? theme.diffDelBg
+        : "transparent";
+  const fg =
+    item.kind === "add"
+      ? theme.diffAddInk
+      : item.kind === "del"
+        ? theme.diffDelInk
+        : theme.ink;
+  const prefix = item.kind === "add" ? "+" : item.kind === "del" ? "-" : " ";
+  return (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+      <View style={[styles.codeRow, { backgroundColor: bg }]}>
+        <Text style={[styles.lineNo, { color: theme.muted }]}>{item.lineNo}</Text>
+        <Text style={[styles.codeText, { color: fg }]}>
+          {prefix}
+          {item.text}
+        </Text>
+      </View>
+    </ScrollView>
+  );
+});
+
 export function DiffCardView({ rawDiff, theme, onAskAboutFile }: DiffCardViewProps) {
   const cards = useMemo(() => parseUnifiedDiff(rawDiff), [rawDiff]);
   const [layer, setLayer] = useState<FlowLayer | "All">("All");
   const [cardIndex, setCardIndex] = useState(0);
+
+  const { layerCounts, totalAdd, totalDel } = useMemo(() => {
+    const counts: Record<string, number> = { All: cards.length };
+    let add = 0;
+    let del = 0;
+    for (const c of cards) {
+      counts[c.layer] = (counts[c.layer] ?? 0) + 1;
+      add += c.additions;
+      del += c.deletions;
+    }
+    return { layerCounts: counts, totalAdd: add, totalDel: del };
+  }, [cards]);
 
   const visible = useMemo(
     () => (layer === "All" ? cards : cards.filter((c) => c.layer === layer)),
@@ -23,6 +93,34 @@ export function DiffCardView({ rawDiff, theme, onAskAboutFile }: DiffCardViewPro
   );
 
   const current: DiffFileCard | undefined = visible[Math.min(cardIndex, Math.max(0, visible.length - 1))];
+
+  const rows = useMemo<DiffRow[]>(() => {
+    if (!current) return [];
+    const out: DiffRow[] = [];
+    for (let hIdx = 0; hIdx < current.hunks.length; hIdx += 1) {
+      const hunk = current.hunks[hIdx]!;
+      out.push({ type: "hunk", key: `${current.path}:h:${hIdx}`, header: hunk.header });
+      for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
+        const ln = hunk.lines[lIdx]!;
+        out.push({
+          type: "line",
+          key: `${current.path}:h:${hIdx}:l:${lIdx}`,
+          kind: ln.kind,
+          lineNo: ln.newLine ?? ln.oldLine ?? "",
+          text: ln.text,
+        });
+      }
+    }
+    return out;
+  }, [current]);
+
+  const currentPath = current?.path ?? "";
+  const renderRow = useCallback(
+    ({ item }: { item: DiffRow }) => (
+      <DiffRowItem item={item} filePath={currentPath} theme={theme} onAskAboutFile={onAskAboutFile} />
+    ),
+    [currentPath, theme, onAskAboutFile]
+  );
 
   if (cards.length === 0) {
     return (
@@ -34,9 +132,6 @@ export function DiffCardView({ rawDiff, theme, onAskAboutFile }: DiffCardViewPro
       </View>
     );
   }
-
-  const totalAdd = cards.reduce((sum, c) => sum + c.additions, 0);
-  const totalDel = cards.reduce((sum, c) => sum + c.deletions, 0);
 
   return (
     <View style={styles.root}>
@@ -52,7 +147,7 @@ export function DiffCardView({ rawDiff, theme, onAskAboutFile }: DiffCardViewPro
 
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.layerBar}>
         {LAYERS.map((item) => {
-          const count = item === "All" ? cards.length : cards.filter((c) => c.layer === item).length;
+          const count = layerCounts[item] ?? 0;
           if (item !== "All" && count === 0) return null;
           const active = layer === item;
           return (
@@ -102,55 +197,16 @@ export function DiffCardView({ rawDiff, theme, onAskAboutFile }: DiffCardViewPro
             </View>
           </View>
 
-          <ScrollView style={styles.hunkScroll}>
-            {current.hunks.map((hunk, hIdx) => (
-              <View key={`${current.path}-${hIdx}`} style={styles.hunkBlock}>
-                <View style={[styles.hunkBar, { backgroundColor: theme.surfaceElevated, borderColor: theme.line }]}>
-                  <Text style={[styles.hunkHeader, { color: theme.muted }]} numberOfLines={1}>
-                    {hunk.header}
-                  </Text>
-                  {onAskAboutFile ? (
-                    <Pressable
-                      onPress={() => onAskAboutFile(current.path, hunk.header)}
-                      style={[styles.askBtn, { borderColor: theme.line }]}
-                    >
-                      <Text style={[styles.askBtnText, { color: theme.ink }]}>Steer</Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                  <View style={styles.codeColumn}>
-                    {hunk.lines.map((ln, lIdx) => {
-                      const bg =
-                        ln.kind === "add"
-                          ? theme.diffAddBg
-                          : ln.kind === "del"
-                            ? theme.diffDelBg
-                            : "transparent";
-                      const fg =
-                        ln.kind === "add"
-                          ? theme.diffAddInk
-                          : ln.kind === "del"
-                            ? theme.diffDelInk
-                            : theme.ink;
-                      const prefix = ln.kind === "add" ? "+" : ln.kind === "del" ? "-" : " ";
-                      return (
-                        <View key={lIdx} style={[styles.codeRow, { backgroundColor: bg }]}>
-                          <Text style={[styles.lineNo, { color: theme.muted }]}>
-                            {ln.newLine ?? ln.oldLine ?? ""}
-                          </Text>
-                          <Text style={[styles.codeText, { color: fg }]}>
-                            {prefix}
-                            {ln.text}
-                          </Text>
-                        </View>
-                      );
-                    })}
-                  </View>
-                </ScrollView>
-              </View>
-            ))}
-          </ScrollView>
+          <FlatList
+            style={styles.hunkScroll}
+            data={rows}
+            keyExtractor={(item) => item.key}
+            renderItem={renderRow}
+            initialNumToRender={30}
+            maxToRenderPerBatch={30}
+            windowSize={7}
+            removeClippedSubviews
+          />
 
           <View style={[styles.pagerRow, { borderTopColor: theme.line }]}>
             <Pressable

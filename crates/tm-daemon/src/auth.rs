@@ -418,6 +418,7 @@ pub struct PairingAuth {
     code: String,
     records: Records,
     devices: Mutex<Vec<DeviceRecord>>,
+    persist_lock: Mutex<()>,
     offers: Mutex<Vec<Offer>>,
     bad_codes: Mutex<u32>,
     /// When last-seen times were last written.
@@ -432,6 +433,7 @@ impl PairingAuth {
             code: pairing_code(8)?,
             records,
             devices: Mutex::new(devices),
+            persist_lock: Mutex::new(()),
             offers: Mutex::new(Vec::new()),
             bad_codes: Mutex::new(0),
             flushed: Mutex::new(Instant::now()),
@@ -440,6 +442,11 @@ impl PairingAuth {
 
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    fn persist_devices(&self, snapshot: &[DeviceRecord]) -> anyhow::Result<()> {
+        let _io = self.persist_lock.lock().unwrap();
+        self.records.save_devices(snapshot)
     }
 
     /// Add a device for a fresh token, and keep the list.
@@ -454,9 +461,12 @@ impl PairingAuth {
             last_seen: Some(crate::time::rfc3339_now()),
             scopes: default_scopes(),
         };
-        let mut devices = self.devices.lock().unwrap();
-        devices.push(record);
-        self.records.save_devices(&devices)?;
+        let snapshot = {
+            let mut devices = self.devices.lock().unwrap();
+            devices.push(record);
+            devices.clone()
+        };
+        self.persist_devices(&snapshot)?;
         Ok(token)
     }
 }
@@ -464,19 +474,29 @@ impl PairingAuth {
 impl Auth for PairingAuth {
     fn identify(&self, token: &str) -> Option<Principal> {
         let hash = fingerprint(token);
-        let mut devices = self.devices.lock().unwrap();
-        let device = devices.iter_mut().find(|device| device.hash == hash)?;
-        let id = device.id();
-        let kind = device.kind.clone();
-        let scopes = if device.scopes.is_empty() { default_scopes() } else { device.scopes.clone() };
-        device.last_seen = Some(crate::time::rfc3339_now());
-        // Last-seen is a hint: it is written now and then, not on every request.
-        let mut flushed = self.flushed.lock().unwrap();
-        if flushed.elapsed() >= SEEN_FLUSH {
-            *flushed = Instant::now();
-            let _ = self.records.save_devices(&devices);
+        let (principal, flush_snapshot) = {
+            let mut devices = self.devices.lock().unwrap();
+            let device = devices.iter_mut().find(|device| device.hash == hash)?;
+            let id = device.id();
+            let kind = device.kind.clone();
+            let scopes = if device.scopes.is_empty() { default_scopes() } else { device.scopes.clone() };
+            device.last_seen = Some(crate::time::rfc3339_now());
+            // Last-seen is a hint: it is written now and then, not on every request.
+            let flush_snapshot = {
+                let mut flushed = self.flushed.lock().unwrap();
+                if flushed.elapsed() >= SEEN_FLUSH {
+                    *flushed = Instant::now();
+                    Some(devices.clone())
+                } else {
+                    None
+                }
+            };
+            (Principal { id, kind, scopes }, flush_snapshot)
+        };
+        if let Some(snapshot) = flush_snapshot {
+            let _ = self.persist_devices(&snapshot);
         }
-        Some(Principal { id, kind, scopes })
+        Some(principal)
     }
 
     fn enroll(&self, credential: &str) -> anyhow::Result<Option<String>> {
@@ -556,29 +576,38 @@ impl Auth for PairingAuth {
     }
 
     fn revoke(&self, id: &str) -> anyhow::Result<bool> {
-        let mut devices = self.devices.lock().unwrap();
-        let before = devices.len();
-        devices.retain(|device| device.id() != id);
-        if devices.len() == before {
-            return Ok(false);
-        }
-        self.records.save_devices(&devices)?;
+        let snapshot = {
+            let mut devices = self.devices.lock().unwrap();
+            let before = devices.len();
+            devices.retain(|device| device.id() != id);
+            if devices.len() == before {
+                return Ok(false);
+            }
+            devices.clone()
+        };
+        self.persist_devices(&snapshot)?;
         Ok(true)
     }
 
     fn rename(&self, id: &str, label: &str) -> anyhow::Result<bool> {
-        let mut devices = self.devices.lock().unwrap();
-        let Some(device) = devices.iter_mut().find(|device| device.id() == id) else { return Ok(false) };
-        device.label = label_of(label, &device.kind.clone());
-        self.records.save_devices(&devices)?;
+        let snapshot = {
+            let mut devices = self.devices.lock().unwrap();
+            let Some(device) = devices.iter_mut().find(|device| device.id() == id) else { return Ok(false) };
+            device.label = label_of(label, &device.kind.clone());
+            devices.clone()
+        };
+        self.persist_devices(&snapshot)?;
         Ok(true)
     }
 
     fn set_scopes(&self, id: &str, scopes: &[String]) -> anyhow::Result<bool> {
-        let mut devices = self.devices.lock().unwrap();
-        let Some(device) = devices.iter_mut().find(|device| device.id() == id) else { return Ok(false) };
-        device.scopes = sanitize_scopes(scopes);
-        self.records.save_devices(&devices)?;
+        let snapshot = {
+            let mut devices = self.devices.lock().unwrap();
+            let Some(device) = devices.iter_mut().find(|device| device.id() == id) else { return Ok(false) };
+            device.scopes = sanitize_scopes(scopes);
+            devices.clone()
+        };
+        self.persist_devices(&snapshot)?;
         Ok(true)
     }
 }

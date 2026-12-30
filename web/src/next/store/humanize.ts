@@ -200,6 +200,14 @@ export function withoutSilentWord(text: string): string {
 
 /** The same for a reply still arriving, so the word never shows half written either. */
 export function streamedText(text: string): string {
+  if (!text) return "";
+  // Fast-path multi-KB streaming text: avoid scanning the full buffer or allocating a trimmed copy every frame.
+  if (text.length > 256) {
+    if (text.indexOf(SILENT, text.length - 64) === -1 && text.lastIndexOf(SILENT, 64) === -1) {
+      return text;
+    }
+    return withoutSilentWord(text);
+  }
   const clean = withoutSilentWord(text);
   const start = clean.trim();
   return start && SILENT.startsWith(start) ? "" : clean;
@@ -289,9 +297,19 @@ export function nonUserSessionLabel(s: Pick<ComputerSessionSummary, "origin" | "
   return "Scheduled run";
 }
 
+const PLAIN_PREVIEW_CACHE_MAX = 256;
+const plainPreviewCache = new Map<string, string>();
+
 /** Strip raw markdown markers and long bare URLs for single-line previews and screen-reader announcements. */
 export function plainPreview(raw: string, maxLen = 96): string {
   if (!raw) return "";
+  const cacheKey = `${maxLen}\0${raw}`;
+  const hit = plainPreviewCache.get(cacheKey);
+  if (hit !== undefined) {
+    plainPreviewCache.delete(cacheKey);
+    plainPreviewCache.set(cacheKey, hit);
+    return hit;
+  }
   let text = raw
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
@@ -308,6 +326,11 @@ export function plainPreview(raw: string, maxLen = 96): string {
   if (maxLen > 0 && text.length > maxLen) {
     text = `${text.slice(0, maxLen - 1).trimEnd()}…`;
   }
+  if (plainPreviewCache.size >= PLAIN_PREVIEW_CACHE_MAX) {
+    const oldest = plainPreviewCache.keys().next().value;
+    if (oldest !== undefined) plainPreviewCache.delete(oldest);
+  }
+  plainPreviewCache.set(cacheKey, text);
   return text;
 }
 
@@ -546,8 +569,12 @@ export function formatElapsed(secs: number): string {
   return remM ? `${h} h ${remM} m` : `${h} h`;
 }
 
+const clockFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+const shortDateFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const postedDateFmt = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" });
+
 export function formatClock(ms: number): string {
-  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  return clockFmt.format(ms);
 }
 
 export function formatNextTime(iso?: string | null): string {
@@ -569,14 +596,14 @@ export function formatNextTime(iso?: string | null): string {
     tomorrow.getMonth() === target.getMonth() &&
     tomorrow.getDate() === target.getDate();
   if (isTomorrow) return `tomorrow at ${clock}`;
-  return `${target.toLocaleDateString([], { month: "short", day: "numeric" })} at ${clock}`;
+  return `${shortDateFmt.format(target)} at ${clock}`;
 }
 
 /** The time something was posted, with the day when that was not today. */
 export function formatPosted(ms: number): string {
   const at = new Date(ms);
   if (at.toDateString() === new Date().toDateString()) return formatClock(ms);
-  return `${at.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}, ${formatClock(ms)}`;
+  return `${postedDateFmt.format(at)}, ${formatClock(ms)}`;
 }
 
 /** "Waiting for Priya, about Friday practice" */
@@ -600,7 +627,7 @@ export function followUpUntil(f: FollowUp): string | null {
   const day = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (day) {
     const date = new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3]));
-    return date.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+    return postedDateFmt.format(date);
   }
   return /^\d{4}-\d{2}-\d{2}T/.test(text) ? formatNextTime(text) : text;
 }
@@ -611,7 +638,7 @@ export function formatRelativeUnix(unixSec: number): string {
   if (diff < 45) return "just now";
   if (diff < 3600) return `${Math.round(diff / 60)} min ago`;
   if (diff < 86_400) return `${Math.round(diff / 3600)} h ago`;
-  return new Date(unixSec * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+  return shortDateFmt.format(unixSec * 1000);
 }
 
 export function humanizeSchedule(r: ComputerRoutine): string {

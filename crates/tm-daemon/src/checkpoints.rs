@@ -442,35 +442,81 @@ fn prune_empty_parents(root: &Path, mut dir: Option<&Path>) {
 }
 
 /// List all turn checkpoints currently saved for `run`, sorted by turn ascending.
+/// Parses all refs under `refs/taskmaster/checkpoints/<run>/` in a single `git for-each-ref` call.
 pub fn list(repo: &Path, run: &str) -> Vec<CheckpointInfo> {
     if !git::is_repo(repo) {
         return Vec::new();
     }
-    let prefix = format!("refs/taskmaster/checkpoints/{run}/turn/");
+    let prefix = ref_prefix(run);
     let Ok(out) = git::git(
         repo,
-        &["for-each-ref", "--format=%(refname) %(objectname)", &prefix],
+        &["for-each-ref", "--format=%(refname)\t%(objectname)\t%(parent)", &prefix],
     ) else {
         return Vec::new();
     };
-    let mut items: Vec<CheckpointInfo> = out
-        .lines()
-        .filter_map(|line| {
-            let (r, sha) = line.split_once(' ')?;
-            let turn: usize = r.strip_prefix(&prefix)?.parse().ok()?;
-            let after = rev_verify(repo, &after_ref(run, turn))
-                .or_else(|| rev_verify(repo, &branch_after_ref(run, turn)));
-            let has_turn_diff = matches!(turn_range(repo, run, turn), TurnDiffRange::Available { .. });
-            Some(CheckpointInfo {
+    let mut turn_before: std::collections::BTreeMap<usize, (String, Option<String>)> =
+        std::collections::BTreeMap::new();
+    let mut turn_after: std::collections::HashMap<usize, (String, Option<String>)> =
+        std::collections::HashMap::new();
+    let mut branch_before: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let mut branch_after: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+
+    for line in out.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(refname) = parts.next() else { continue };
+        let Some(sha) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let first_parent = parts
+            .next()
+            .and_then(|p| p.split_whitespace().next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(rest) = refname.strip_prefix(&prefix) else { continue };
+        let Some((kind, num_str)) = rest.split_once('/') else { continue };
+        let Ok(turn) = num_str.parse::<usize>() else { continue };
+        match kind {
+            "turn" => {
+                turn_before.insert(turn, (sha.to_string(), first_parent));
+            }
+            "after" => {
+                turn_after.insert(turn, (sha.to_string(), first_parent));
+            }
+            "branch" => {
+                branch_before.insert(turn, sha.to_string());
+            }
+            "branch-after" => {
+                branch_after.insert(turn, sha.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    turn_before
+        .into_iter()
+        .map(|(turn, (commit, before_head))| {
+            let after = turn_after
+                .get(&turn)
+                .map(|(c, _)| c.clone())
+                .or_else(|| branch_after.get(&turn).cloned());
+            let has_turn_diff = if let (Some(bb), Some(ba)) =
+                (branch_before.get(&turn), branch_after.get(&turn))
+            {
+                bb == ba || is_ancestor(repo, bb, ba)
+            } else if let Some((_, after_head)) = turn_after.get(&turn) {
+                match (before_head.as_deref(), after_head.as_deref()) {
+                    (Some(bh), Some(ah)) => bh == ah || is_ancestor(repo, bh, ah),
+                    _ => true,
+                }
+            } else {
+                false
+            };
+            CheckpointInfo {
                 turn,
-                commit: sha.trim().to_string(),
+                commit,
                 after,
                 has_turn_diff,
-            })
+            }
         })
-        .collect();
-    items.sort_by_key(|c| c.turn);
-    items
+        .collect()
 }
 
 /// Delete checkpoint refs for `run` whose turn number is `>= from_turn`.

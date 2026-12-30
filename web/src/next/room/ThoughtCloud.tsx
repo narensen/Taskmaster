@@ -13,9 +13,27 @@ export function useMusing(on: boolean): string {
   const [turn, setTurn] = useState(() => Math.floor(Date.now() / MUSE_MS));
   useEffect(() => {
     if (!on) return;
-    const t = window.setTimeout(() => setTurn(Math.floor(Date.now() / MUSE_MS)), MUSE_MS - (Date.now() % MUSE_MS) + 5);
-    return () => window.clearTimeout(t);
-  }, [on, turn]);
+    let timer: number | null = null;
+    const schedule = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+        return;
+      }
+      const now = Date.now();
+      setTurn(Math.floor(now / MUSE_MS));
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(schedule, MUSE_MS - (now % MUSE_MS) + 5);
+    };
+    schedule();
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      document.removeEventListener("visibilitychange", schedule);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [on]);
   return MUSINGS[turn % MUSINGS.length]!;
 }
 

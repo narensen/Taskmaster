@@ -59,6 +59,9 @@ import {
 
 export type ReviewDiffMode = "turn" | "worker" | "run";
 
+const AUTO_COLLAPSE_FILE_LINES = 300;
+const AUTO_COLLAPSE_TOTAL_LINES = 800;
+
 export function ReviewLens({
   scope,
   setScope,
@@ -110,6 +113,7 @@ export function ReviewLens({
   const [error, setError] = useState<string | null>(null);
   const [find, setFind] = useState("");
   const [showAllFiles, setShowAllFiles] = useState<Set<string>>(() => new Set());
+  const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
   const [showTools, setShowTools] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
 
@@ -291,6 +295,10 @@ export function ReviewLens({
   }, [id, detail.phase, detail.pages.length, diffNonce]);
 
   const files = useMemo(() => parseDiff(rawDiff), [rawDiff]);
+  const totalDiffLines = useMemo(() => files.reduce((n, f) => n + f.lines.length, 0), [files]);
+  useEffect(() => {
+    setExpandedFiles({});
+  }, [rawDiff]);
   const tourByPath = useMemo(() => {
     const map = new Map<string, ReviewFileTour>();
     for (const f of tour?.files ?? []) map.set(f.path, f);
@@ -1290,6 +1298,7 @@ export function ReviewLens({
                       title={f.path}
                       className={`review-file-link ${isViewed ? "viewed" : ""}`}
                       onClick={() => {
+                        setExpandedFiles((prev) => (prev[f.path] ? prev : { ...prev, [f.path]: true }));
                         document.getElementById(`rev-file-${f.hash}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
                       }}
                     />
@@ -1342,8 +1351,16 @@ export function ReviewLens({
             const shownLines = showAll ? file.lines : file.lines.slice(0, 400);
             const fileTour = tourByPath.get(file.path);
             const isEditing = editingFile === file.path;
+            const autoCollapsed = file.lines.length > AUTO_COLLAPSE_FILE_LINES || totalDiffLines > AUTO_COLLAPSE_TOTAL_LINES;
+            const explicit = expandedFiles[file.path];
+            const isCollapsed = !isEditing && (isViewed || (find.trim() ? false : explicit !== undefined ? !explicit : autoCollapsed));
             return (
-              <article key={file.path} id={`rev-file-${file.hash}`} className={`review-file-card ${isViewed ? "is-viewed" : ""}`}>
+              <article
+                key={file.path}
+                id={`rev-file-${file.hash}`}
+                className={`review-file-card ${isViewed ? "is-viewed" : ""}`}
+                style={{ contentVisibility: "auto", containIntrinsicBlockSize: "auto 320px" }}
+              >
                 <header className="review-file-head">
                   <div className="row gap clip review-file-meta">
                     {fileTour && (
@@ -1364,6 +1381,16 @@ export function ReviewLens({
                     ))}
                   </div>
                   <div className="row gap">
+                    {!isViewed && !isEditing && (
+                      <button
+                        type="button"
+                        className="ghost small"
+                        aria-expanded={!isCollapsed}
+                        onClick={() => setExpandedFiles((prev) => ({ ...prev, [file.path]: isCollapsed }))}
+                      >
+                        {isCollapsed ? `Expand (${file.lines.length} lines)` : "Collapse"}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={`ghost small ${isEditing ? "on" : ""}`}
@@ -1422,7 +1449,7 @@ export function ReviewLens({
                   </div>
                 )}
 
-                {!isViewed && !isEditing && (
+                {!isCollapsed && !isEditing && (
                   <ReviewFileLines
                     filePath={file.path}
                     totalLines={file.lines.length}

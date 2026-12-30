@@ -465,6 +465,7 @@ export interface ProviderStatus {
   account: string | null;
   latest: string | null;
   update_available: boolean | null;
+  can_install?: boolean;
   missing_runtimes: string[];
   notes: string[];
 }
@@ -599,6 +600,21 @@ export interface ReviewJob {
   height?: number;
   report?: ReviewReport;
   error?: string;
+}
+
+export interface WebUpdateCheck {
+  repo: string;
+  current_version: string;
+  latest_version: string;
+  tag: string;
+  update_available: boolean;
+  prerelease: boolean;
+  release_url: string;
+  published_at: string | null;
+  notes: string;
+  asset_name: string | null;
+  asset_url: string | null;
+  sha256sums_url: string | null;
 }
 
 export interface Health {
@@ -2661,25 +2677,13 @@ export const api = {
       `/api/setup/providers/${enc(id)}/endpoint`,
       body,
     ),
-  checkUpdate: (params?: { repo?: string; prerelease?: boolean }) => {
+  checkUpdate: (params?: { repo?: string; prerelease?: boolean; auto?: boolean }) => {
     const q = new URLSearchParams();
     if (params?.repo?.trim()) q.set("repo", params.repo.trim());
     if (params?.prerelease) q.set("prerelease", "true");
+    if (params?.auto) q.set("auto", "true");
     const qs = q.toString();
-    return call<{
-      repo: string;
-      current_version: string;
-      latest_version: string;
-      tag: string;
-      update_available: boolean;
-      prerelease: boolean;
-      release_url: string;
-      published_at: string | null;
-      notes: string;
-      asset_name: string | null;
-      asset_url: string | null;
-      sha256sums_url: string | null;
-    }>("GET", `/api/update/check${qs ? `?${qs}` : ""}`);
+    return call<WebUpdateCheck>("GET", `/api/update/check${qs ? `?${qs}` : ""}`);
   },
   applyUpdate: (body?: { repo?: string; prerelease?: boolean }) =>
     call<{

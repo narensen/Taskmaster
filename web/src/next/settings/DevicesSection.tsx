@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Laptop, Monitor, RefreshCw, Server, Smartphone } from "lucide-react";
 import {
   api,
@@ -192,6 +192,50 @@ function PairedDeviceRow({
   );
 }
 
+/** Isolated 1 s countdown leaf so ticking never re-renders the QR code or device list; pauses when hidden. */
+const PairingCountdown = memo(function PairingCountdown({
+  expiresAt,
+  label,
+}: {
+  expiresAt: string;
+  label?: string;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    let timer: number | null = null;
+    const sync = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      setNowMs(Date.now());
+      if (timer === null) timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [expiresAt]);
+
+  const secsLeft = Math.max(0, Math.round((Date.parse(expiresAt) - nowMs) / 1000));
+  const expired = secsLeft === 0;
+  return (
+    <p className="tm-setting-desc tm-tabular">
+      {expired
+        ? "This link expired. Create a new link above."
+        : `Works once · expires in ${Math.floor(secsLeft / 60)}:${String(secsLeft % 60).padStart(2, "0")}${
+            label ? ` · pairs as “${label}”` : ""
+          }`}
+    </p>
+  );
+});
+
 export function DevicesSection() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -207,7 +251,6 @@ export function DevicesSection() {
   const [offerError, setOfferError] = useState<string | null>(null);
   const [netBusy, setNetBusy] = useState<"local" | "lan" | "tailscale" | "anywhere" | null>(null);
   const [netError, setNetError] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const load = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
@@ -234,14 +277,6 @@ export function DevicesSection() {
   useEffect(() => {
     void load(false);
   }, [load]);
-
-  // Local display countdown only while a pairing link is open; performs zero network calls.
-  useEffect(() => {
-    if (!offer) return;
-    setNowMs(Date.now());
-    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, [offer]);
 
   // Frequency x cardinality: 1 load x N paired devices (typically <= 20).
   const pairedDevices = useMemo(
@@ -325,8 +360,6 @@ export function DevicesSection() {
   }
 
   const activeLink = offer?.links[routeIndex] ?? offer?.links[0] ?? null;
-  const secsLeft = offer ? Math.max(0, Math.round((Date.parse(offer.expires_at) - nowMs) / 1000)) : 0;
-  const expired = Boolean(offer) && secsLeft === 0;
   const netMode = connectView?.network_mode ?? (connectView?.only_this_computer ? "local" : "lan");
   const anywhere = connectView?.anywhere;
   const canSwitchNetwork = Boolean(connectView) && netMode !== "all";
@@ -521,13 +554,7 @@ export function DevicesSection() {
                 </div>
               )}
 
-              <p className="tm-setting-desc tm-tabular">
-                {expired
-                  ? "This link expired. Create a new link above."
-                  : `Works once · expires in ${Math.floor(secsLeft / 60)}:${String(secsLeft % 60).padStart(2, "0")}${
-                      offer.label ? ` · pairs as “${offer.label}”` : ""
-                    }`}
-              </p>
+              <PairingCountdown expiresAt={offer.expires_at} label={offer.label} />
 
               {activeLink.kind === "anywhere" && (
                 <p className="tm-setting-status">Scan it with the Taskmaster app on your phone. A browser can’t open it.</p>

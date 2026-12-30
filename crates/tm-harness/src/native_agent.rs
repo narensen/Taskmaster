@@ -403,12 +403,40 @@ pub fn all_profiles() -> Vec<NativeProviderProfile> {
     out
 }
 
+fn local_probe_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(700))
+            .timeout(Duration::from_millis(1500))
+            .build()
+    })
+}
+
+fn ollama_stream_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(300))
+            .timeout_write(Duration::from_secs(60))
+            .build()
+    })
+}
+
+fn native_stream_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(600))
+            .build()
+    })
+}
+
 /// Probe a local LLM server (Ollama `/api/tags` or OpenAI-compatible `/models`) with a fast timeout.
 pub fn probe_local_models(profile: &NativeProviderProfile) -> Vec<ModelChoice> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(700))
-        .timeout(Duration::from_millis(1500))
-        .build();
+    let agent = local_probe_agent();
     let models_url = format!("{}/models", profile.base_url.trim_end_matches('/'));
     if let Ok(resp) = agent.get(&models_url).call()
         && let Ok(val) = resp.into_json::<Value>()
@@ -626,20 +654,58 @@ fn catalog_cache_path() -> Option<PathBuf> {
     Some(base.join("taskmaster").join("models-dev.json"))
 }
 
+struct CachedModelsDevCatalog {
+    path: PathBuf,
+    len: u64,
+    mtime: SystemTime,
+    entries: Vec<ModelCatalogEntry>,
+}
+
+static MODELS_DEV_CATALOG_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedModelsDevCatalog>>> =
+    std::sync::OnceLock::new();
+
+fn cached_catalog_for(path: &Path, len: u64, mtime: SystemTime) -> Option<Vec<ModelCatalogEntry>> {
+    let cache = MODELS_DEV_CATALOG_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let guard = cache.lock().unwrap();
+    let entry = guard.as_ref()?;
+    (entry.path == path && entry.len == len && entry.mtime == mtime)
+        .then(|| entry.entries.clone())
+}
+
+fn store_cached_catalog(path: &Path, entries: &[ModelCatalogEntry]) {
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    let Ok(mtime) = meta.modified() else { return };
+    let cache = MODELS_DEV_CATALOG_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    *cache.lock().unwrap() = Some(CachedModelsDevCatalog {
+        path: path.to_path_buf(),
+        len: meta.len(),
+        mtime,
+        entries: entries.to_vec(),
+    });
+}
+
 /// Load `models.dev` catalog from 24h local cache, optionally refreshing online when `allow_network` is true.
 pub fn load_models_dev_catalog(allow_network: bool) -> (Vec<ModelCatalogEntry>, &'static str) {
     if let Some(cache) = catalog_cache_path() {
-        let fresh = std::fs::metadata(&cache)
+        let meta_info = std::fs::metadata(&cache)
             .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        let fresh = meta_info
+            .and_then(|(_, t)| SystemTime::now().duration_since(t).ok())
             .is_some_and(|age| age.as_secs() < MODELS_DEV_TTL_SECS);
-        if fresh
-            && let Ok(raw) = std::fs::read_to_string(&cache)
-            && let Ok(parsed) = parse_models_dev_json(&raw)
-            && !parsed.is_empty()
-        {
-            return (parsed, "cache");
+        if fresh {
+            if let Some((len, mtime)) = meta_info
+                && let Some(cached) = cached_catalog_for(&cache, len, mtime)
+            {
+                return (cached, "cache");
+            }
+            if let Ok(raw) = std::fs::read_to_string(&cache)
+                && let Ok(parsed) = parse_models_dev_json(&raw)
+                && !parsed.is_empty()
+            {
+                store_cached_catalog(&cache, &parsed);
+                return (parsed, "cache");
+            }
         }
         if allow_network {
             let agent = ureq::AgentBuilder::new()
@@ -655,13 +721,20 @@ pub fn load_models_dev_catalog(allow_network: bool) -> (Vec<ModelCatalogEntry>, 
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let _ = std::fs::write(&cache, raw);
+                store_cached_catalog(&cache, &parsed);
                 return (parsed, "models.dev");
             }
+        }
+        if let Some((len, mtime)) = meta_info
+            && let Some(cached) = cached_catalog_for(&cache, len, mtime)
+        {
+            return (cached, "stale-cache");
         }
         if let Ok(raw) = std::fs::read_to_string(&cache)
             && let Ok(parsed) = parse_models_dev_json(&raw)
             && !parsed.is_empty()
         {
+            store_cached_catalog(&cache, &parsed);
             return (parsed, "stale-cache");
         }
     }
@@ -934,10 +1007,16 @@ async fn run_native_builtin_tool(
                 *denied += 1;
                 return Some("permission denied".into());
             }
-            let canon_cwd = crate::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            let mut files = Vec::new();
-            walk_files(&canon_cwd, &dir, &mut files, 200);
-            files.sort();
+            let cwd_buf = cwd.to_path_buf();
+            let files = tokio::task::spawn_blocking(move || {
+                let canon_cwd = crate::paths::canonicalize(&cwd_buf).unwrap_or(cwd_buf);
+                let mut files = Vec::new();
+                walk_files(&canon_cwd, &dir, &mut files, 200);
+                files.sort();
+                files
+            })
+            .await
+            .unwrap_or_default();
             Some(files.join("\n"))
         }
         "grep_files" => {
@@ -960,24 +1039,31 @@ async fn run_native_builtin_tool(
                 *denied += 1;
                 return Some("permission denied".into());
             }
-            let canon_cwd = crate::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            let mut files = Vec::new();
-            walk_files(&canon_cwd, &canon_cwd, &mut files, 500);
-            let mut hits = Vec::new();
-            for rel in files {
-                if hits.len() >= 100 {
-                    break;
-                }
-                let Ok(text) = std::fs::read_to_string(canon_cwd.join(&rel)) else { continue };
-                for (i, line) in text.lines().enumerate() {
-                    if line.contains(query) {
-                        hits.push(format!("{rel}:{}: {line}", i + 1));
-                        if hits.len() >= 100 {
-                            break;
+            let cwd_buf = cwd.to_path_buf();
+            let query_owned = query.to_string();
+            let hits = tokio::task::spawn_blocking(move || {
+                let canon_cwd = crate::paths::canonicalize(&cwd_buf).unwrap_or(cwd_buf);
+                let mut files = Vec::new();
+                walk_files(&canon_cwd, &canon_cwd, &mut files, 500);
+                let mut hits = Vec::new();
+                for rel in files {
+                    if hits.len() >= 100 {
+                        break;
+                    }
+                    let Ok(text) = std::fs::read_to_string(canon_cwd.join(&rel)) else { continue };
+                    for (i, line) in text.lines().enumerate() {
+                        if line.contains(&query_owned) {
+                            hits.push(format!("{rel}:{}: {line}", i + 1));
+                            if hits.len() >= 100 {
+                                break;
+                            }
                         }
                     }
                 }
-            }
+                hits
+            })
+            .await
+            .unwrap_or_default();
             Some(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
         }
         "write_file" => {
@@ -2115,11 +2201,7 @@ fn stream_one_round_blocking(
     if profile.kind == NativeProviderKind::OpenAiCompat && is_ollama_profile(profile) {
         // Use an idle read timeout (not a hard total-turn timeout) so a 32k prompt on a laptop GPU
         // can finish prefill + streaming without cutting off mid-answer.
-        let ollama_agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(300))
-            .timeout_write(Duration::from_secs(60))
-            .build();
+        let ollama_agent = ollama_stream_agent();
         let root = ollama_root_url(&profile.base_url);
         let url = format!("{root}/api/chat");
         let ollama_msgs = openai_messages_to_ollama(messages);
@@ -2145,10 +2227,7 @@ fn stream_one_round_blocking(
         return read_ollama_ndjson_stream(BufReader::new(resp.into_reader()), &profile.name, events, timing);
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(600))
-        .build();
+    let agent = native_stream_agent();
     let clean_messages: Vec<Value> = messages.iter().map(strip_internal_keys).collect();
 
     match profile.kind {

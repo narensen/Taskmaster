@@ -22,6 +22,8 @@ pub struct DesktopSettings {
     pub start_on_login: bool,
     /// Whether the one-time "still working in the background" notification was shown.
     pub hidden_notice_shown: bool,
+    /// Automatically check for and stage desktop updates in the background.
+    pub auto_update: bool,
 }
 
 impl Default for DesktopSettings {
@@ -30,6 +32,7 @@ impl Default for DesktopSettings {
             keep_working_on_close: true,
             start_on_login: false,
             hidden_notice_shown: false,
+            auto_update: true,
         }
     }
 }
@@ -61,6 +64,30 @@ fn state_root_from(xdg_state_home: Option<&Path>, home: Option<&Path>) -> PathBu
         return h.join(".local").join("state");
     }
     std::env::temp_dir().join("taskmaster-state")
+}
+
+fn cache_root_from(xdg_cache_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    if let Some(dir) = xdg_cache_home.filter(|p| !p.as_os_str().is_empty()) {
+        return dir.to_path_buf();
+    }
+    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+        return h.join(".cache");
+    }
+    std::env::temp_dir().join("taskmaster-cache")
+}
+
+pub fn update_cache_dir_from(xdg_cache_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    cache_root_from(xdg_cache_home, home)
+        .join("taskmaster")
+        .join("updates")
+}
+
+pub fn update_cache_dir() -> PathBuf {
+    let xdg = non_empty_env("XDG_CACHE_HOME").map(PathBuf::from);
+    let home = non_empty_env("HOME")
+        .or_else(|| non_empty_env("USERPROFILE"))
+        .map(PathBuf::from);
+    update_cache_dir_from(xdg.as_deref(), home.as_deref())
 }
 
 pub fn settings_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> PathBuf {
@@ -241,6 +268,7 @@ mod tests {
         assert!(d.keep_working_on_close);
         assert!(!d.start_on_login);
         assert!(!d.hidden_notice_shown);
+        assert!(d.auto_update);
     }
 
     #[test]
@@ -255,6 +283,7 @@ mod tests {
             keep_working_on_close: false,
             start_on_login: true,
             hidden_notice_shown: true,
+            auto_update: false,
         };
         save_to(&path, &custom).unwrap();
         assert_eq!(load_from(&path), custom);
@@ -265,6 +294,7 @@ mod tests {
         assert!(partial.keep_working_on_close);
         assert!(!partial.start_on_login);
         assert!(partial.hidden_notice_shown);
+        assert!(partial.auto_update);
 
         // Corrupt JSON falls back cleanly to defaults.
         std::fs::write(&path, "{not valid json").unwrap();
@@ -300,6 +330,21 @@ mod tests {
         assert_eq!(
             webview_log_path_from(None, Some(home)),
             PathBuf::from("/tmp/fake-home/.local/state/taskmaster/webview.log")
+        );
+        assert_eq!(
+            update_cache_dir_from(Some(Path::new("/tmp/xdg-cache")), Some(home)),
+            PathBuf::from("/tmp/xdg-cache/taskmaster/updates")
+        );
+        assert_eq!(
+            update_cache_dir_from(None, Some(home)),
+            PathBuf::from("/tmp/fake-home/.cache/taskmaster/updates")
+        );
+        assert_eq!(
+            update_cache_dir_from(None, None),
+            std::env::temp_dir()
+                .join("taskmaster-cache")
+                .join("taskmaster")
+                .join("updates")
         );
     }
 

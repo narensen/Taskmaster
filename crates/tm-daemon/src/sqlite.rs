@@ -4,8 +4,10 @@
 //! bytes. That is all [`Store`] asks for, so a run behaves the same on either. A server
 //! database is a third implementation with the same table.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -14,6 +16,8 @@ use crate::store::Store;
 
 pub struct SqliteStore {
     db: Mutex<Connection>,
+    rev: AtomicU64,
+    mtimes: Mutex<HashMap<String, u128>>,
 }
 
 impl SqliteStore {
@@ -26,8 +30,27 @@ impl SqliteStore {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute("CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID", [])?;
-        Ok(SqliteStore { db: Mutex::new(db) })
+        Ok(SqliteStore {
+            db: Mutex::new(db),
+            rev: AtomicU64::new(1),
+            mtimes: Mutex::new(HashMap::new()),
+        })
     }
+
+    fn bump_key(&self, key: &str) {
+        let rev = self.rev.fetch_add(1, Ordering::Relaxed) as u128;
+        self.mtimes.lock().unwrap().insert(key.to_string(), rev);
+    }
+
+    fn clear_key(&self, key: &str) {
+        self.mtimes.lock().unwrap().remove(key);
+    }
+}
+
+/// Exclusive upper bound for an index-backed prefix range `key >= "{prefix}/" AND key < "{prefix}0"`.
+/// `'/'` is ASCII 47 and `'0'` is ASCII 48, so no key starting with `"{prefix}/"` can be `>= "{prefix}0"`.
+fn prefix_bounds(prefix: &str) -> (String, String) {
+    (format!("{prefix}/"), format!("{prefix}0"))
 }
 
 impl Store for SqliteStore {
@@ -42,6 +65,8 @@ impl Store for SqliteStore {
             "INSERT INTO records (key, body) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET body = excluded.body",
             params![key, bytes],
         )?;
+        drop(db);
+        self.bump_key(key);
         Ok(())
     }
 
@@ -53,29 +78,54 @@ impl Store for SqliteStore {
              ON CONFLICT(key) DO UPDATE SET body = CAST(body || excluded.body AS BLOB)",
             params![key, line.as_bytes()],
         )?;
+        drop(db);
+        self.bump_key(key);
+        Ok(())
+    }
+
+    fn append_batch(&self, key: &str, lines: &[String]) -> anyhow::Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let total: usize = lines.iter().map(|l| l.len() + 1).sum();
+        let mut buf = String::with_capacity(total);
+        for line in lines {
+            buf.push_str(line.trim_end_matches('\n'));
+            buf.push('\n');
+        }
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO records (key, body) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET body = CAST(body || excluded.body AS BLOB)",
+            params![key, buf.as_bytes()],
+        )?;
+        drop(db);
+        self.bump_key(key);
         Ok(())
     }
 
     fn remove(&self, key: &str) -> anyhow::Result<()> {
         self.db.lock().unwrap().execute("DELETE FROM records WHERE key = ?1", [key])?;
+        self.clear_key(key);
         Ok(())
     }
 
     fn remove_prefix(&self, prefix: &str) -> anyhow::Result<()> {
-        let start = format!("{prefix}/");
+        let (start, end) = prefix_bounds(prefix);
         self.db.lock().unwrap().execute(
-            "DELETE FROM records WHERE key = ?1 OR substr(key, 1, ?2) = ?3",
-            params![prefix, start.len() as i64, start],
+            "DELETE FROM records WHERE key = ?1 OR (key >= ?2 AND key < ?3)",
+            params![prefix, start, end],
         )?;
+        let mut mtimes = self.mtimes.lock().unwrap();
+        mtimes.retain(|k, _| k != prefix && !k.starts_with(&start));
         Ok(())
     }
 
     fn list(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
-        let start = format!("{prefix}/");
+        let (start, end) = prefix_bounds(prefix);
         let db = self.db.lock().unwrap();
-        // `substr` rather than LIKE, so `_` and `%` in a run id mean themselves.
-        let mut query = db.prepare("SELECT key FROM records WHERE substr(key, 1, ?1) = ?2 ORDER BY key")?;
-        let keys = query.query_map(params![start.len() as i64, start], |row| row.get::<_, String>(0))?;
+        let mut query = db.prepare("SELECT key FROM records WHERE key >= ?1 AND key < ?2 ORDER BY key")?;
+        let keys = query.query_map(params![start, end], |row| row.get::<_, String>(0))?;
         let mut names: Vec<String> = Vec::new();
         for key in keys {
             let key = key?;
@@ -87,6 +137,22 @@ impl Store for SqliteStore {
         names.sort();
         names.dedup();
         Ok(names)
+    }
+
+    fn stat(&self, key: &str) -> Option<(u64, u128)> {
+        let len: Option<i64> = {
+            let db = self.db.lock().unwrap();
+            db.query_row("SELECT length(body) FROM records WHERE key = ?1", [key], |row| row.get(0))
+                .optional()
+                .ok()?
+        };
+        match len {
+            Some(n) => {
+                let mtime = self.mtimes.lock().unwrap().get(key).copied().unwrap_or(0);
+                Some((n.max(0) as u64, mtime))
+            }
+            None => Some((0, 0)),
+        }
     }
 }
 

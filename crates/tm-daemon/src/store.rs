@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
@@ -396,7 +397,42 @@ fn append_ledger_lines(fresh: &[u8], entry: &mut (u64, Vec<LedgerEntry>), final_
     entry.0 += consumed as u64;
 }
 
-type TailCache<T> = HashMap<String, (u64, Vec<T>)>;
+/// Maximum number of runs kept in `events_cache` / `ledger_cache` before LRU eviction.
+const MAX_TAIL_CACHE_RUNS: usize = 64;
+
+struct TailEntry<T> {
+    offset: u64,
+    items: Arc<Vec<T>>,
+    use_seq: u64,
+}
+
+impl<T> Default for TailEntry<T> {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            items: Arc::new(Vec::new()),
+            use_seq: 0,
+        }
+    }
+}
+
+fn evict_tail_cache<T>(cache: &mut HashMap<String, TailEntry<T>>, keep: &str) {
+    while cache.len() > MAX_TAIL_CACHE_RUNS {
+        let victim = cache
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep)
+            .min_by_key(|(_, entry)| entry.use_seq)
+            .map(|(k, _)| k.clone());
+        match victim {
+            Some(k) => {
+                cache.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+type TailCache<T> = HashMap<String, TailEntry<T>>;
 
 /// The daemon's records, by name and type.
 #[derive(Clone)]
@@ -405,6 +441,7 @@ pub struct Records {
     /// Incremental per-run JSONL caches keyed by run name: (bytes parsed, items).
     events_cache: Arc<Mutex<TailCache<Event>>>,
     ledger_cache: Arc<Mutex<TailCache<LedgerEntry>>>,
+    cache_seq: Arc<AtomicU64>,
 }
 
 impl Records {
@@ -413,6 +450,7 @@ impl Records {
             store,
             events_cache: Arc::new(Mutex::new(HashMap::new())),
             ledger_cache: Arc::new(Mutex::new(HashMap::new())),
+            cache_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -457,27 +495,94 @@ impl Records {
         self.lines(&format!("runs/{run}/agents.jsonl"))
     }
 
-    pub fn events(&self, run: &str) -> anyhow::Result<Vec<Event>> {
+    pub fn events_arc(&self, run: &str) -> anyhow::Result<Arc<Vec<Event>>> {
         let key = format!("runs/{run}/events.jsonl");
-        let mut cache = self.events_cache.lock().unwrap();
-        let entry = cache.entry(run.to_string()).or_insert_with(|| (0, Vec::new()));
-        let Some((len, fresh)) = self.store.read_from(&key, entry.0)? else {
-            entry.0 = 0;
-            entry.1.clear();
-            return Ok(Vec::new());
-        };
-        if len < entry.0 {
-            entry.0 = 0;
-            entry.1.clear();
-            if let Some((_, full)) = self.store.read_from(&key, 0)? {
-                append_event_lines(&key, &full, entry, true)?;
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        for attempt in 0..4 {
+            let offset = {
+                let cache = self.events_cache.lock().unwrap();
+                cache.get(run).map(|e| e.offset).unwrap_or(0)
+            };
+            // Read file tail outside the mutex so concurrent runs never serialize on disk I/O.
+            let tail = self.store.read_from(&key, offset)?;
+            let Some((len, fresh)) = tail else {
+                self.events_cache.lock().unwrap().remove(run);
+                return Ok(Arc::new(Vec::new()));
+            };
+            if len < offset {
+                // File shrank (truncated/rewritten); re-read from 0 outside the mutex.
+                let full = self.store.read_from(&key, 0)?;
+                let mut parsed = (0u64, Vec::new());
+                if let Some((_, bytes)) = full {
+                    append_event_lines(&key, &bytes, &mut parsed, true)?;
+                }
+                let items = Arc::new(parsed.1);
+                let mut cache = self.events_cache.lock().unwrap();
+                cache.insert(
+                    run.to_string(),
+                    TailEntry { offset: parsed.0, items: Arc::clone(&items), use_seq: seq },
+                );
+                evict_tail_cache(&mut cache, run);
+                return Ok(items);
             }
-            return Ok(entry.1.clone());
+            if fresh.is_empty() {
+                let mut cache = self.events_cache.lock().unwrap();
+                if let Some(entry) = cache.get_mut(run)
+                    && entry.offset == offset
+                {
+                    entry.use_seq = seq;
+                    return Ok(Arc::clone(&entry.items));
+                }
+                if offset == 0 {
+                    let items = Arc::new(Vec::new());
+                    cache.insert(
+                        run.to_string(),
+                        TailEntry { offset: 0, items: Arc::clone(&items), use_seq: seq },
+                    );
+                    evict_tail_cache(&mut cache, run);
+                    return Ok(items);
+                }
+                continue;
+            }
+            let mut parsed = (offset, Vec::new());
+            append_event_lines(&key, &fresh, &mut parsed, len == offset + fresh.len() as u64)?;
+            let mut cache = self.events_cache.lock().unwrap();
+            let entry = cache.entry(run.to_string()).or_default();
+            if entry.offset != offset && attempt < 3 {
+                continue;
+            }
+            if entry.offset == offset {
+                if !parsed.1.is_empty() {
+                    Arc::make_mut(&mut entry.items).extend(parsed.1);
+                }
+                entry.offset = parsed.0;
+            }
+            entry.use_seq = seq;
+            let result = Arc::clone(&entry.items);
+            evict_tail_cache(&mut cache, run);
+            return Ok(result);
         }
-        if !fresh.is_empty() {
-            append_event_lines(&key, &fresh, entry, len == entry.0 + fresh.len() as u64)?;
+        // Fallback after retries: return current cached snapshot.
+        let cache = self.events_cache.lock().unwrap();
+        Ok(cache.get(run).map(|e| Arc::clone(&e.items)).unwrap_or_else(|| Arc::new(Vec::new())))
+    }
+
+    pub fn events(&self, run: &str) -> anyhow::Result<Vec<Event>> {
+        Ok((*self.events_arc(run)?).clone())
+    }
+
+    pub fn append_event(&self, run: &str, event: &Event) -> anyhow::Result<()> {
+        let line = serde_json::to_string(event)?;
+        let key = format!("runs/{run}/events.jsonl");
+        self.store.append(&key, &line)?;
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut cache = self.events_cache.lock().unwrap();
+        if let Some(entry) = cache.get_mut(run) {
+            Arc::make_mut(&mut entry.items).push(event.clone());
+            entry.offset = entry.offset.saturating_add((line.len() + 1) as u64);
+            entry.use_seq = seq;
         }
-        Ok(entry.1.clone())
+        Ok(())
     }
 
     pub fn save_events(&self, run: &str, events: &[Event]) -> anyhow::Result<()> {
@@ -487,10 +592,17 @@ impl Records {
             out.push('\n');
         }
         self.store.write(&format!("runs/{run}/events.jsonl"), out.as_bytes())?;
-        self.events_cache
-            .lock()
-            .unwrap()
-            .insert(run.to_string(), (out.len() as u64, events.to_vec()));
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut cache = self.events_cache.lock().unwrap();
+        cache.insert(
+            run.to_string(),
+            TailEntry {
+                offset: out.len() as u64,
+                items: Arc::new(events.to_vec()),
+                use_seq: seq,
+            },
+        );
+        evict_tail_cache(&mut cache, run);
         Ok(())
     }
 
@@ -650,27 +762,77 @@ impl Records {
     }
 
     /// A damaged line is skipped: losing one price must not stop a run from resuming.
-    pub fn ledger(&self, run: &str) -> anyhow::Result<Vec<LedgerEntry>> {
+    pub fn ledger_arc(&self, run: &str) -> anyhow::Result<Arc<Vec<LedgerEntry>>> {
         let key = format!("runs/{run}/ledger.jsonl");
-        let mut cache = self.ledger_cache.lock().unwrap();
-        let entry = cache.entry(run.to_string()).or_insert_with(|| (0, Vec::new()));
-        let Some((len, fresh)) = self.store.read_from(&key, entry.0)? else {
-            entry.0 = 0;
-            entry.1.clear();
-            return Ok(Vec::new());
-        };
-        if len < entry.0 {
-            entry.0 = 0;
-            entry.1.clear();
-            if let Some((_, full)) = self.store.read_from(&key, 0)? {
-                append_ledger_lines(&full, entry, true);
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        for attempt in 0..4 {
+            let offset = {
+                let cache = self.ledger_cache.lock().unwrap();
+                cache.get(run).map(|e| e.offset).unwrap_or(0)
+            };
+            let tail = self.store.read_from(&key, offset)?;
+            let Some((len, fresh)) = tail else {
+                self.ledger_cache.lock().unwrap().remove(run);
+                return Ok(Arc::new(Vec::new()));
+            };
+            if len < offset {
+                let full = self.store.read_from(&key, 0)?;
+                let mut parsed = (0u64, Vec::new());
+                if let Some((_, bytes)) = full {
+                    append_ledger_lines(&bytes, &mut parsed, true);
+                }
+                let items = Arc::new(parsed.1);
+                let mut cache = self.ledger_cache.lock().unwrap();
+                cache.insert(
+                    run.to_string(),
+                    TailEntry { offset: parsed.0, items: Arc::clone(&items), use_seq: seq },
+                );
+                evict_tail_cache(&mut cache, run);
+                return Ok(items);
             }
-            return Ok(entry.1.clone());
+            if fresh.is_empty() {
+                let mut cache = self.ledger_cache.lock().unwrap();
+                if let Some(entry) = cache.get_mut(run)
+                    && entry.offset == offset
+                {
+                    entry.use_seq = seq;
+                    return Ok(Arc::clone(&entry.items));
+                }
+                if offset == 0 {
+                    let items = Arc::new(Vec::new());
+                    cache.insert(
+                        run.to_string(),
+                        TailEntry { offset: 0, items: Arc::clone(&items), use_seq: seq },
+                    );
+                    evict_tail_cache(&mut cache, run);
+                    return Ok(items);
+                }
+                continue;
+            }
+            let mut parsed = (offset, Vec::new());
+            append_ledger_lines(&fresh, &mut parsed, len == offset + fresh.len() as u64);
+            let mut cache = self.ledger_cache.lock().unwrap();
+            let entry = cache.entry(run.to_string()).or_default();
+            if entry.offset != offset && attempt < 3 {
+                continue;
+            }
+            if entry.offset == offset {
+                if !parsed.1.is_empty() {
+                    Arc::make_mut(&mut entry.items).extend(parsed.1);
+                }
+                entry.offset = parsed.0;
+            }
+            entry.use_seq = seq;
+            let result = Arc::clone(&entry.items);
+            evict_tail_cache(&mut cache, run);
+            return Ok(result);
         }
-        if !fresh.is_empty() {
-            append_ledger_lines(&fresh, entry, len == entry.0 + fresh.len() as u64);
-        }
-        Ok(entry.1.clone())
+        let cache = self.ledger_cache.lock().unwrap();
+        Ok(cache.get(run).map(|e| Arc::clone(&e.items)).unwrap_or_else(|| Arc::new(Vec::new())))
+    }
+
+    pub fn ledger(&self, run: &str) -> anyhow::Result<Vec<LedgerEntry>> {
+        Ok((*self.ledger_arc(run)?).clone())
     }
 
     /// Ledgers of the last `recent` runs that spent anything.
@@ -742,10 +904,17 @@ impl Records {
             out.push('\n');
         }
         self.store.write(&format!("runs/{run}/ledger.jsonl"), out.as_bytes())?;
-        self.ledger_cache
-            .lock()
-            .unwrap()
-            .insert(run.to_string(), (out.len() as u64, entries.to_vec()));
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut cache = self.ledger_cache.lock().unwrap();
+        cache.insert(
+            run.to_string(),
+            TailEntry {
+                offset: out.len() as u64,
+                items: Arc::new(entries.to_vec()),
+                use_seq: seq,
+            },
+        );
+        evict_tail_cache(&mut cache, run);
         Ok(())
     }
 

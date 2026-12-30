@@ -466,11 +466,97 @@ async function mockSettingsApi(page: Page, opts: MockOptions = {}) {
   );
 
   // Engines APIs
-  await page.route("**/api/setup", (route) => {
+  const pendingJobs = new Map<
+    string,
+    {
+      action: "install" | "update";
+      target: string;
+      donePayload: Record<string, unknown>;
+      resolve?: () => void;
+      promise: Promise<void>;
+    }
+  >();
+
+  const fulfillSetup = (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
+    const search = new URL(route.request().url()).search;
     calls.push("GET /api/setup");
+    if (search) calls.push(`GET /api/setup${search}`);
     if (setupMode === "error") return route.fulfill({ status: 500, json: { error: "setup failed" } });
     return route.fulfill({ json: setupMode });
+  };
+  await page.route("**/api/setup?*", fulfillSetup);
+  await page.route("**/api/setup", fulfillSetup);
+
+  await page.route("**/api/setup/providers/*/install", (route) => {
+    const id = /\/providers\/([^/]+)\/install/.exec(new URL(route.request().url()).pathname)?.[1] ?? "grok";
+    calls.push(`POST /api/setup/providers/${id}/install`);
+    const jobId = `job-install-${id}`;
+    let resolveFn: (() => void) | undefined;
+    const promise = new Promise<void>((res) => {
+      resolveFn = res;
+    });
+    const baseJob = {
+      id: jobId,
+      kind: "provider",
+      target: id,
+      action: "install",
+      state: "running",
+      steps: [{ label: `Install ${id}`, command: `install ${id}`, state: "running" }],
+      output: `Installing ${id}...`,
+      prompt: { url: null, code: null },
+      accepts_input: false,
+      exit_code: null,
+      error: null,
+      started: new Date().toISOString(),
+      finished: null,
+    };
+    const donePayload = {
+      ...baseJob,
+      state: "done",
+      steps: [{ label: `Install ${id}`, command: `install ${id}`, state: "done" }],
+      output: `Installing ${id}...\nDone.`,
+      exit_code: 0,
+      finished: new Date().toISOString(),
+    };
+    pendingJobs.set(jobId, { action: "install", target: id, donePayload, resolve: resolveFn, promise });
+    return route.fulfill({ json: baseJob });
   });
+
+  await page.route("**/api/setup/providers/*/update", (route) => {
+    const id = /\/providers\/([^/]+)\/update/.exec(new URL(route.request().url()).pathname)?.[1] ?? "claude";
+    calls.push(`POST /api/setup/providers/${id}/update`);
+    const jobId = `job-update-${id}`;
+    let resolveFn: (() => void) | undefined;
+    const promise = new Promise<void>((res) => {
+      resolveFn = res;
+    });
+    const baseJob = {
+      id: jobId,
+      kind: "provider",
+      target: id,
+      action: "update",
+      state: "running",
+      steps: [{ label: `Update ${id}`, command: `update ${id}`, state: "running" }],
+      output: `Updating ${id}...`,
+      prompt: { url: null, code: null },
+      accepts_input: false,
+      exit_code: null,
+      error: null,
+      started: new Date().toISOString(),
+      finished: null,
+    };
+    const donePayload = {
+      ...baseJob,
+      state: "done",
+      steps: [{ label: `Update ${id}`, command: `update ${id}`, state: "done" }],
+      output: `Updating ${id}...\nUpdated.`,
+      exit_code: 0,
+      finished: new Date().toISOString(),
+    };
+    pendingJobs.set(jobId, { action: "update", target: id, donePayload, resolve: resolveFn, promise });
+    return route.fulfill({ json: baseJob });
+  });
+
   await page.route("**/api/setup/providers/*/login", (route) => {
     const id = /\/providers\/([^/]+)\/login/.exec(new URL(route.request().url()).pathname)?.[1] ?? "codex";
     calls.push(`POST /api/setup/providers/${id}/login`);
@@ -492,9 +578,42 @@ async function mockSettingsApi(page: Page, opts: MockOptions = {}) {
       },
     });
   });
-  await page.route("**/api/setup/jobs/*/stream*", (route) =>
-    route.fulfill({ status: 200, contentType: "text/event-stream", body: ": keepalive\n\n" }),
-  );
+  await page.route("**/api/setup/jobs/*/stream*", async (route) => {
+    const jobId = /\/jobs\/([^/]+)\/stream/.exec(new URL(route.request().url()).pathname)?.[1] ?? "";
+    const pending = pendingJobs.get(jobId);
+    if (pending) {
+      await pending.promise;
+      if (pending.action === "install") {
+        if (setupMode !== "error") {
+          const entry = setupMode.providers.find((p) => p.id === pending.target);
+          if (entry) {
+            entry.installed = true;
+            entry.signed_in = false;
+            entry.version = "1.0.0";
+          }
+        }
+        if (providersMode !== "error") {
+          const cat = providersMode.find((p) => p.id === pending.target);
+          if (cat) cat.installed = true;
+        }
+      } else if (pending.action === "update") {
+        if (setupMode !== "error") {
+          const entry = setupMode.providers.find((p) => p.id === pending.target);
+          if (entry) {
+            entry.update_available = false;
+            entry.version = String(entry.latest ?? "1.0.21");
+          }
+        }
+      }
+      pendingJobs.delete(jobId);
+      return route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: `event: job\ndata: ${JSON.stringify(pending.donePayload)}\n\n`,
+      });
+    }
+    return route.fulfill({ status: 200, contentType: "text/event-stream", body: ": keepalive\n\n" });
+  });
   await page.route("**/api/setup/jobs/*/cancel", (route) =>
     route.fulfill({ json: { id: "job-codex", kind: "provider", target: "codex", action: "login", state: "cancelled", steps: [], output: "", prompt: { url: null, code: null }, accepts_input: false, exit_code: null, error: null, started: "", finished: null } }),
   );
@@ -503,7 +622,9 @@ async function mockSettingsApi(page: Page, opts: MockOptions = {}) {
     return route.fulfill({ json: usageMode });
   });
   await page.route("**/api/providers?*", (route) => {
+    const search = new URL(route.request().url()).search;
     calls.push("GET /api/providers");
+    if (search) calls.push(`GET /api/providers${search}`);
     if (providersMode === "error") return route.fulfill({ status: 500, json: { error: "providers failed" } });
     return route.fulfill({ json: { providers: providersMode } });
   });
@@ -707,6 +828,9 @@ async function mockSettingsApi(page: Page, opts: MockOptions = {}) {
 
   return {
     calls,
+    finishJob: (target: string, action: "install" | "update" = "install") => {
+      pendingJobs.get(`job-${action}-${target}`)?.resolve?.();
+    },
     recoverEngines: () => {
       setupMode = { providers: [], runtimes: [], jobs: [] };
       providersMode = [];
@@ -813,6 +937,72 @@ test("Engines: lists installed and missing engines, chooses default model, start
   await expect(page.getByTestId("engines-not-installed")).toContainText("Grok Build");
   await expect(page.getByTestId("engine-missing-grok")).toContainText("curl -fsSL https://grok.example/install.sh | sh");
   await expect(page.getByTestId("engine-copy-grok")).toBeVisible();
+});
+
+test("Engines: one-click install moves missing engine to Installed and one-click update updates installed engine", async ({
+  openFixture,
+  page,
+}) => {
+  const apiState = await mockSettingsApi(page, {
+    setup: {
+      providers: [
+        {
+          id: "claude",
+          name: "Claude Code",
+          installed: true,
+          path: "/usr/local/bin/claude",
+          version: "1.0.20",
+          signed_in: true,
+          account: "alex@example.com",
+          latest: "1.0.21",
+          update_available: true,
+          can_install: true,
+          missing_runtimes: [],
+          notes: [],
+        },
+        {
+          id: "grok",
+          name: "Grok Build",
+          installed: false,
+          path: null,
+          version: null,
+          signed_in: null,
+          account: null,
+          latest: null,
+          update_available: null,
+          can_install: true,
+          missing_runtimes: [],
+          notes: [],
+        },
+      ],
+      runtimes: [],
+      jobs: [],
+    },
+  });
+  await openFixture("/settings/engines");
+
+  // 1. One-click install on missing engine
+  await page.getByTestId("engine-install-grok").click();
+  await expect(page.getByTestId("engine-job-grok")).toBeVisible();
+  await expect(page.getByTestId("engine-job-grok")).toContainText("Installing Grok Build…");
+  await expect(page.getByTestId("engine-job-grok")).toContainText("Install grok");
+  expect(apiState.calls).toContain("POST /api/setup/providers/grok/install");
+
+  apiState.finishJob("grok", "install");
+  await expect(page.getByTestId("engines-installed-list")).toContainText("Grok Build");
+  await expect(page.getByTestId("engine-row-grok")).toBeVisible();
+  expect(apiState.calls).toContain("GET /api/setup?fresh=1");
+  expect(apiState.calls).toContain("GET /api/providers?fresh=1");
+
+  // 2. One-click update on installed engine with update_available: true
+  await expect(page.getByTestId("engine-update-claude")).toBeVisible();
+  await page.getByTestId("engine-update-claude").click();
+  await expect(page.getByTestId("engine-job-claude")).toBeVisible();
+  await expect(page.getByTestId("engine-job-claude")).toContainText("Updating Claude Code…");
+  expect(apiState.calls).toContain("POST /api/setup/providers/claude/update");
+
+  apiState.finishJob("claude", "update");
+  await expect(page.getByTestId("engine-update-claude")).toHaveCount(0);
 });
 
 test("Engines: empty and error states with Retry recovery", async ({ openFixture, page }) => {

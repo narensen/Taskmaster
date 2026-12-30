@@ -2,9 +2,12 @@
 //! local `user.name` and `user.email` is refused rather than given one.
 
 use tm_harness::paths::RealPath as _;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use sha2::{Digest, Sha256};
@@ -259,10 +262,36 @@ pub fn save_index_refresh(repo: &Path) -> bool {
     }
 }
 
+static LAST_INDEX_REFRESH: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+const INDEX_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+fn maybe_save_index_refresh(repo: &Path) {
+    let cache = LAST_INDEX_REFRESH.get_or_init(|| Mutex::new(HashMap::new()));
+    let should_refresh = {
+        let mut map = cache.lock().unwrap();
+        let now = Instant::now();
+        let stale = map
+            .get(repo)
+            .is_none_or(|prev| now.saturating_duration_since(*prev) >= INDEX_REFRESH_INTERVAL);
+        if stale {
+            if map.len() >= 256 {
+                map.clear();
+            }
+            map.insert(repo.to_path_buf(), now);
+            true
+        } else {
+            false
+        }
+    };
+    if should_refresh {
+        let _ = save_index_refresh(repo);
+    }
+}
+
 /// Inspect current branch, detached-HEAD state, and dirty status in a single `git status` call.
 pub fn head_and_dirty(repo: &Path) -> Option<(Option<String>, bool, bool)> {
     let out = git_readonly(repo, &["status", "--porcelain=v2", "--branch"]).ok()?;
-    let _ = save_index_refresh(repo);
+    maybe_save_index_refresh(repo);
     let mut head_name: Option<String> = None;
     let mut oid: Option<String> = None;
     let mut dirty = false;
@@ -351,8 +380,9 @@ pub fn worktree_changes(repo: &Path) -> anyhow::Result<Vec<Change>> {
     args.extend(ARTIFACTS.iter().map(|pattern| format!("--exclude={pattern}")));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let untracked = git_readonly(repo, &refs)?;
+    let mut seen: HashSet<String> = changes.iter().map(|c| c.path.clone()).collect();
     for path in untracked.split('\0').filter(|p| !p.is_empty()) {
-        if !changes.iter().any(|c| c.path == path) {
+        if seen.insert(path.to_string()) {
             changes.push(Change { status: 'A', path: path.into() });
         }
     }
@@ -920,6 +950,55 @@ fn link_dir(src: &Path, dst: &Path) {
     let _ = std::os::windows::fs::symlink_dir(src, dst);
 }
 
+#[cfg(target_os = "linux")]
+static REFLINK_CAP_CACHE: OnceLock<Mutex<HashMap<(u64, u64), bool>>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static REFLINK_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
+fn supports_reflink(src: &Path, dst: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(src_dev) = std::fs::metadata(src).map(|m| m.dev()) else {
+        return false;
+    };
+    let Some(dst_parent) = dst.parent() else {
+        return false;
+    };
+    let Ok(dst_dev) = std::fs::metadata(dst_parent).map(|m| m.dev()) else {
+        return false;
+    };
+    let key = (src_dev, dst_dev);
+    let cache = REFLINK_CAP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&supported) = cache.lock().unwrap().get(&key) {
+        return supported;
+    }
+    if src_dev != dst_dev {
+        cache.lock().unwrap().insert(key, false);
+        return false;
+    }
+    let seq = REFLINK_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let probe_src = dst_parent.join(format!(".tm-reflink-src-{pid}-{seq}"));
+    let probe_dst = dst_parent.join(format!(".tm-reflink-dst-{pid}-{seq}"));
+    let supported = if std::fs::write(&probe_src, b"x").is_ok() {
+        Command::new("cp")
+            .args(["--reflink=always", "--"])
+            .arg(&probe_src)
+            .arg(&probe_dst)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        false
+    };
+    let _ = std::fs::remove_file(&probe_src);
+    let _ = std::fs::remove_file(&probe_dst);
+    cache.lock().unwrap().insert(key, supported);
+    supported
+}
+
 /// Zero-copy Copy-on-Write directory clone when supported by the underlying filesystem:
 /// - macOS APFS: `clonefile(src, dst, CLONE_NOFOLLOW)`
 /// - Linux Btrfs / XFS reflink / bcachefs: `cp -a --reflink=always -- src dst`
@@ -951,6 +1030,9 @@ pub fn cow_clone_dir(src: &Path, dst: &Path) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        if !supports_reflink(src, dst) {
+            return false;
+        }
         let ok = Command::new("cp")
             .args(["-a", "--reflink=always", "--"])
             .arg(src)
@@ -1406,7 +1488,7 @@ pub struct StashEntry {
 }
 
 fn git_dir(repo: &Path) -> PathBuf {
-    git(repo, &["rev-parse", "--git-dir"])
+    git_readonly(repo, &["rev-parse", "--git-dir"])
         .map(|raw| {
             let p = PathBuf::from(raw.trim());
             if p.is_absolute() { p } else { repo.join(p) }

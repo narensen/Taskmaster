@@ -834,6 +834,7 @@ pub fn builtin_bots() -> Vec<Bot> {
 pub struct BotStore {
     path: Option<PathBuf>,
     bots: Mutex<Vec<Bot>>,
+    persist_lock: Mutex<()>,
 }
 
 static GLOBAL_BOT_STORE: OnceLock<Arc<BotStore>> = OnceLock::new();
@@ -907,10 +908,11 @@ impl BotStore {
         let store = Self {
             path,
             bots: Mutex::new(loaded),
+            persist_lock: Mutex::new(()),
         };
         if changed {
-            let guard = store.bots.lock().unwrap();
-            store.persist_locked(&guard);
+            let snapshot = store.bots.lock().unwrap().clone();
+            store.persist_snapshot(snapshot);
         }
         store
     }
@@ -919,11 +921,12 @@ impl BotStore {
         Self::open(Some(path))
     }
 
-    fn persist_locked(&self, items: &[Bot]) {
+    fn persist_snapshot(&self, items: Vec<Bot>) {
         let Some(ref path) = self.path else {
             return;
         };
-        let _ = crate::log::write_private_json(path, &BotsDiskFile { bots: items.to_vec() });
+        let _io = self.persist_lock.lock().unwrap();
+        let _ = crate::log::write_private_json(path, &BotsDiskFile { bots: items });
     }
 
     pub fn list(&self) -> Vec<Bot> {
@@ -953,19 +956,22 @@ impl BotStore {
             return;
         }
         let want = crate::provider_cache::provider_id_for(harness);
-        let mut guard = self.bots.lock().unwrap();
-        let mut changed = false;
-        for bot in guard.iter_mut() {
-            let saved = crate::provider_cache::provider_id_for(&bot.harness);
-            let harness_ok = bot.harness.is_empty() || saved == want;
-            if harness_ok && bot.model == model {
-                bot.model.clear();
-                bot.updated_at = rfc3339_now();
-                changed = true;
+        let snapshot = {
+            let mut guard = self.bots.lock().unwrap();
+            let mut changed = false;
+            for bot in guard.iter_mut() {
+                let saved = crate::provider_cache::provider_id_for(&bot.harness);
+                let harness_ok = bot.harness.is_empty() || saved == want;
+                if harness_ok && bot.model == model {
+                    bot.model.clear();
+                    bot.updated_at = rfc3339_now();
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            self.persist_locked(&guard);
+            changed.then(|| guard.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(snapshot);
         }
     }
 
@@ -980,7 +986,13 @@ impl BotStore {
     }
 
     pub fn upsert(&self, patch: BotUpsert) -> anyhow::Result<Bot> {
-        self.upsert_locked(&mut self.bots.lock().unwrap(), patch)
+        let (saved, snapshot) = {
+            let mut guard = self.bots.lock().unwrap();
+            let saved = self.upsert_locked(&mut guard, patch)?;
+            (saved, guard.clone())
+        };
+        self.persist_snapshot(snapshot);
+        Ok(saved)
     }
 
     fn upsert_locked(&self, guard: &mut Vec<Bot>, patch: BotUpsert) -> anyhow::Result<Bot> {
@@ -1183,7 +1195,6 @@ impl BotStore {
             guard.push(bot.clone());
             bot
         };
-        self.persist_locked(guard);
         Ok(saved)
     }
 
@@ -1191,92 +1202,103 @@ impl BotStore {
         let src = self
             .get(source_id)
             .with_context(|| format!("unknown bot `{source_id}`"))?;
-        let mut guard = self.bots.lock().unwrap();
-        let name = new_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                let base: String = src.name.chars().take(MAX_NAME_LEN - " Copy".len()).collect();
-                reserve_name(&mut taken_names(&guard), &format!("{} Copy", base.trim_end()))
-            });
-        self.upsert_locked(&mut guard, BotUpsert {
-            name: Some(name),
-            tagline: Some(src.tagline),
-            description: Some(src.description),
-            avatar: Some(src.avatar),
-            model_3d: Some(src.model_3d),
-            colors: Some(BotColorsPatch {
-                primary: Some(src.colors.primary),
-                secondary: Some(src.colors.secondary),
-                accent: Some(src.colors.accent),
-                eyes: Some(src.colors.eyes),
-                bg: Some(src.colors.bg),
-                finish: Some(src.colors.finish),
-            }),
-            pinned: Some(true),
-            harness: Some(src.harness),
-            model: Some(src.model),
-            backup_harness: Some(src.backup_harness),
-            desktop_mode: Some(src.desktop_mode),
-            greeting: Some(src.greeting),
-            instructions: Some(src.instructions),
-            capabilities: Some(src.capabilities),
-            starters: Some(src.starters),
-            skills: Some(src.skills),
-            custom_mcps: Some(src.custom_mcps),
-            voice: Some(src.voice),
-            auto_speak: Some(src.auto_speak),
-            ..Default::default()
-        })
+        let (saved, snapshot) = {
+            let mut guard = self.bots.lock().unwrap();
+            let name = new_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let base: String = src.name.chars().take(MAX_NAME_LEN - " Copy".len()).collect();
+                    reserve_name(&mut taken_names(&guard), &format!("{} Copy", base.trim_end()))
+                });
+            let saved = self.upsert_locked(&mut guard, BotUpsert {
+                name: Some(name),
+                tagline: Some(src.tagline),
+                description: Some(src.description),
+                avatar: Some(src.avatar),
+                model_3d: Some(src.model_3d),
+                colors: Some(BotColorsPatch {
+                    primary: Some(src.colors.primary),
+                    secondary: Some(src.colors.secondary),
+                    accent: Some(src.colors.accent),
+                    eyes: Some(src.colors.eyes),
+                    bg: Some(src.colors.bg),
+                    finish: Some(src.colors.finish),
+                }),
+                pinned: Some(true),
+                harness: Some(src.harness),
+                model: Some(src.model),
+                backup_harness: Some(src.backup_harness),
+                desktop_mode: Some(src.desktop_mode),
+                greeting: Some(src.greeting),
+                instructions: Some(src.instructions),
+                capabilities: Some(src.capabilities),
+                starters: Some(src.starters),
+                skills: Some(src.skills),
+                custom_mcps: Some(src.custom_mcps),
+                voice: Some(src.voice),
+                auto_speak: Some(src.auto_speak),
+                ..Default::default()
+            })?;
+            (saved, guard.clone())
+        };
+        self.persist_snapshot(snapshot);
+        Ok(saved)
     }
 
     pub fn toggle_pin(&self, id: &str, pinned: Option<bool>) -> anyhow::Result<Bot> {
-        let mut guard = self.bots.lock().unwrap();
-        let b = guard
-            .iter_mut()
-            .find(|x| x.id == id.trim())
-            .with_context(|| format!("unknown bot `{id}`"))?;
-        if b.id == DEFAULT_BOT_ID {
-            b.pinned = true;
-        } else {
-            b.pinned = pinned.unwrap_or(!b.pinned);
-        }
-        b.updated_at = rfc3339_now();
-        let out = b.clone();
-        self.persist_locked(&guard);
+        let (out, snapshot) = {
+            let mut guard = self.bots.lock().unwrap();
+            let b = guard
+                .iter_mut()
+                .find(|x| x.id == id.trim())
+                .with_context(|| format!("unknown bot `{id}`"))?;
+            if b.id == DEFAULT_BOT_ID {
+                b.pinned = true;
+            } else {
+                b.pinned = pinned.unwrap_or(!b.pinned);
+            }
+            b.updated_at = rfc3339_now();
+            (b.clone(), guard.clone())
+        };
+        self.persist_snapshot(snapshot);
         Ok(out)
     }
 
     pub fn set_afk(&self, id: &str, on: bool) -> anyhow::Result<Bot> {
-        let mut guard = self.bots.lock().unwrap();
-        let b = guard
-            .iter_mut()
-            .find(|x| x.id == id.trim())
-            .with_context(|| format!("unknown bot `{id}`"))?;
-        b.afk = on;
-        b.updated_at = rfc3339_now();
-        let out = b.clone();
-        self.persist_locked(&guard);
+        let (out, snapshot) = {
+            let mut guard = self.bots.lock().unwrap();
+            let b = guard
+                .iter_mut()
+                .find(|x| x.id == id.trim())
+                .with_context(|| format!("unknown bot `{id}`"))?;
+            b.afk = on;
+            b.updated_at = rfc3339_now();
+            (b.clone(), guard.clone())
+        };
+        self.persist_snapshot(snapshot);
         Ok(out)
     }
 
     pub fn update_onboarding(&self, id: &str, state: &str, step: u32, answer: Option<&str>) -> Option<Bot> {
-        let mut guard = self.bots.lock().unwrap();
-        let b = guard.iter_mut().find(|x| x.id == id)?;
-        b.onboarding.state = state.to_string();
-        b.onboarding.step = step;
-        if let Some(a) = answer.map(str::trim).filter(|s| !s.is_empty()) {
-            b.onboarding.answers.push(a.chars().take(240).collect());
-        }
-        if state == "active" && b.onboarding.asked_at == 0 {
-            b.onboarding.asked_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-        }
-        let out = b.clone();
-        self.persist_locked(&guard);
+        let (out, snapshot) = {
+            let mut guard = self.bots.lock().unwrap();
+            let b = guard.iter_mut().find(|x| x.id == id)?;
+            b.onboarding.state = state.to_string();
+            b.onboarding.step = step;
+            if let Some(a) = answer.map(str::trim).filter(|s| !s.is_empty()) {
+                b.onboarding.answers.push(a.chars().take(240).collect());
+            }
+            if state == "active" && b.onboarding.asked_at == 0 {
+                b.onboarding.asked_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+            }
+            (b.clone(), guard.clone())
+        };
+        self.persist_snapshot(snapshot);
         Some(out)
     }
 
@@ -1395,8 +1417,10 @@ impl BotStore {
             slot.updated_at = ts.clone();
             bot.created_at = ts.clone();
             bot.updated_at = ts;
-            self.persist_locked(&guard);
         }
+        let snapshot = guard.clone();
+        drop(guard);
+        self.persist_snapshot(snapshot);
         Ok((bot, direct_task))
     }
 
@@ -1405,22 +1429,25 @@ impl BotStore {
             .into_iter()
             .find(|b| b.id == id.trim())
             .with_context(|| format!("`{id}` is not a built-in bot"))?;
-        let mut guard = self.bots.lock().unwrap();
-        let existing = guard.iter().position(|b| b.id == seed.id);
-        if checked_name(&guard, &seed.name, existing).is_err() {
-            anyhow::bail!("Rename the other bot named “{}” before restoring defaults.", seed.name);
-        }
-        if let Some(idx) = existing {
-            guard[idx] = seed.clone();
-        } else {
-            guard.push(seed.clone());
-        }
-        self.persist_locked(&guard);
+        let snapshot = {
+            let mut guard = self.bots.lock().unwrap();
+            let existing = guard.iter().position(|b| b.id == seed.id);
+            if checked_name(&guard, &seed.name, existing).is_err() {
+                anyhow::bail!("Rename the other bot named “{}” before restoring defaults.", seed.name);
+            }
+            if let Some(idx) = existing {
+                guard[idx] = seed.clone();
+            } else {
+                guard.push(seed.clone());
+            }
+            guard.clone()
+        };
+        self.persist_snapshot(snapshot);
         Ok(seed)
     }
 
     pub fn delete(&self, id: &str) -> anyhow::Result<()> {
-        let deleted_id = {
+        let (deleted_id, snapshot) = {
             let mut guard = self.bots.lock().unwrap();
             let idx = guard
                 .iter()
@@ -1430,9 +1457,9 @@ impl BotStore {
                 anyhow::bail!("Built-in bots cannot be deleted; edit, unpin, or clone instead");
             }
             let removed = guard.remove(idx);
-            self.persist_locked(&guard);
-            removed.id
+            (removed.id, guard.clone())
         };
+        self.persist_snapshot(snapshot);
         let rpath = crate::scheduler::routines_path().ok();
         let _ = cleanup_deleted_bot_resources(
             &deleted_id,

@@ -432,6 +432,9 @@ pub(crate) struct App {
     workspace: PathBuf,
     /// Registry of concurrently open repositories keyed by canonical project path.
     projects: Mutex<HashMap<PathBuf, Arc<ProjectCtx>>>,
+    /// Fast-path cache mapping raw `X-Taskmaster-Project` / `?project=` hints to `Arc<ProjectCtx>`
+    /// so hot project-scoped requests avoid a synchronous `canonicalize` (`real_path`) syscall.
+    project_hint_cache: Mutex<HashMap<String, Arc<ProjectCtx>>>,
     /// Default project used when a request does not specify `X-Taskmaster-Project` or `?project=`.
     default_project: Mutex<PathBuf>,
     /// Preview command override from startup settings, applied to newly opened projects.
@@ -580,6 +583,7 @@ impl Server {
         let app = Arc::new(App {
             workspace,
             projects: Mutex::new(projects),
+            project_hint_cache: Mutex::new(HashMap::new()),
             default_project: Mutex::new(project),
             preview_command: options.preview_command,
             approvals_policy: Mutex::new(options.approvals),
@@ -620,7 +624,14 @@ impl Server {
             computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
             supabase: Arc::new(crate::supabase::SupabaseBridge::new(options.supabase)),
         });
-        app.close_interrupted_reviews();
+        {
+            let app_weak = Arc::downgrade(&app);
+            app.jobs.set_on_provider_done(Arc::new(move |id| {
+                if let Some(app) = app_weak.upgrade() {
+                    app.forget_provider(id);
+                }
+            }));
+        }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             if let Some(memory) = crate::long_memory::LongMemory::global() {
                 let team = Arc::downgrade(&app.computer_team);
@@ -646,6 +657,11 @@ impl Server {
                 })
                 .await;
         });
+        // Sweep interrupted review jobs asynchronously after HTTP starts accepting connections.
+        {
+            let app_reviews = app.clone();
+            tokio::task::spawn_blocking(move || app_reviews.close_interrupted_reviews());
+        }
         // H3: runs whose agents the last daemon handed to this one go on at once.
         if app.holder.is_some() {
             let app = app.clone();
@@ -729,7 +745,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/workers/{page}/restart", post(restart_worker))
         .route("/api/search", get(web_search))
         .route("/api/providers", get(providers))
-        .route("/api/providers/usage", get(provider_usage))
+        .route("/api/providers/usage", get(provider_usage_cached))
         .route("/api/providers/usage/refresh", post(provider_usage_refresh))
         .route("/api/templates", get(templates))
         .route("/api/projects", get(list_projects).post(create_project).layer(upload))
@@ -994,7 +1010,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/pr/watch", get(ops::get_pr_watch).post(ops::set_pr_watch))
         .route("/api/notifications", get(ops::get_notifications).post(ops::update_notifications))
         .route("/api/notifications/test", post(ops::test_notification))
-        .route("/api/notifications/feed", get(ops::get_notifications_feed))
+        .route("/api/notifications/feed", get(ops::get_notifications_feed_cached))
         .route("/api/notifications/read", post(ops::mark_notifications_read))
         .route("/api/notifications/clear", post(ops::clear_notifications_feed))
         .route("/api/schedules", get(ops::list_schedules).post(ops::upsert_schedule))
@@ -1572,6 +1588,56 @@ async fn frontend(State(app): State<Arc<App>>, method: Method, headers: HeaderMa
     let rel = std::path::Path::new(path);
     let inside = rel.components().all(|part| matches!(part, std::path::Component::Normal(_)));
     let file = web.join(rel);
+    if inside && path.starts_with("assets/") {
+        // Fast-path for immutable hashed `/assets/*`: serve directly from `asset_cache` with zero
+        // filesystem `stat` syscalls once cached.
+        let is_text = matches!(
+            file.extension().and_then(|e| e.to_str()),
+            Some("js" | "mjs" | "css" | "html" | "svg" | "json" | "webmanifest" | "txt")
+        );
+        let hit = {
+            let map = app.asset_cache.lock().unwrap();
+            if is_text && accepts_encoding(&headers, "br") {
+                map.get(&compressed_candidate(&file, "br"))
+                    .cloned()
+                    .map(|a| (a, Some("br")))
+            } else if is_text && accepts_encoding(&headers, "gzip") {
+                map.get(&compressed_candidate(&file, "gz"))
+                    .cloned()
+                    .map(|a| (a, Some("gzip")))
+            } else {
+                map.get(&file).cloned().map(|a| (a, None))
+            }
+        };
+        if let Some((asset, encoding)) = hit {
+            let cache = "public, max-age=31536000, immutable";
+            if let Some(tag) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                && (tag == asset.etag || tag.split(',').any(|part| part.trim() == asset.etag))
+            {
+                let mut res = (
+                    StatusCode::NOT_MODIFIED,
+                    [(header::ETAG, asset.etag.as_str()), (header::CACHE_CONTROL, cache)],
+                )
+                    .into_response();
+                if encoding.is_some() {
+                    res.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                }
+                return res;
+            }
+            let mut res = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, asset.kind)
+                .header(header::CACHE_CONTROL, cache)
+                .header(header::ETAG, asset.etag.as_str())
+                .body(axum::body::Body::from(asset.bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            if let Some(coding) = encoding {
+                res.headers_mut().insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+                res.headers_mut().insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            }
+            return res;
+        }
+    }
     if path.starts_with("assets/") && !(inside && file.is_file()) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -1624,7 +1690,7 @@ async fn frontend(State(app): State<Arc<App>>, method: Method, headers: HeaderMa
         };
         if len <= 4 * 1024 * 1024 {
             let mut map = app.asset_cache.lock().unwrap();
-            if map.len() >= 256 && !map.contains_key(&serve_file) {
+            if map.len() >= 512 && !map.contains_key(&serve_file) {
                 map.clear();
             }
             map.insert(serve_file, entry.clone());
@@ -1757,6 +1823,9 @@ impl App {
 
     pub(crate) fn resolve_project_ctx(&self, raw: &str) -> Result<Arc<ProjectCtx>, ApiError> {
         let trimmed = raw.trim();
+        if let Some(cached) = self.project_hint_cache.lock().unwrap().get(trimmed).cloned() {
+            return Ok(cached);
+        }
         let candidate = PathBuf::from(trimmed);
         let resolved = if !candidate.is_absolute() && valid_key(trimmed) {
             self.workspace.join(trimmed)
@@ -1767,13 +1836,24 @@ impl App {
             .real_path()
             .map_err(|_| fail(StatusCode::NOT_FOUND, format!("`{trimmed}` is not a folder on this machine")))?;
         if let Some(existing) = self.projects.lock().unwrap().get(&path).cloned() {
+            let mut hints = self.project_hint_cache.lock().unwrap();
+            if hints.len() >= 64 {
+                hints.clear();
+            }
+            hints.insert(trimmed.to_string(), Arc::clone(&existing));
             return Ok(existing);
         }
         let workspace = self.workspace.real_path().unwrap_or_else(|_| self.workspace.clone());
         if path.parent() != Some(workspace.as_path()) || !path.join(".git").exists() {
             return Err(fail(StatusCode::BAD_REQUEST, "open a git repository that sits in the workspace"));
         }
-        self.get_or_open_ctx(path)
+        let ctx = self.get_or_open_ctx(path)?;
+        let mut hints = self.project_hint_cache.lock().unwrap();
+        if hints.len() >= 64 {
+            hints.clear();
+        }
+        hints.insert(trimmed.to_string(), Arc::clone(&ctx));
+        Ok(ctx)
     }
 
     pub(crate) fn project(&self) -> PathBuf {
@@ -1834,6 +1914,23 @@ impl App {
         self.records().meta(id).ok().flatten().is_some_and(|meta| meta.focused)
     }
 
+    /// Lightweight existence check for sub-endpoints like `run_events` that don't need a full replay.
+    fn run_exists(&self, id: &str) -> Result<(), ApiError> {
+        if !valid_key(id) {
+            return Err(fail(StatusCode::NOT_FOUND, "no such run"));
+        }
+        let records = self.records();
+        let ev_stat = records.stat(&format!("runs/{id}/events.jsonl"));
+        let req_stat = records.stat(&format!("runs/{id}/request.json"));
+        if let (Some((ev_len, _)), Some((req_len, _))) = (ev_stat, req_stat) {
+            if ev_len > 0 || req_len > 0 {
+                return Ok(());
+            }
+            return Err(fail(StatusCode::NOT_FOUND, "no such run"));
+        }
+        self.known(id).map(|_| ())
+    }
+
     fn known(&self, id: &str) -> Result<Run, ApiError> {
         if !valid_key(id) {
             return Err(fail(StatusCode::NOT_FOUND, "no such run"));
@@ -1842,7 +1939,21 @@ impl App {
     }
 
     fn view(&self, id: &str, run: &Run) -> anyhow::Result<Value> {
-        let status = self.records().status(id)?.unwrap_or(Value::Null);
+        self.view_with(id, run, None, None, None)
+    }
+
+    fn view_with(
+        &self,
+        id: &str,
+        run: &Run,
+        preloaded_status: Option<Value>,
+        preloaded_request: Option<Option<RunRequest>>,
+        preloaded_cancelled: Option<bool>,
+    ) -> anyhow::Result<Value> {
+        let status = match preloaded_status {
+            Some(s) => s,
+            None => self.records().status(id)?.unwrap_or(Value::Null),
+        };
         let routes: HashMap<&str, &str> = run
             .plan
             .iter()
@@ -1862,7 +1973,13 @@ impl App {
             })
             .collect();
         // A cancelled run ends in the failed phase; the log says which it was.
-        let cancelled = run.phase == RunPhase::Failed && self.records().events(id)?.last() == Some(&tm_core::Event::Cancelled);
+        let cancelled = match preloaded_cancelled {
+            Some(c) => c,
+            None => {
+                run.phase == RunPhase::Failed
+                    && self.records().events_arc(id)?.last() == Some(&tm_core::Event::Cancelled)
+            }
+        };
         let (is_active, cancelling, budget_usd) = {
             let ctx = self.ctx();
             let guard = ctx.active.lock().unwrap();
@@ -1873,10 +1990,13 @@ impl App {
         };
         // What the gallery and the sidebar show for a run comes with the list, so they do
         // not fetch each run's ledger and request one by one.
-        let ledger = self.records().ledger(id)?;
+        let ledger = self.records().ledger_arc(id)?;
         let started_at = ledger.iter().map(|entry| entry.at.as_str()).min();
         let last_at = ledger.iter().map(|entry| entry.at.as_str()).max();
-        let request = self.records().request(id).ok().flatten();
+        let request = match preloaded_request {
+            Some(r) => r,
+            None => self.records().request(id).ok().flatten(),
+        };
         let prompt_head = request.as_ref().and_then(|r| r.prompt.as_deref()).and_then(|prompt| {
             prompt.lines().map(str::trim).find(|line| !line.is_empty()).map(|line| line.chars().take(160).collect::<String>())
         });
@@ -2022,7 +2142,7 @@ impl App {
             "undone": status.get("undone"),
             "pages": pages,
             "estimate": run.plan.as_ref().map(|plan| &plan.estimate),
-            "spent": totals(&ledger),
+            "spent": totals(ledger.as_slice()),
             "review_rounds": run.review_rounds,
             "amendments": run.amendments,
             "phase_at": run.phase_at,
@@ -2033,10 +2153,32 @@ impl App {
     /// Start driving `id` in the background.
     fn start(self: &Arc<Self>, id: &str, request: RunRequest, decision: Decision) -> Result<(), ApiError> {
         let ctx = self.ctx();
-        let mut active = ctx.active.lock().unwrap();
-        if active.contains_key(id) {
-            return Err(fail(StatusCode::CONFLICT, format!("run `{id}` is in progress")));
+        let initial_cancel = if matches!(decision, Decision::Cancel) { crate::CancelMode::Force } else { crate::CancelMode::None };
+        let (cancel, cancelled) = watch::channel(initial_cancel.is_cancelled());
+        let (cancel_mode, cancel_mode_rx) = watch::channel(initial_cancel);
+        let worker_restarts: crate::WorkerRestarts = Arc::new(Mutex::new(HashMap::new()));
+        // Reserve the run slot quickly under `ctx.active` lock, then release the lock before running
+        // synchronous git / Settings / Policy I/O so concurrent readers are never blocked.
+        {
+            let mut active = ctx.active.lock().unwrap();
+            if active.contains_key(id) {
+                return Err(fail(StatusCode::CONFLICT, format!("run `{id}` is in progress")));
+            }
+            active.insert(
+                id.to_string(),
+                Active {
+                    cancel: cancel.clone(),
+                    cancel_mode: cancel_mode.clone(),
+                    budget_usd: None,
+                    worker_restarts: worker_restarts.clone(),
+                    in_place: false,
+                },
+            );
         }
+        let rollback = || {
+            ctx.active.lock().unwrap().remove(id);
+        };
+
         if !ctx.path.join(".git").exists() {
             let _ = std::fs::create_dir_all(&ctx.path);
             let _ = std::process::Command::new("git")
@@ -2044,23 +2186,22 @@ impl App {
                 .current_dir(&ctx.path)
                 .status();
         }
-        let workspace_local = match ctx.records.meta(id)? {
-            Some(meta) => meta.branch.is_none(),
-            None => request.workspace.as_deref() == Some("local") || !crate::git::has_head(&ctx.path),
+        let workspace_local = match ctx.records.meta(id) {
+            Ok(Some(meta)) => meta.branch.is_none(),
+            Ok(None) => request.workspace.as_deref() == Some("local") || !crate::git::has_head(&ctx.path),
+            Err(err) => {
+                rollback();
+                return Err(err.into());
+            }
         };
         let in_place = workspace_local;
-        if !active.is_empty() && (in_place || active.values().any(|other| other.in_place)) {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "a run is building in the project's own working tree, because the repository had no \
-                 commit to branch from; wait for it to finish",
-            ));
-        }
-        let harnesses = Harnesses::from_roles(&request.roles, &*self.harness)
-            .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-        let initial_cancel = if matches!(decision, Decision::Cancel) { crate::CancelMode::Force } else { crate::CancelMode::None };
-        let (cancel, cancelled) = watch::channel(initial_cancel.is_cancelled());
-        let (cancel_mode, cancel_mode_rx) = watch::channel(initial_cancel);
+        let harnesses = match Harnesses::from_roles(&request.roles, &*self.harness) {
+            Ok(h) => h,
+            Err(err) => {
+                rollback();
+                return Err(fail(StatusCode::BAD_REQUEST, format!("{err:#}")));
+            }
+        };
         let mut config = Config::new(ctx.path.clone());
         config.skills = Some(self.skills_root.clone());
         let saved = crate::settings::Settings::load(&ctx.path).unwrap_or_default();
@@ -2119,7 +2260,7 @@ impl App {
         }
         config.permission_mode = request.permission_mode;
         config.computer_use = request.computer_use;
-        config.master_answers = crate::settings::Settings::load(&ctx.path).map(|s| s.approvals.master_answers).unwrap_or(false);
+        config.master_answers = saved.approvals.master_answers;
         config.holder = self.holder.clone();
         config.dictionary = Some(ctx.dictionary.clone());
         config.commons = Some(ctx.commons.clone());
@@ -2136,17 +2277,29 @@ impl App {
         }));
         config.cancel = cancelled;
         config.cancel_mode = Some(cancel_mode_rx);
-        let worker_restarts: crate::WorkerRestarts = Arc::new(Mutex::new(HashMap::new()));
         config.worker_restarts = Some(worker_restarts.clone());
         config.live = Some(ctx.live.clone());
+
+        {
+            let mut active = ctx.active.lock().unwrap();
+            let has_other = active.keys().any(|k| k != id);
+            let other_in_place = active.iter().any(|(k, v)| k != id && v.in_place);
+            if has_other && (in_place || other_in_place) {
+                active.remove(id);
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "a run is building in the project's own working tree, because the repository had no \
+                     commit to branch from; wait for it to finish",
+                ));
+            }
+            active.insert(id.to_string(), Active { cancel, cancel_mode, budget_usd, worker_restarts, in_place });
+        }
         ctx.live.approvals.reopen(id);
         // The run is about to change what it built, so a preview of the old build goes.
         ctx.previews.stop(id);
         self.summary_cache.lock().unwrap().remove(&(ctx.path.clone(), id.to_string()));
-        active.insert(id.to_string(), Active { cancel, cancel_mode, budget_usd, worker_restarts, in_place });
         self.unsettle_on_start(id);
         let _ = ctx.records.save_suggestion(id, None);
-        drop(active);
 
         let app = self.clone();
         let id = id.to_string();
@@ -2393,6 +2546,32 @@ impl App {
     /// driver starts, so a crash mid-follow-up resumes the pages instead of stopping.
     fn wake_for_note(self: &Arc<Self>, id: &str) -> Result<(), ApiError> {
         let live = self.live();
+        // Quick pre-check before running git checkpoint captures outside `notes_lock`.
+        let pre_turn = {
+            let _notes = live.write_lock();
+            if self.is_active(id) {
+                return Ok(());
+            }
+            let run = match self.replay(id) {
+                Ok(Some(run)) => run,
+                _ => return Ok(()),
+            };
+            if !matches!(run.phase, RunPhase::Done | RunPhase::Failed) || run.pages.is_empty() {
+                return Ok(());
+            }
+            let has_pending = live.notes(id).iter().any(|note| !note.delivered);
+            if !has_pending {
+                return Ok(());
+            }
+            let events = self.records().events_arc(id)?;
+            events.iter().filter(|event| matches!(event, Event::FollowUp | Event::AgentTurn { .. })).count() + 2
+        };
+        // Capture git checkpoints outside `notes_lock` so note reads/writes never block on git subprocesses.
+        let _ = crate::checkpoints::capture(&self.project(), id, pre_turn);
+        if let Some(branch) = self.records().meta(id).ok().flatten().and_then(|m| m.branch) {
+            let _ = crate::checkpoints::capture_branch(&self.project(), id, pre_turn, &branch);
+        }
+
         let notes = live.write_lock();
         if self.is_active(id) {
             return Ok(());
@@ -2411,10 +2590,6 @@ impl App {
         let request = self.request_for(id)?;
         let mut events = self.records().events(id)?;
         let turn = events.iter().filter(|event| matches!(event, Event::FollowUp | Event::AgentTurn { .. })).count() + 2;
-        let _ = crate::checkpoints::capture(&self.project(), id, turn);
-        if let Some(branch) = self.records().meta(id).ok().flatten().and_then(|m| m.branch) {
-            let _ = crate::checkpoints::capture_branch(&self.project(), id, turn, &branch);
-        }
         let mode = crate::turns::turn_mode(&pending, request.mode);
         let mut taken: Vec<String> = Vec::new();
         let appended = match events.last() {
@@ -2504,81 +2679,102 @@ pub(crate) async fn list_runs(
     Query(query): Query<RunsQuery>,
     headers: HeaderMap,
 ) -> Reply {
-    let project = app.project();
-    let records = app.records();
-    let run_ids = records.run_ids()?;
-    {
-        // Drop cached summaries for runs that were deleted or belong to a closed project.
-        let current: std::collections::HashSet<&str> = run_ids.iter().map(String::as_str).collect();
-        let mut cache = app.summary_cache.lock().unwrap();
-        cache.retain(|(p, id), _| p != &project || current.contains(id.as_str()));
-    }
-    let mut pairs: Vec<(String, Arc<str>, Value)> = Vec::new();
-    for id in run_ids {
-        let is_active = app.is_active(&id);
-        let pending_approvals = app.live().approvals.list(Some(&id)).len();
-        let fp = (!is_active && pending_approvals == 0).then(|| records.run_fingerprint(&id)).flatten();
-        if let Some(fp) = fp {
-            let hit = app
-                .summary_cache
-                .lock()
-                .unwrap()
-                .get(&(project.clone(), id.clone()))
-                .filter(|(cached_fp, _, _)| *cached_fp == fp)
-                .map(|(_, raw, v)| (raw.clone(), v.clone()));
-            if let Some((raw, view)) = hit {
-                pairs.push((id, raw, view));
-                continue;
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    type RunSummaryPair = (String, Arc<str>, Value);
+    let (project, pairs) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, Vec<RunSummaryPair>), ApiError> {
+        SCOPED_PROJECT.sync_scope(ctx, || {
+            let project = app_bg.project();
+            let records = app_bg.records();
+            let run_ids = records.run_ids()?;
+            {
+                // Drop cached summaries for runs that were deleted or belong to a closed project.
+                let current: std::collections::HashSet<&str> = run_ids.iter().map(String::as_str).collect();
+                let mut cache = app_bg.summary_cache.lock().unwrap();
+                cache.retain(|(p, id), _| p != &project || current.contains(id.as_str()));
             }
-        }
-        if let Some(run) = app.replay(&id)? {
-            let view = app.view(&id, &run)?;
-            let raw: Arc<str> = Arc::from(serde_json::to_string(&view).unwrap_or_default());
-            if let Some(fp) = fp {
-                app.summary_cache.lock().unwrap().insert((project.clone(), id.clone()), (fp, raw.clone(), view.clone()));
+            let mut pairs: Vec<(String, Arc<str>, Value)> = Vec::new();
+            for id in run_ids {
+                let is_active = app_bg.is_active(&id);
+                let pending_approvals = app_bg.live().approvals.list(Some(&id)).len();
+                let fp = (!is_active && pending_approvals == 0).then(|| records.run_fingerprint(&id)).flatten();
+                if let Some(fp) = fp {
+                    let hit = app_bg
+                        .summary_cache
+                        .lock()
+                        .unwrap()
+                        .get(&(project.clone(), id.clone()))
+                        .filter(|(cached_fp, _, _)| *cached_fp == fp)
+                        .map(|(_, raw, v)| (raw.clone(), v.clone()));
+                    if let Some((raw, view)) = hit {
+                        pairs.push((id, raw, view));
+                        continue;
+                    }
+                }
+                if let Some(run) = app_bg.replay(&id)? {
+                    let view = app_bg.view(&id, &run)?;
+                    let raw: Arc<str> = Arc::from(serde_json::to_string(&view).unwrap_or_default());
+                    if let Some(fp) = fp {
+                        app_bg
+                            .summary_cache
+                            .lock()
+                            .unwrap()
+                            .insert((project.clone(), id.clone()), (fp, raw.clone(), view.clone()));
+                    }
+                    pairs.push((id, raw, view));
+                }
             }
-            pairs.push((id, raw, view));
-        }
-    }
+            Ok((project, pairs))
+        })
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
-    let mut tracker = app.runs_tracker.lock().unwrap();
-    let current_ids: std::collections::HashSet<&str> = pairs.iter().map(|(id, _, _)| id.as_str()).collect();
-    let had_removed = tracker
-        .entries
-        .keys()
-        .any(|(p, id)| p == &project && !current_ids.contains(id.as_str()));
-    let mut changed = Vec::new();
-    for (idx, (id, raw, _)) in pairs.iter().enumerate() {
-        let unchanged = tracker
+    let (seq, delta_reply) = {
+        let mut tracker = app.runs_tracker.lock().unwrap();
+        let current_ids: std::collections::HashSet<&str> = pairs.iter().map(|(id, _, _)| id.as_str()).collect();
+        let had_removed = tracker
             .entries
-            .get(&(project.clone(), id.clone()))
-            .map(|(prev, _)| Arc::ptr_eq(prev, raw) || prev.as_ref() == raw.as_ref())
-            .unwrap_or(false);
-        if !unchanged {
-            changed.push((idx, raw.clone()));
+            .keys()
+            .any(|(p, id)| p == &project && !current_ids.contains(id.as_str()));
+        let mut changed = Vec::new();
+        for (idx, (id, raw, _)) in pairs.iter().enumerate() {
+            let unchanged = tracker
+                .entries
+                .get(&(project.clone(), id.clone()))
+                .map(|(prev, _)| Arc::ptr_eq(prev, raw) || prev.as_ref() == raw.as_ref())
+                .unwrap_or(false);
+            if !unchanged {
+                changed.push((idx, raw.clone()));
+            }
         }
-    }
-    if had_removed || !changed.is_empty() {
-        tracker.seq = tracker.seq.saturating_add(1);
-        let next_seq = tracker.seq;
-        if had_removed {
-            tracker.entries.retain(|(p, id), _| p != &project || current_ids.contains(id.as_str()));
+        if had_removed || !changed.is_empty() {
+            tracker.seq = tracker.seq.saturating_add(1);
+            let next_seq = tracker.seq;
+            if had_removed {
+                tracker.entries.retain(|(p, id), _| p != &project || current_ids.contains(id.as_str()));
+            }
+            for (idx, raw) in changed {
+                let id = pairs[idx].0.clone();
+                tracker.entries.insert((project.clone(), id), (raw, next_seq));
+            }
         }
-        for (idx, raw) in changed {
-            let id = pairs[idx].0.clone();
-            tracker.entries.insert((project.clone(), id), (raw, next_seq));
-        }
-    }
-    let seq = tracker.seq;
-    if let Some(since) = query.since {
-        let all_ids: Vec<String> = pairs.iter().map(|(id, _, _)| id.clone()).collect();
-        let delta_runs: Vec<Value> = pairs
-            .into_iter()
-            .filter_map(|(id, _, view)| {
-                let entry_seq = tracker.entries.get(&(project.clone(), id)).map(|(_, s)| *s).unwrap_or(seq);
-                (entry_seq > since).then_some(view)
-            })
-            .collect();
+        let seq = tracker.seq;
+        let delta = query.since.map(|since| {
+            let all_ids: Vec<String> = pairs.iter().map(|(id, _, _)| id.clone()).collect();
+            let delta_runs: Vec<Value> = pairs
+                .iter()
+                .filter_map(|(id, _, view)| {
+                    let entry_seq = tracker.entries.get(&(project.clone(), id.clone())).map(|(_, s)| *s).unwrap_or(seq);
+                    (entry_seq > since).then(|| view.clone())
+                })
+                .collect();
+            (all_ids, delta_runs)
+        });
+        (seq, delta)
+    };
+    // `runs_tracker` mutex is dropped BEFORE JSON serialization and ETag hashing.
+    if let Some((all_ids, delta_runs)) = delta_reply {
         ok(json!({ "runs": delta_runs, "seq": seq, "all_ids": all_ids, "delta": true }))
     } else {
         let runs: Vec<Value> = pairs.into_iter().map(|(_, _, v)| v).collect();
@@ -2944,46 +3140,102 @@ impl App {
     }
 }
 
+type LiveReportCacheKey = (PathBuf, String);
+type LiveReportCacheVal = (Option<(u64, u128)>, Option<(u64, u128)>, crate::report::RunSummaryReport);
+
+static LIVE_REPORT_CACHE: std::sync::OnceLock<Mutex<HashMap<LiveReportCacheKey, LiveReportCacheVal>>> =
+    std::sync::OnceLock::new();
+
 pub(crate) async fn show_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
-    let run = app.known(&id)?;
-    let mut view = app.view(&id, &run)?;
-    let request = app.request_for(&id)?;
-    view["plan"] = json!(run.plan);
-    view["prompt"] = json!(request.prompt);
-    view["mode"] = json!(request.mode);
-    view["permission_mode"] = json!(request.permission_mode);
-    view["suggestion"] = json!(app.records().suggestion(&id).ok().flatten());
-    view["race"] = json!(request.race);
-    view["roles"] = json!(request.roles);
-    view["models"] = json!(request.models);
-    view["multi_repo_task_id"] = json!(request.multi_repo_task_id);
-    if let Some(ref tid) = request.multi_repo_task_id {
-        view["multi_repo_task"] = json!(crate::multi_repo::get_task(&app.project(), tid));
-    }
-    let meta_computer = app.records().meta(&id).ok().flatten().and_then(|m| m.computer_use);
-    let saved_computer = crate::settings::Settings::load(&app.project())
-        .map(|s| s.computer_use)
-        .unwrap_or(false);
-    view["computer_use"] = json!(
-        request.computer_use.or(meta_computer).unwrap_or(saved_computer) || crate::computer_use::computer_use_env_enabled()
-    );
-    let status = app.records().status(&id).ok().flatten().unwrap_or(Value::Null);
-    let base_report = app
-        .records()
-        .run_report(&id)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| crate::report::compile_run_summary(&app.project(), &app.records(), &id, &run, &[]));
-    let enriched_report = crate::report::enrich_live_pending(
-        &app.project(),
-        &app.records(),
-        &app.live(),
-        &id,
-        &run,
-        &status,
-        base_report,
-    );
-    view["report"] = json!(enriched_report);
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let view = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        SCOPED_PROJECT.sync_scope(ctx, || {
+            if !valid_key(&id) {
+                return Err(fail(StatusCode::NOT_FOUND, "no such run"));
+            }
+            let records = app_bg.records();
+            let project = app_bg.project();
+            let events = records.events_arc(&id)?;
+            let req_opt = records.request(&id)?;
+            if events.is_empty() && req_opt.is_none() {
+                return Err(fail(StatusCode::NOT_FOUND, "no such run"));
+            }
+            let meta = records.meta(&id).ok().flatten();
+            let parallel = meta.as_ref().map(|m| m.parallel.max(1)).unwrap_or(1);
+            let focused = meta.as_ref().is_some_and(|m| m.focused);
+            let run = Run::replay_with(parallel, focused, (*events).clone());
+            let cancelled = run.phase == RunPhase::Failed && events.last() == Some(&tm_core::Event::Cancelled);
+            let status = records.status(&id)?.unwrap_or(Value::Null);
+            let mut view = app_bg.view_with(
+                &id,
+                &run,
+                Some(status.clone()),
+                Some(req_opt.clone()),
+                Some(cancelled),
+            )?;
+            let request = req_opt.unwrap_or_default();
+            view["plan"] = json!(run.plan);
+            view["prompt"] = json!(request.prompt);
+            view["mode"] = json!(request.mode);
+            view["permission_mode"] = json!(request.permission_mode);
+            view["suggestion"] = json!(records.suggestion(&id).ok().flatten());
+            view["race"] = json!(request.race);
+            view["roles"] = json!(request.roles);
+            view["models"] = json!(request.models);
+            view["multi_repo_task_id"] = json!(request.multi_repo_task_id);
+            if let Some(ref tid) = request.multi_repo_task_id {
+                view["multi_repo_task"] = json!(crate::multi_repo::get_task(&project, tid));
+            }
+            let meta_computer = meta.and_then(|m| m.computer_use);
+            let saved_computer = crate::settings::Settings::load(&project)
+                .map(|s| s.computer_use)
+                .unwrap_or(false);
+            view["computer_use"] = json!(
+                request.computer_use.or(meta_computer).unwrap_or(saved_computer)
+                    || crate::computer_use::computer_use_env_enabled()
+            );
+            let base_report = match records.run_report(&id).ok().flatten() {
+                Some(r) => r,
+                None => {
+                    let agents_stat = records.stat(&format!("runs/{id}/agents.jsonl"));
+                    let changes_stat = records.stat(&format!("runs/{id}/changes.jsonl"));
+                    let cache = LIVE_REPORT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                    let key = (project.clone(), id.clone());
+                    let cached = cache
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .filter(|(a, c, _)| *a == agents_stat && *c == changes_stat)
+                        .map(|(_, _, r)| r.clone());
+                    if let Some(hit) = cached {
+                        hit
+                    } else {
+                        let compiled = crate::report::compile_run_summary(&project, &records, &id, &run, &[]);
+                        let mut guard = cache.lock().unwrap();
+                        if guard.len() >= 32 && !guard.contains_key(&key) {
+                            guard.clear();
+                        }
+                        guard.insert(key, (agents_stat, changes_stat, compiled.clone()));
+                        compiled
+                    }
+                }
+            };
+            let enriched_report = crate::report::enrich_live_pending(
+                &project,
+                &records,
+                &app_bg.live(),
+                &id,
+                &run,
+                &status,
+                base_report,
+            );
+            view["report"] = json!(enriched_report);
+            Ok(view)
+        })
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     ok(view)
 }
 
@@ -2992,8 +3244,8 @@ async fn run_events(
     UrlPath(id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Reply {
-    app.known(&id)?;
-    let events = app.records().events(&id)?;
+    app.run_exists(&id)?;
+    let events = app.records().events_arc(&id)?;
     let after = query.get("after").and_then(|n| n.parse::<usize>().ok()).unwrap_or(0).min(events.len());
     ok(json!({ "next": events.len(), "events": &events[after..] }))
 }
@@ -3093,19 +3345,37 @@ async fn run_stream(
 
             if read_agents {
                 let start_idx = feed.agents_seen;
-                let (agents_total, said) = feed.ctx.live.read(&feed.id, start_idx);
+                // Hot path: read pre-stubbed, pre-serialized wire JSON directly from in-memory buffer
+                // (0ms flush delay, 0 disk I/O, 0 per-subscriber JSON serialization).
+                // Fall back to disk when the run is inactive or not yet in memory.
+                let mem_hit = if active {
+                    feed.ctx.live.read_wire_mem(&feed.id, start_idx)
+                } else {
+                    None
+                };
+                let (agents_total, wire_entries) = match mem_hit {
+                    Some(hit) => hit,
+                    None => {
+                        let live = feed.ctx.live.clone();
+                        let rid = feed.id.clone();
+                        tokio::task::spawn_blocking(move || live.read_wire(&rid, start_idx))
+                            .await
+                            .unwrap_or((start_idx, Vec::new()))
+                    }
+                };
                 feed.last_seq.agents = cur_seq.agents;
-                feed.last_agents_stat = feed.ctx.records.stat(&agents_key);
-                for (offset, entry) in said.iter().enumerate() {
-                    let wire = desk::stub_large_output(entry, start_idx + offset);
-                    feed.ready.push_back(SseEvent::default().event("agent").data(wire.to_string()));
+                if !active || feed.check_stat {
+                    feed.last_agents_stat = feed.ctx.records.stat(&agents_key);
+                }
+                for wire in wire_entries {
+                    feed.ready.push_back(SseEvent::default().event("agent").data(wire.as_ref()));
                 }
                 feed.agents_seen = agents_total.max(feed.agents_seen);
             }
 
             if read_events {
                 let records = &feed.ctx.records;
-                let events = records.events(&feed.id).unwrap_or_default();
+                let events = records.events_arc(&feed.id).unwrap_or_default();
                 feed.last_seq.events = cur_seq.events;
                 feed.last_events_stat = records.stat(&events_key);
                 if events.len() > feed.seen {
@@ -3115,7 +3385,7 @@ async fn run_stream(
                     }
                     feed.seen = events.len();
                 }
-                feed.cached_events = events;
+                feed.cached_events = (*events).clone();
             }
 
             feed.initialized = true;
@@ -3163,7 +3433,7 @@ async fn computer_session_stream(
         .computer_team
         .get(&id)
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")))?;
-    let rx = app.computer_team.subscribe_stream();
+    let rx = app.computer_team.subscribe_session_stream(&id);
     let stream = stream::unfold(
         (app, id, rx, Some(initial), false),
         |(app, id, mut rx, mut initial, mut done)| async move {
@@ -3183,12 +3453,7 @@ async fn computer_session_stream(
                     ));
                 }
                 match rx.recv().await {
-                    Ok((sid, ev)) => {
-                        if sid != id {
-                            continue;
-                        }
-                        let kind = ev.kind.clone();
-                        let data = serde_json::to_string(&ev).unwrap_or_default();
+                    Ok((kind, data)) => {
                         if kind == "done" {
                             if let Some(snap) = app.computer_team.get(&id) {
                                 return Some((
@@ -3201,7 +3466,7 @@ async fn computer_session_stream(
                             done = true;
                         }
                         return Some((
-                            Ok(SseEvent::default().event(kind).data(data)),
+                            Ok(SseEvent::default().event(kind).data(data.as_ref())),
                             (app, id, rx, None, done),
                         ));
                     }
@@ -3668,8 +3933,47 @@ async fn providers(State(app): State<Arc<App>>, Query(query): Query<HashMap<Stri
     ok(json!({ "providers": reports }))
 }
 
+type UsageActivityCacheKey = (PathBuf, u64, Option<(u64, u128)>);
+static USAGE_ACTIVITY_CACHE: std::sync::OnceLock<Mutex<Option<(UsageActivityCacheKey, Value)>>> =
+    std::sync::OnceLock::new();
+
+fn computer_logs_stamp() -> Option<(u64, u128)> {
+    let path = crate::computer_logs::log_path()?;
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime))
+}
+
+async fn summarize_activity_cached(app: &Arc<App>) -> Value {
+    let project = app.project();
+    let list_rev = app.computer_team.list_rev();
+    let log_stamp = computer_logs_stamp();
+    let key = (project, list_rev, log_stamp);
+    let cache = USAGE_ACTIVITY_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((ref ck, ref val)) = *cache.lock().unwrap()
+        && *ck == key
+    {
+        return val.clone();
+    }
+    let records = app.records();
+    let rows = app.computer_team.usage_summary_rows();
+    let val = tokio::task::spawn_blocking(move || crate::usage::summarize_activity_rows(&records, &rows))
+        .await
+        .unwrap_or_else(|_| json!({}));
+    *cache.lock().unwrap() = Some((key, val.clone()));
+    val
+}
+
 pub(crate) async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
-    let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+    let project = app.project();
+    let saved = tokio::task::spawn_blocking(move || crate::settings::Settings::load(&project).unwrap_or_default())
+        .await
+        .unwrap_or_default();
     let live = app.live();
     let usage = live.usage.clone();
     let oauth_polling = saved.usage.oauth_polling;
@@ -3678,7 +3982,7 @@ pub(crate) async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
         usage.refresh_with_network(oauth_polling, allow_network);
     })
     .await;
-    let activity = crate::usage::summarize_activity(&app.records(), &app.computer_team.list_full());
+    let activity = summarize_activity_cached(&app).await;
     ok(json!({
         "usage": live.usage.snapshot(),
         "oauth_polling": saved.usage.oauth_polling,
@@ -3687,8 +3991,38 @@ pub(crate) async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
     }))
 }
 
+async fn provider_usage_cached(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
+    let project = app.project();
+    let saved = tokio::task::spawn_blocking(move || crate::settings::Settings::load(&project).unwrap_or_default())
+        .await
+        .unwrap_or_default();
+    let live = app.live();
+    let usage = live.usage.clone();
+    let oauth_polling = saved.usage.oauth_polling;
+    let allow_network = !app.offline && !crate::settings::offline_env_enabled();
+    let _ = tokio::task::spawn_blocking(move || {
+        usage.refresh_with_network(oauth_polling, allow_network);
+    })
+    .await;
+    let activity = summarize_activity_cached(&app).await;
+    let bytes = axum::body::Bytes::from(
+        serde_json::to_vec(&json!({
+            "usage": live.usage.snapshot(),
+            "oauth_polling": saved.usage.oauth_polling,
+            "warning_threshold_pct": crate::usage::WARNING_THRESHOLD_PCT,
+            "activity": activity,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec()),
+    );
+    let etag = content_etag(&bytes);
+    json_bytes_reply(&headers, Some(&etag), bytes)
+}
+
 async fn provider_usage_refresh(State(app): State<Arc<App>>) -> Reply {
-    let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+    let project = app.project();
+    let saved = tokio::task::spawn_blocking(move || crate::settings::Settings::load(&project).unwrap_or_default())
+        .await
+        .unwrap_or_default();
     let live = app.live();
     let usage = live.usage.clone();
     let allow_network = !app.offline && !crate::settings::offline_env_enabled();
@@ -3705,7 +4039,7 @@ async fn provider_usage_refresh(State(app): State<Arc<App>>) -> Reply {
             );
         }
     }
-    let activity = crate::usage::summarize_activity(&app.records(), &app.computer_team.list_full());
+    let activity = summarize_activity_cached(&app).await;
     ok(json!({
         "usage": live.usage.snapshot(),
         "oauth_polling": saved.usage.oauth_polling,
@@ -4379,6 +4713,7 @@ mod tests {
         let app = Arc::new(App {
             workspace: root.clone(),
             projects: Mutex::new(projects),
+            project_hint_cache: Mutex::new(HashMap::new()),
             default_project: Mutex::new(proj.clone()),
             preview_command: String::new(),
             approvals_policy: Mutex::new(crate::approvals::Policy::default()),

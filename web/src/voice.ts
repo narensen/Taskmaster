@@ -217,7 +217,9 @@ export class VoiceController {
   private workletLoadPromise: Promise<boolean> | null = null;
   private levelRaf: number | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
+  private activeAnalyser: AnalyserNode | null = null;
   private activeSourceResolve: (() => void) | null = null;
+  private ttsAbort: AbortController | null = null;
   private activeAudioEl: HTMLAudioElement | null = null;
   private activeAudioUrl: string | null = null;
   private fallbackSpeechTimer: number | null = null;
@@ -512,7 +514,10 @@ export class VoiceController {
         const node = new AudioWorkletNode(ctx, "tm-pcm16-capture");
         const mute = ctx.createGain();
         mute.gain.value = 0;
-        const speech = new SpeechGate(ctx.sampleRate);
+        let interruptFired = false;
+        const speech = new SpeechGate(ctx.sampleRate, (frame) => {
+          if (interrupt.pushFrame(frame)) interruptFired = true;
+        });
         let reading = false;
         let readAt = 0;
         let readTo = 0;
@@ -532,7 +537,7 @@ export class VoiceController {
             else if (who) this.duck();
           });
         };
-        // 47 pieces of sound a second. The words are read about three times a second, and only while somebody is heard.
+        // 47 pieces of sound a second. One shared SpeechGate feeds both interrupt detection and word readback.
         node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
           if (seq !== this.playbackSeq || this.phase !== "speaking") return;
           const samples = ev.data;
@@ -540,8 +545,9 @@ export class VoiceController {
           const byWords = this.localEars && this.earsMs < FAST_EARS_MS;
           this.bargeInPreRoll.push(samples);
           if (this.bargeInPreRoll.length * samples.length > ctx.sampleRate * (byWords ? CUT_IN_KEEP_S : 0.7)) this.bargeInPreRoll.shift();
+          interruptFired = false;
           speech.push(samples);
-          const loud = interrupt.push(samples);
+          const loud = interruptFired || interrupt.fired;
           if (!byWords) {
             if (loud) triggerBargeIn();
             return;
@@ -620,6 +626,10 @@ export class VoiceController {
   /** Immediately stop any bot TTS playback (barge-in or cancel). */
   stopSpeaking() {
     this.playbackSeq += 1;
+    if (this.ttsAbort) {
+      this.ttsAbort.abort();
+      this.ttsAbort = null;
+    }
     this.stopBargeInMonitor();
     if (this.activeSource) {
       try {
@@ -630,6 +640,22 @@ export class VoiceController {
         // Ignore already stopped source
       }
       this.activeSource = null;
+    }
+    if (this.activeAnalyser) {
+      try {
+        this.activeAnalyser.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.activeAnalyser = null;
+    }
+    if (this.volume) {
+      try {
+        this.volume.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.volume = null;
     }
     if (this.playing) this.saidUntil = performance.now();
     this.playing = null;
@@ -678,6 +704,7 @@ export class VoiceController {
     this.activeAudioEl = audio;
     const started = performance.now();
     this.fallbackSpeechTimer = window.setInterval(() => {
+      if (document.hidden) return;
       const t = (performance.now() - started) * 0.014;
       this.emitLevel(0.28 + Math.abs(Math.sin(t)) * 0.48);
     }, 45);
@@ -725,12 +752,31 @@ export class VoiceController {
     let usedCloud = false;
     let remainingSpeech = clean;
 
-    const fetchChunk = (clause: string) =>
-      api.computerVoiceSpeakMeta({
+    const abort = new AbortController();
+    this.ttsAbort = abort;
+    const { signal } = abort;
+    const fetchChunk = (clause: string) => {
+      if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+      const req = api.computerVoiceSpeakMeta({
         text: clause,
         voice: opts?.voice,
         bot_id: opts?.botId,
       });
+      return new Promise<Awaited<typeof req>>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        req.then(
+          (value) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(value);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+    };
 
     try {
       const ctx = this.ensureAudioContext();
@@ -773,6 +819,7 @@ export class VoiceController {
               analyser.connect(volume);
               volume.connect(ctx.destination);
               this.volume = volume;
+              this.activeAnalyser = analyser;
               this.activeSource = src;
               this.sayingNow = sentences.slice(Math.max(0, i - 1), i + 1).join(" ");
               const wave = buf.getChannelData(0);
@@ -788,6 +835,11 @@ export class VoiceController {
               await new Promise<void>((resolve) => {
                 this.activeSourceResolve = resolve;
                 src.onended = () => {
+                  try { src.disconnect(); } catch { /* ignore */ }
+                  try { analyser.disconnect(); } catch { /* ignore */ }
+                  try { volume.disconnect(); } catch { /* ignore */ }
+                  if (this.activeAnalyser === analyser) this.activeAnalyser = null;
+                  if (this.volume === volume) this.volume = null;
                   if (this.activeSourceResolve === resolve) this.activeSourceResolve = null;
                   resolve();
                 };
@@ -835,6 +887,7 @@ export class VoiceController {
         return;
       }
     } catch {
+      if (signal.aborted || seq !== this.playbackSeq) return;
       this.serverTtsUnavailableUntil = Date.now() + 8_000;
       // Fall back cleanly to browser Web Speech when server TTS cannot run.
     }
@@ -851,6 +904,7 @@ export class VoiceController {
         utter.rate = 1.04;
         const started = performance.now();
         this.fallbackSpeechTimer = window.setInterval(() => {
+          if (document.hidden) return;
           const t = (performance.now() - started) * 0.012;
           this.emitLevel(0.28 + Math.abs(Math.sin(t)) * 0.45);
         }, 45);

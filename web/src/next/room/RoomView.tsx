@@ -7,6 +7,7 @@ import { SOFT } from "../motion/spring";
 import { store, useStore } from "../store/clientStore";
 import { botPalette, formatElapsed } from "../store/humanize";
 import { go } from "../store/router";
+import { selectBotMap } from "../store/selectors";
 import { CardAsk, HandoffAsk } from "../ui/AskView";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { LiveWindow } from "../window/LiveWindow";
@@ -50,6 +51,7 @@ const AskMemory = lazy(() => import("../memory/AskMemory").then((m) => ({ defaul
 const TalkView = lazy(() => import("../talk/TalkView"));
 
 const EMPTY_PAGES: BotPage[] = [];
+const NOOP = () => {};
 
 /** 1 tick/sec for 1 mounted room header while running and visible; updates only its own text node. */
 const RunningStatusText = memo(function RunningStatusText({ startUnix }: { startUnix: number }) {
@@ -137,7 +139,7 @@ export function RoomView({
   const botId = normalizeBotId(rawBotId);
 
   const ready = useStore((s) => s.ready);
-  const bot = useStore(useCallback((s) => s.bots.find((b) => b.id === botId) ?? null, [botId]));
+  const bot = useStore(useCallback((s) => selectBotMap(s.bots).get(botId) ?? null, [botId]));
   const botName = bot?.name || "Taskmaster";
   const loadingOlder = useStore(useCallback((s) => Boolean(s.loadingOlderByBot[botId]), [botId]));
   const pages = useStore(useCallback((s) => s.pagesByBot[botId] ?? EMPTY_PAGES, [botId]));
@@ -310,7 +312,7 @@ export function RoomView({
 
   useEffect(() => {
     void store.loadRoom(botId);
-  }, [botId, turnList.totalCount]);
+  }, [botId]);
 
   useEffect(() => {
     if (!focusPageId) return;
@@ -732,7 +734,7 @@ export function RoomView({
           botId={botId}
           session={activeWindowSession}
           frame={windowFrame}
-          onClose={() => undefined}
+          onClose={NOOP}
         />
       )}
     </div>

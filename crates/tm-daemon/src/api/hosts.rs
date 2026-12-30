@@ -142,6 +142,9 @@ fn state_of(project: &Path) -> Result<Value, String> {
         "dirty": dirty,
         "remotes": remotes,
     });
+    // `git status` may refresh `.git/index` stat-cache, so re-read `index_stamp` after it runs
+    // to prevent `GIT_STATE_CACHE` from immediately self-invalidating on the next poll.
+    let index_stamp = file_stamp(project.join(".git/index"));
     let mut guard = GIT_STATE_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
     if guard.len() > 32 && !guard.contains_key(project) {
         guard.clear();

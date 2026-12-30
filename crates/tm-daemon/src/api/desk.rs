@@ -298,8 +298,44 @@ fn call_key(entry: &Value) -> Option<String> {
     Some(format!("{id}#{call}"))
 }
 
-fn approx_entry_bytes(entry: &Value) -> usize {
-    serde_json::to_string(entry).map(|s| s.len() + 2).unwrap_or(256)
+/// Cheap byte-length estimate of a stubbed transcript entry without cloning or serializing it.
+fn approx_stubbed_entry_bytes(entry: &Value) -> usize {
+    let Some(obj) = entry.as_object() else {
+        return 64;
+    };
+    let kind = obj.get("kind").and_then(Value::as_str);
+    let mut bytes = 2usize;
+    for (k, v) in obj {
+        bytes += k.len() + 4;
+        if kind == Some("thought") && k == "text" {
+            let len = v.as_str().map(str::len).unwrap_or(0);
+            bytes += if len > THOUGHT_PREVIEW_BYTES { THOUGHT_PREVIEW_CHARS + 64 } else { len + 2 };
+            continue;
+        }
+        if matches!(kind, Some("output" | "tool_diff")) && (k == "text" || k == "diff") {
+            let len = v.as_str().map(str::len).unwrap_or(0);
+            bytes += if len > LARGE_BODY_BYTES { 64 } else { len + 2 };
+            continue;
+        }
+        bytes += approx_json_value_bytes(v);
+    }
+    bytes + 2
+}
+
+fn approx_json_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 12,
+        Value::String(s) => s.len() + 2,
+        Value::Array(arr) => 2 + arr.iter().map(|x| approx_json_value_bytes(x) + 1).sum::<usize>(),
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, x)| k.len() + 4 + approx_json_value_bytes(x))
+                .sum::<usize>()
+        }
+    }
 }
 
 fn summarize_older_calls(entries: &[Value], before: usize) -> Vec<Value> {
@@ -379,10 +415,10 @@ fn bounded_window_start(entries: &[Value], end: usize, budget: usize) -> usize {
             .and_then(|k| call_first.get(&k).copied())
             .unwrap_or(i)
             .min(i);
-        // Compute the byte cost of pulling in `[group_start..=i]` together.
+        // Compute the byte cost of pulling in `[group_start..=i]` together without cloning or serializing.
         let mut chunk_bytes = 0usize;
-        for (j, raw) in entries.iter().enumerate().take(i + 1).skip(group_start) {
-            chunk_bytes += approx_entry_bytes(&stub_large_output(raw, j));
+        for raw in entries.iter().take(i + 1).skip(group_start) {
+            chunk_bytes += approx_stubbed_entry_bytes(raw);
         }
         if used > 0 && used + chunk_bytes > budget {
             break;
@@ -1330,13 +1366,94 @@ pub async fn diff(
     diff_value(&app, &id, &query).and_then(ok)
 }
 
+/// Cheaply resolve a local branch ref SHA by reading `.git/refs/heads/<branch>` when present.
+fn quick_branch_sha(project: &Path, branch: &str) -> Option<String> {
+    let ref_path = project.join(".git/refs/heads").join(branch);
+    let raw = std::fs::read_to_string(ref_path).ok()?;
+    let sha = raw.trim();
+    if !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(sha.to_string())
+    } else {
+        None
+    }
+}
+
+fn quick_file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime))
+}
+
 pub async fn diff_cached(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let val = diff_value(&app, &id, &query)?;
+    let scope = query.get("scope").map(String::as_str).unwrap_or("run");
+    // Fast-path ETag check for run/page/worker diffs using `(base, head_sha)` so 304 returns in <1 ms
+    // without spawning `git diff`.
+    let pre_etag = if scope != "turn"
+        && let Ok(Some(meta)) = app.records().meta(&id)
+        && let (Some(ref base), Some(ref branch)) = (meta.base, meta.branch)
+    {
+        let head_sha = quick_branch_sha(&app.project(), branch).or_else(|| app.live().tip(&id));
+        if let Some(sha) = head_sha {
+            let page_key = query
+                .get("page")
+                .or_else(|| query.get("worker"))
+                .map(String::as_str)
+                .unwrap_or("");
+            let seed = format!("diff:{id}:{scope}:{page_key}:{base}:{sha}");
+            Some(super::content_etag(seed.as_bytes()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref etag) = pre_etag
+        && super::etag_matches(&headers, etag)
+    {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag.clone()),
+                (header::CACHE_CONTROL, "private, no-cache".to_string()),
+            ],
+        )
+            .into_response());
+    }
+
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let id_bg = id.clone();
+    let val = tokio::task::spawn_blocking(move || {
+        super::SCOPED_PROJECT.sync_scope(ctx, || diff_value(&app_bg, &id_bg, &query))
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    if let Some(etag) = pre_etag {
+        let bytes = serde_json::to_vec(&val)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json".to_string()),
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "private, no-cache".to_string()),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
     json_etag_reply(&headers, val)
 }
 
@@ -1436,57 +1553,66 @@ fn diff_value(app: &Arc<App>, id: &str, query: &HashMap<String, String>) -> Resu
 
 /// Fast per-page `+added / -removed` line counts for a run branch using `git diff --numstat`.
 pub async fn diff_stats(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
-    let run = app.known(&id)?;
-    let Some(meta) = app.records().meta(&id)? else {
-        return ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
-    };
-    let (Some(base), Some(branch)) = (meta.base.clone(), meta.branch.clone()) else {
-        return ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
-    };
-    let Some(head) = run_head(&app, &id, &branch) else {
-        return ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
-    };
-    let Ok(stats) = crate::git::project_numstat(&app.project(), &[&base, &head]) else {
-        return ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
-    };
-    // Map each file path to the page that changed it (from change records, falling back to plan globs).
-    let mut file_owner: HashMap<String, String> = HashMap::new();
-    if let Ok(changes) = app.records().changes(&id) {
-        for change in changes {
-            if let Some(page) = change.page {
-                for file in change.files {
-                    file_owner.insert(file, page.clone());
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        super::SCOPED_PROJECT.sync_scope(ctx, || {
+            let run = app_bg.known(&id)?;
+            let Some(meta) = app_bg.records().meta(&id)? else {
+                return Ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
+            };
+            let (Some(base), Some(branch)) = (meta.base.clone(), meta.branch.clone()) else {
+                return Ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
+            };
+            let Some(head) = run_head(&app_bg, &id, &branch) else {
+                return Ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
+            };
+            let Ok(stats) = crate::git::project_numstat(&app_bg.project(), &[&base, &head]) else {
+                return Ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
+            };
+            // Map each file path to the page that changed it (from change records, falling back to plan globs).
+            let mut file_owner: HashMap<String, String> = HashMap::new();
+            if let Ok(changes) = app_bg.records().changes(&id) {
+                for change in changes {
+                    if let Some(page) = change.page {
+                        for file in change.files {
+                            file_owner.insert(file, page.clone());
+                        }
+                    }
                 }
             }
-        }
-    }
-    let owners = run.plan.as_ref().and_then(|p| tm_verify::ownership::Owners::from_plan(p).ok());
-    let mut pages: HashMap<String, (usize, usize, usize)> = HashMap::new();
-    let mut total_add = 0;
-    let mut total_del = 0;
-    let total_files = stats.len();
-    for (path, add, del) in stats {
-        total_add += add;
-        total_del += del;
-        let owner = file_owner
-            .get(&path)
-            .cloned()
-            .or_else(|| owners.as_ref().and_then(|o| o.owner(&path).cloned()));
-        if let Some(page) = owner {
-            let entry = pages.entry(page).or_default();
-            entry.0 += add;
-            entry.1 += del;
-            entry.2 += 1;
-        }
-    }
-    let pages_json: serde_json::Map<String, serde_json::Value> = pages
-        .into_iter()
-        .map(|(k, (added, removed, files))| (k, json!({ "added": added, "removed": removed, "files": files })))
-        .collect();
-    ok(json!({
-        "pages": pages_json,
-        "total": { "added": total_add, "removed": total_del, "files": total_files },
-    }))
+            let owners = run.plan.as_ref().and_then(|p| tm_verify::ownership::Owners::from_plan(p).ok());
+            let mut pages: HashMap<String, (usize, usize, usize)> = HashMap::new();
+            let mut total_add = 0;
+            let mut total_del = 0;
+            let total_files = stats.len();
+            for (path, add, del) in stats {
+                total_add += add;
+                total_del += del;
+                let owner = file_owner
+                    .get(&path)
+                    .cloned()
+                    .or_else(|| owners.as_ref().and_then(|o| o.owner(&path).cloned()));
+                if let Some(page) = owner {
+                    let entry = pages.entry(page).or_default();
+                    entry.0 += add;
+                    entry.1 += del;
+                    entry.2 += 1;
+                }
+            }
+            let pages_json: serde_json::Map<String, serde_json::Value> = pages
+                .into_iter()
+                .map(|(k, (added, removed, files))| (k, json!({ "added": added, "removed": removed, "files": files })))
+                .collect();
+            Ok(json!({
+                "pages": pages_json,
+                "total": { "added": total_add, "removed": total_del, "files": total_files },
+            }))
+        })
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    ok(payload)
 }
 
 /// What to compare against: the run branch while it exists, else the commit it ended on.
@@ -2954,32 +3080,38 @@ pub async fn paths(State(app): State<Arc<App>>, Json(body): Json<PathsBody>) -> 
 
 pub async fn file(State(app): State<Arc<App>>, Query(query): Query<HashMap<String, String>>) -> Reply {
     let raw = query.get("path").cloned().unwrap_or_default();
-    let Some(file) = resolve(&app.project(), &raw) else {
-        return Err(fail(StatusCode::NOT_FOUND, format!("{} is not a file here", clip_text(&raw))));
-    };
-    if sensitive(&file) {
-        return Err(fail(StatusCode::FORBIDDEN, "keys, credentials, environment files and .git are never previewed"));
-    }
-    let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-    // Only the part that is shown is read, however large the file is.
-    let mut bytes = Vec::new();
-    {
-        use std::io::Read;
-        std::fs::File::open(&file)
-            .and_then(|f| f.take(PREVIEW_LIMIT).read_to_end(&mut bytes))
-            .map_err(|err| fail(StatusCode::NOT_FOUND, err.to_string()))?;
-    }
-    let cut = &bytes[..];
-    if cut.contains(&0) {
-        return Err(fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "a binary file has no text preview"));
-    }
-    ok(json!({
-        "path": raw,
-        "relative": relative(&app.project(), &file),
-        "full": file.display().to_string(),
-        "content": String::from_utf8_lossy(cut),
-        "truncated": size > PREVIEW_LIMIT,
-    }))
+    let project = app.project();
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let Some(file) = resolve(&project, &raw) else {
+            return Err(fail(StatusCode::NOT_FOUND, format!("{} is not a file here", clip_text(&raw))));
+        };
+        if sensitive(&file) {
+            return Err(fail(StatusCode::FORBIDDEN, "keys, credentials, environment files and .git are never previewed"));
+        }
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        // Only the part that is shown is read, however large the file is.
+        let mut bytes = Vec::new();
+        {
+            use std::io::Read;
+            std::fs::File::open(&file)
+                .and_then(|f| f.take(PREVIEW_LIMIT).read_to_end(&mut bytes))
+                .map_err(|err| fail(StatusCode::NOT_FOUND, err.to_string()))?;
+        }
+        let cut = &bytes[..];
+        if cut.contains(&0) {
+            return Err(fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "a binary file has no text preview"));
+        }
+        Ok(json!({
+            "path": raw,
+            "relative": relative(&project, &file),
+            "full": file.display().to_string(),
+            "content": String::from_utf8_lossy(cut),
+            "truncated": size > PREVIEW_LIMIT,
+        }))
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    ok(payload)
 }
 
 const RAW_FILE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -3029,38 +3161,42 @@ fn mime_for_path(path: &Path) -> &'static str {
 /// `GET /api/file/raw?path=<p>` — serves binary or rich media files safely for UI viewers.
 pub async fn file_raw(State(app): State<Arc<App>>, Query(query): Query<HashMap<String, String>>) -> Response {
     let raw = query.get("path").cloned().unwrap_or_default();
-    let Some(file) = resolve(&app.project(), &raw) else {
-        return fail(StatusCode::NOT_FOUND, format!("{} is not a file here", clip_text(&raw))).into_response();
-    };
-    if sensitive(&file) {
-        return fail(
-            StatusCode::FORBIDDEN,
-            "keys, credentials, environment files and .git are never previewed",
+    let project = app.project();
+    let res = tokio::task::spawn_blocking(move || -> Result<(&'static str, Vec<u8>), ApiError> {
+        let Some(file) = resolve(&project, &raw) else {
+            return Err(fail(StatusCode::NOT_FOUND, format!("{} is not a file here", clip_text(&raw))));
+        };
+        if sensitive(&file) {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                "keys, credentials, environment files and .git are never previewed",
+            ));
+        }
+        let meta = match std::fs::metadata(&file) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => return Err(fail(StatusCode::BAD_REQUEST, "path is not a file")),
+            Err(err) => return Err(fail(StatusCode::NOT_FOUND, err.to_string())),
+        };
+        if meta.len() > RAW_FILE_LIMIT {
+            return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 16 MiB raw preview limit"));
+        }
+        let bytes = std::fs::read(&file).map_err(|err| fail(StatusCode::NOT_FOUND, err.to_string()))?;
+        Ok((mime_for_path(&file), bytes))
+    })
+    .await;
+    match res {
+        Ok(Ok((mime, bytes))) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
         )
-        .into_response();
+            .into_response(),
+        Ok(Err(err)) => err.into_response(),
+        Err(err) => fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
-    let meta = match std::fs::metadata(&file) {
-        Ok(m) if m.is_file() => m,
-        Ok(_) => return fail(StatusCode::BAD_REQUEST, "path is not a file").into_response(),
-        Err(err) => return fail(StatusCode::NOT_FOUND, err.to_string()).into_response(),
-    };
-    if meta.len() > RAW_FILE_LIMIT {
-        return fail(StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 16 MiB raw preview limit").into_response();
-    }
-    let bytes = match std::fs::read(&file) {
-        Ok(b) => b,
-        Err(err) => return fail(StatusCode::NOT_FOUND, err.to_string()).into_response(),
-    };
-    let mime = mime_for_path(&file);
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        bytes,
-    )
-        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -3145,11 +3281,62 @@ fn files_value(app: &Arc<App>) -> Value {
 }
 
 pub async fn files(State(app): State<Arc<App>>) -> Reply {
-    ok(files_value(&app))
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let val = tokio::task::spawn_blocking(move || {
+        super::SCOPED_PROJECT.sync_scope(ctx, || files_value(&app_bg))
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(val)
 }
 
 pub async fn files_cached(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
-    json_etag_reply(&headers, files_value(&app))
+    let project = app.project();
+    // Fast-path ETag from `.git/HEAD` + `.git/index` stamps so 304 returns in <1 ms without spawning `git`.
+    let pre_etag = if let (Some(head_st), Some(idx_st)) = (
+        quick_file_stamp(&project.join(".git/HEAD")),
+        quick_file_stamp(&project.join(".git/index")),
+    ) {
+        let seed = format!("files:{}:{}:{}:{}:{}", project.display(), head_st.0, head_st.1, idx_st.0, idx_st.1);
+        Some(super::content_etag(seed.as_bytes()))
+    } else {
+        None
+    };
+    if let Some(ref etag) = pre_etag
+        && super::etag_matches(&headers, etag)
+    {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag.clone()),
+                (header::CACHE_CONTROL, "private, no-cache".to_string()),
+            ],
+        )
+            .into_response());
+    }
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let val = tokio::task::spawn_blocking(move || {
+        super::SCOPED_PROJECT.sync_scope(ctx, || files_value(&app_bg))
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(etag) = pre_etag {
+        let bytes = serde_json::to_vec(&val)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json".to_string()),
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "private, no-cache".to_string()),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
+    json_etag_reply(&headers, val)
 }
 
 /// Search the text of the project's files: tracked and untracked, ignoring what git
@@ -4468,68 +4655,77 @@ pub async fn preview_agent_action(
 /// `GET /api/prs/hub` — aggregate runs with branches or pull requests, merge readiness
 /// (unknown/missing checks are NEVER green), stale-head detection, and watch status.
 pub async fn pr_hub(State(app): State<Arc<App>>) -> Reply {
-    let project = app.project();
-    let records = app.records();
-    let run_ids = records.run_ids().unwrap_or_default();
-    let mut items = Vec::new();
-    for rid in run_ids {
-        let meta = records.meta(&rid).ok().flatten();
-        let flags = app.run_flags(&rid);
-        let branch = meta.as_ref().and_then(|m| m.branch.clone());
-        let prep = load_pr_prep(&project, &rid);
-        if branch.is_none() && flags.pr_url.is_none() && prep.is_none() {
-            continue;
-        }
-        let replayed = app.replay(&rid).ok().flatten();
-        let phase = replayed
-            .as_ref()
-            .map(|r| format!("{:?}", r.phase).to_lowercase())
-            .unwrap_or_else(|| "unknown".into());
-        let prompt = records.request(&rid).ok().flatten().and_then(|r| r.prompt);
-        let title = prep
-            .as_ref()
-            .map(|p| p.title.clone())
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| prompt.as_deref().and_then(|p| p.lines().next()).map(|l| l.chars().take(80).collect()))
-            .unwrap_or_else(|| rid.clone());
-        let head_ref = branch.as_deref().and_then(|b| run_head(&app, &rid, b));
-        let current_head_sha = head_ref
-            .as_deref()
-            .and_then(|r| resolve_full_sha(&project, r));
-        let stale_head = prep
-            .as_ref()
-            .zip(current_head_sha.as_deref())
-            .is_some_and(|(p, cur)| !p.reviewed_head_sha.is_empty() && p.reviewed_head_sha != cur);
-        let watch = crate::pr_loop::get_watch(&rid);
-        let readiness = if watch.failing_checks > 0 {
-            crate::pr_loop::MergeReadiness {
-                state: "blocked".into(),
-                passing: 0,
-                failing: watch.failing_checks,
-                pending_or_unknown: 0,
-                reasons: vec![format!("{} failing CI check(s)", watch.failing_checks)],
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        super::SCOPED_PROJECT.sync_scope(ctx, || {
+            let project = app_bg.project();
+            let records = app_bg.records();
+            let run_ids = records.run_ids().unwrap_or_default();
+            let mut items = Vec::new();
+            for rid in run_ids {
+                let meta = records.meta(&rid).ok().flatten();
+                let flags = app_bg.run_flags(&rid);
+                let branch = meta.as_ref().and_then(|m| m.branch.clone());
+                let prep = load_pr_prep(&project, &rid);
+                if branch.is_none() && flags.pr_url.is_none() && prep.is_none() {
+                    continue;
+                }
+                let replayed = app_bg.replay(&rid).ok().flatten();
+                let phase = replayed
+                    .as_ref()
+                    .map(|r| format!("{:?}", r.phase).to_lowercase())
+                    .unwrap_or_else(|| "unknown".into());
+                let prompt = records.request(&rid).ok().flatten().and_then(|r| r.prompt);
+                let title = prep
+                    .as_ref()
+                    .map(|p| p.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| prompt.as_deref().and_then(|p| p.lines().next()).map(|l| l.chars().take(80).collect()))
+                    .unwrap_or_else(|| rid.clone());
+                let head_ref = branch.as_deref().and_then(|b| run_head(&app_bg, &rid, b));
+                let current_head_sha = head_ref
+                    .as_deref()
+                    .and_then(|r| resolve_full_sha(&project, r));
+                let stale_head = prep
+                    .as_ref()
+                    .zip(current_head_sha.as_deref())
+                    .is_some_and(|(p, cur)| !p.reviewed_head_sha.is_empty() && p.reviewed_head_sha != cur);
+                let watch = crate::pr_loop::get_watch(&rid);
+                let readiness = if watch.failing_checks > 0 {
+                    crate::pr_loop::MergeReadiness {
+                        state: "blocked".into(),
+                        passing: 0,
+                        failing: watch.failing_checks,
+                        pending_or_unknown: 0,
+                        reasons: vec![format!("{} failing CI check(s)", watch.failing_checks)],
+                    }
+                } else {
+                    // Never report green unless live checks were explicitly verified passing.
+                    crate::pr_loop::evaluate_merge_readiness(&[], &[])
+                };
+                items.push(json!({
+                    "run_id": rid,
+                    "branch": branch,
+                    "pr_url": flags.pr_url.or_else(|| prep.as_ref().and_then(|p| p.pr_url.clone())),
+                    "remote": prep.as_ref().map(|p| p.remote.clone()),
+                    "base_branch": prep.as_ref().map(|p| p.base_branch.clone()),
+                    "head_sha": current_head_sha,
+                    "reviewed_head_sha": prep.as_ref().map(|p| p.reviewed_head_sha.clone()),
+                    "stale_head": stale_head,
+                    "watching": watch.enabled,
+                    "failing_checks": watch.failing_checks,
+                    "merge_readiness": readiness,
+                    "phase": phase,
+                    "title": title,
+                    "updated_at": watch.last_checked_at.or_else(|| prep.as_ref().map(|p| p.reviewed_at.clone())),
+                }));
             }
-        } else {
-            // Never report green unless live checks were explicitly verified passing.
-            crate::pr_loop::evaluate_merge_readiness(&[], &[])
-        };
-        items.push(json!({
-            "run_id": rid,
-            "branch": branch,
-            "pr_url": flags.pr_url.or_else(|| prep.as_ref().and_then(|p| p.pr_url.clone())),
-            "remote": prep.as_ref().map(|p| p.remote.clone()),
-            "base_branch": prep.as_ref().map(|p| p.base_branch.clone()),
-            "head_sha": current_head_sha,
-            "reviewed_head_sha": prep.as_ref().map(|p| p.reviewed_head_sha.clone()),
-            "stale_head": stale_head,
-            "watching": watch.enabled,
-            "failing_checks": watch.failing_checks,
-            "merge_readiness": readiness,
-            "phase": phase,
-            "title": title,
-            "updated_at": watch.last_checked_at.or_else(|| prep.as_ref().map(|p| p.reviewed_at.clone())),
-        }));
-    }
+            items
+        })
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     ok(json!({ "items": items }))
 }
 
@@ -5189,83 +5385,93 @@ pub async fn update_settings(State(app): State<Arc<App>>, Json(body): Json<Setti
 pub(super) use crate::settings::{save_setting, set_setting, settings_file};
 
 pub async fn settings(State(app): State<Arc<App>>) -> Reply {
-    let project_config = app.project().join(".taskmaster/config.json");
-    let home_config = home().map(|h| h.join(".taskmaster/config.json"));
-    let config = [Some(project_config.clone()), home_config]
-        .into_iter()
-        .flatten()
-        .find(|path| path.is_file())
-        .map(|path| path.display().to_string());
-    let role_defaults = crate::settings::Settings::load(&app.project()).unwrap_or_default();
-    ok(json!({
-        "project": app.project().display().to_string(),
-        "workspace": app.workspace.display().to_string(),
-        "branch": crate::git::current_branch(&app.project()),
-        "dictionary": app.dictionary().display().to_string(),
-        "commons": app.commons().display().to_string(),
-        "commons_remote": app.remote.is_some(),
-        "config": config,
-        "config_default": project_config.display().to_string(),
-        "store": if app.store.is_some() { "sqlite" } else { "files" },
-        // Only what the person chose. A role missing here has no provider yet.
-        "roles": crate::settings::Settings::saved_roles(&app.project()),
-        "models": role_defaults.models,
-        "checker": { "enabled": role_defaults.checker.enabled },
-        "computer_use": role_defaults.computer_use || crate::computer_use::computer_use_env_enabled(),
-        "code_mode": { "enabled": role_defaults.code_mode.enabled },
-        "sandbox": {
-            "shell": role_defaults.sandbox.shell,
-            "package_indexes": role_defaults.sandbox.package_indexes,
-            // Whether this machine can give a worker a sandboxed shell at all.
-            "available": tm_harness::sandbox::bwrap_usable(),
-        },
-        "telemetry": { "enabled": role_defaults.telemetry.enabled },
-        "agents": {
-            "timeout_secs": role_defaults.agents.timeout_secs,
-            "warm_idle_secs": role_defaults.agents.warm_idle_secs,
-            "effort_routing": role_defaults.agents.effort_routing,
-        },
-        "usage": {
-            "oauth_polling": role_defaults.usage.oauth_polling,
-        },
-        "labs": { "suggest_next": role_defaults.labs.suggest_next },
-        "settle": {
-            "after_merge_mins": role_defaults.settle.after_merge_mins,
-            "idle_days": role_defaults.settle.idle_days,
-        },
-        "web_access": {
-            "enabled": role_defaults.web_access.enabled,
-            "provider": role_defaults.web_access.provider_norm(),
-            "endpoint": role_defaults.web_access.endpoint,
-            "has_api_key": crate::web_access::load_api_key(&crate::web_access::default_vault(), &role_defaults.web_access.provider_norm()).is_some(),
-            "roles": role_defaults.web_access.roles,
-            "allowlist": role_defaults.web_access.allowlist,
-            "planner_max_searches": role_defaults.web_access.planner_max_searches,
-            "planner_max_fetches": role_defaults.web_access.planner_max_fetches,
-            "worker_max_fetches": role_defaults.web_access.worker_max_fetches,
-            "native_search_max_planner": role_defaults.web_access.native_search_max_planner,
-            "native_search_max_worker": role_defaults.web_access.native_search_max_worker,
-            "max_fetch_bytes": role_defaults.web_access.max_fetch_bytes,
-            "cache_ttl_secs": role_defaults.web_access.cache_ttl_secs,
-            "cache_max_mb": role_defaults.web_access.cache_max_mb,
-        },
-        "scout": {
-            "enabled": role_defaults.scout.enabled,
-            "min_files": role_defaults.scout.min_files,
-        },
-        "rsi": {
-            "ask_on_error": role_defaults.rsi.ask_on_error,
-            "repo": crate::rsi::target_repo(&role_defaults, None).unwrap_or_else(|_| crate::rsi::DEFAULT_REPO.into()),
-        },
-        "editor": *app.editor.lock().unwrap(),
-        "approvals": {
-            "mode": app.live().approvals.policy().mode.id(),
-            "timeout_secs": app.live().approvals.policy().timeout.as_secs(),
-            "master_answers": role_defaults.approvals.master_answers,
-        },
-        "machine": machine(),
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
+    let ctx = app.ctx();
+    let app_bg = app.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        super::SCOPED_PROJECT.sync_scope(ctx, || {
+            let project = app_bg.project();
+            let project_config = project.join(".taskmaster/config.json");
+            let home_config = home().map(|h| h.join(".taskmaster/config.json"));
+            let config = [Some(project_config.clone()), home_config]
+                .into_iter()
+                .flatten()
+                .find(|path| path.is_file())
+                .map(|path| path.display().to_string());
+            let role_defaults = crate::settings::Settings::load(&project).unwrap_or_default();
+            json!({
+                "project": project.display().to_string(),
+                "workspace": app_bg.workspace.display().to_string(),
+                "branch": crate::git::current_branch(&project),
+                "dictionary": app_bg.dictionary().display().to_string(),
+                "commons": app_bg.commons().display().to_string(),
+                "commons_remote": app_bg.remote.is_some(),
+                "config": config,
+                "config_default": project_config.display().to_string(),
+                "store": if app_bg.store.is_some() { "sqlite" } else { "files" },
+                // Only what the person chose. A role missing here has no provider yet.
+                "roles": crate::settings::Settings::saved_roles(&project),
+                "models": role_defaults.models,
+                "checker": { "enabled": role_defaults.checker.enabled },
+                "computer_use": role_defaults.computer_use || crate::computer_use::computer_use_env_enabled(),
+                "code_mode": { "enabled": role_defaults.code_mode.enabled },
+                "sandbox": {
+                    "shell": role_defaults.sandbox.shell,
+                    "package_indexes": role_defaults.sandbox.package_indexes,
+                    // Whether this machine can give a worker a sandboxed shell at all.
+                    "available": tm_harness::sandbox::bwrap_usable(),
+                },
+                "telemetry": { "enabled": role_defaults.telemetry.enabled },
+                "agents": {
+                    "timeout_secs": role_defaults.agents.timeout_secs,
+                    "warm_idle_secs": role_defaults.agents.warm_idle_secs,
+                    "effort_routing": role_defaults.agents.effort_routing,
+                },
+                "usage": {
+                    "oauth_polling": role_defaults.usage.oauth_polling,
+                },
+                "labs": { "suggest_next": role_defaults.labs.suggest_next },
+                "settle": {
+                    "after_merge_mins": role_defaults.settle.after_merge_mins,
+                    "idle_days": role_defaults.settle.idle_days,
+                },
+                "web_access": {
+                    "enabled": role_defaults.web_access.enabled,
+                    "provider": role_defaults.web_access.provider_norm(),
+                    "endpoint": role_defaults.web_access.endpoint,
+                    "has_api_key": crate::web_access::load_api_key(&crate::web_access::default_vault(), &role_defaults.web_access.provider_norm()).is_some(),
+                    "roles": role_defaults.web_access.roles,
+                    "allowlist": role_defaults.web_access.allowlist,
+                    "planner_max_searches": role_defaults.web_access.planner_max_searches,
+                    "planner_max_fetches": role_defaults.web_access.planner_max_fetches,
+                    "worker_max_fetches": role_defaults.web_access.worker_max_fetches,
+                    "native_search_max_planner": role_defaults.web_access.native_search_max_planner,
+                    "native_search_max_worker": role_defaults.web_access.native_search_max_worker,
+                    "max_fetch_bytes": role_defaults.web_access.max_fetch_bytes,
+                    "cache_ttl_secs": role_defaults.web_access.cache_ttl_secs,
+                    "cache_max_mb": role_defaults.web_access.cache_max_mb,
+                },
+                "scout": {
+                    "enabled": role_defaults.scout.enabled,
+                    "min_files": role_defaults.scout.min_files,
+                },
+                "rsi": {
+                    "ask_on_error": role_defaults.rsi.ask_on_error,
+                    "repo": crate::rsi::target_repo(&role_defaults, None).unwrap_or_else(|_| crate::rsi::DEFAULT_REPO.into()),
+                },
+                "editor": *app_bg.editor.lock().unwrap(),
+                "approvals": {
+                    "mode": app_bg.live().approvals.policy().mode.id(),
+                    "timeout_secs": app_bg.live().approvals.policy().timeout.as_secs(),
+                    "master_answers": role_defaults.approvals.master_answers,
+                },
+                "machine": machine(),
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+        })
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(payload)
 }
 
 const SETTING_KEYS: &[&str] = &[

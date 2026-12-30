@@ -905,7 +905,10 @@ impl Session {
                 if let Some(cost) = running_cost(&params["update"]) {
                     self.cost = Some(cost);
                 }
-                if let Some(report) = crate::parse_rate_limit_value(&params["update"], "acp") {
+                let update_kind = params["update"]["sessionUpdate"].as_str();
+                if !matches!(update_kind, Some("agent_message_chunk" | "agent_thought_chunk"))
+                    && let Some(report) = crate::parse_rate_limit_value(&params["update"], "acp")
+                {
                     let _ = self.events.send(HarnessEvent::RateLimit(report)).await;
                 }
                 for event in update_events(&params["update"]) {
@@ -1482,10 +1485,19 @@ fn allowed_by(asked: &Value, reply: &Value) -> bool {
 /// With `TASKMASTER_ACP_TRACE=<file>`, every line to (`>`) and from (`<`) an ACP agent is
 /// appended to that file, for finding out why an agent stopped answering. Off by default.
 fn trace(way: &str, line: &str) {
-    let Some(path) = std::env::var_os("TASKMASTER_ACP_TRACE") else { return };
-    use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{way} {line}");
+    static ACP_TRACE: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> =
+        std::sync::OnceLock::new();
+    let writer = ACP_TRACE.get_or_init(|| {
+        let path = std::env::var_os("TASKMASTER_ACP_TRACE")?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        Some(std::sync::Mutex::new(std::io::BufWriter::new(file)))
+    });
+    if let Some(lock) = writer
+        && let Ok(mut w) = lock.lock()
+    {
+        use std::io::Write;
+        let _ = writeln!(w, "{way} {line}");
+        let _ = w.flush();
     }
 }
 

@@ -61,15 +61,39 @@ impl GroupGuard {
         kill_group(pgid);
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        let mut lingering = group_members(pgid);
-        for _ in 0..20 {
-            if lingering == 0 {
+        let mut lingering = 0usize;
+        for attempt in 0..20 {
+            if !group_alive(pgid) {
+                lingering = 0;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            lingering = group_members(pgid);
+            if attempt == 19 {
+                lingering = group_members(pgid);
+            } else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
         Freed { processes, lingering }
+    }
+}
+
+/// Fast O(1) check whether any process in process group `pgid` is still alive.
+pub(crate) fn group_alive(pgid: u32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(-pgid, 0) only probes existence without sending a signal.
+        let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        group_members(pgid) > 0
     }
 }
 

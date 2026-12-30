@@ -1,4 +1,4 @@
-import { Fragment, memo, useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Copy, Eye } from "lucide-react";
 import { openLinkedFile as openLocalFile } from "../fileLinks";
 import type { ThemedToken } from "../files/highlight";
@@ -78,7 +78,15 @@ const LANG_EXT: Record<string, string> = {
   go: "x.go",
 };
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+const CodeBlock = memo(function CodeBlock({
+  lang,
+  code,
+  streaming,
+}: {
+  lang: string;
+  code: string;
+  streaming?: boolean;
+}) {
   const [tokens, setTokens] = useState<ThemedToken[][] | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const normLang = lang.trim().toLowerCase();
@@ -96,6 +104,10 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   }, []);
 
   useEffect(() => {
+    if (streaming) {
+      setTokens(null);
+      return;
+    }
     let alive = true;
     const fakePath = LANG_EXT[normLang];
     if (!fakePath) {
@@ -117,7 +129,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [code, normLang]);
+  }, [code, normLang, streaming]);
 
   const copyCode = () => {
     const fail = () => {
@@ -202,7 +214,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       </pre>
     </div>
   );
-}
+});
 
 /** Render inline Markdown (**bold**, *italic*, ~~strike~~, `code`, ![img](url), [label](url|path), bare URLs, and file paths)
  * safely as React elements with zero dangerouslySetInnerHTML. */
@@ -345,6 +357,38 @@ function renderInline(text: string): ReactNode[] {
   return nodes;
 }
 
+type BotMdBlock =
+  | { kind: "code"; lang: string; code: string; closed: boolean }
+  | { kind: "hr" }
+  | { kind: "heading"; text: string }
+  | { kind: "quote"; lines: string[] }
+  | { kind: "table"; headers: string[]; rows: string[][] }
+  | { kind: "ul"; items: string[] }
+  | { kind: "ol"; start: number; items: string[] }
+  | { kind: "p"; lines: string[] };
+
+interface BotMdParseState {
+  raw: string;
+  frozenEnd: number;
+  frozenPrefix: string;
+  frozen: BotMdBlock[];
+  open: BotMdBlock[];
+  blocks: BotMdBlock[];
+}
+
+interface ScannedLine {
+  text: string;
+  start: number;
+}
+
+const HR_RE = /^\s*(?:---+|===+|\*\*\*+)\s*$/;
+const HEADING_RE = /^(#{1,4})\s+(.+)$/;
+const HEADING_START_RE = /^#{1,4}\s+/;
+const QUOTE_RE = /^\s*>\s?/;
+const UL_RE = /^\s*[-*]\s+/;
+const OL_RE = /^\s*\d+\.\s+/;
+const SEP_CELL_RE = /^:?-{2,}:?$/;
+
 function splitTableRow(line: string): string[] {
   const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
   return trimmed.split("|").map((c) => c.trim());
@@ -352,180 +396,308 @@ function splitTableRow(line: string): string[] {
 
 function isTableSeparator(line: string): boolean {
   const cells = splitTableRow(line);
-  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+  return cells.length > 0 && cells.every((c) => SEP_CELL_RE.test(c));
 }
 
-export const BotMarkdown = memo(function BotMarkdown({ text }: { text: string }) {
-  // Streamed replies update on every frame; let the browser finish urgent input and
-  // scroll work before re-parsing the turn's Markdown.
-  const deferred = useDeferredValue(text);
-  const lines = deferred.replace(/\r\n/g, "\n").split("\n");
-  const blocks: ReactNode[] = [];
+function scanLines(text: string, from: number): ScannedLine[] {
+  const lines: ScannedLine[] = [];
+  let pos = from;
+  const len = text.length;
+
+  while (true) {
+    const nl = text.indexOf("\n", pos);
+    if (nl === -1) {
+      lines.push({ text: text.slice(pos), start: pos });
+      break;
+    }
+    const end = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    lines.push({ text: text.slice(pos, end), start: pos });
+    pos = nl + 1;
+    if (pos === len) {
+      lines.push({ text: "", start: len });
+      break;
+    }
+  }
+
+  return lines;
+}
+
+function parseBotTail(
+  text: string,
+  from: number,
+  baseFrozen: BotMdBlock[],
+): { frozenEnd: number; frozen: BotMdBlock[]; open: BotMdBlock[] } {
+  const lines = scanLines(text, from);
+  const m = lines.length;
+  let frozenEnd = from;
+  let addedFrozen: BotMdBlock[] | null = null;
+  const open: BotMdBlock[] = [];
+  let freezing = true;
   let i = 0;
-  let key = 0;
 
-  while (i < lines.length) {
-    const line = lines[i] ?? "";
+  const emit = (block: BotMdBlock, closed: boolean, nextIndex: number) => {
+    if (freezing && closed) {
+      if (!addedFrozen) addedFrozen = [];
+      addedFrozen.push(block);
+      frozenEnd = nextIndex < m ? lines[nextIndex]!.start : text.length;
+    } else {
+      freezing = false;
+      open.push(block);
+    }
+  };
 
-    // Fenced code block
-    if (line.trimStart().startsWith("```")) {
-      const lang = line.trimStart().slice(3).trim();
+  while (i < m) {
+    const line = lines[i]!.text;
+    const trimmedStart = line.trimStart();
+
+    if (trimmedStart.startsWith("```")) {
+      const lang = trimmedStart.slice(3).trim();
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !(lines[i] ?? "").trimStart().startsWith("```")) {
-        codeLines.push(lines[i] ?? "");
+      while (i < m && !lines[i]!.text.trimStart().startsWith("```")) {
+        codeLines.push(lines[i]!.text);
         i++;
       }
-      if (i < lines.length) i++;
-      blocks.push(<CodeBlock key={key++} lang={lang} code={codeLines.join("\n")} />);
+      const closedFence = i < m;
+      if (closedFence) i++;
+      emit(
+        { kind: "code", lang, code: codeLines.join("\n"), closed: closedFence },
+        closedFence && i <= m - 1,
+        i,
+      );
       continue;
     }
 
-    // Blank line
     if (!line.trim()) {
       i++;
+      if (freezing && i <= m - 1) {
+        frozenEnd = lines[i]!.start;
+      } else {
+        freezing = false;
+      }
       continue;
     }
 
-    // Horizontal rule
-    if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(line)) {
-      blocks.push(<hr key={key++} className="comp-md-hr" />);
+    if (HR_RE.test(line)) {
       i++;
+      emit({ kind: "hr" }, i <= m - 1, i);
       continue;
     }
 
-    // Heading (# .. ####)
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    const heading = line.match(HEADING_RE);
     if (heading && heading[2]) {
-      blocks.push(
-        <div key={key++} className="comp-md-heading">
-          {renderInline(heading[2])}
-        </div>,
-      );
       i++;
+      emit({ kind: "heading", text: heading[2] }, i <= m - 1, i);
       continue;
     }
 
-    // Blockquote (> ...)
-    if (/^\s*>\s?/.test(line)) {
+    if (QUOTE_RE.test(line)) {
       const qLines: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i] ?? "")) {
-        qLines.push((lines[i] ?? "").replace(/^\s*>\s?/, ""));
+      while (i < m && QUOTE_RE.test(lines[i]!.text)) {
+        qLines.push(lines[i]!.text.replace(QUOTE_RE, ""));
         i++;
       }
-      blocks.push(
-        <blockquote key={key++} className="comp-md-quote">
-          {qLines.map((qLine, idx) => (
+      emit({ kind: "quote", lines: qLines }, i < m - 1, i);
+      continue;
+    }
+
+    if (
+      line.includes("|") &&
+      i + 1 < m &&
+      lines[i + 1]!.text.includes("|") &&
+      isTableSeparator(lines[i + 1]!.text)
+    ) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < m && lines[i]!.text.includes("|") && lines[i]!.text.trim()) {
+        rows.push(splitTableRow(lines[i]!.text));
+        i++;
+      }
+      emit({ kind: "table", headers, rows }, i < m - 1, i);
+      continue;
+    }
+
+    if (UL_RE.test(line)) {
+      const items: string[] = [];
+      while (i < m && UL_RE.test(lines[i]!.text)) {
+        items.push(lines[i]!.text.replace(UL_RE, ""));
+        i++;
+      }
+      emit({ kind: "ul", items }, i < m - 1, i);
+      continue;
+    }
+
+    if (OL_RE.test(line)) {
+      const items: string[] = [];
+      const start = Math.max(1, Number.parseInt(line.trim(), 10) || 1);
+      while (i < m && OL_RE.test(lines[i]!.text)) {
+        items.push(lines[i]!.text.replace(OL_RE, ""));
+        i++;
+      }
+      emit({ kind: "ol", start, items }, i < m - 1, i);
+      continue;
+    }
+
+    const para: string[] = [line];
+    i++;
+    while (i < m) {
+      const next = lines[i]!.text;
+      if (
+        !next.trim() ||
+        next.trimStart().startsWith("```") ||
+        HEADING_START_RE.test(next) ||
+        QUOTE_RE.test(next) ||
+        UL_RE.test(next) ||
+        OL_RE.test(next) ||
+        HR_RE.test(next)
+      ) {
+        break;
+      }
+      para.push(next);
+      i++;
+    }
+    emit({ kind: "p", lines: para }, i < m - 1, i);
+  }
+
+  const frozen = addedFrozen ? [...baseFrozen, ...addedFrozen] : baseFrozen;
+  return { frozenEnd, frozen, open };
+}
+
+const STATIC_CACHE_MAX = 256;
+const staticCache = new Map<string, BotMdParseState>();
+const EMPTY_BLOCKS: BotMdBlock[] = [];
+
+function parseBotMarkdownIncremental(prev: BotMdParseState | null, text: string): BotMdParseState {
+  if (prev && prev.raw === text) return prev;
+  if (!prev) {
+    const hit = staticCache.get(text);
+    if (hit) return hit;
+  }
+
+  const canReuse =
+    prev !== null &&
+    prev.frozenEnd > 0 &&
+    text.length >= prev.frozenEnd &&
+    text.charCodeAt(prev.frozenEnd - 1) === prev.frozenPrefix.charCodeAt(prev.frozenEnd - 1) &&
+    text.charCodeAt(0) === prev.frozenPrefix.charCodeAt(0) &&
+    text.startsWith(prev.frozenPrefix);
+
+  if (!canReuse && prev) {
+    const hit = staticCache.get(text);
+    if (hit) return hit;
+  }
+
+  const from = canReuse ? prev.frozenEnd : 0;
+  const baseFrozen = canReuse ? prev.frozen : EMPTY_BLOCKS;
+  const { frozenEnd, frozen, open } = parseBotTail(text, from, baseFrozen);
+  const frozenPrefix =
+    canReuse && frozenEnd === prev.frozenEnd
+      ? prev.frozenPrefix
+      : frozenEnd > 0
+        ? text.slice(0, frozenEnd)
+        : "";
+  const blocks = open.length === 0 ? frozen : frozen.length === 0 ? open : [...frozen, ...open];
+  const state: BotMdParseState = { raw: text, frozenEnd, frozenPrefix, frozen, open, blocks };
+
+  if (!prev && text.length > 0) {
+    if (staticCache.size >= STATIC_CACHE_MAX) {
+      const oldest = staticCache.keys().next().value;
+      if (oldest !== undefined) staticCache.delete(oldest);
+    }
+    staticCache.set(text, state);
+  }
+  return state;
+}
+
+const BotMdBlockView = memo(function BotMdBlockView({ block }: { block: BotMdBlock }) {
+  switch (block.kind) {
+    case "code":
+      return <CodeBlock lang={block.lang} code={block.code} streaming={!block.closed} />;
+    case "hr":
+      return <hr className="comp-md-hr" />;
+    case "heading":
+      return <div className="comp-md-heading">{renderInline(block.text)}</div>;
+    case "quote":
+      return (
+        <blockquote className="comp-md-quote">
+          {block.lines.map((qLine, idx) => (
             <Fragment key={idx}>
               {idx > 0 && <br />}
               {renderInline(qLine)}
             </Fragment>
           ))}
-        </blockquote>,
+        </blockquote>
       );
-      continue;
-    }
-
-    // GFM Table (header + separator line)
-    if (
-      line.includes("|") &&
-      i + 1 < lines.length &&
-      (lines[i + 1] ?? "").includes("|") &&
-      isTableSeparator(lines[i + 1] ?? "")
-    ) {
-      const headers = splitTableRow(line);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length && (lines[i] ?? "").includes("|") && (lines[i] ?? "").trim()) {
-        rows.push(splitTableRow(lines[i] ?? ""));
-        i++;
-      }
-      blocks.push(
-        <div key={key++} className="comp-md-table-wrap">
+    case "table":
+      return (
+        <div className="comp-md-table-wrap">
           <table className="comp-md-table">
             <thead>
               <tr>
-                {headers.map((h, hi) => (
+                {block.headers.map((h, hi) => (
                   <th key={hi}>{renderInline(h)}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
-              {rows.map((r, ri) => (
+              {block.rows.map((r, ri) => (
                 <tr key={ri}>
-                  {headers.map((_, ci) => (
+                  {block.headers.map((_, ci) => (
                     <td key={ci}>{renderInline(r[ci] ?? "")}</td>
                   ))}
                 </tr>
               ))}
             </tbody>
           </table>
-        </div>,
+        </div>
       );
-      continue;
-    }
-
-    // Unordered list (- / *)
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i] ?? "")) {
-        items.push((lines[i] ?? "").replace(/^\s*[-*]\s+/, ""));
-        i++;
-      }
-      blocks.push(
-        <ul key={key++} className="comp-md-list">
-          {items.map((item, idx) => (
+    case "ul":
+      return (
+        <ul className="comp-md-list">
+          {block.items.map((item, idx) => (
             <li key={idx}>{renderInline(item)}</li>
           ))}
-        </ul>,
+        </ul>
       );
-      continue;
-    }
-
-    // Ordered list (1. / 2.)
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      const start = Math.max(1, Number.parseInt(line.trim(), 10) || 1);
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? "")) {
-        items.push((lines[i] ?? "").replace(/^\s*\d+\.\s+/, ""));
-        i++;
-      }
-      blocks.push(
-        <ol key={key++} className="comp-md-list" start={start === 1 ? undefined : start}>
-          {items.map((item, idx) => (
+    case "ol":
+      return (
+        <ol className="comp-md-list" start={block.start === 1 ? undefined : block.start}>
+          {block.items.map((item, idx) => (
             <li key={idx}>{renderInline(item)}</li>
           ))}
-        </ol>,
+        </ol>
       );
-      continue;
-    }
-
-    // Paragraph (consecutive non-special lines)
-    const para: string[] = [];
-    while (
-      i < lines.length &&
-      (lines[i] ?? "").trim() &&
-      !(lines[i] ?? "").trimStart().startsWith("```") &&
-      !/^#{1,4}\s+/.test(lines[i] ?? "") &&
-      !/^\s*>\s?/.test(lines[i] ?? "") &&
-      !/^\s*[-*]\s+/.test(lines[i] ?? "") &&
-      !/^\s*\d+\.\s+/.test(lines[i] ?? "") &&
-      !/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(lines[i] ?? "")
-    ) {
-      para.push(lines[i] ?? "");
-      i++;
-    }
-    blocks.push(
-      <p key={key++} className="comp-md-p">
-        {para.map((pLine, idx) => (
-          <Fragment key={idx}>
-            {idx > 0 && <br />}
-            {renderInline(pLine)}
-          </Fragment>
-        ))}
-      </p>,
-    );
+    case "p":
+      return (
+        <p className="comp-md-p">
+          {block.lines.map((pLine, idx) => (
+            <Fragment key={idx}>
+              {idx > 0 && <br />}
+              {renderInline(pLine)}
+            </Fragment>
+          ))}
+        </p>
+      );
   }
+});
 
-  return <div className="comp-md">{blocks}</div>;
+export const BotMarkdown = memo(function BotMarkdown({ text }: { text: string }) {
+  // Streamed replies update on every frame; let the browser finish urgent input and
+  // scroll work before re-parsing the turn's Markdown.
+  const deferred = useDeferredValue(text);
+  const parseRef = useRef<BotMdParseState | null>(null);
+  const parsed = useMemo(() => {
+    const next = parseBotMarkdownIncremental(parseRef.current, deferred);
+    parseRef.current = next;
+    return next;
+  }, [deferred]);
+
+  return (
+    <div className="comp-md">
+      {parsed.blocks.map((block, idx) => (
+        <BotMdBlockView key={idx} block={block} />
+      ))}
+    </div>
+  );
 });

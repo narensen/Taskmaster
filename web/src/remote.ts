@@ -71,25 +71,28 @@ export function useMachines(daemons: OtherDaemon[], signedIn: boolean): { machin
       let failures = 0;
       let timer = 0;
       let stopped = false;
+      let inFlight = false;
       const set = (patch: Partial<MachineState>) =>
         setMachines((all) => ({
           ...all,
           [daemon.url]: { ...(all[daemon.url] ?? { url: daemon.url, runs: null, online: true, retryAt: null, error: null }), ...patch },
         }));
       const poll = async () => {
-        if (stopped) return;
+        if (stopped || inFlight) return;
         window.clearTimeout(timer);
-        if (document.visibilityState !== "visible") {
-          timer = window.setTimeout(poll, EVERY_MS);
+        if (document.hidden || document.visibilityState !== "visible") {
           return;
         }
+        inFlight = true;
         try {
           const res = await callAt<Delta>(daemon.url, daemon.token, seq !== undefined ? `/api/runs?since=${seq}` : "/api/runs");
+          if (stopped) return;
           const next = applyRuns(rows, res);
           if (!next) {
             seq = undefined;
             rows = new Map();
-            timer = window.setTimeout(poll, 0);
+            inFlight = false;
+            if (!document.hidden) timer = window.setTimeout(poll, 0);
             return;
           }
           const changed = next.size !== rows.size || res.runs.length > 0 || failures > 0;
@@ -97,14 +100,26 @@ export function useMachines(daemons: OtherDaemon[], signedIn: boolean): { machin
           seq = typeof res.seq === "number" ? res.seq : undefined;
           failures = 0;
           if (changed || seq === undefined) set({ runs: [...rows.values()], online: true, retryAt: null, error: null });
-          timer = window.setTimeout(poll, EVERY_MS);
+          if (!document.hidden) timer = window.setTimeout(poll, EVERY_MS);
         } catch (err) {
+          if (stopped) return;
           const wait = BACKOFF_MS[Math.min(failures, BACKOFF_MS.length - 1)]!;
           failures += 1;
           set({ online: false, retryAt: Date.now() + wait, error: err instanceof Error ? err.message : String(err) });
-          timer = window.setTimeout(poll, wait);
+          if (!document.hidden) timer = window.setTimeout(poll, wait);
+        } finally {
+          inFlight = false;
         }
       };
+      const onVisibility = () => {
+        if (stopped) return;
+        if (document.hidden || document.visibilityState !== "visible") {
+          window.clearTimeout(timer);
+        } else {
+          void poll();
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibility);
       pokes.current.set(daemon.url, () => {
         failures = 0;
         void poll();
@@ -113,6 +128,7 @@ export function useMachines(daemons: OtherDaemon[], signedIn: boolean): { machin
       stops.push(() => {
         stopped = true;
         window.clearTimeout(timer);
+        document.removeEventListener("visibilitychange", onVisibility);
         pokes.current.delete(daemon.url);
       });
     }

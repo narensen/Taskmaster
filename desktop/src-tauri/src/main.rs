@@ -20,9 +20,9 @@ mod supervisor;
 mod vblank;
 mod webview_recovery;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -60,18 +60,29 @@ impl Default for DaemonHealth {
     }
 }
 
+struct PendingUpdate {
+    update: Update,
+    info: UpdateInfo,
+    /// Path on disk to a signature-verified downloaded installer so we hold 0 MB in RAM while idle.
+    staged_path: Option<PathBuf>,
+}
+
 struct AppState {
     daemon: Mutex<Option<tm_launcher::Daemon>>,
     daemon_health: Mutex<DaemonHealth>,
     daemon_started_at: Mutex<Instant>,
     restart_tracker: Mutex<supervisor::RestartTracker>,
     launch_spec: Mutex<Option<LaunchSpec>>,
-    update: Mutex<Option<Update>>,
+    update: Mutex<Option<PendingUpdate>>,
+    update_installing: AtomicBool,
+    notified_update_version: Mutex<Option<String>>,
     daemon_url: Mutex<String>,
     daemon_token: Mutex<String>,
     init_script: Mutex<String>,
     settings: Mutex<settings::DesktopSettings>,
     quitting: Arc<AtomicBool>,
+    quit_signal: Arc<(Mutex<bool>, Condvar)>,
+    main_hidden: Arc<AtomicBool>,
     pending_reconnect: AtomicBool,
     instance_listener: Mutex<Option<single_instance::ListenerHandle>>,
     /// Recovery state for the main window only (reported in Settings -> Advanced).
@@ -94,11 +105,15 @@ impl Default for AppState {
             restart_tracker: Mutex::new(supervisor::RestartTracker::default()),
             launch_spec: Mutex::new(None),
             update: Mutex::new(None),
+            update_installing: AtomicBool::new(false),
+            notified_update_version: Mutex::new(None),
             daemon_url: Mutex::new(String::new()),
             daemon_token: Mutex::new(String::new()),
             init_script: Mutex::new(String::new()),
             settings: Mutex::new(settings::DesktopSettings::default()),
             quitting: Arc::new(AtomicBool::new(false)),
+            quit_signal: Arc::new((Mutex::new(false), Condvar::new())),
+            main_hidden: Arc::new(AtomicBool::new(false)),
             pending_reconnect: AtomicBool::new(false),
             instance_listener: Mutex::new(None),
             main_webview_recovery: Mutex::new(webview_recovery::WebviewRecovery::from_initial_env(
@@ -109,6 +124,15 @@ impl Default for AppState {
             )),
             main_intentional_restart: AtomicBool::new(false),
         }
+    }
+}
+
+impl AppState {
+    fn signal_quit(&self) {
+        self.quitting.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.quit_signal;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
     }
 }
 
@@ -126,12 +150,13 @@ struct UpdateProgress {
     total: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct UpdateInfo {
     version: String,
     current: String,
     date: Option<String>,
     notes: Option<String>,
+    ready: bool,
 }
 
 #[derive(Serialize)]
@@ -187,10 +212,18 @@ fn build_init_script(token: &str) -> Result<String, serde_json::Error> {
             "try {{ localStorage.setItem('taskmaster.token', {}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}\n",
             "if (!window.__tmZoomLocked) {{\n",
             "  window.__tmZoomLocked = true;\n",
-            "  document.addEventListener('wheel', function(e) {{ if (e.ctrlKey || e.metaKey) e.preventDefault(); }}, {{ passive: false, capture: true }});\n",
             "  document.addEventListener('keydown', function(e) {{ if ((e.ctrlKey || e.metaKey) && (['+', '-', '=', '_', '0'].includes(e.key) || ['NumpadAdd', 'NumpadSubtract', 'Numpad0', 'Equal', 'Minus'].includes(e.code))) e.preventDefault(); }}, {{ capture: true }});\n",
-            "  ['gesturestart','gesturechange','gestureend'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ e.preventDefault(); }}, {{ passive: false, capture: true }}); }});\n",
-            "  ['touchstart','touchmove'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ if (e.touches && e.touches.length > 1 && e.cancelable) e.preventDefault(); }}, {{ passive: false, capture: true }}); }});\n",
+            "  var injectTouchLock = function() {{\n",
+            "    var parent = document.head || document.documentElement;\n",
+            "    if (!parent) return false;\n",
+            "    var s = document.createElement('style');\n",
+            "    s.textContent = 'html, body {{ touch-action: pan-x pan-y; }}';\n",
+            "    parent.appendChild(s);\n",
+            "    return true;\n",
+            "  }};\n",
+            "  if (!injectTouchLock()) {{\n",
+            "    document.addEventListener('DOMContentLoaded', injectTouchLock, {{ once: true }});\n",
+            "  }}\n",
             "}}"
         ),
         serde_json::to_string(token)?
@@ -298,6 +331,7 @@ fn restart_main_webview_inner(app: &tauri::AppHandle, record_user_restart: bool)
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
+    app.state::<AppState>().main_hidden.store(false, Ordering::Release);
     set_vblank_hidden(false);
     check_stable_gpu_return(app, false);
     if let Some(win) = app.get_webview_window("main") {
@@ -345,6 +379,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 
 fn hide_main_window(app: &tauri::AppHandle, win: &tauri::Window) {
     let _ = win.hide();
+    app.state::<AppState>().main_hidden.store(true, Ordering::Release);
     set_vblank_hidden(true);
     check_stable_gpu_return(app, true);
 
@@ -410,41 +445,80 @@ fn notify_webviews_reconnected(app: &tauri::AppHandle) {
     });
 }
 
-fn sleep_interruptible(duration: Duration, quitting: &AtomicBool) -> bool {
+fn sleep_interruptible(duration: Duration, signal: &(Mutex<bool>, Condvar)) -> bool {
+    let (lock, cvar) = signal;
+    let mut quit = lock.lock().unwrap();
+    if *quit {
+        return false;
+    }
     let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if quitting.load(Ordering::Acquire) {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return !*quit;
+        }
+        let (guard, result) = cvar.wait_timeout(quit, remaining).unwrap();
+        quit = guard;
+        if *quit {
             return false;
         }
-        let step = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(100));
-        std::thread::sleep(step);
+        if result.timed_out() {
+            return true;
+        }
     }
-    !quitting.load(Ordering::Acquire)
 }
 
 fn spawn_daemon_supervisor(app: tauri::AppHandle) {
     std::thread::spawn(move || {
-        let quitting = Arc::clone(&app.state::<AppState>().quitting);
+        let (quitting, quit_signal, main_hidden) = {
+            let st = app.state::<AppState>();
+            (
+                Arc::clone(&st.quitting),
+                Arc::clone(&st.quit_signal),
+                Arc::clone(&st.main_hidden),
+            )
+        };
         while !quitting.load(Ordering::Acquire) {
-            if !sleep_interruptible(Duration::from_secs(2), &quitting) {
+            let interval = if main_hidden.load(Ordering::Acquire) {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(2)
+            };
+            if !sleep_interruptible(interval, &quit_signal) {
                 break;
             }
             let state = app.state::<AppState>();
-            let died = {
+            let attached_url = {
                 let mut guard = state.daemon.lock().unwrap();
                 match guard.as_mut() {
-                    Some(daemon) => {
+                    Some(daemon) if daemon.owned() => {
                         if daemon.alive() {
-                            false
+                            None
                         } else {
                             // Drop the dead daemon handle before restarting on the same port.
                             guard.take();
-                            true
+                            Some(None)
                         }
                     }
-                    None => false,
+                    Some(daemon) => Some(Some(daemon.url.clone())),
+                    None => None,
+                }
+            };
+            let died = match attached_url {
+                None => false,
+                Some(None) => true,
+                Some(Some(url)) => {
+                    if tm_launcher::health_ok(&url) {
+                        false
+                    } else {
+                        let mut guard = state.daemon.lock().unwrap();
+                        if guard.as_ref().is_some_and(|d| !d.owned() && d.url == url) {
+                            guard.take();
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
             };
             if !died || quitting.load(Ordering::Acquire) {
@@ -470,7 +544,7 @@ fn spawn_daemon_supervisor(app: tauri::AppHandle) {
                 *state.daemon_health.lock().unwrap() =
                     DaemonHealth::Restarting { attempt, max_attempts };
 
-                if !sleep_interruptible(delay, &quitting) {
+                if !sleep_interruptible(delay, &quit_signal) {
                     break;
                 }
 
@@ -503,39 +577,364 @@ fn spawn_daemon_supervisor(app: tauri::AppHandle) {
     });
 }
 
+fn is_truthy_env(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+
+fn auto_update_disabled(
+    debug: bool,
+    offline: Option<&str>,
+    no_auto: Option<&str>,
+    force: Option<&str>,
+) -> bool {
+    if offline.is_some_and(is_truthy_env) || no_auto.is_some_and(is_truthy_env) {
+        return true;
+    }
+    debug && !force.is_some_and(is_truthy_env)
+}
+
+fn staged_update_path(cache_dir: &Path, version: &str) -> PathBuf {
+    let safe: String = version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = if safe.is_empty() || safe == "." || safe == ".." {
+        "unknown".to_string()
+    } else {
+        safe
+    };
+    cache_dir.join(format!("pending-{safe}.bin"))
+}
+
+fn write_staged_update(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn cleanup_stale_staged_updates(cache_dir: &Path, keep_version: Option<&str>) {
+    let keep_name = keep_version.and_then(|v| {
+        staged_update_path(cache_dir, v)
+            .file_name()
+            .map(|n| n.to_os_string())
+    });
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        let is_staged = name_str.starts_with("pending-")
+            && (name_str.ends_with(".bin") || name_str.ends_with(".tmp"));
+        if !is_staged {
+            continue;
+        }
+        if keep_name.as_ref().is_some_and(|k| *k == name) {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
+struct InstallGuard<'a>(&'a AtomicBool);
+
+impl Drop for InstallGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_auto_updater(app: tauri::AppHandle) {
+    let cache_dir = settings::update_cache_dir();
+    let current_ver = app.package_info().version.to_string();
+    let current_staged = staged_update_path(&cache_dir, &current_ver);
+    if current_staged.is_file() {
+        let _ = std::fs::remove_file(&current_staged);
+    }
+
+    let offline = std::env::var("TASKMASTER_OFFLINE").ok();
+    let no_auto = std::env::var("TASKMASTER_NO_AUTO_UPDATE").ok();
+    let force = std::env::var("TASKMASTER_FORCE_AUTO_UPDATE").ok();
+    if auto_update_disabled(
+        cfg!(debug_assertions),
+        offline.as_deref(),
+        no_auto.as_deref(),
+        force.as_deref(),
+    ) {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let (quitting, quit_signal) = {
+            let st = app.state::<AppState>();
+            (Arc::clone(&st.quitting), Arc::clone(&st.quit_signal))
+        };
+        let mut delay = Duration::from_secs(20);
+        let interval = Duration::from_secs(4 * 60 * 60);
+
+        while !quitting.load(Ordering::Acquire) {
+            if !sleep_interruptible(delay, &quit_signal) {
+                break;
+            }
+            delay = interval;
+
+            if quitting.load(Ordering::Acquire) {
+                break;
+            }
+            let state = app.state::<AppState>();
+            if !state.settings.lock().unwrap().auto_update
+                || state.update_installing.load(Ordering::Acquire)
+            {
+                continue;
+            }
+
+            let found = tauri::async_runtime::block_on(async {
+                app.updater().ok()?.check().await.ok().flatten()
+            });
+            let Some(update) = found else {
+                continue;
+            };
+
+            let already_ready = state.update.lock().unwrap().as_ref().is_some_and(|p| {
+                p.info.version == update.version
+                    && p.staged_path.as_ref().is_some_and(|path| path.is_file())
+            });
+            if already_ready {
+                continue;
+            }
+
+            let mut info = UpdateInfo {
+                version: update.version.clone(),
+                current: update.current_version.clone(),
+                date: update.date.map(|d| d.to_string()),
+                notes: update.body.clone(),
+                ready: false,
+            };
+
+            let downloaded = tauri::async_runtime::block_on(async {
+                update.download(|_, _| {}, || {}).await
+            });
+
+            if quitting.load(Ordering::Acquire) || state.update_installing.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let staged_path = match downloaded {
+                Ok(bytes) => {
+                    let path = staged_update_path(&cache_dir, &info.version);
+                    let write_res = write_staged_update(&path, &bytes);
+                    drop(bytes);
+                    match write_res {
+                        Ok(()) => {
+                            cleanup_stale_staged_updates(&cache_dir, Some(&info.version));
+                            info.ready = true;
+                            Some(path)
+                        }
+                        Err(_) => None,
+                    }
+                }
+                Err(_) => None,
+            };
+
+            {
+                let mut guard = state.update.lock().unwrap();
+                if state.update_installing.load(Ordering::Acquire) {
+                    continue;
+                }
+                *guard = Some(PendingUpdate {
+                    update,
+                    info: info.clone(),
+                    staged_path,
+                });
+            }
+
+            let _ = app.emit_to("main", "update-available", info.clone());
+            if let Some(tray) = app.tray_by_id("main-tray") {
+                let _ = tray.set_tooltip(Some(format!(
+                    "Taskmaster — Update {} ready",
+                    info.version
+                )));
+            }
+            if state.main_hidden.load(Ordering::Acquire) {
+                let should_notify = {
+                    let mut notified = state.notified_update_version.lock().unwrap();
+                    if notified.as_deref() != Some(info.version.as_str()) {
+                        *notified = Some(info.version.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_notify {
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title(format!("Taskmaster {} is ready", info.version))
+                        .body("Open Taskmaster to update and restart.")
+                        .show();
+                }
+            }
+        }
+    });
+}
+
 #[tauri::command]
-async fn check_update(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<UpdateInfo>, String> {
-    let found = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
-    let Some(update) = found else { return Ok(None) };
+fn get_pending_update(state: tauri::State<'_, AppState>) -> Option<UpdateInfo> {
+    state.update.lock().unwrap().as_ref().map(|p| p.info.clone())
+}
+
+#[tauri::command]
+fn get_auto_update(state: tauri::State<'_, AppState>) -> bool {
+    state.settings.lock().unwrap().auto_update
+}
+
+#[tauri::command]
+fn set_auto_update(
+    enabled: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    let mut cfg = state.settings.lock().unwrap();
+    cfg.auto_update = enabled;
+    settings::save_to(&settings::settings_path(), &cfg)?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn check_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<UpdateInfo>, String> {
+    let found = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(update) = found else {
+        *state.update.lock().unwrap() = None;
+        cleanup_stale_staged_updates(&settings::update_cache_dir(), None);
+        return Ok(None);
+    };
+    let mut guard = state.update.lock().unwrap();
+    let existing_staged = guard.as_ref().and_then(|p| {
+        if p.info.version == update.version {
+            p.staged_path.as_ref().filter(|path| path.is_file()).cloned()
+        } else {
+            None
+        }
+    });
     let info = UpdateInfo {
         version: update.version.clone(),
         current: update.current_version.clone(),
         date: update.date.map(|d| d.to_string()),
         notes: update.body.clone(),
+        ready: existing_staged.is_some(),
     };
-    *state.update.lock().unwrap() = Some(update);
+    *guard = Some(PendingUpdate {
+        update,
+        info: info.clone(),
+        staged_path: existing_staged,
+    });
     Ok(Some(info))
 }
 
 #[tauri::command]
-async fn install_update(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let update = state.update.lock().unwrap().take().ok_or("check for updates first")?;
-    // The plugin refuses an installer whose signature does not match the built-in key.
-    // Chunks are small and many: the page hears once per percent, or per megabyte when the size is unknown.
-    let mut downloaded = 0u64;
-    let mut last_step = None;
-    let on_chunk = |chunk: usize, total: Option<u64>| {
-        downloaded += chunk as u64;
-        let step = match total {
-            Some(total) if total > 0 => downloaded * 100 / total,
-            _ => downloaded / 1_000_000,
-        };
-        if last_step.replace(step) != Some(step) {
-            let _ = app.emit_to("main", "update-progress", UpdateProgress { downloaded, total });
+async fn install_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    if state
+        .update_installing
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("an update is already being installed".into());
+    }
+    let _install_guard = InstallGuard(&state.update_installing);
+
+    let pending = state
+        .update
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or("check for updates first")?;
+
+    let staged_bytes = pending
+        .staged_path
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok().map(|bytes| (path.clone(), bytes)));
+
+    if let Some((path, bytes)) = staged_bytes {
+        let total = bytes.len() as u64;
+        let _ = app.emit_to(
+            "main",
+            "update-progress",
+            UpdateProgress {
+                downloaded: total,
+                total: Some(total),
+            },
+        );
+        if let Err(err) = pending.update.install(&bytes) {
+            let _ = std::fs::remove_file(&path);
+            *state.update.lock().unwrap() = Some(PendingUpdate {
+                update: pending.update,
+                info: UpdateInfo {
+                    ready: false,
+                    ..pending.info
+                },
+                staged_path: None,
+            });
+            return Err(err.to_string());
         }
-    };
-    update.download_and_install(on_chunk, || {}).await.map_err(|e| e.to_string())?;
-    state.quitting.store(true, Ordering::Release);
+        let _ = std::fs::remove_file(&path);
+    } else {
+        // The plugin refuses an installer whose signature does not match the built-in key.
+        // Chunks are small and many: the page hears once per percent, or per megabyte when the size is unknown.
+        let mut downloaded = 0u64;
+        let mut last_step = None;
+        let on_chunk = |chunk: usize, total: Option<u64>| {
+            downloaded += chunk as u64;
+            let step = match total {
+                Some(total) if total > 0 => downloaded * 100 / total,
+                _ => downloaded / 1_000_000,
+            };
+            if last_step.replace(step) != Some(step) {
+                let _ = app.emit_to("main", "update-progress", UpdateProgress { downloaded, total });
+            }
+        };
+        if let Err(err) = pending.update.download_and_install(on_chunk, || {}).await {
+            *state.update.lock().unwrap() = Some(PendingUpdate {
+                update: pending.update,
+                info: UpdateInfo {
+                    ready: false,
+                    ..pending.info
+                },
+                staged_path: None,
+            });
+            return Err(err.to_string());
+        }
+    }
+
+    state.signal_quit();
     // Builders at work go on in the holder; the restarted app's daemon picks them up (H3).
     let daemon = state.daemon.lock().unwrap().take();
     if let Some(daemon) = daemon {
@@ -582,14 +981,18 @@ fn set_keep_working_on_close(
 }
 
 #[tauri::command]
-async fn get_talk_shortcut() -> shortcut::TalkShortcut {
-    shortcut::state(&shortcut::gsettings)
+async fn get_talk_shortcut() -> Result<shortcut::TalkShortcut, String> {
+    tauri::async_runtime::spawn_blocking(|| shortcut::state(&shortcut::gsettings))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn set_talk_shortcut(enabled: bool) -> Result<shortcut::TalkShortcut, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    shortcut::set(&shortcut::gsettings, enabled, &exe)
+    tauri::async_runtime::spawn_blocking(move || shortcut::set(&shortcut::gsettings, enabled, &exe))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -655,7 +1058,7 @@ async fn restart_daemon(app: tauri::AppHandle) -> Result<BackgroundState, String
 
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle, state: tauri::State<'_, AppState>) {
-    state.quitting.store(true, Ordering::Release);
+    state.signal_quit();
     app.exit(0);
 }
 
@@ -899,6 +1302,18 @@ fn lock_webview_zoom(app: &tauri::AppHandle, win: &tauri::WebviewWindow) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_wayland_session() -> bool {
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let gdk_backend = std::env::var("GDK_BACKEND").ok();
+    wayland_display.is_some_and(|v| !v.trim().is_empty())
+        && !gdk_backend.is_some_and(|b| {
+            b.split(',')
+                .next()
+                .is_some_and(|first| first.trim().eq_ignore_ascii_case("x11"))
+        })
+}
+
 /// Paces each window independently at the rate of the monitor it is on, also after dragging between monitors.
 #[cfg(target_os = "linux")]
 fn follow_screen_rate(view: &webkit2gtk::WebView, is_main: bool) {
@@ -1011,17 +1426,20 @@ fn follow_screen_rate(view: &webkit2gtk::WebView, is_main: bool) {
         });
     }
     // On Wayland, dragging a window between monitors with the same scale factor may not emit
-    // configure-event. A 2 s timer on 1 window (skipped while hidden) keeps the rate in sync.
-    let weak = widget.downgrade();
-    webkit2gtk::glib::timeout_add_seconds_local(2, move || {
-        let Some(w) = weak.upgrade() else {
-            return webkit2gtk::glib::ControlFlow::Break;
-        };
-        if w.is_visible() {
-            read(&w);
-        }
-        webkit2gtk::glib::ControlFlow::Continue
-    });
+    // configure-event. A 2 s timer on 1 window (Wayland only, skipped while hidden) keeps the rate in sync.
+    if is_wayland_session() {
+        let weak = widget.downgrade();
+        let hidden = Rc::clone(&window_hidden);
+        webkit2gtk::glib::timeout_add_seconds_local(2, move || {
+            let Some(w) = weak.upgrade() else {
+                return webkit2gtk::glib::ControlFlow::Break;
+            };
+            if !hidden.get() && w.is_visible() {
+                read(&w);
+            }
+            webkit2gtk::glib::ControlFlow::Continue
+        });
+    }
 }
 
 fn open_route_in_main(app: &tauri::AppHandle, route: &str) -> Result<(), String> {
@@ -1089,14 +1507,17 @@ fn main() {
 
     // Ubuntu/GNOME often exports NO_AT_BRIDGE=1, which hides WebKitGTK windows from AT-SPI2
     // so Wayland helpers cannot detect when Taskmaster's own window covers the screen.
+    // Only clear it on Wayland so X11 sessions do not incur AT-SPI2 overhead.
     // SAFETY: called once at startup before any threads or GTK are initialized.
     unsafe {
-        std::env::remove_var("NO_AT_BRIDGE");
         // WebKit's Skia worker threads crash inside NVIDIA's EGL library, which leaves the window blank.
         // Without them WebKit still paints on the graphics card, from its own thread. After a crash the
         // app paints on the processor instead: slower, but it does not touch that library.
         #[cfg(target_os = "linux")]
         {
+            if is_wayland_session() {
+                std::env::remove_var("NO_AT_BRIDGE");
+            }
             let has_nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists();
             if has_nvidia && std::env::var_os("WEBKIT_SKIA_GPU_PAINTING_THREADS").is_none() {
                 std::env::set_var("WEBKIT_SKIA_GPU_PAINTING_THREADS", "0");
@@ -1150,6 +1571,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             check_update,
             install_update,
+            get_pending_update,
+            get_auto_update,
+            set_auto_update,
             app_version,
             get_background_state,
             get_drawing_mode,
@@ -1181,7 +1605,7 @@ fn main() {
                     api.prevent_close();
                     hide_main_window(app, window);
                 } else {
-                    state.quitting.store(true, Ordering::Release);
+                    state.signal_quit();
                 }
             }
         })
@@ -1227,6 +1651,7 @@ fn main() {
             let built = window.build()?;
             lock_webview_zoom(app.handle(), &built);
             if start_hidden {
+                app.state::<AppState>().main_hidden.store(true, Ordering::Release);
                 set_vblank_hidden(true);
             }
 
@@ -1244,7 +1669,7 @@ fn main() {
                     let handle = app.handle().clone();
                     let listener = guard.spawn_listener(move |ask| {
                         if program_file.replaced() {
-                            handle.state::<AppState>().quitting.store(true, Ordering::Release);
+                            handle.state::<AppState>().signal_quit();
                             handle.exit(0);
                             return false;
                         }
@@ -1264,6 +1689,7 @@ fn main() {
             }
 
             spawn_daemon_supervisor(app.handle().clone());
+            spawn_auto_updater(app.handle().clone());
 
             if let (Ok(show_item), Ok(orb_item), Ok(quit_item)) = (
                 MenuItemBuilder::with_id("show", "Show Taskmaster").build(app),
@@ -1273,7 +1699,7 @@ fn main() {
                 .items(&[&show_item, &orb_item, &quit_item])
                 .build()
             {
-                let mut tray = TrayIconBuilder::new()
+                let mut tray = TrayIconBuilder::with_id("main-tray")
                     .menu(&menu)
                     .tooltip("Taskmaster")
                     .on_menu_event(|app, ev| match ev.id().as_ref() {
@@ -1284,7 +1710,7 @@ fn main() {
                             let _ = toggle_orb_inner(app);
                         }
                         "quit" => {
-                            app.state::<AppState>().quitting.store(true, Ordering::Release);
+                            app.state::<AppState>().signal_quit();
                             app.exit(0);
                         }
                         _ => {}
@@ -1320,7 +1746,7 @@ fn main() {
             }
             RunEvent::Exit => {
                 let state = app.state::<AppState>();
-                state.quitting.store(true, Ordering::Release);
+                state.signal_quit();
                 // Stop the daemon only if we started it; attached daemons stay running.
                 state.daemon.lock().unwrap().take();
                 state.instance_listener.lock().unwrap().take();
@@ -1380,5 +1806,90 @@ mod tests {
             TerminationOutcome::IntentionalReload
         );
         assert!(!state.main_intentional_restart.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn truthy_env_and_auto_update_disable_rules() {
+        assert!(is_truthy_env("1"));
+        assert!(is_truthy_env(" true "));
+        assert!(is_truthy_env("YES"));
+        assert!(is_truthy_env("On"));
+        assert!(!is_truthy_env("0"));
+        assert!(!is_truthy_env("false"));
+        assert!(!is_truthy_env(""));
+
+        // Release build with no env overrides enables auto-update.
+        assert!(!auto_update_disabled(false, None, None, None));
+        // Offline or explicit opt-out disables even in release and even if force is set.
+        assert!(auto_update_disabled(false, Some("1"), None, Some("1")));
+        assert!(auto_update_disabled(false, None, Some("true"), Some("1")));
+        // Debug build disables unless force is truthy.
+        assert!(auto_update_disabled(true, None, None, None));
+        assert!(auto_update_disabled(true, None, None, Some("0")));
+        assert!(!auto_update_disabled(true, None, None, Some("1")));
+    }
+
+    #[test]
+    fn staged_update_path_sanitizes_version_and_prevents_traversal() {
+        let dir = Path::new("/tmp/tm-updates");
+        assert_eq!(
+            staged_update_path(dir, "4.1.0-beta.1"),
+            PathBuf::from("/tmp/tm-updates/pending-4.1.0-beta.1.bin")
+        );
+        assert_eq!(
+            staged_update_path(dir, "../../etc/passwd"),
+            PathBuf::from("/tmp/tm-updates/pending-.._.._etc_passwd.bin")
+        );
+        assert_eq!(
+            staged_update_path(dir, ""),
+            PathBuf::from("/tmp/tm-updates/pending-unknown.bin")
+        );
+        assert_eq!(
+            staged_update_path(dir, "."),
+            PathBuf::from("/tmp/tm-updates/pending-unknown.bin")
+        );
+        assert_eq!(
+            staged_update_path(dir, ".."),
+            PathBuf::from("/tmp/tm-updates/pending-unknown.bin")
+        );
+    }
+
+    #[test]
+    fn write_and_cleanup_staged_updates_keeps_only_active_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "tm-desktop-staged-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let old_path = staged_update_path(&dir, "4.0.1");
+        let keep_path = staged_update_path(&dir, "4.1.0");
+        let stray_tmp = dir.join("pending-4.0.0.tmp");
+        let unrelated = dir.join("notes.txt");
+
+        write_staged_update(&old_path, b"old-installer").unwrap();
+        write_staged_update(&keep_path, b"new-installer").unwrap();
+        std::fs::write(&stray_tmp, b"partial").unwrap();
+        std::fs::write(&unrelated, b"keep me").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&keep_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        cleanup_stale_staged_updates(&dir, Some("4.1.0"));
+        assert!(!old_path.exists());
+        assert!(!stray_tmp.exists());
+        assert!(keep_path.is_file());
+        assert_eq!(std::fs::read(&keep_path).unwrap(), b"new-installer");
+        assert!(unrelated.is_file());
+
+        cleanup_stale_staged_updates(&dir, None);
+        assert!(!keep_path.exists());
+        assert!(unrelated.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

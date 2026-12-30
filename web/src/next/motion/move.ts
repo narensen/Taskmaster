@@ -305,6 +305,8 @@ export function useMarker(box: RefObject<HTMLElement | null>, mark: RefObject<HT
     const size = new ResizeObserver(quiet);
     size.observe(host);
     for (const part of host.children) if (part !== el) size.observe(part);
+    const activeRow = host.querySelector<HTMLElement>('[aria-current="page"]');
+    if (activeRow) size.observe(activeRow);
     return () => { host.removeEventListener("scroll", quiet, { capture: true }); size.disconnect(); };
   }, [box, mark, key]);
 }

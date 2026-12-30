@@ -39,7 +39,10 @@ export class SpeechGate {
   private filled = 0;
   private lastIn = 0;
   private lastOut = 0;
-  private readonly room: number[] = [];
+  private readonly room = new Float64Array(ROOM_FRAMES);
+  private readonly roomSorted = new Float64Array(ROOM_FRAMES);
+  private roomLen = 0;
+  private roomHead = 0;
   private readonly recent: GateFrame[] = [];
   private readonly tail = new Float32Array(PITCH_WINDOW + LAG_MAX);
 
@@ -82,38 +85,74 @@ export class SpeechGate {
     const rms = Math.sqrt(sum / this.size);
     const loudness = db(rms);
 
-    this.room.push(loudness);
-    if (this.room.length > ROOM_FRAMES) this.room.shift();
-    const sorted = [...this.room].sort((a, b) => a - b);
+    if (this.roomLen === ROOM_FRAMES) {
+      const evicted = this.room[this.roomHead]!;
+      let lo = 0;
+      let hi = this.roomLen - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (this.roomSorted[mid]! < evicted) lo = mid + 1;
+        else hi = mid;
+      }
+      this.roomSorted.copyWithin(lo, lo + 1, this.roomLen);
+      this.roomLen--;
+    }
+    this.room[this.roomHead] = loudness;
+    this.roomHead = (this.roomHead + 1) % ROOM_FRAMES;
+    let lo = 0;
+    let hi = this.roomLen;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.roomSorted[mid]! < loudness) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo < this.roomLen) this.roomSorted.copyWithin(lo + 1, lo, this.roomLen);
+    this.roomSorted[lo] = loudness;
+    this.roomLen++;
+
     // Between words even a fast speaker is quiet for a moment, so a low percentile is the room.
-    const quiet = Math.max(-75, sorted[Math.floor(sorted.length * 0.15)]!);
+    const quiet = Math.max(-75, this.roomSorted[Math.floor(this.roomLen * 0.15)]!);
     // Down at once, up slowly: a long word must not become the room.
     this.floor = quiet < this.floor ? quiet : Math.min(quiet, this.floor + (this.heard ? 0.12 : 0.5));
 
     const loud = loudness > Math.max(-56, this.floor + 8);
-    const pitched = this.pitched();
-    const frame: GateFrame = { rms, loud, voiced: pitched && loudness > Math.max(-56, this.floor + 4) };
+    this.pushTail();
+    const aboveFloor = loudness > Math.max(-56, this.floor + 4);
+    const voiced = aboveFloor && this.pitched();
+    const frame: GateFrame = { rms, loud, voiced };
     this.recent.push(frame);
     if (this.recent.length > RECENT) this.recent.shift();
     this.level = Math.min(1, Math.max(0, (loudness - this.floor - 4) / 34));
 
     if (!this.heard) {
-      const n = this.recent.filter((f) => f.loud).length;
-      const v = this.recent.filter((f) => f.voiced).length;
+      let n = 0;
+      let v = 0;
+      let first = -1;
+      for (let i = 0; i < this.recent.length; i++) {
+        const f = this.recent[i]!;
+        if (f.loud) {
+          n++;
+          if (first < 0) first = i;
+        }
+        if (f.voiced) v++;
+      }
       if (n >= 5 && v >= 4) {
-        const first = this.recent.findIndex((f) => f.loud);
         this.start = Math.max(0, this.samples - (this.recent.length - first) * this.size);
         this.end = this.samples;
       }
-    } else if ((loud || frame.voiced) && this.recent.filter((f) => f.voiced).length >= 2) {
+    } else if (loud || frame.voiced) {
+      let v = 0;
+      for (let i = 0; i < this.recent.length; i++) {
+        if (this.recent[i]!.voiced) v++;
+      }
       // The end of a word may have no pitch, but it follows something that had. Typing does not.
-      this.end = this.samples;
+      if (v >= 2) this.end = this.samples;
     }
     this.onFrame?.(frame);
   }
 
-  /** Whether the last 40 ms repeat themselves the way a voice does. */
-  private pitched(): boolean {
+  /** Appends the current frame (downsampled to 8 kHz) to the rolling 40 ms pitch window. */
+  private pushTail() {
     const add = Math.floor(this.size / this.step);
     this.tail.copyWithin(0, add);
     const at = this.tail.length - add;
@@ -124,6 +163,10 @@ export class SpeechGate {
       for (let j = from; j < to; j++) s += this.frame[j]!;
       this.tail[at + i] = s / (to - from);
     }
+  }
+
+  /** Whether the last 40 ms repeat themselves the way a voice does. */
+  private pitched(): boolean {
     const base = LAG_MAX;
     let own = 0;
     for (let i = 0; i < PITCH_WINDOW; i++) own += this.tail[base + i]! ** 2;
@@ -147,7 +190,8 @@ export class SpeechGate {
  * learns how loud the bot is in the microphone, and only a voice well above that counts.
  */
 export class InterruptGate {
-  private readonly gate: SpeechGate;
+  private gate: SpeechGate | null = null;
+  private readonly rate: number;
   private readonly hits: boolean[] = [];
   private frames = 0;
   private readonly fresh: boolean;
@@ -157,14 +201,21 @@ export class InterruptGate {
 
   /** `playing` is the loudness of what the speakers played in the last moment. `echo` is kept between replies. */
   constructor(rate: number, playing: () => number, echo: { ratio: number }) {
+    this.rate = rate;
     this.playing = playing;
     this.echo = echo;
     this.fresh = echo.ratio === 0;
-    this.gate = new SpeechGate(rate, (f) => this.read(f));
   }
 
   push(chunk: Float32Array): boolean {
+    this.gate ??= new SpeechGate(this.rate, (f) => this.read(f));
     this.gate.push(chunk);
+    return this.fired;
+  }
+
+  /** Feeds a frame already computed by a shared SpeechGate, avoiding duplicate VAD + pitch work. */
+  pushFrame(frame: GateFrame): boolean {
+    this.read(frame);
     return this.fired;
   }
 
@@ -192,6 +243,53 @@ export class InterruptGate {
   }
 }
 
+interface ResampleKernel {
+  half: number;
+  taps: number;
+  phases: number;
+  exactInt: boolean;
+  table: Float32Array;
+}
+
+const RESAMPLE_PHASES = 64;
+const kernelCache = new Map<string, ResampleKernel>();
+
+function resampleKernel(inRate: number, outRate: number): ResampleKernel {
+  const key = `${inRate}|${outRate}`;
+  const hit = kernelCache.get(key);
+  if (hit) return hit;
+  const ratio = inRate / outRate;
+  const exactInt = Math.abs(ratio - Math.round(ratio)) < 1e-6;
+  const half = Math.ceil(ratio * 6);
+  const taps = half * 2 + 1;
+  const phases = exactInt ? 1 : RESAMPLE_PHASES;
+  const rows = exactInt ? 1 : phases + 1;
+  const table = new Float32Array(rows * taps);
+  for (let p = 0; p < rows; p++) {
+    const frac = exactInt ? 0 : p / phases;
+    const rowOff = p * taps;
+    let weight = 0;
+    for (let k = -half; k <= half; k++) {
+      const d = k - frac;
+      const x = d / ratio;
+      const w =
+        (Math.abs(x) < 1e-6 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x)) *
+        (0.5 + 0.5 * Math.cos((Math.PI * d) / (half + 1)));
+      table[rowOff + k + half] = w;
+      weight += w;
+    }
+    const inv = 1 / weight;
+    for (let t = 0; t < taps; t++) table[rowOff + t] = table[rowOff + t]! * inv;
+  }
+  const kernel: ResampleKernel = { half, taps, phases, exactInt, table };
+  if (kernelCache.size >= 16) {
+    const oldest = kernelCache.keys().next().value;
+    if (oldest !== undefined) kernelCache.delete(oldest);
+  }
+  kernelCache.set(key, kernel);
+  return kernel;
+}
+
 /** Joins the kept sound between two sample numbers and brings it to 16 kHz without folding high tones into the voice. */
 export function cutTo16k(chunks: Float32Array[], first: number, from: number, to: number, rate: number): Float32Array {
   const total = chunks.reduce((n, c) => n + c.length, 0);
@@ -203,20 +301,19 @@ export function cutTo16k(chunks: Float32Array[], first: number, from: number, to
   const src = flat.subarray(a, b);
   const ratio = rate / 16000;
   if (ratio <= 1.001) return src.slice();
-  const half = Math.ceil(ratio * 6);
-  const out = new Float32Array(Math.floor(src.length / ratio));
+  const { half, taps, phases, exactInt, table } = resampleKernel(rate, 16000);
+  const srcLen = src.length;
+  const out = new Float32Array(Math.floor(srcLen / ratio));
   for (let i = 0; i < out.length; i++) {
     const mid = i * ratio;
-    const c = Math.round(mid);
+    const c = exactInt ? Math.round(mid) : Math.floor(mid);
+    const rowOff = exactInt ? 0 : Math.round((mid - c) * phases) * taps;
     let sum = 0;
-    let weight = 0;
-    for (let k = -half; k <= half; k++) {
-      const x = (c + k - mid) / ratio;
-      const w = (Math.abs(x) < 1e-6 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x)) * (0.5 + 0.5 * Math.cos((Math.PI * (c + k - mid)) / (half + 1)));
-      weight += w;
-      sum += w * (src[c + k] ?? 0);
+    for (let t = 0; t < taps; t++) {
+      const idx = c - half + t;
+      if (idx >= 0 && idx < srcLen) sum += table[rowOff + t]! * src[idx]!;
     }
-    out[i] = sum / weight;
+    out[i] = sum;
   }
   return out;
 }

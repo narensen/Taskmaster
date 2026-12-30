@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FlatList, ScrollView, StyleSheet, View } from "react-native";
 import { Action, Notice, Pressable, Text, TextInput, ui } from "../components/UI";
 import { VoiceButton } from "../components/VoiceButton";
@@ -39,7 +39,7 @@ function Changes({ theme, client, runId, onAsk }: RunProps & { onAsk: (path: str
   );
 }
 
-function Entry({ theme, client, runId, entry }: RunProps & { entry: AgentEntry }) {
+const Entry = memo(function Entry({ theme, client, runId, entry }: RunProps & { entry: AgentEntry }) {
   const [full, setFull] = useState<AgentEntry | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
@@ -67,7 +67,57 @@ function Entry({ theme, client, runId, entry }: RunProps & { entry: AgentEntry }
         disabled={pending} onPress={expand} />}
     </View>
   );
-}
+});
+
+const NoteComposer = memo(function NoteComposer({
+  theme,
+  client,
+  repoFiles,
+  busy,
+  actionError,
+  onError,
+  onSend,
+  pendingAppend,
+}: {
+  theme: ThemePalette;
+  client: TaskmasterClient;
+  repoFiles: string[];
+  busy: boolean;
+  actionError: string | null;
+  onError: (msg: string | null) => void;
+  onSend: (text: string) => Promise<boolean>;
+  pendingAppend: { id: number; text: string } | null;
+}) {
+  const [note, setNote] = useState("");
+  const lastAppendId = useRef(0);
+
+  useEffect(() => {
+    if (!pendingAppend || pendingAppend.id === lastAppendId.current) return;
+    lastAppendId.current = pendingAppend.id;
+    setNote((prev) => [prev, pendingAppend.text].filter(Boolean).join("\n") + " ");
+  }, [pendingAppend]);
+
+  return (
+    <View style={[styles.composer, { borderColor: theme.line }]}>
+      {actionError && <ScrollView style={{ maxHeight: 80 }}>
+        <Text accessibilityRole="alert" style={[ui.meta, { color: theme.ink }]}>{actionError}</Text>
+      </ScrollView>}
+      <TextInput accessibilityLabel="Run note" placeholder="Steer this run or send a follow-up"
+        placeholderTextColor={theme.muted} value={note} editable={!busy} onChangeText={setNote} multiline
+        style={{ color: theme.ink, maxHeight: 105 }} />
+      <View style={[ui.actions, { justifyContent: "space-between" }]}>
+        <VoiceButton theme={theme} client={client} files={repoFiles} disabled={busy} onError={onError}
+          onTranscript={(text) => setNote((prev) => prev ? `${prev} ${text}` : text)} />
+        <Action theme={theme} label={busy ? "Working…" : "Send"} primary disabled={busy || !note.trim()}
+          onPress={() => {
+            const trimmed = note.trim();
+            if (!trimmed) return;
+            void onSend(trimmed).then((ok) => { if (ok) setNote(""); });
+          }} />
+      </View>
+    </View>
+  );
+});
 
 function ProviderChoices({ theme, client, role, busy, onSelect }: {
   theme: ThemePalette;
@@ -104,17 +154,20 @@ export function RunDetailScreen(props: RunDetailScreenProps) {
   const [entries, setEntries] = useState<AgentEntry[]>([]);
   const [streamError, setStreamError] = useState("");
   const [generation, setGeneration] = useState(0);
-  const [note, setNote] = useState("");
+  const [pendingAppend, setPendingAppend] = useState<{ id: number; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [result, setResult] = useState("");
   const [switching, setSwitching] = useState(false);
   const runApprovals = useMemo(() => approvals.filter((a) => a.run === runId), [approvals, runId]);
+  const agentQueueRef = useRef<AgentEntry[]>([]);
 
   useEffect(() => {
     let closed = false;
     let sub: StreamSubscription | undefined;
     let pending: ReturnType<typeof setTimeout> | undefined;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    agentQueueRef.current = [];
     setStreamError("");
     // One open feed × pushes/sec. Bound the window and coalesce event bursts
     // (including the initial replay) into a single detail read per 400 ms.
@@ -124,6 +177,19 @@ export function RunDetailScreen(props: RunDetailScreenProps) {
         pending = undefined;
         if (!closed) void refresh();
       }, 400);
+    }
+    function flushAgents() {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+      if (closed || agentQueueRef.current.length === 0) return;
+      const batch = agentQueueRef.current;
+      agentQueueRef.current = [];
+      setEntries((prev) => {
+        const merged = prev.concat(batch);
+        return merged.length > 400 ? merged.slice(-400) : merged;
+      });
     }
     async function follow() {
       let cursor = 0;
@@ -140,12 +206,15 @@ export function RunDetailScreen(props: RunDetailScreenProps) {
       sub = client.subscribeRunStream(runId, {
         onAgent: (entry) => {
           if (closed) return;
-          const next = { ...entry, index: cursor++ };
-          setEntries((prev) => [...prev.slice(-399), next]);
+          agentQueueRef.current.push({ ...entry, index: cursor++ });
+          if (!flushTimer) {
+            flushTimer = setTimeout(flushAgents, 100);
+          }
         },
         onEvent: update,
         onIdle: () => {
           if (closed) return;
+          flushAgents();
           update();
           void onRefreshParent();
         },
@@ -158,6 +227,8 @@ export function RunDetailScreen(props: RunDetailScreenProps) {
     return () => {
       closed = true;
       if (pending) clearTimeout(pending);
+      if (flushTimer) clearTimeout(flushTimer);
+      agentQueueRef.current = [];
       sub?.close();
     };
   }, [client, runId, generation, refresh, onRefreshParent]);
@@ -167,8 +238,8 @@ export function RunDetailScreen(props: RunDetailScreenProps) {
     void refresh();
   }
 
-  async function act(send: () => Promise<void>, success: string) {
-    if (busy) return;
+  const act = useCallback(async (send: () => Promise<void>, success: string): Promise<boolean> => {
+    if (busy) return false;
     setBusy(true);
     setActionError(null);
     setResult("");
@@ -179,12 +250,24 @@ export function RunDetailScreen(props: RunDetailScreenProps) {
       // The daemon closes the feed on idle, so a resumed turn needs a new subscription.
       setGeneration((n) => n + 1);
       await Promise.all([refresh(), onRefreshParent()]);
+      return true;
     } catch (err) {
       setActionError(messageOf(err));
+      return false;
     } finally {
       setBusy(false);
     }
-  }
+  }, [busy, refresh, onRefreshParent]);
+
+  const sendNote = useCallback(
+    (text: string) => act(() => client.sendNote(runId, text, "master"), "Note sent."),
+    [act, client, runId]
+  );
+
+  const renderEntry = useCallback(
+    ({ item }: { item: AgentEntry }) => <Entry theme={theme} client={client} runId={runId} entry={item} />,
+    [theme, client, runId]
+  );
 
   const action = run && runAction(run);
   const spend = run?.spent?.cost_usd;
@@ -275,23 +358,19 @@ export function RunDetailScreen(props: RunDetailScreenProps) {
           </View>}
           ListEmptyComponent={run && !streamError ? <Notice theme={theme}
             title={run.active ? "Waiting for activity…" : "No activity recorded"} action="Refresh" onPress={reconnect} /> : null}
-          renderItem={({ item }) => <Entry theme={theme} client={client} runId={runId} entry={item} />} />
-        <View style={[styles.composer, { borderColor: theme.line }]}>
-          {actionError && <ScrollView style={{ maxHeight: 80 }}>
-            <Text accessibilityRole="alert" style={[ui.meta, { color: theme.ink }]}>{actionError}</Text>
-          </ScrollView>}
-          <TextInput accessibilityLabel="Run note" placeholder="Steer this run or send a follow-up"
-            placeholderTextColor={theme.muted} value={note} editable={!busy} onChangeText={setNote} multiline
-            style={{ color: theme.ink, maxHeight: 105 }} />
-          <View style={[ui.actions, { justifyContent: "space-between" }]}>
-            <VoiceButton theme={theme} client={client} files={repoFiles} disabled={busy} onError={setActionError}
-              onTranscript={(text) => setNote((prev) => prev ? `${prev} ${text}` : text)} />
-            <Action theme={theme} label={busy ? "Working…" : "Send"} primary disabled={busy || !note.trim()}
-              onPress={() => act(async () => { await client.sendNote(runId, note.trim(), "master"); setNote(""); }, "Note sent.")} />
-          </View>
-        </View>
+          renderItem={renderEntry} />
+        <NoteComposer
+          theme={theme}
+          client={client}
+          repoFiles={repoFiles}
+          busy={busy}
+          actionError={actionError}
+          onError={setActionError}
+          onSend={sendNote}
+          pendingAppend={pendingAppend}
+        />
       </> : tab === "Changes" ? <Changes theme={theme} client={client} runId={runId} onAsk={(path, hunk) => {
-        setNote((prev) => [prev, `Regarding \`${path}\` (${hunk})`].filter(Boolean).join("\n") + " ");
+        setPendingAppend({ id: Date.now(), text: `Regarding \`${path}\` (${hunk})` });
         setTab("Activity");
       }} /> : <PreviewScreen theme={theme} client={client} runId={runId} onSendDesignNote={async (text) => {
         await client.sendNote(runId, text, "master");

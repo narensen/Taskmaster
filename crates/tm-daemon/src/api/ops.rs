@@ -727,6 +727,8 @@ pub(super) struct UpdateParams {
     repo: Option<String>,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    auto: bool,
 }
 
 pub(super) async fn check_update(
@@ -734,10 +736,13 @@ pub(super) async fn check_update(
 ) -> Reply {
     let repo = params.repo;
     let pre = params.prerelease;
-    let check = tokio::task::spawn_blocking(move || crate::updater::check_release(repo.as_deref(), pre))
-        .await
-        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
-        .map_err(|err| fail(StatusCode::BAD_GATEWAY, format!("{err:#}")))?;
+    let auto = params.auto;
+    let check = tokio::task::spawn_blocking(move || {
+        crate::updater::check_release_with_options(repo.as_deref(), pre, auto)
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+    .map_err(|err| fail(StatusCode::BAD_GATEWAY, format!("{err:#}")))?;
     ok(json!(check))
 }
 
@@ -969,6 +974,8 @@ pub(crate) async fn computer_screen(
 #[derive(Deserialize)]
 pub(super) struct StreamQuery {
     session_id: Option<String>,
+    #[serde(default)]
+    since_hash: Option<String>,
 }
 
 /// Direct viewers × at most five compact frames/sec. Pull on demand, no
@@ -979,13 +986,14 @@ pub(super) async fn desktop_stream(State(app): State<Arc<App>>, Query(which): Qu
     require_computer_screen_allowed(&app, &target)?;
     let ctx = app.ctx();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let frames = futures_util::stream::unfold(None::<String>, move |since| {
+    let initial_hash = which.since_hash.filter(|s| !s.trim().is_empty());
+    let frames = futures_util::stream::unfold((initial_hash, false), move |(since, sent_any)| {
         let (ctx, target) = (ctx.clone(), target.clone());
         async move {
             if Instant::now() >= deadline {
                 return None;
             }
-            if since.is_some() {
+            if sent_any {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             if Instant::now() >= deadline {
@@ -1002,7 +1010,7 @@ pub(super) async fn desktop_stream(State(app): State<Arc<App>>, Query(which): Qu
             if Instant::now() >= deadline {
                 return None;
             }
-            Some((Ok::<_, std::convert::Infallible>(bytes), Some(hash)))
+            Some((Ok::<_, std::convert::Infallible>(bytes), (Some(hash), true)))
         }
     });
     Ok(([
@@ -1948,11 +1956,7 @@ fn notifications_feed_snapshot(app: &App) -> (Vec<crate::notify::InboxNotificati
         .into_iter()
         .map(|b| b.id)
         .collect();
-    let full_sessions = app.computer_team.list_full();
-    let session_bot: HashMap<String, String> = full_sessions
-        .iter()
-        .map(|s| (s.id.clone(), s.bot_id.clone()))
-        .collect();
+    let (session_bot, live_handoffs) = app.computer_team.notifications_projection();
 
     let mut items: Vec<crate::notify::InboxNotification> = crate::notify::list_inbox()
         .into_iter()
@@ -1975,17 +1979,14 @@ fn notifications_feed_snapshot(app: &App) -> (Vec<crate::notify::InboxNotificati
         .collect();
 
     // Prepend live unresolved Computer `needs_human` handoffs for existing bots only.
-    for s in full_sessions {
-        if s.status == "needs_human"
-            && existing_bots.contains(&s.bot_id)
-            && let Some(ho) = s.handoff
-        {
-            let route = format!("/computer?session={}", s.id);
+    for ho in live_handoffs {
+        if existing_bots.contains(&ho.bot_id) {
+            let route = format!("/computer?session={}", ho.id);
             if !items.iter().any(|it| it.route.as_deref() == Some(route.as_str()) && !it.read) {
                 items.insert(
                     0,
                     crate::notify::InboxNotification {
-                        id: format!("live-handoff-{}", s.id),
+                        id: format!("live-handoff-{}", ho.id),
                         kind: "human_needed".into(),
                         title: if ho.reason.trim().is_empty() {
                             "Computer needs your input".into()
@@ -1994,8 +1995,8 @@ fn notifications_feed_snapshot(app: &App) -> (Vec<crate::notify::InboxNotificati
                         },
                         detail: ho.instructions,
                         route: Some(route),
-                        bot_id: Some(s.bot_id),
-                        created_at: crate::time::rfc3339(s.created_at),
+                        bot_id: Some(ho.bot_id),
+                        created_at: crate::time::rfc3339(ho.created_at),
                         read: false,
                     },
                 );
@@ -2009,6 +2010,36 @@ fn notifications_feed_snapshot(app: &App) -> (Vec<crate::notify::InboxNotificati
 pub(crate) async fn get_notifications_feed(State(app): State<Arc<App>>) -> Reply {
     let (items, unread) = notifications_feed_snapshot(&app);
     ok(json!({ "items": items, "unread": unread }))
+}
+
+pub(crate) async fn get_notifications_feed_cached(
+    State(app): State<Arc<App>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, super::ApiError> {
+    let (items, unread) = notifications_feed_snapshot(&app);
+    let body = serde_json::to_vec(&json!({ "items": items, "unread": unread }))
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let etag = super::content_etag(&body);
+    if super::etag_matches(&headers, &etag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, "private, no-cache".to_string()),
+            ],
+        )
+            .into_response());
+    }
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "private, no-cache".to_string()),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize, Default)]

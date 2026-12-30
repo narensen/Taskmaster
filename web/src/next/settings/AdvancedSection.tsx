@@ -8,13 +8,11 @@ import {
 } from "../../api";
 import {
   appVersion,
-  checkForUpdate,
-  installUpdate,
   isDesktop,
-  type AvailableUpdate,
-  type UpdateProgress,
 } from "../../desktop";
 import { APPROVAL_MODES } from "../../format";
+import { appUpdate, useAppUpdate } from "../store/appUpdate";
+import { formatInstallProgress } from "../store/appUpdateLogic";
 import { store } from "../store/clientStore";
 import { BackgroundSection } from "./BackgroundSection";
 import { ScreenSection } from "./ScreenSection";
@@ -59,20 +57,6 @@ function expiryText(secs: number): string {
   return secs === 60 ? "1 minute" : `${secs / 60} minutes`;
 }
 
-/** The reason behind a failure. The desktop app rejects with a plain string, the daemon with an Error. */
-function reason(err: unknown): string {
-  const text = (err instanceof Error ? err.message : typeof err === "string" ? err : "").trim();
-  return text ? ` ${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}` : "";
-}
-
-function installText(progress: UpdateProgress | null): string {
-  if (!progress?.downloaded) return "Starting the download…";
-  const { downloaded, total } = progress;
-  if (!total) return `Downloading: ${sizeText(downloaded)} so far.`;
-  if (downloaded >= total) return "Downloaded. Checking and installing…";
-  return `Downloading: ${sizeText(downloaded)} of ${sizeText(total)} (${Math.floor((downloaded / total) * 100)}%).`;
-}
-
 export function AdvancedSection() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -101,14 +85,13 @@ export function AdvancedSection() {
   const [desktopVer, setDesktopVer] = useState<string | null>(null);
   const [drawingMode, setDrawingMode] = useState<DrawingModeInfo | null>(null);
   const [restartingWindow, setRestartingWindow] = useState(false);
-  const [updateState, setUpdateState] = useState<
-    "idle" | "checking" | "latest" | "available" | "installing" | "done" | "check-failed" | "install-failed"
-  >("idle");
-  const [desktopUpdate, setDesktopUpdate] = useState<AvailableUpdate | null>(null);
-  const [webUpdate, setWebUpdate] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
-  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
-  const [updateNote, setUpdateNote] = useState<string | null>(null);
-  const [updateError, setUpdateError] = useState<string | null>(null);
+  const updateState = useAppUpdate((s) => s.status);
+  const autoUpdate = useAppUpdate((s) => s.autoUpdate);
+  const desktopUpdate = useAppUpdate((s) => s.desktopUpdate);
+  const webUpdate = useAppUpdate((s) => s.webUpdate);
+  const updateProgress = useAppUpdate((s) => s.progress);
+  const updateNote = useAppUpdate((s) => s.note);
+  const updateError = useAppUpdate((s) => s.error);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -274,64 +257,6 @@ export function AdvancedSection() {
       setDoctorLoading(false);
     }
   };
-
-  const runUpdateCheck = async () => {
-    setUpdateState("checking");
-    setUpdateError(null);
-    setUpdateNote(null);
-    try {
-      if (desktop) {
-        const found = await checkForUpdate();
-        setDesktopUpdate(found);
-        setUpdateState(found ? "available" : "latest");
-      } else {
-        const found = await api.checkUpdate();
-        setWebUpdate(found);
-        setUpdateState(found.update_available ? "available" : "latest");
-      }
-    } catch (err) {
-      setUpdateError(`Couldn’t check for updates.${reason(err)}`);
-      setUpdateState("check-failed");
-    }
-  };
-
-  const applyUpdate = async () => {
-    setUpdateState("installing");
-    setUpdateError(null);
-    setUpdateProgress(null);
-    try {
-      if (desktop) {
-        await installUpdate(setUpdateProgress);
-        setUpdateState("done");
-      } else {
-        const res = await api.applyUpdate();
-        setUpdateNote(`Updated to ${res.updated_to}. Restart Taskmaster to finish applying.`);
-        setUpdateState("done");
-      }
-    } catch (err) {
-      setUpdateError(`Couldn’t install the update.${reason(err)}`);
-      setUpdateState("install-failed");
-    }
-  };
-
-  // The daemon downloads by itself in the browser version, so ask it how far it is: one small
-  // request at a time, twice a second, and only while an install runs.
-  useEffect(() => {
-    if (desktop || updateState !== "installing") return;
-    let stopped = false;
-    let timer = 0;
-    const poll = async () => {
-      const now = await api.updateProgress().catch(() => null);
-      if (stopped) return;
-      if (now) setUpdateProgress(now);
-      timer = window.setTimeout(() => void poll(), 500);
-    };
-    void poll();
-    return () => {
-      stopped = true;
-      window.clearTimeout(timer);
-    };
-  }, [desktop, updateState]);
 
   const currentVersion = desktopVer || webUpdate?.current_version || settings?.version || null;
 
@@ -630,8 +555,11 @@ export function AdvancedSection() {
                       {updateState === "latest" &&
                         `Up to date${webUpdate?.latest_version ? ` (${webUpdate.latest_version})` : ""}.`}
                       {updateState === "available" &&
-                        `Update available: ${desktopUpdate?.version ?? webUpdate?.latest_version ?? "newer release"}.`}
-                      {updateState === "installing" && installText(updateProgress)}
+                        (desktop && desktopUpdate?.ready
+                          ? `Update ready to install: ${desktopUpdate.version}.`
+                          : `Update available: ${desktopUpdate?.version ?? webUpdate?.latest_version ?? "newer release"}.`)}
+                      {updateState === "installing" &&
+                        formatInstallProgress(updateProgress, sizeText, desktopUpdate?.ready)}
                       {updateState === "done" && (updateNote ?? "Update installed.")}
                       {updateState === "check-failed" && "The check did not finish."}
                       {updateState === "install-failed" && "The update was not installed."}
@@ -642,17 +570,17 @@ export function AdvancedSection() {
                       <button
                         type="button"
                         className="tm-btn-accent"
-                        onClick={() => void applyUpdate()}
+                        onClick={() => void appUpdate.installNow()}
                         data-testid="advanced-update-install"
                       >
-                        Install update
+                        {desktop && desktopUpdate?.ready ? "Restart to update" : "Install update"}
                       </button>
                     )}
                     <button
                       type="button"
                       className="tm-btn-subtle"
                       disabled={updateState === "checking" || updateState === "installing"}
-                      onClick={() => void runUpdateCheck()}
+                      onClick={() => void appUpdate.checkNow()}
                       data-testid="advanced-update-check"
                     >
                       Check for updates
@@ -668,7 +596,23 @@ export function AdvancedSection() {
                     data-testid="advanced-update-progress"
                   />
                 )}
-                {updateError && <SectionError message={updateError} onRetry={() => void runUpdateCheck()} />}
+                {updateError && <SectionError message={updateError} onRetry={() => void appUpdate.checkNow()} />}
+              </div>
+              <div className="tm-setting-row is-switch-row">
+                <div className="tm-setting-copy">
+                  <div className="tm-setting-label">Check for updates automatically</div>
+                  <p className="tm-setting-desc">
+                    {desktop
+                      ? "Check for new Taskmaster releases quietly in the background and prepare them for one-click restart."
+                      : "Check quietly for new Taskmaster releases and show a prompt when one is ready."}
+                  </p>
+                </div>
+                <SettingSwitch
+                  checked={autoUpdate}
+                  label="Check for updates automatically"
+                  onChange={(next) => void appUpdate.setAutoUpdate(next)}
+                  testId="advanced-auto-update-switch"
+                />
               </div>
             </div>
           </SettingSubsection>

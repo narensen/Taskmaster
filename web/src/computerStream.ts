@@ -161,12 +161,12 @@ export function applyComputerStreamEvent(
       const steers = job.steers.map((s) => (s.state === "queued" ? { ...s, state: "delivered" } : s));
       next = { ...turn, job: { ...job, steers } };
     }
-  } else if (kind === "card" && ev.card) {
-    cardOut = ev.card as BotCard;
-    needsRefresh = true;
-  } else if (kind === "page" && ev.page) {
-    pageOut = ev.page as BotPage;
-    needsRefresh = true;
+  } else if (kind === "card") {
+    if (ev.card) cardOut = ev.card as BotCard;
+    else needsRefresh = true;
+  } else if (kind === "page") {
+    if (ev.page) pageOut = ev.page as BotPage;
+    else needsRefresh = true;
   } else if (kind === "noted") {
     const raw =
       typeof ev.text === "string" && ev.text.trim()

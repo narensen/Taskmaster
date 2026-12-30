@@ -2,7 +2,7 @@
 // walls), click-to-inspect activity & accessed files for Master and every Worker, and a clean
 // Overall Plan card under Master showing worker delegation and phases.
 
-import { createContext, memo, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Brain,
@@ -853,6 +853,29 @@ function ToolAsk({ approval, onAnswer }: { approval: ToolApproval; onAnswer: (id
 }
 
 const VIRTUAL_STEPS_AFTER = 60;
+const TOOL_ERROR_RE = /\b(error:|failed|exit code [1-9]|command failed|permission denied)\b/i;
+const toolErrorCache = new WeakMap<ToolItem, boolean>();
+
+function hasToolOutputError(item: ToolItem): boolean {
+  if (!item.output) return false;
+  const cached = toolErrorCache.get(item);
+  if (cached !== undefined) return cached;
+  const hasErr = TOOL_ERROR_RE.test(item.output);
+  toolErrorCache.set(item, hasErr);
+  return hasErr;
+}
+
+function isPassedTool(r: ActivityStepRow): boolean {
+  if (r.item.t !== "tool") return false;
+  if (r.item.allowed === false) return false;
+  const finished =
+    !!r.call.end ||
+    r.index < r.call.items.length - 1 ||
+    r.item.output !== undefined ||
+    r.item.diff !== undefined;
+  if (!finished) return false;
+  return !hasToolOutputError(r.item);
+}
 
 interface ActivityStepRow {
   item: Item;
@@ -1109,61 +1132,49 @@ export const AgentActivity = memo(function AgentActivity({
   }, [editedFiles, readFiles]);
   const hasUsage = surface.usage || surface.tokens > 0 || surface.cost > 0;
 
-  const renderRow = (row: ActivityStepRow) =>
-    row.item.t === "thought" ? (
-      <ThoughtNote
-        key={row.key}
-        runId={runId}
-        text={row.item.text}
-        bodyOmitted={row.item.bodyOmitted}
-        bodyIndex={row.item.bodyIndex}
-        textBytes={row.item.textBytes}
-        live={!row.call.end && row.index === row.call.items.length - 1}
-      />
-    ) : row.item.t === "life" ? (
-      <p key={row.key} className="flow-life">
-        {row.item.subagent ? (
-          <>
-            <span className="muted">
-              {row.item.subagent.state === "working"
-                ? "Started "
-                : row.item.subagent.state === "failed"
-                  ? "Failed "
-                  : "Finished "}
-            </span>
-            <SubagentInlineLink runId={runId} subagent={row.item.subagent} />
-          </>
-        ) : (
-          row.item.text
-        )}
-      </p>
-    ) : row.item.t === "html" ? (
-      <HtmlPreviewBlock key={row.key} title={row.item.title} html={row.item.html} height={row.item.height} />
-    ) : row.item.t === "tool" ? (
-      <Step
-        key={row.key}
-        runId={runId}
-        item={row.item}
-        seconds={stepSeconds(row.call, row.index)}
-        force={force}
-        running={!row.call.end}
-      />
-    ) : null;
-
-  const isPassedTool = (r: ActivityStepRow): boolean => {
-    if (r.item.t !== "tool") return false;
-    if (r.item.allowed === false) return false;
-    const finished =
-      !!r.call.end ||
-      r.index < r.call.items.length - 1 ||
-      r.item.output !== undefined ||
-      r.item.diff !== undefined;
-    if (!finished) return false;
-    if (r.item.output && /\b(error:|failed|exit code [1-9]|command failed|permission denied)\b/i.test(r.item.output)) {
-      return false;
-    }
-    return true;
-  };
+  const renderRow = useCallback(
+    (row: ActivityStepRow) =>
+      row.item.t === "thought" ? (
+        <ThoughtNote
+          key={row.key}
+          runId={runId}
+          text={row.item.text}
+          bodyOmitted={row.item.bodyOmitted}
+          bodyIndex={row.item.bodyIndex}
+          textBytes={row.item.textBytes}
+          live={!row.call.end && row.index === row.call.items.length - 1}
+        />
+      ) : row.item.t === "life" ? (
+        <p key={row.key} className="flow-life">
+          {row.item.subagent ? (
+            <>
+              <span className="muted">
+                {row.item.subagent.state === "working"
+                  ? "Started "
+                  : row.item.subagent.state === "failed"
+                    ? "Failed "
+                    : "Finished "}
+              </span>
+              <SubagentInlineLink runId={runId} subagent={row.item.subagent} />
+            </>
+          ) : (
+            row.item.text
+          )}
+        </p>
+      ) : row.item.t === "html" ? (
+        <HtmlPreviewBlock key={row.key} title={row.item.title} html={row.item.html} height={row.item.height} />
+      ) : row.item.t === "tool" ? (
+        <Step
+          key={row.key}
+          runId={runId}
+          item={row.item}
+          seconds={stepSeconds(row.call, row.index)}
+          force={force}
+          running={!row.call.end}
+        />
+      ) : null,
+    [runId, force],
+  );
 
   const passedToolCount = useMemo(() => {
     let n = 0;
@@ -1480,7 +1491,7 @@ export function participants(list: Surface[], mode: RunDetail["mode"], phase: Ph
   });
 }
 
-export function Flow({
+export const Flow = memo(function Flow({
   detail,
   list,
   focus,
@@ -1788,4 +1799,4 @@ export function Flow({
       {later && !turn.past && shown.length === 0 && <p className="flow-empty">Starting…</p>}
     </div>
   );
-}
+});

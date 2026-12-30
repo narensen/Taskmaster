@@ -1,26 +1,40 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Bell, CalendarClock, History, Plus, Search, Settings } from "lucide-react";
+import { ArrowDownCircle, Bell, CalendarClock, History, Plus, Search, Settings, X } from "lucide-react";
 import type { Bot } from "../api";
 import { typing } from "../keys";
-import { MOD } from "../desktop";
+import { isDesktop, MOD } from "../desktop";
 import { NeedsView } from "./needs/NeedsView";
 import { NewBotInline } from "./NewBotInline";
 import { PromisesView } from "./promises/PromisesView";
 import { BotMenuHost } from "./room/BotMenu";
 import { travel, useMarker, useShuffle, wave, way } from "./motion/move";
 import { RoomView } from "./room/RoomView";
-import { SettingsView } from "./settings/SettingsView";
+import { preloadSettingsPage, SettingsView } from "./settings/SettingsView";
 import { useAppearance } from "./store/appearance";
+import {
+  appUpdate,
+  selectAvailableVersion,
+  selectCanInstallUpdate,
+  useAppUpdate,
+  type AppUpdateSnapshot,
+} from "./store/appUpdate";
+import {
+  formatInstallProgress,
+  shouldShowSettingsUpdateDot,
+  shouldShowShellUpdateCard,
+} from "./store/appUpdateLogic";
 import { store, useStore } from "./store/clientStore";
 import { botPalette, formatElapsed } from "./store/humanize";
 import { go, useNextLocation } from "./store/router";
 import {
   DEFAULT_BOT_ID,
   selectActivePromisesCount,
+  selectBotMap,
   selectBotRailStatus,
   selectNeedsCount,
 } from "./store/selectors";
 import { LivingMark } from "./ui/LivingMark";
+import { sizeText } from "./ui/files";
 import { botMenuFrom } from "./ui/botMenuAt";
 import { CrashGuard } from "./ui/CrashGuard";
 import { Notices } from "./ui/Notices";
@@ -28,7 +42,21 @@ import { Palette } from "./ui/Palette";
 import { skyFor } from "./world/sky";
 import "./shell.css";
 
-const HistoryPage = lazy(() => import("./everyday/HistoryPage").then((m) => ({ default: m.HistoryPage })));
+const loadHistoryPage = () => import("./everyday/HistoryPage");
+const HistoryPage = lazy(() => loadHistoryPage().then((m) => ({ default: m.HistoryPage })));
+
+const preloadNeeds = () => {
+  void import("./needs/NeedsPage");
+};
+const preloadPromises = () => {
+  void import("./promises/PromisesPage");
+};
+const preloadHistory = () => {
+  void loadHistoryPage();
+};
+const preloadSettings = () => {
+  preloadSettingsPage();
+};
 
 /** Shared 1 s clock active only while visible and at least one working bot is shown in the rail. */
 const clockListeners = new Set<() => void>();
@@ -90,6 +118,133 @@ const WorkingElapsed = memo(function WorkingElapsed({ startedAt }: { startedAt: 
   return <>Working for {formatElapsed(nowSec - startedAt)}</>;
 });
 
+function selectShowRailUpdateCard(s: AppUpdateSnapshot): boolean {
+  const desktop = isDesktop();
+  return shouldShowShellUpdateCard({
+    status: s.status,
+    version: selectAvailableVersion(s),
+    canInstall: selectCanInstallUpdate(s, desktop),
+    dismissedVersion: s.dismissedVersion,
+    doneDismissed: s.doneDismissed,
+    installSource: s.installSource,
+  });
+}
+
+function selectShowRailSettingsDot(s: AppUpdateSnapshot): boolean {
+  const desktop = isDesktop();
+  return shouldShowSettingsUpdateDot({
+    status: s.status,
+    version: selectAvailableVersion(s),
+    canInstall: selectCanInstallUpdate(s, desktop),
+    dismissedVersion: s.dismissedVersion,
+  });
+}
+
+const RailUpdateCard = memo(function RailUpdateCard() {
+  const desktop = isDesktop();
+  const status = useAppUpdate((s) => s.status);
+  const version = useAppUpdate(selectAvailableVersion);
+  const desktopReady = useAppUpdate((s) => Boolean(s.desktopUpdate?.ready));
+  const progress = useAppUpdate((s) => s.progress);
+  const error = useAppUpdate((s) => s.error);
+
+  const title =
+    status === "installing"
+      ? "Updating…"
+      : status === "done"
+        ? "Update installed"
+        : status === "install-failed"
+          ? "Update failed"
+          : desktop && desktopReady
+            ? "Update ready"
+            : "Update available";
+
+  return (
+    <div className="tm-rail-update" role="status" aria-live="polite" data-testid="rail-update-card">
+      <div className="tm-rail-update-head">
+        <span className="tm-rail-update-title">
+          <ArrowDownCircle size={14} strokeWidth={1.8} aria-hidden />
+          <span>{title}</span>
+          {version && <span className="tm-rail-update-ver tm-tabular">v{version}</span>}
+        </span>
+        {status !== "installing" && (
+          <button
+            type="button"
+            className="tm-rail-update-dismiss"
+            aria-label="Dismiss update notice"
+            onClick={() => appUpdate.dismiss()}
+            data-testid="rail-update-dismiss"
+          >
+            <X size={13} strokeWidth={1.8} aria-hidden />
+          </button>
+        )}
+      </div>
+
+      {status === "available" && (
+        <button
+          type="button"
+          className="tm-rail-update-btn"
+          onClick={() => void appUpdate.installNow("rail")}
+          data-testid="rail-update-install"
+        >
+          {desktop ? (desktopReady ? "Restart to update" : "Update & restart") : "Install update"}
+        </button>
+      )}
+
+      {status === "install-failed" && (
+        <>
+          <p className="tm-rail-update-note is-error" data-testid="rail-update-error">
+            {error ?? "Couldn’t install the update."}
+          </p>
+          <button
+            type="button"
+            className="tm-rail-update-btn"
+            onClick={() => void appUpdate.installNow("rail")}
+            data-testid="rail-update-retry"
+          >
+            Try again
+          </button>
+        </>
+      )}
+
+      {status === "installing" && (
+        <>
+          <progress
+            className="tm-rail-update-progress"
+            aria-label="Update download"
+            max={progress?.total || undefined}
+            value={progress?.total ? progress.downloaded : undefined}
+            data-testid="rail-update-progress"
+          />
+          <p className="tm-rail-update-note">{formatInstallProgress(progress, sizeText, desktopReady)}</p>
+        </>
+      )}
+
+      {status === "done" && (
+        <p className="tm-rail-update-note">Restart Taskmaster to finish applying.</p>
+      )}
+    </div>
+  );
+});
+
+const RailUpdatePrompt = memo(function RailUpdatePrompt() {
+  const visible = useAppUpdate(selectShowRailUpdateCard);
+  if (!visible) return null;
+  return <RailUpdateCard />;
+});
+
+const SettingsUpdateDot = memo(function SettingsUpdateDot() {
+  const showDot = useAppUpdate(selectShowRailSettingsDot);
+  if (!showDot) return null;
+  return (
+    <span
+      className="tm-rail-update-dot"
+      aria-label="Update available"
+      data-testid="rail-settings-update-dot"
+    />
+  );
+});
+
 const RailBotRow = memo(function RailBotRow({
   bot,
   isCurrent,
@@ -144,12 +299,13 @@ const Rail = memo(function Rail({
   const bots = useStore((s) => s.bots);
   const needsCount = useStore(selectNeedsCount);
   const activePromises = useStore(selectActivePromisesCount);
+  const showUpdateCard = useAppUpdate(selectShowRailUpdateCard);
 
   const rail = useRef<HTMLElement>(null);
   const mark = useRef<HTMLDivElement>(null);
   const rows = useRef<HTMLElement>(null);
   const order = bots.map((b) => b.id).join();
-  useMarker(rail, mark, `${activeView}/${activeBotId}/${addingBot}/${order}`);
+  useMarker(rail, mark, `${activeView}/${activeBotId}/${addingBot}/${order}/${showUpdateCard}`);
   useShuffle(rows, order, { from: [-18, 0], out: { transform: "translateX(-40px) scale(0.92)", opacity: 0 } });
 
   const openBot = useCallback(
@@ -229,6 +385,8 @@ const Rail = memo(function Rail({
           type="button"
           className={`tm-rail-link ${activeView === "needs" ? "is-current" : ""}`}
           aria-current={activeView === "needs" ? "page" : undefined}
+          onPointerEnter={preloadNeeds}
+          onFocus={preloadNeeds}
           onClick={() => { onPick(); go("/needs"); }}
           data-testid="rail-needs"
         >
@@ -245,6 +403,8 @@ const Rail = memo(function Rail({
           type="button"
           className={`tm-rail-link ${activeView === "promises" ? "is-current" : ""}`}
           aria-current={activeView === "promises" ? "page" : undefined}
+          onPointerEnter={preloadPromises}
+          onFocus={preloadPromises}
           onClick={() => { onPick(); go("/promises"); }}
           data-testid="rail-promises"
         >
@@ -259,6 +419,8 @@ const Rail = memo(function Rail({
           type="button"
           className={`tm-rail-link ${activeView === "history" ? "is-current" : ""}`}
           aria-current={activeView === "history" ? "page" : undefined}
+          onPointerEnter={preloadHistory}
+          onFocus={preloadHistory}
           onClick={() => { onPick(); go("/history"); }}
           data-testid="rail-history"
         >
@@ -268,15 +430,19 @@ const Rail = memo(function Rail({
       </nav>
 
       <div className="tm-rail-foot">
+        <RailUpdatePrompt />
         <button
           type="button"
           className={`tm-rail-link ${activeView === "settings" ? "is-current" : ""}`}
           aria-current={activeView === "settings" ? "page" : undefined}
+          onPointerEnter={preloadSettings}
+          onFocus={preloadSettings}
           onClick={() => { onPick(); go("/settings"); }}
           data-testid="rail-settings"
         >
           <Settings size={15} strokeWidth={1.7} aria-hidden />
           <span className="tm-rail-link-label">Settings</span>
+          <SettingsUpdateDot />
         </button>
       </div>
     </aside>
@@ -329,7 +495,11 @@ export function Shell() {
 
   useEffect(() => {
     store.start();
-    return () => store.stop();
+    appUpdate.start();
+    return () => {
+      appUpdate.stop();
+      store.stop();
+    };
   }, []);
 
   // Canonicalize legacy `/?bot=<id>` links into `/bot/<id>` without losing `?session=`.
@@ -391,7 +561,7 @@ export function Shell() {
   // Pages without a bot keep the air of the last room.
   const lastRoom = useRef(DEFAULT_BOT_ID);
   if (activeBotId) lastRoom.current = activeBotId;
-  const airBot = useStore((s) => s.bots.find((b) => b.id === lastRoom.current) ?? null);
+  const airBot = useStore((s) => selectBotMap(s.bots).get(lastRoom.current) ?? null);
   const { accent } = botPalette(airBot);
   const sky = skyFor(accent, appearance.resolvedTheme);
 

@@ -89,15 +89,28 @@ impl App {
     /// Settle `id` if the rules say so. `ask_gh` also asks `gh` whether its pull request
     /// merged; the sweep does, the end of a run does not.
     pub(super) fn auto_settle(&self, id: &str, ask_gh: bool) -> Option<String> {
+        let rules = crate::settings::Settings::load(&self.project())
+            .map(|s| s.settle)
+            .unwrap_or_default();
+        self.auto_settle_with_rules(id, ask_gh, rules)
+    }
+
+    pub(super) fn auto_settle_with_rules(
+        &self,
+        id: &str,
+        ask_gh: bool,
+        rules: crate::settling::SettleSettings,
+    ) -> Option<String> {
         if self.is_active(id) || !self.live().approvals.list(Some(id)).is_empty() {
+            return None;
+        }
+        // Check `flags.json` BEFORE replaying `events.jsonl` so already-settled runs cost O(1).
+        let flags = self.run_flags(id);
+        if flags.settled || flags.never_settle {
             return None;
         }
         let run = self.replay(id).ok().flatten()?;
         if !matches!(run.phase, RunPhase::Done | RunPhase::Failed) {
-            return None;
-        }
-        let flags = self.run_flags(id);
-        if flags.settled || flags.never_settle {
             return None;
         }
         let records = self.records();
@@ -106,7 +119,6 @@ impl App {
         let last_at = ledger.iter().map(|entry| entry.at.as_str()).max().map(str::to_string);
         let pr_merged = ask_gh && flags.pr_url.as_deref().is_some_and(|url| crate::settling::pr_merged(&self.project(), url));
         let seen = Seen { merged: status["merged"].as_bool().unwrap_or(false), pr_merged, last_at: last_at.as_deref() };
-        let rules = crate::settings::Settings::load(&self.project()).map(|s| s.settle).unwrap_or_default();
         let now = crate::time::parse_rfc3339(&crate::time::rfc3339_now()).unwrap_or(0);
         let reason = crate::settling::auto_reason(&flags, &seen, now, rules)?;
         self.settle(id, flags, "taskmaster", Some(reason.clone())).ok()?;
@@ -133,6 +145,9 @@ pub(super) fn spawn_sweeper(app: Weak<App>) {
                     let app_ref = app.clone();
                     super::SCOPED_PROJECT.sync_scope(ctx, || {
                         let now = crate::time::parse_rfc3339(&crate::time::rfc3339_now()).unwrap_or(0);
+                        let rules = crate::settings::Settings::load(&app_ref.project())
+                            .map(|s| s.settle)
+                            .unwrap_or_default();
                         for id in app_ref.records().run_ids().unwrap_or_default() {
                             let mut flags = app_ref.run_flags(&id);
                             if let Some(ref ts) = flags.snoozed_until
@@ -144,7 +159,7 @@ pub(super) fn spawn_sweeper(app: Weak<App>) {
                                     app_ref.live().notify_events(&id);
                                 }
                             }
-                            if let Some(reason) = app_ref.auto_settle(&id, true) {
+                            if let Some(reason) = app_ref.auto_settle_with_rules(&id, true, rules) {
                                 crate::log::note(&format!("run {id} settled: {reason}"));
                             }
                         }

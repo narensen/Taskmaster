@@ -1274,17 +1274,177 @@ fn first_list_rev() -> u64 {
         .map_or(1, |d| d.as_nanos() as u64)
 }
 
+/// Lightweight usage projection for `usage::summarize_activity` (avoids cloning 900 full sessions).
+#[derive(Debug, Clone)]
+pub struct SessionUsageRow {
+    pub id: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub created_at: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Lightweight handoff projection for `ops::get_notifications_feed`.
+#[derive(Debug, Clone)]
+pub struct LiveHandoffRow {
+    pub id: String,
+    pub bot_id: String,
+    pub created_at: u64,
+    pub reason: String,
+    pub instructions: String,
+}
+
+fn write_private_json_compact<T: Serialize>(path: &std::path::Path, value: &T) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec(value)?;
+    std::fs::write(&tmp, &body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+type PersistedSessionCache = Arc<Mutex<HashMap<String, (u64, u64, Value)>>>;
+type SessionStreamSenders = Mutex<HashMap<String, broadcast::Sender<(String, Arc<str>)>>>;
+
+struct PersistHandle {
+    history_path: PathBuf,
+    saved_at: Arc<std::sync::atomic::AtomicU64>,
+    sessions: Arc<Mutex<HashMap<String, ComputerSession>>>,
+    order: Arc<Mutex<Vec<String>>>,
+    session_revs: Arc<Mutex<HashMap<String, u64>>>,
+    persisted_cache: PersistedSessionCache,
+    persist_pending: Arc<std::sync::atomic::AtomicBool>,
+    persist_running: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    persist_redactions: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PersistHandle {
+    fn persist_now(&self) {
+        self.saved_at.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
+        let mut cache = self.persisted_cache.lock().unwrap();
+        let order = self.order.lock().unwrap().clone();
+        let now = unix_now();
+        // Multiplicative path: persist_history (turn start/end + every 5s of steps) x MAX_SESSIONS.
+        // Serialize and regex-redact only sessions whose revision or structural fingerprint changed
+        // since the previous save (O(dirty) instead of O(history) redactions per save).
+        let revs = self.session_revs.lock().unwrap().clone();
+        cache.retain(|id, _| order.iter().any(|o| o == id));
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut dirty: Vec<(usize, String, u64, u64, ComputerSession)> = Vec::new();
+        let mut list: Vec<Value> = Vec::with_capacity(order.len());
+        for id in &order {
+            let Some(s) = sessions.get_mut(id) else { continue };
+            stamp_finish(s, now);
+            let rev = revs.get(id).copied().unwrap_or(0);
+            let fp = session_persist_fingerprint(s);
+            if let Some((c_rev, c_fp, cached_val)) = cache.get(id)
+                && *c_rev == rev
+                && *c_fp == fp
+            {
+                list.push(cached_val.clone());
+            } else {
+                let mut clean = s.clone();
+                clean.latest_screen = None;
+                let idx = list.len();
+                list.push(Value::Null);
+                dirty.push((idx, id.clone(), rev, fp, clean));
+            }
+        }
+        drop(sessions);
+        // Only what changed since the last save, and of that only what ended. Tests have no long memory.
+        if let Some(memory) = crate::long_memory::LongMemory::global() {
+            memory.keep_sessions(dirty.iter().map(|d| &d.4));
+        }
+        for (idx, id, rev, fp, clean) in dirty {
+            if let Ok(mut val) = serde_json::to_value(&clean) {
+                crate::redact::redact_json(&mut val);
+                #[cfg(test)]
+                self.persist_redactions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                cache.insert(id, (rev, fp, val.clone()));
+                list[idx] = val;
+            }
+        }
+        let value = Value::Array(list);
+        if let Err(err) = write_private_json_compact(&self.history_path, &value) {
+            crate::log::note(&format!("computer: could not save the conversation history: {err:#}"));
+        }
+        // Held until the file is written, so a save from another thread cannot put older history back.
+        drop(cache);
+    }
+
+    fn persist_coalesced(self) {
+        self.persist_pending.store(true, std::sync::atomic::Ordering::Release);
+        if self
+            .persist_running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                loop {
+                    self.persist_pending.store(false, std::sync::atomic::Ordering::Release);
+                    self.persist_now();
+                    if !self.persist_pending.load(std::sync::atomic::Ordering::Acquire) {
+                        self.persist_running.store(false, std::sync::atomic::Ordering::Release);
+                        if !self.persist_pending.load(std::sync::atomic::Ordering::Acquire)
+                            || self
+                                .persist_running
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    std::sync::atomic::Ordering::AcqRel,
+                                    std::sync::atomic::Ordering::Acquire,
+                                )
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        } else {
+            self.persist_pending.store(false, std::sync::atomic::Ordering::Release);
+            self.persist_running.store(false, std::sync::atomic::Ordering::Release);
+            self.persist_now();
+        }
+    }
+}
+
 pub struct ComputerTeamManager {
     history_path: Option<PathBuf>,
     /// When the history was last written, in unix seconds.
-    saved_at: std::sync::atomic::AtomicU64,
+    saved_at: Arc<std::sync::atomic::AtomicU64>,
     /// Monotonic revision bumped whenever `sessions` or `order` changes.
     list_rev: std::sync::atomic::AtomicU64,
     list_cache: Mutex<Option<SessionsListCache>>,
     /// Provider sessions the bots can carry on with.
     threads: Arc<bot_threads::Threads>,
-    sessions: Mutex<HashMap<String, ComputerSession>>,
-    order: Mutex<Vec<String>>,
+    sessions: Arc<Mutex<HashMap<String, ComputerSession>>>,
+    order: Arc<Mutex<Vec<String>>>,
     handles: Mutex<HashMap<String, AbortHandle>>,
     handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
     /// Keeps the bot's computer up while its turn works. One per running turn that has its own.
@@ -1307,14 +1467,19 @@ pub struct ComputerTeamManager {
     pub(crate) bot_alerts: broadcast::Sender<crate::push::Note>,
     pub(crate) local_chats: broadcast::Sender<String>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
+    /// Per-session pre-serialized SSE broadcast channels `(event_kind, wire_json)`.
+    /// Cleaned up automatically when `receiver_count() == 0`.
+    session_streams: SessionStreamSenders,
     last_timing_log: Mutex<Option<String>>,
     /// Per-session mutation revision for incremental `persist_history` serialization/redaction.
-    session_revs: Mutex<HashMap<String, u64>>,
+    session_revs: Arc<Mutex<HashMap<String, u64>>>,
     /// Cached redacted JSON per session id, keyed by `(rev, structural_fingerprint)`.
     /// Avoids O(history) full-history re-serialization and regex redaction on every save.
-    persisted_cache: Mutex<HashMap<String, (u64, u64, Value)>>,
+    persisted_cache: PersistedSessionCache,
+    persist_pending: Arc<std::sync::atomic::AtomicBool>,
+    persist_running: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
-    persist_redactions: std::sync::atomic::AtomicU64,
+    persist_redactions: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for ComputerTeamManager {
@@ -1430,12 +1595,12 @@ impl ComputerTeamManager {
         let threads = bot_threads::Threads::open(history_path.as_deref().map(|p| p.with_file_name("bot-threads.json")));
         Self {
             history_path,
-            saved_at: Default::default(),
+            saved_at: Arc::new(Default::default()),
             list_rev: std::sync::atomic::AtomicU64::new(first_list_rev()),
             list_cache: Mutex::new(None),
             threads,
-            sessions: Mutex::new(sessions),
-            order: Mutex::new(order),
+            sessions: Arc::new(Mutex::new(sessions)),
+            order: Arc::new(Mutex::new(order)),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             leases: Mutex::default(),
@@ -1450,11 +1615,14 @@ impl ComputerTeamManager {
             bot_alerts: broadcast::channel(64).0,
             local_chats: broadcast::channel(32).0,
             stream_tx,
+            session_streams: Mutex::new(HashMap::new()),
             last_timing_log: Mutex::new(None),
-            session_revs: Mutex::new(HashMap::new()),
-            persisted_cache: Mutex::new(HashMap::new()),
+            session_revs: Arc::new(Mutex::new(HashMap::new())),
+            persisted_cache: Arc::new(Mutex::new(HashMap::new())),
+            persist_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            persist_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
-            persist_redactions: std::sync::atomic::AtomicU64::new(0),
+            persist_redactions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -1501,12 +1669,12 @@ impl ComputerTeamManager {
         let threads = bot_threads::Threads::open(history_path.as_deref().map(|p| p.with_file_name("bot-threads.json")));
         Self {
             history_path,
-            saved_at: Default::default(),
+            saved_at: Arc::new(Default::default()),
             list_rev: std::sync::atomic::AtomicU64::new(first_list_rev()),
             list_cache: Mutex::new(None),
             threads,
-            sessions: Mutex::new(sessions),
-            order: Mutex::new(order),
+            sessions: Arc::new(Mutex::new(sessions)),
+            order: Arc::new(Mutex::new(order)),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             leases: Mutex::default(),
@@ -1521,11 +1689,14 @@ impl ComputerTeamManager {
             bot_alerts: broadcast::channel(64).0,
             local_chats: broadcast::channel(32).0,
             stream_tx,
+            session_streams: Mutex::new(HashMap::new()),
             last_timing_log: Mutex::new(None),
-            session_revs: Mutex::new(HashMap::new()),
-            persisted_cache: Mutex::new(HashMap::new()),
+            session_revs: Arc::new(Mutex::new(HashMap::new())),
+            persisted_cache: Arc::new(Mutex::new(HashMap::new())),
+            persist_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            persist_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
-            persist_redactions: std::sync::atomic::AtomicU64::new(0),
+            persist_redactions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -1618,7 +1789,7 @@ impl ComputerTeamManager {
         }
         self.mark_session_dirty(&id);
         self.bump_list_rev();
-        self.persist_history();
+        self.persist_history_async();
         let mut ev = ComputerStreamEvent::of(&id, "done");
         ev.status = Some("done".into());
         ev.text = Some(clean_reply);
@@ -1634,15 +1805,37 @@ impl ComputerTeamManager {
 
     pub fn note_taken(&self, session_id: &str, client_id: &str) {
         self.update_session(session_id, |s| s.job.took(client_id));
-        self.persist_history();
+        self.persist_history_async();
     }
 
     pub fn subscribe_stream(&self) -> broadcast::Receiver<(String, ComputerStreamEvent)> {
         self.stream_tx.subscribe()
     }
 
+    /// Subscribe to pre-serialized SSE wire JSON frames for a single session.
+    /// Streaming on another session never wakes or re-serializes for this subscriber.
+    pub fn subscribe_session_stream(&self, session_id: &str) -> broadcast::Receiver<(String, Arc<str>)> {
+        let mut map = self.session_streams.lock().unwrap();
+        map.retain(|_, tx| tx.receiver_count() > 0);
+        map.entry(session_id.to_string())
+            .or_insert_with(|| broadcast::channel(256).0)
+            .subscribe()
+    }
+
     fn emit_stream(&self, ev: ComputerStreamEvent) {
-        let _ = self.stream_tx.send((ev.session_id.clone(), ev));
+        let per_session_tx = {
+            let mut map = self.session_streams.lock().unwrap();
+            map.retain(|_, tx| tx.receiver_count() > 0);
+            map.get(&ev.session_id).cloned()
+        };
+        if let Some(tx) = per_session_tx
+            && let Ok(wire) = serde_json::to_string(&ev)
+        {
+            let _ = tx.send((ev.kind.clone(), Arc::from(wire)));
+        }
+        if self.stream_tx.receiver_count() > 0 {
+            let _ = self.stream_tx.send((ev.session_id.clone(), ev));
+        }
     }
 
     fn mark_session_dirty(&self, id: &str) {
@@ -1651,70 +1844,96 @@ impl ComputerTeamManager {
         *entry = entry.wrapping_add(1);
     }
 
+    fn persist_handle(&self) -> Option<PersistHandle> {
+        let history_path = self.history_path.clone()?;
+        Some(PersistHandle {
+            history_path,
+            saved_at: Arc::clone(&self.saved_at),
+            sessions: Arc::clone(&self.sessions),
+            order: Arc::clone(&self.order),
+            session_revs: Arc::clone(&self.session_revs),
+            persisted_cache: Arc::clone(&self.persisted_cache),
+            persist_pending: Arc::clone(&self.persist_pending),
+            persist_running: Arc::clone(&self.persist_running),
+            #[cfg(test)]
+            persist_redactions: Arc::clone(&self.persist_redactions),
+        })
+    }
+
     fn persist_history(&self) {
-        let Some(ref path) = self.history_path else { return };
-        self.saved_at.store(unix_now(), std::sync::atomic::Ordering::Relaxed);
-        let mut cache = self.persisted_cache.lock().unwrap();
-        let order = self.order.lock().unwrap().clone();
-        let now = unix_now();
-        // Multiplicative path: persist_history (turn start/end + every 5s of steps) x MAX_SESSIONS.
-        // Serialize and regex-redact only sessions whose revision or structural fingerprint changed
-        // since the previous save (O(dirty) instead of O(history) redactions per save).
-        let revs = self.session_revs.lock().unwrap().clone();
-        cache.retain(|id, _| order.iter().any(|o| o == id));
-        let mut sessions = self.sessions.lock().unwrap();
-        let mut dirty: Vec<(usize, String, u64, u64, ComputerSession)> = Vec::new();
-        let mut list: Vec<Value> = Vec::with_capacity(order.len());
-        for id in &order {
-            let Some(s) = sessions.get_mut(id) else { continue };
-            stamp_finish(s, now);
-            let rev = revs.get(id).copied().unwrap_or(0);
-            let fp = session_persist_fingerprint(s);
-            if let Some((c_rev, c_fp, cached_val)) = cache.get(id)
-                && *c_rev == rev
-                && *c_fp == fp
-            {
-                list.push(cached_val.clone());
-            } else {
-                let mut clean = s.clone();
-                clean.latest_screen = None;
-                let idx = list.len();
-                list.push(Value::Null);
-                dirty.push((idx, id.clone(), rev, fp, clean));
+        if let Some(handle) = self.persist_handle() {
+            handle.persist_now();
+        }
+    }
+
+    /// Coalesced non-blocking background persistence in production; synchronous in unit tests
+    /// so tests that immediately inspect the history file on disk stay deterministic.
+    fn persist_history_async(&self) {
+        #[cfg(test)]
+        {
+            self.persist_history();
+        }
+        #[cfg(not(test))]
+        {
+            if let Some(handle) = self.persist_handle() {
+                handle.persist_coalesced();
             }
         }
-        drop(sessions);
-        // Only what changed since the last save, and of that only what ended. Tests have no long memory.
-        if let Some(memory) = crate::long_memory::LongMemory::global() {
-            memory.keep_sessions(dirty.iter().map(|d| &d.4));
-        }
-        for (idx, id, rev, fp, clean) in dirty {
-            if let Ok(mut val) = serde_json::to_value(&clean) {
-                crate::redact::redact_json(&mut val);
-                #[cfg(test)]
-                self.persist_redactions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                cache.insert(id, (rev, fp, val.clone()));
-                list[idx] = val;
-            }
-        }
-        let value = Value::Array(list);
-        if let Err(err) = crate::log::write_private_json(path, &value) {
-            crate::log::note(&format!("computer: could not save the conversation history: {err:#}"));
-        }
-        // Held until the file is written, so a save from another thread cannot put older history back.
-        drop(cache);
     }
 
     fn persist_history_background(self: &Arc<Self>) {
-        if self.history_path.is_none() {
-            return;
+        if let Some(handle) = self.persist_handle() {
+            handle.persist_coalesced();
         }
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let mgr = Arc::clone(self);
-            rt.spawn_blocking(move || mgr.persist_history());
-        } else {
-            self.persist_history();
+    }
+
+    pub fn list_rev(&self) -> u64 {
+        self.list_rev.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Lightweight projection of token/cost fields for `usage::summarize_activity`.
+    pub fn usage_summary_rows(&self) -> Vec<SessionUsageRow> {
+        let order = self.order.lock().unwrap().clone();
+        let sessions = self.sessions.lock().unwrap();
+        order
+            .iter()
+            .filter_map(|id| sessions.get(id))
+            .map(|s| SessionUsageRow {
+                id: s.id.clone(),
+                harness: s.harness.clone(),
+                model: s.model.clone(),
+                created_at: s.created_at,
+                input_tokens: s.input_tokens,
+                output_tokens: s.output_tokens,
+                cache_read_tokens: s.cache_read_tokens,
+                cache_write_tokens: s.cache_write_tokens,
+                cost_usd: s.cost_usd,
+            })
+            .collect()
+    }
+
+    /// Lightweight projection of `(session_id -> bot_id, needs_human handoffs)` for `ops::get_notifications_feed`.
+    pub fn notifications_projection(&self) -> (HashMap<String, String>, Vec<LiveHandoffRow>) {
+        let order = self.order.lock().unwrap().clone();
+        let sessions = self.sessions.lock().unwrap();
+        let mut session_bots = HashMap::with_capacity(order.len());
+        let mut handoffs = Vec::new();
+        for id in &order {
+            let Some(s) = sessions.get(id) else { continue };
+            session_bots.insert(s.id.clone(), s.bot_id.clone());
+            if s.status == "needs_human"
+                && let Some(ref ho) = s.handoff
+            {
+                handoffs.push(LiveHandoffRow {
+                    id: s.id.clone(),
+                    bot_id: s.bot_id.clone(),
+                    created_at: s.created_at,
+                    reason: ho.reason.clone(),
+                    instructions: ho.instructions.clone(),
+                });
+            }
         }
+        (session_bots, handoffs)
     }
 
     fn bump_list_rev(&self) {
@@ -2184,7 +2403,7 @@ impl ComputerTeamManager {
             });
         }
         if cancelled_any {
-            self.persist_history();
+            self.persist_history_async();
         }
         cancelled_any
     }
@@ -2291,7 +2510,7 @@ impl ComputerTeamManager {
                 let clip: String = prompt.chars().take(60).collect();
                 self.add_milestone(id, &format!("Steered: {clip}"), "steer");
                 crate::desktop_overlay::set_next_act("Steer queued", &prompt);
-                self.persist_history();
+                self.persist_history_async();
                 let rt = self.steer_ctx.lock().unwrap().get(id).map(|c| c.rt.clone());
                 if let Some(rt) = rt {
                     let mgr = Arc::clone(self);
@@ -2491,10 +2710,12 @@ impl ComputerTeamManager {
 
         let mut to_resume: Vec<(String, String, Option<String>)> = Vec::new();
         let mut to_schedule: Vec<(String, u64)> = Vec::new();
+        let mut mutated = false;
         for action in &actions {
             match action {
                 crate::job_recovery::SweepAction::MarkInterrupted { session_id, reason } => {
                     self.interrupt(session_id, *reason, "Interrupted by a restart");
+                    mutated = true;
                 }
                 crate::job_recovery::SweepAction::KeepNeedsHuman { session_id } => {
                     self.recovery.register_restored_handoff(session_id.clone());
@@ -2521,14 +2742,21 @@ impl ComputerTeamManager {
                         ));
                     });
                     if let Some((handover, saved_project)) = prep {
+                        mutated = true;
                         to_resume.push((session_id.clone(), handover, saved_project));
                     }
                 }
             }
         }
-        // Persist recovery_attempts and interrupted markers BEFORE spawning recovered jobs
-        // so a job that crashes the daemon counts toward the loop limit on the next boot.
-        self.persist_history();
+        // Only persist on startup if recovery actually mutated at least one session,
+        // avoiding a synchronous full-history rewrite on clean cold startups.
+        if mutated {
+            if !to_resume.is_empty() {
+                self.persist_history();
+            } else {
+                self.persist_history_background();
+            }
+        }
 
         for (sid, retry_at_unix) in to_schedule {
             self.schedule_paused_retry(&sid, retry_at_unix);
@@ -2803,7 +3031,7 @@ impl ComputerTeamManager {
                 done.status = Some("failed".into());
                 mgr.emit_stream(done);
             }
-            mgr.persist_history();
+            mgr.persist_history_background();
             mgr.takeover.lock().unwrap().remove(&run_id);
             mgr.leases.lock().unwrap().remove(&run_id);
             mgr.handles.lock().unwrap().remove(&run_id);
@@ -3127,7 +3355,7 @@ impl ComputerTeamManager {
             }
         });
         if kept {
-            self.persist_history();
+            self.persist_history_async();
         }
         kept
     }
@@ -3169,7 +3397,7 @@ impl ComputerTeamManager {
         ev.text = Some(aside.answer.clone());
         ev.summary = Some(aside.question.clone());
         self.emit_stream(ev);
-        self.persist_history();
+        self.persist_history_async();
         aside
     }
 
@@ -3239,7 +3467,7 @@ impl ComputerTeamManager {
             self.steer_inbox.lock().unwrap().entry(id.clone()).or_default().push(note.trim().to_string());
         }
         self.bump_list_rev();
-        self.persist_history();
+        self.persist_history_async();
     }
 
     /// What another bot answered goes into the job that asked, while that is still going.
@@ -3356,7 +3584,7 @@ impl ComputerTeamManager {
         ev.text = Some(text.trim().to_string());
         ev.seq = Some(ts as usize);
         self.emit_stream(ev);
-        self.persist_history();
+        self.persist_history_async();
         self.phone_note(session_id, "said", "", text, None);
     }
 
@@ -3497,7 +3725,7 @@ impl ComputerTeamManager {
             });
         }
         crate::log::note(&format!("computer {session_id}: put aside while its question is open"));
-        self.persist_history();
+        self.persist_history_async();
         self.reconcile_tasks();
         true
     }
@@ -3533,7 +3761,7 @@ impl ComputerTeamManager {
         for id in from {
             self.update_session(&id, |s| s.job.learned.retain(|l| l.id != memory_id));
         }
-        self.persist_history();
+        self.persist_history_async();
     }
 
     /// Where words were said, newest first. Runs once per pause in typing over at most
@@ -3631,11 +3859,18 @@ impl ComputerTeamManager {
         self.emit_stream(ev);
     }
 
+    fn update_session_stream(&self, id: &str, f: impl FnOnce(&mut ComputerSession)) {
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
+            f(session);
+        }
+    }
+
     fn append_stream_text(&self, session_id: &str, chunk: &str) {
         if chunk.is_empty() {
             return;
         }
-        self.update_session(session_id, |s| {
+        // `ComputerSessionSummary` does not include `stream_text`, so never invalidate `list_cache`.
+        self.update_session_stream(session_id, |s| {
             if s.stream_text.len() < 48 * 1024 {
                 s.stream_text.push_str(chunk);
             }
@@ -3646,7 +3881,7 @@ impl ComputerTeamManager {
     }
 
     fn reset_stream_text(&self, session_id: &str) {
-        self.update_session(session_id, |s| {
+        self.update_session_stream(session_id, |s| {
             s.stream_text.clear();
         });
         self.emit_stream(ComputerStreamEvent::of(session_id, "text_reset"));
@@ -3656,7 +3891,8 @@ impl ComputerTeamManager {
         if chunk.is_empty() {
             return;
         }
-        self.update_session(session_id, |s| {
+        // `ComputerSessionSummary` does not include `stream_thought`, so never invalidate `list_cache`.
+        self.update_session_stream(session_id, |s| {
             if s.stream_thought.len() < 8 * 1024 {
                 s.stream_thought.push_str(chunk);
             }
@@ -3680,7 +3916,7 @@ impl ComputerTeamManager {
             }
             s.ui_previews.push(card.clone());
         });
-        self.persist_history();
+        self.persist_history_async();
         let mut ev = ComputerStreamEvent::of(session_id, "ui_preview");
         ev.preview = Some(card.clone());
         self.emit_stream(ev);
@@ -3720,7 +3956,7 @@ impl ComputerTeamManager {
         // status saves at once.
         let now = unix_now();
         if now.saturating_sub(self.saved_at.load(std::sync::atomic::Ordering::Relaxed)) >= 5 {
-            self.persist_history();
+            self.persist_history_async();
         }
         recorded_seq
     }
@@ -3746,7 +3982,7 @@ impl ComputerTeamManager {
         let mut ev = ComputerStreamEvent::of(session_id, "artifact");
         ev.artifact = Some(emitted);
         self.emit_stream(ev);
-        self.persist_history();
+        self.persist_history_async();
     }
 
     /// Newest session for this bot. A bot has one chat, so a start with no parent continues it.
@@ -4204,7 +4440,7 @@ impl ComputerTeamManager {
                 done.status = Some("failed".into());
                 mgr.emit_stream(done);
             }
-            mgr.persist_history();
+            mgr.persist_history_background();
             mgr.takeover.lock().unwrap().remove(&run_id);
             mgr.leases.lock().unwrap().remove(&run_id);
             mgr.handles.lock().unwrap().remove(&run_id);
@@ -9232,6 +9468,7 @@ fn spawn_agent_event_collector(
         let mut text = String::new();
         let mut saw_tool_since_text = false;
         let mut overlay_started = host_overlay_ctx.is_some() && crate::desktop_overlay::is_running();
+        let mut last_overlay_push = Instant::now() - Duration::from_secs(1);
         let mut denied_tools = Vec::new();
         while let Some(ev) = rx.recv().await {
             match ev {
@@ -9247,14 +9484,21 @@ fn spawn_agent_event_collector(
                         mgr_stream.reset_stream_text(&sid_stream);
                         if overlay_started {
                             crate::desktop_overlay::set_stream_text("");
+                            last_overlay_push = Instant::now();
                         }
                         saw_tool_since_text = false;
                     }
                     text.push_str(&chunk);
                     mgr_stream.append_stream_text(&sid_stream, &chunk);
-                    if overlay_started {
-                        let tail: String = text.chars().rev().take(360).collect::<String>().chars().rev().collect();
-                        crate::desktop_overlay::set_stream_text(&tail);
+                    if overlay_started && last_overlay_push.elapsed() >= Duration::from_millis(83) {
+                        let tail = text
+                            .char_indices()
+                            .rev()
+                            .nth(359)
+                            .map(|(i, _)| &text[i..])
+                            .unwrap_or(&text);
+                        crate::desktop_overlay::set_stream_text(tail);
+                        last_overlay_push = Instant::now();
                     }
                 }
                 HarnessEvent::Thought { text: chunk } => {

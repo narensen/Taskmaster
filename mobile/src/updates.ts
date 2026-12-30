@@ -10,7 +10,10 @@ import { appFile, savedPage, startPage, wantsApp, wantsPage, type Page, type Tri
  * the next time the app is opened. A new app is fetched over whatever network the phone has and put in place while nobody looks, or with one tap
  * where Android wants to ask.
  */
-const inside: Page = require("../phone-shell.json");
+let insideCache: Page | null = null;
+function getInside(): Page {
+  return (insideCache ??= require("../phone-shell.json") as Page);
+}
 const { level }: { level: number } = require("../shell-level.json");
 const TRIAL = "taskmaster.page.trial";
 const REFUSED = "taskmaster.app.refused";
@@ -19,7 +22,7 @@ const LOOK_EVERY_MS = 20 * 60_000;
 const AWAY_MS = 20 * 60_000;
 
 const native = getLocalVoiceNative();
-let page = inside;
+let page: Page | null = null;
 let next: Page | null = null;
 let trial: Trial | null = null;
 const listeners = new Set<() => void>();
@@ -39,6 +42,8 @@ async function show(found: Page): Promise<void> {
 
 /** Before the first page is shown. Never fails and never waits for a network. */
 export async function openPage(): Promise<void> {
+  const inside = getInside();
+  page ??= inside;
   try {
     const [raw, kept] = await Promise.all([native?.readPage?.() ?? null, AsyncStorage.getItem(TRIAL)]);
     trial = kept ? (JSON.parse(kept) as Trial) : null;
@@ -51,13 +56,14 @@ export async function openPage(): Promise<void> {
 }
 
 export function usePage(): Page {
-  return useSyncExternalStore((cb) => { listeners.add(cb); return () => listeners.delete(cb); }, () => page);
+  return useSyncExternalStore((cb) => { listeners.add(cb); return () => listeners.delete(cb); }, () => (page ??= getInside()));
 }
 
 /** The page came up and asked for the bots. */
 export function pageWorks(): void {
-  if (page === inside || trial?.good === page.made) return;
-  trial = { made: page.made, tries: 0, good: page.made };
+  const current = page ?? getInside();
+  if (current === insideCache || trial?.good === current.made) return;
+  trial = { made: current.made, tries: 0, good: current.made };
   void AsyncStorage.setItem(TRIAL, JSON.stringify(trial)).catch(() => {});
 }
 
@@ -109,10 +115,11 @@ async function look(client: TaskmasterClient, byHand = false): Promise<string | 
     const build = await native.appBuild();
     const newer = (offer.app?.code ?? 0) > build.code;
     let whole = true;
-    if (wantsPage(offer.page, Math.max(page.made, next?.made ?? 0), level, trial)) {
+    const currentPage = page ?? getInside();
+    if (wantsPage(offer.page, Math.max(currentPage.made, next?.made ?? 0), level, trial)) {
       // New screens that do not arrive must not keep a new app away.
       try {
-        next = savedPage(await native.fetchPage!(offer.base, offer.token, offer.page.sign), inside, level);
+        next = savedPage(await native.fetchPage!(offer.base, offer.token, offer.page.sign), getInside(), level);
       } catch {
         whole = false;
       }

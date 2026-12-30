@@ -20,6 +20,7 @@ import {
 import { keys, queryClient } from "../query";
 import { checksFailed, pageDone } from "../notify";
 import { looksLikePath } from "../paths";
+import { deepEqual } from "../next/store/structural";
 
 export interface ToolItem {
   t: "tool";
@@ -1075,7 +1076,7 @@ export function useRun(id: string): RunData {
   const setDetail = useCallback(
     (d: RunDetail) => {
       const prev = detailRef.current;
-      if (prev && prev !== d && JSON.stringify(prev) === JSON.stringify(d)) return;
+      if (prev && prev !== d && deepEqual(prev, d)) return;
       detailRef.current = d;
       queryClient.setQueryData(keys.run(id), d);
       setDetailState(d);
@@ -1353,7 +1354,7 @@ export function useRun(id: string): RunData {
         const d = await api.run(id);
         if (cancelled) return;
         const prev = detailRef.current;
-        const changed = !prev || JSON.stringify(prev) !== JSON.stringify(d);
+        const changed = !prev || !deepEqual(prev, d);
         if (changed) setDetail(d);
         // Settled and unchanged: one cheap status request, no events/agents/ledger work.
         if (!d.active && !changed) return;

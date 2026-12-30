@@ -1,7 +1,8 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { Bot } from "../../api";
 import type { BotMoodState, DayMark } from "../store/types";
 import { BotMark } from "../ui/BotMark";
+import { subscribeWorld, worldRuns } from "../world/support";
 
 const DAY_MS = 86_400_000;
 /** Label room as a share of the line, worked out for the narrowest phone. */
@@ -45,6 +46,7 @@ export const DayLine = memo(function DayLine({
   onSelectPast: (sessionId: string) => void;
   onSelectFuture: (routineId: string) => void;
 }) {
+  const worldLive = useSyncExternalStore(subscribeWorld, worldRuns);
   const [active, setActive] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
@@ -123,7 +125,7 @@ export const DayLine = memo(function DayLine({
           </button>
         ))}
         <span className="tm-day-now" style={{ left: `${nowAt}%` }} aria-hidden data-testid="day-now">
-          <BotMark bot={bot} state={state} size={40} />
+          {!worldLive && <BotMark bot={bot} state={state} size={40} />}
         </span>
         {shown && (
           <p

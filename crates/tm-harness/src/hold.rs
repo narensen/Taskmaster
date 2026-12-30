@@ -950,13 +950,17 @@ mod unix {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let mut lingering = crate::group_members(pid);
-        for _ in 0..20 {
-            if lingering == 0 {
+        let mut lingering = 0usize;
+        for attempt in 0..20 {
+            if !crate::group_alive(pid) {
+                lingering = 0;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            lingering = crate::group_members(pid);
+            if attempt == 19 {
+                lingering = crate::group_members(pid);
+            } else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
         crate::Freed { processes, lingering }
     }

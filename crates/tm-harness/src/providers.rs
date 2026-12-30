@@ -58,6 +58,8 @@ pub(crate) struct Provider {
     pub binary: &'static str,
     /// Installs the CLI on Linux and macOS: the provider's own published installer.
     pub install: &'static str,
+    /// Installs the CLI on Windows (PowerShell): the provider's own published installer.
+    pub install_win: &'static str,
     /// Arguments to the CLI that sign in, on a terminal.
     pub login_args: &'static [&'static str],
     pub update: &'static [&'static str],
@@ -66,15 +68,24 @@ pub(crate) struct Provider {
     pub status: &'static [&'static str],
     pub auth: AuthProbe,
     pub latest: Latest,
-    /// Runtimes (from [`crate::setup::RUNTIMES`]) the installer needs. The five CLIs ship
-    /// as native programs, so none needs one today.
+    /// Runtimes (from [`crate::setup::RUNTIMES`]) the Unix installer needs.
     pub needs: &'static [&'static str],
+    /// Runtimes (from [`crate::setup::RUNTIMES`]) the Windows installer needs.
+    pub needs_win: &'static [&'static str],
 }
 
 impl Provider {
     /// The sign-in command as a person would type it.
     pub fn login_line(&self) -> String {
         std::iter::once(self.binary).chain(self.login_args.iter().copied()).collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn install_for_platform(&self) -> &'static str {
+        if cfg!(windows) { self.install_win } else { self.install }
+    }
+
+    pub fn needs_for_platform(&self) -> &'static [&'static str] {
+        if cfg!(windows) { self.needs_win } else { self.needs }
     }
 }
 
@@ -84,6 +95,7 @@ pub(crate) const PROVIDERS: [Provider; 6] = [
         name: "Claude Code",
         binary: "claude",
         install: "curl -fsSL https://claude.ai/install.sh | bash",
+        install_win: "irm https://claude.ai/install.ps1 | iex",
         login_args: &["auth", "login"],
         update: &["update"],
         version: &["--version"],
@@ -91,12 +103,14 @@ pub(crate) const PROVIDERS: [Provider; 6] = [
         auth: AuthProbe::ClaudeJson,
         latest: Latest::Npm("@anthropic-ai/claude-code"),
         needs: &[],
+        needs_win: &[],
     },
     Provider {
         id: "agy",
         name: "Antigravity",
         binary: "agy",
         install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        install_win: "irm https://antigravity.google/cli/install.ps1 | iex",
         // Antigravity has no sign-in command: its first screen signs in.
         login_args: &[],
         update: &["update"],
@@ -105,12 +119,14 @@ pub(crate) const PROVIDERS: [Provider; 6] = [
         auth: AuthProbe::ListsModels,
         latest: Latest::Unknown,
         needs: &[],
+        needs_win: &[],
     },
     Provider {
         id: "grok",
         name: "Grok Build",
         binary: "grok",
         install: "curl -fsSL https://x.ai/cli/install.sh | bash",
+        install_win: "irm https://x.ai/cli/install.ps1 | iex",
         login_args: &["login", "--device-auth"],
         update: &["update"],
         version: &["--version"],
@@ -118,12 +134,14 @@ pub(crate) const PROVIDERS: [Provider; 6] = [
         auth: AuthProbe::GrokModels,
         latest: Latest::GrokCheck,
         needs: &[],
+        needs_win: &[],
     },
     Provider {
         id: "codex",
         name: "Codex",
         binary: "codex",
         install: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        install_win: "irm https://chatgpt.com/codex/install.ps1 | iex",
         login_args: &["login", "--device-auth"],
         update: &["update"],
         version: &["--version"],
@@ -131,12 +149,14 @@ pub(crate) const PROVIDERS: [Provider; 6] = [
         auth: AuthProbe::CodexText,
         latest: Latest::Npm("@openai/codex"),
         needs: &[],
+        needs_win: &[],
     },
     Provider {
         id: "opencode",
         name: "OpenCode",
         binary: "opencode",
         install: "curl -fsSL https://opencode.ai/v2/install | bash",
+        install_win: "npm install -g @opencode/cli",
         login_args: &["auth", "login"],
         update: &["upgrade"],
         version: &["--version"],
@@ -144,12 +164,14 @@ pub(crate) const PROVIDERS: [Provider; 6] = [
         auth: AuthProbe::OpencodeList,
         latest: Latest::Npm("opencode-ai"),
         needs: &[],
+        needs_win: &["node"],
     },
     Provider {
         id: "openrouter",
         name: "OpenRouter",
         binary: "openrouter",
         install: "echo 'OpenRouter runs directly over HTTPS. Set OPENROUTER_API_KEY or paste your key in Providers.'",
+        install_win: "Write-Output 'OpenRouter runs directly over HTTPS. Set OPENROUTER_API_KEY or paste your key in Providers.'",
         login_args: &["key"],
         update: &["--api"],
         version: &["--api"],
@@ -157,6 +179,7 @@ pub(crate) const PROVIDERS: [Provider; 6] = [
         auth: AuthProbe::OpenRouterKey,
         latest: Latest::Unknown,
         needs: &[],
+        needs_win: &[],
     },
 ];
 
@@ -490,7 +513,7 @@ fn report(spec: &Provider, installed: bool, models: Vec<ModelChoice>, error: Opt
         id: spec.id.to_string(),
         name: spec.name.to_string(),
         installed,
-        install: spec.install.to_string(),
+        install: spec.install_for_platform().to_string(),
         login: spec.login_line(),
         models,
         error,
@@ -526,19 +549,19 @@ async fn list_text(
 }
 
 async fn list_claude() -> anyhow::Result<(Vec<ModelChoice>, Option<String>)> {
-    if resolve_binary("curl").is_err() {
-        return from_claude_cache("curl is not installed, so the live catalog could not be fetched");
-    }
-    let fetched = run_cmd("curl", &["-fsSL", "--max-time", "15", CLAUDE_CATALOG_URL]).await;
+    let fetched = tokio::task::spawn_blocking(|| {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build();
+        let resp = agent.get(CLAUDE_CATALOG_URL).call().map_err(|err| anyhow::anyhow!("{err}"))?;
+        resp.into_string().map_err(|err| anyhow::anyhow!("{err}"))
+    })
+    .await;
     let live_failure = match fetched {
         Err(err) => format!("the live catalog could not be fetched ({err})"),
-        Ok(captured) if !captured.ok => {
-            let detail = brief(&captured.stderr)
-                .or_else(|| brief(&captured.stdout))
-                .unwrap_or_else(|| "curl failed".to_string());
-            format!("the live catalog could not be fetched ({detail})")
-        }
-        Ok(captured) => match parse_claude_catalog(&captured.stdout) {
+        Ok(Err(err)) => format!("the live catalog could not be fetched ({err})"),
+        Ok(Ok(body)) => match parse_claude_catalog(&body) {
             Ok(models) if !models.is_empty() => return Ok((models, None)),
             Ok(_) => "the live catalog listed no models".to_string(),
             Err(err) => format!("the live catalog could not be read ({err})"),
@@ -561,8 +584,8 @@ fn from_claude_cache(live_failure: &str) -> anyhow::Result<(Vec<ModelChoice>, Op
 
 /// Claude Code's last successful catalog download. Used only when the live file cannot be read.
 fn cached_claude_catalog() -> Option<String> {
-    let home = std::env::var_os("HOME")?;
-    let dir = PathBuf::from(home).join(".claude/cache/model-catalog");
+    let home = crate::setup::home_dir()?;
+    let dir = home.join(".claude").join("cache").join("model-catalog");
     let path = newest_json(&dir, Some("-cc.json")).or_else(|| newest_json(&dir, None))?;
     let text = std::fs::read_to_string(path).ok()?;
     if text.trim().is_empty() { None } else { Some(text) }
@@ -823,6 +846,7 @@ mod tests {
         for id in crate::HARNESSES {
             let spec = PROVIDERS.iter().find(|spec| spec.id == id).unwrap_or_else(|| panic!("{id}"));
             assert!(!spec.install.is_empty());
+            assert!(!spec.install_win.is_empty());
             assert!(!spec.login_line().is_empty());
             assert!(!spec.version.is_empty() && !spec.update.is_empty() && !spec.status.is_empty());
             assert!(!spec.binary.is_empty());

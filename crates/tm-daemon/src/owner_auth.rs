@@ -303,20 +303,24 @@ impl OwnerAuth {
     ) -> anyhow::Result<LoginGrant> {
         let clean_user = validate_username(username)?;
         validate_password(password)?;
-        {
+        if !overwrite && self.state.lock().unwrap().pbkdf2_hash_b64.is_some() {
+            bail!("owner credentials are already configured; use password change instead");
+        }
+        // Run PBKDF2 outside `self.state` lock so concurrent auth checks never stall.
+        let salt = random_bytes(16)?;
+        let mut hash = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(PBKDF2_ITERATIONS).unwrap(),
+            &salt,
+            password.as_bytes(),
+            &mut hash,
+        );
+        let snapshot = {
             let mut state = self.state.lock().unwrap();
             if !overwrite && state.pbkdf2_hash_b64.is_some() {
                 bail!("owner credentials are already configured; use password change instead");
             }
-            let salt = random_bytes(16)?;
-            let mut hash = [0u8; 32];
-            pbkdf2::derive(
-                pbkdf2::PBKDF2_HMAC_SHA256,
-                NonZeroU32::new(PBKDF2_ITERATIONS).unwrap(),
-                &salt,
-                password.as_bytes(),
-                &mut hash,
-            );
             let now = rfc3339_now();
             state.username = Some(clean_user.clone());
             state.salt_b64 = Some(URL_SAFE_NO_PAD.encode(&salt));
@@ -326,8 +330,9 @@ impl OwnerAuth {
                 state.created_at = Some(now.clone());
             }
             state.updated_at = Some(now);
-            write_private_json(&self.auth_path(), &*state)?;
-        }
+            state.clone()
+        };
+        write_private_json(&self.auth_path(), &snapshot)?;
         self.mint_session(&clean_user, label, kind, SESSION_TTL)
     }
 
@@ -389,26 +394,34 @@ impl OwnerAuth {
             Some(u) => Some(validate_username(u)?),
             None => None,
         };
-        {
-            let mut state = self.state.lock().unwrap();
-            let (Some(salt_b64), Some(hash_b64)) = (state.salt_b64.as_ref(), state.pbkdf2_hash_b64.as_ref()) else {
+        let (salt_b64, hash_b64, iters) = {
+            let state = self.state.lock().unwrap();
+            let (Some(salt_b64), Some(hash_b64)) = (state.salt_b64.clone(), state.pbkdf2_hash_b64.clone()) else {
                 bail!("owner password is not configured yet");
             };
-            let salt = URL_SAFE_NO_PAD.decode(salt_b64).unwrap_or_default();
-            let expected = URL_SAFE_NO_PAD.decode(hash_b64).unwrap_or_default();
             let iters = NonZeroU32::new(state.iterations.unwrap_or(PBKDF2_ITERATIONS)).unwrap();
-            if pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, current_password.as_bytes(), &expected).is_err() {
-                bail!("current password is incorrect");
+            (salt_b64, hash_b64, iters)
+        };
+        // Verify current password and derive new hash outside `self.state` lock.
+        let salt = URL_SAFE_NO_PAD.decode(&salt_b64).unwrap_or_default();
+        let expected = URL_SAFE_NO_PAD.decode(&hash_b64).unwrap_or_default();
+        if pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, current_password.as_bytes(), &expected).is_err() {
+            bail!("current password is incorrect");
+        }
+        let new_salt = random_bytes(16)?;
+        let mut new_hash = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(PBKDF2_ITERATIONS).unwrap(),
+            &new_salt,
+            new_password.as_bytes(),
+            &mut new_hash,
+        );
+        let snapshot = {
+            let mut state = self.state.lock().unwrap();
+            if state.pbkdf2_hash_b64.as_deref() != Some(hash_b64.as_str()) {
+                bail!("owner password changed concurrently; retry");
             }
-            let new_salt = random_bytes(16)?;
-            let mut new_hash = [0u8; 32];
-            pbkdf2::derive(
-                pbkdf2::PBKDF2_HMAC_SHA256,
-                NonZeroU32::new(PBKDF2_ITERATIONS).unwrap(),
-                &new_salt,
-                new_password.as_bytes(),
-                &mut new_hash,
-            );
             if let Some(u) = next_user {
                 state.username = Some(u);
             }
@@ -416,16 +429,20 @@ impl OwnerAuth {
             state.pbkdf2_hash_b64 = Some(URL_SAFE_NO_PAD.encode(new_hash));
             state.iterations = Some(PBKDF2_ITERATIONS);
             state.updated_at = Some(rfc3339_now());
-            write_private_json(&self.auth_path(), &*state)?;
-        }
+            state.clone()
+        };
+        write_private_json(&self.auth_path(), &snapshot)?;
         if revoke_others {
-            let mut sessions = self.sessions.lock().unwrap();
-            for s in sessions.iter_mut() {
-                if keep_session_id.is_none_or(|keep| s.id != keep) {
-                    s.revoked = true;
+            let snapshot = {
+                let mut sessions = self.sessions.lock().unwrap();
+                for s in sessions.iter_mut() {
+                    if keep_session_id.is_none_or(|keep| s.id != keep) {
+                        s.revoked = true;
+                    }
                 }
-            }
-            write_private_json(&self.sessions_path(), &*sessions)?;
+                sessions.clone()
+            };
+            write_private_json(&self.sessions_path(), &snapshot)?;
         }
         Ok(())
     }

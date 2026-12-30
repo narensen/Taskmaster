@@ -91,17 +91,23 @@ class Stage:
         self.now = 0.0
         self.mode = 'running'
         self.ask = 0.0
+        self.prev_ask = 0.0
         self.reveal = 0.0
         self.closing_at = None
         self.head = 0.0
         self.speed = 260.0
         self.flares = []
+        self.sparks = []
+        self.reveal_sparks = []
+        self.tick_count = 0
         self.still = False
 
     def step(self):
         t = time.monotonic() - self.t0
         dt = min(0.1, t - self.now)
         self.now = t
+        self.tick_count += 1
+        self.prev_ask = self.ask
         want = 1.0 if self.mode == 'needs_human' else 0.0
         self.ask += (want - self.ask) * min(1.0, dt * 5.0)
         if self.closing_at is not None:
@@ -114,6 +120,22 @@ class Stage:
         if not self.still:
             self.head = (self.head + self.speed * dt) % LAP
         self.flares = [f for f in self.flares if t - f[2] < 0.7]
+        self.sparks = []
+        self.reveal_sparks = []
+        if not self.still:
+            calm = (1.0 - self.ask) * (1.0 if self.reveal >= 1.0 and self.closing_at is None else 0.0)
+            if calm > 0.02:
+                step_d = 3.0 + self.speed * 0.006
+                for start in (0.0, LAP / 2.0):
+                    for i in range(29, -1, -1):
+                        k = 1.0 - i / 30.0
+                        px, py = along(self.head + start - i * step_d)
+                        self.sparks.append((px, py, 26.0 + 30.0 * k, calm * (0.10 * k + (0.85 if i == 0 else 0.0))))
+            if 0.0 < self.reveal < 1.0:
+                run = self.reveal * (sw + sh)
+                for way in (1, -1):
+                    px, py = along(sw / 2.0 - CORNER_R + way * min(run, LAP / 2.0))
+                    self.reveal_sparks.append((px, py, 92.0, 1.0))
 
 stage = Stage()
 
@@ -273,9 +295,42 @@ class Light(Gtk.Window):
         self.set_accept_focus(False)
         set_up(self, x, y, w, h, True)
         self.base = {}
+        self._edge_masks = {}
+        self._had_spark = False
         self.connect('draw', self.on_draw)
         self.show_all()
         self.move(x, y)
+
+    def _edge_mask(self, strength):
+        q = 100 if strength >= 0.995 else int(round(strength * 100))
+        mask = self._edge_masks.get(q)
+        if mask is None:
+            flat = self.side in ('top', 'bottom')
+            size = self.w if flat else self.h
+            mask = cairo.LinearGradient(self.x, 0, self.x + self.w, 0) if flat else cairo.LinearGradient(0, self.y, 0, self.y + self.h)
+            soft = min(0.4, 150.0 / size)
+            s_val = q / 100.0
+            mask.add_color_stop_rgba(0, 0, 0, 0, 0)
+            mask.add_color_stop_rgba(soft, 0, 0, 0, s_val)
+            mask.add_color_stop_rgba(1 - soft, 0, 0, 0, s_val)
+            mask.add_color_stop_rgba(1, 0, 0, 0, 0)
+            if len(self._edge_masks) > 32:
+                self._edge_masks.clear()
+            self._edge_masks[q] = mask
+        return mask
+
+    def needs_draw(self):
+        if len(self.side) != 2:
+            return True
+        if stage.reveal < 1.0 or stage.closing_at is not None or stage.flares or abs(stage.ask - stage.prev_ask) > 0.005:
+            self._had_spark = True
+            return True
+        x0, y0, x1, y1 = self.x - 30.0, self.y - 30.0, self.x + self.w + 30.0, self.y + self.h + 30.0
+        has_spark = any(x0 <= px <= x1 and y0 <= py <= y1 for px, py, _, _ in stage.sparks)
+        if has_spark or self._had_spark:
+            self._had_spark = has_spark
+            return True
+        return (stage.tick_count % 4) == 0
 
     def lit(self, cr):
         """Only as far as the light has come, from the middle of the top to the middle of the bottom."""
@@ -310,19 +365,13 @@ class Light(Gtk.Window):
         if len(self.side) == 2:
             return
         flat = self.side in ('top', 'bottom')
-        size = self.w if flat else self.h
+        ends = self._edge_mask(strength)
         for layer, pace in ((0, 34.0), (1, -52.0)):
             tile = tiles(key, layer, self.side)
             pat = cairo.SurfacePattern(tile)
             pat.set_extend(cairo.EXTEND_REPEAT)
             at = -((stage.now * pace) % TILE)
             pat.set_matrix(cairo.Matrix(1, 0, 0, 1, at - self.x, -self.y) if flat else cairo.Matrix(1, 0, 0, 1, -self.x, at - self.y))
-            ends = cairo.LinearGradient(self.x, 0, self.x + self.w, 0) if flat else cairo.LinearGradient(0, self.y, 0, self.y + self.h)
-            soft = min(0.4, 150.0 / size)
-            ends.add_color_stop_rgba(0, 0, 0, 0, 0)
-            ends.add_color_stop_rgba(soft, 0, 0, 0, strength)
-            ends.add_color_stop_rgba(1 - soft, 0, 0, 0, strength)
-            ends.add_color_stop_rgba(1, 0, 0, 0, 0)
             cr.set_source(pat)
             cr.mask(ends)
 
@@ -348,18 +397,11 @@ class Light(Gtk.Window):
         if stage.still:
             return False
         # Two lights chase each other around the screen while the bot works.
-        calm = (1.0 - stage.ask) * (1.0 if stage.reveal >= 1.0 and stage.closing_at is None else 0.0)
-        if calm > 0.02:
-            for start in (0.0, LAP / 2.0):
-                for i in range(29, -1, -1):
-                    k = 1.0 - i / 30.0
-                    px, py = along(stage.head + start - i * (3.0 + stage.speed * 0.006))
-                    self.dab(cr, px, py, 26.0 + 30.0 * k, calm * (0.10 * k + (0.85 if i == 0 else 0.0)))
+        for px, py, size, alpha in stage.sparks:
+            self.dab(cr, px, py, size, alpha)
         # The ends of the light, while it runs around.
-        if 0.0 < stage.reveal < 1.0:
-            run = stage.reveal * (sw + sh)
-            for way in (1, -1):
-                self.dab(cr, *along(sw / 2.0 - CORNER_R + way * min(run, LAP / 2.0)), 92.0, 1.0)
+        for px, py, size, alpha in stage.reveal_sparks:
+            self.dab(cr, px, py, size, alpha)
         # A click makes the nearest edges light up.
         for fx, fy, at in stage.flares:
             k = 1.0 - (stage.now - at) / 0.7
@@ -676,8 +718,10 @@ class TopPill(Gtk.Window):
         come = 1.0 if stage.still else max(0.0, min(1.0, (stage.reveal - 0.45) / 0.45))
         if come <= 0.0:
             return False
-        cr.push_group()
-        cr.translate(0, -26.0 * (1.0 - come) ** 2)
+        use_group = come < 1.0
+        if use_group:
+            cr.push_group()
+            cr.translate(0, -26.0 * (1.0 - come) ** 2)
         p, ph = self.PAD, self.ph
         ask = stage.ask
         cr.set_source_surface(self.ground('bot', BOT), 0, 0)
@@ -739,8 +783,9 @@ class TopPill(Gtk.Window):
             cr.set_source_rgb(1, 1, 1)
             cr.fill()
             words(cr, left + 16, by + 8, label, 14, ink, 1.0, True)
-        cr.pop_group_to_source()
-        cr.paint_with_alpha(come)
+        if use_group:
+            cr.pop_group_to_source()
+            cr.paint_with_alpha(come)
         return False
 
 
@@ -906,6 +951,8 @@ class MediaPill(Gtk.Window):
         self.subtitle = ''
         self.playing = False
         self.muted = False
+        self._last_mute_poll = 0.0
+        self._last_drawn = None
         self.hover_btn = None
         self._bus = None
         try:
@@ -1034,10 +1081,17 @@ class MediaPill(Gtk.Window):
             self.subtitle = f"{clock} · Scroll vol"
 
         self._poll_mute()
-        self.queue_draw()
+        state_key = (self.title, self.subtitle, self.playing, self.muted)
+        if state_key != self._last_drawn:
+            self._last_drawn = state_key
+            self.queue_draw()
         return True
 
-    def _poll_mute(self):
+    def _poll_mute(self, force=False):
+        now = time.monotonic()
+        if not force and (now - self._last_mute_poll) < 15.0:
+            return
+        self._last_mute_poll = now
         try:
             out = subprocess.check_output(
                 ['wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'],
@@ -1056,7 +1110,7 @@ class MediaPill(Gtk.Window):
                 )
                 if method == 'PlayPause':
                     self.playing = not self.playing
-                GLib.timeout_add(220, self.refresh_mpris)
+                GLib.timeout_add(220, lambda: (self.refresh_mpris(), False)[1])
                 self.queue_draw()
                 return
             except Exception:
@@ -1293,7 +1347,8 @@ def on_tick():
         Gtk.main_quit()
         return False
     for piece in lights:
-        piece.queue_draw()
+        if piece.needs_draw():
+            piece.queue_draw()
     pill.tick()
     ripple_win.tick()
     come = 1.0 if stage.still else max(0.0, min(1.0, (stage.reveal - 0.6) / 0.4))
@@ -1301,7 +1356,7 @@ def on_tick():
         on_tick.come = come
         media_pill.set_opacity(come)
         prompt_bar.set_opacity(come)
-    return True
+    return not stage.still
 on_tick.come = None
 
 def apply_cmd(msg):
@@ -1332,6 +1387,8 @@ def apply_cmd(msg):
     elif cmd == 'cursor':
         if msg.get('x') is not None and msg.get('y') is not None:
             ripple_win.pulse_at(msg['x'], msg['y'], bool(msg.get('click')), msg.get('src_w'), msg.get('src_h'))
+    if stage.still and cmd != 'close':
+        on_tick()
     return False
 
 def reader():
@@ -1343,7 +1400,10 @@ def reader():
     GLib.idle_add(Gtk.main_quit)
 
 if __name__ == '__main__':
-    GLib.timeout_add(250 if stage.still else 33, on_tick)
+    if stage.still:
+        on_tick()
+    else:
+        GLib.timeout_add(33, on_tick)
     GLib.timeout_add(2000, media_pill.refresh_mpris)
     threading.Thread(target=reader, daemon=True).start()
     Gtk.main()

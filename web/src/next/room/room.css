@@ -42,7 +42,7 @@
 .tm-dayline-track::before, .tm-dayline-lived { content: ""; position: absolute; left: 0; top: 42px; height: 1px; background: var(--rule-strong); }
 .tm-dayline-track::before { right: 0; }
 .tm-dayline-lived { background: var(--bot-accent-ink); }
-.tm-day-now { position: absolute; top: 4px; margin-left: -20px; pointer-events: none; transition: left 600ms var(--ease-out); will-change: transform; contain: layout style; }
+.tm-day-now { position: absolute; top: 4px; margin-left: -20px; pointer-events: none; transition: left 600ms var(--ease-out); contain: layout style; }
 .tm-day-mark {
   position: absolute; top: 30px; width: 24px; height: 36px; margin-left: -12px; padding: 0;
   background: transparent; border: 0; cursor: pointer;
@@ -294,9 +294,9 @@ button.tm-checked:hover { color: var(--ink); }
 .tm-suggestion-row {
   width: 100%; padding: 13px 2px; background: transparent; border: 0; border-bottom: 1px solid var(--rule);
   text-align: left; font-size: var(--text-base); color: var(--ink-secondary); cursor: pointer;
-  transition: color var(--dur-fast) var(--ease-out), padding-left var(--dur-fast) var(--ease-out);
+  transition: color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
-.tm-suggestion-row:hover { color: var(--ink); padding-left: 6px; }
+.tm-suggestion-row:hover { color: var(--ink); transform: translateX(4px); }
 
 /* Saved page sheet */
 .tm-page-sheet { padding-bottom: 24px; }
@@ -317,9 +317,22 @@ button.tm-checked:hover { color: var(--ink); }
   padding: 12px 12px 10px 16px; transition: border-color var(--dur-fast) var(--ease-out);
 }
 .tm-composer-box:focus-within { border-color: var(--bot-accent-ink); }
+.tm-composer-grow {
+  display: grid; width: 100%; min-width: 0;
+}
+.tm-composer-grow::after,
+.tm-composer-grow > textarea {
+  grid-area: 1 / 1 / 2 / 2; font: inherit; font-size: var(--text-base); line-height: 1.5;
+  padding: 0; margin: 0; border: 0; min-height: 26px; max-height: 168px;
+  white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word;
+}
+.tm-composer-grow::after {
+  content: attr(data-replicated-value); visibility: hidden; pointer-events: none; overflow: hidden;
+}
 .tm-composer-box textarea {
   width: 100%; border: 0; background: transparent; resize: none;
   font-size: var(--text-base); line-height: 1.5; color: var(--ink); min-height: 26px; max-height: 168px;
+  overflow-y: auto;
 }
 .tm-composer-box textarea:focus { outline: none; }
 .tm-composer-box textarea::placeholder { color: var(--muted); }

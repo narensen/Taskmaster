@@ -956,9 +956,52 @@ fn probe_openrouter_usage(tracker: &UsageTracker) {
     }
 }
 
+/// Read at most the last `max_bytes` bytes of a UTF-8 log file (skipping a partial leading line).
+fn read_tail_text(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    if start > 0
+        && let Some(nl) = text.find('\n')
+    {
+        return Ok(text[nl + 1..].to_string());
+    }
+    Ok(text.into_owned())
+}
+
 /// Summarize aggregate tokens, spend, turns, top models, and rolling time windows (`5h`, `24h`,
 /// `7d`, `all`) across Coding Runs, Computer sessions, and persisted diagnostic session logs.
 pub fn summarize_activity(records: &Records, computer_sessions: &[ComputerSession]) -> Value {
+    let rows: Vec<crate::computer_team::SessionUsageRow> = computer_sessions
+        .iter()
+        .map(|s| crate::computer_team::SessionUsageRow {
+            id: s.id.clone(),
+            harness: s.harness.clone(),
+            model: s.model.clone(),
+            created_at: s.created_at,
+            input_tokens: s.input_tokens,
+            output_tokens: s.output_tokens,
+            cache_read_tokens: s.cache_read_tokens,
+            cache_write_tokens: s.cache_write_tokens,
+            cost_usd: s.cost_usd,
+        })
+        .collect();
+    summarize_activity_rows(records, &rows)
+}
+
+/// Lightweight variant of [`summarize_activity`] that takes [`crate::computer_team::SessionUsageRow`]
+/// projections instead of deep-cloning full `ComputerSession` structs.
+pub fn summarize_activity_rows(
+    records: &Records,
+    computer_sessions: &[crate::computer_team::SessionUsageRow],
+) -> Value {
     struct TurnSample<'a> {
         provider: &'a str,
         input: u64,
@@ -1149,9 +1192,10 @@ pub fn summarize_activity(records: &Records, computer_sessions: &[ComputerSessio
 
     // Also include persisted computer-logs.jsonl session rows not currently in memory so
     // providers like Antigravity/Grok show real turn counts & active models across restarts.
+    // Read only the tail (<= 512 KiB) instead of slurping multi-megabyte log files.
     if !cfg!(test)
         && let Some(log_path) = crate::computer_logs::log_path()
-        && let Ok(text) = std::fs::read_to_string(&log_path)
+        && let Ok(text) = read_tail_text(&log_path, 512 * 1024)
     {
         for line in text.lines().rev().take(1200) {
             if !line.contains("\"kind\":\"session\"") {

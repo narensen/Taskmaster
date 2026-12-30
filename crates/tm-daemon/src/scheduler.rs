@@ -89,6 +89,17 @@ struct CachedRoutines {
     items: Vec<ComputerRoutine>,
 }
 
+struct CachedSchedules {
+    stamp: Option<FileStamp>,
+    items: Vec<ScheduledRun>,
+}
+
+static SCHEDULES_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSchedules>>> = OnceLock::new();
+
+fn schedules_cache() -> &'static Mutex<HashMap<PathBuf, CachedSchedules>> {
+    SCHEDULES_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 static ROUTINES_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRoutines>>> = OnceLock::new();
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1116,7 +1127,14 @@ pub fn list(project: &Path) -> Vec<ScheduledRun> {
 }
 
 fn save_all_locked(project: &Path, items: &[ScheduledRun]) -> Result<()> {
-    write_json_atomic(&store_path(project), &items)
+    let path = store_path(project);
+    write_json_atomic(&path, &items)?;
+    let stamp = file_stamp(&path);
+    schedules_cache()
+        .lock()
+        .unwrap()
+        .insert(path, CachedSchedules { stamp, items: items.to_vec() });
+    Ok(())
 }
 
 pub fn upsert(project: &Path, mut item: ScheduledRun) -> Result<ScheduledRun> {
@@ -1294,10 +1312,30 @@ pub fn claim_due_schedules(project: &Path, now: &WallClock) -> Vec<ScheduledRun>
     let due = {
         let _g = sched_lock().lock().unwrap();
         let path = store_path(project);
-        let Ok(bytes) = crate::log::read_private(&path) else {
+        let stamp = file_stamp(&path);
+        let Some(stamp) = stamp else {
+            schedules_cache().lock().unwrap().remove(&path);
             return Vec::new();
         };
-        let mut items: Vec<ScheduledRun> = serde_json::from_slice(&bytes).unwrap_or_default();
+        let mut items: Vec<ScheduledRun> = {
+            let cache = schedules_cache().lock().unwrap();
+            if let Some(hit) = cache.get(&path)
+                && hit.stamp == Some(stamp)
+            {
+                hit.items.clone()
+            } else {
+                drop(cache);
+                let Ok(bytes) = crate::log::read_private(&path) else {
+                    return Vec::new();
+                };
+                let parsed: Vec<ScheduledRun> = serde_json::from_slice(&bytes).unwrap_or_default();
+                schedules_cache().lock().unwrap().insert(
+                    path.clone(),
+                    CachedSchedules { stamp: Some(stamp), items: parsed.clone() },
+                );
+                parsed
+            }
+        };
         let slot_min = (now.unix_secs / 60) as i64;
         let mut due = Vec::new();
         let mut dirty = false;

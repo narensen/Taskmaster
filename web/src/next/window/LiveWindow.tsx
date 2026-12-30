@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { CornerDownLeft, Hand, X } from "lucide-react";
 import type { ComputerSession } from "../../api";
 import { store, useStore } from "../store/clientStore";
@@ -7,7 +7,7 @@ import type { ScreenFrame } from "../store/types";
 import { FramePresenter, LiveScreenClient } from "./screenStream";
 import "./window.css";
 
-export function LiveWindow({
+export const LiveWindow = memo(function LiveWindow({
   botId,
   session,
   frame,
@@ -29,8 +29,18 @@ export function LiveWindow({
   const imgRef = useRef<HTMLImageElement>(null);
   const clientRef = useRef<LiveScreenClient | null>(null);
   const presenterRef = useRef<FramePresenter | null>(null);
+  const clickMarkTimerRef = useRef<number | null>(null);
   const initialFrameRef = useRef(frame);
   initialFrameRef.current = frame;
+
+  useEffect(() => {
+    return () => {
+      if (clickMarkTimerRef.current !== null) {
+        window.clearTimeout(clickMarkTimerRef.current);
+        clickMarkTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Stream frames directly onto the <img> via Blob + Object URL + Image.decode() off the hot path.
   // Zero store writes and zero RoomView/LiveWindow re-renders per frame.
@@ -65,8 +75,19 @@ export function LiveWindow({
     };
   }, [session.id]);
 
-  // Newest first, at most eight lines, rebuilt only when the session itself changes.
-  const steps = useMemo(() => collectPlainSteps(session).slice(-8).reverse(), [session]);
+  // Newest first, at most eight lines, rebuilt only when steps or milestones references change.
+  const sessionSteps = session.steps;
+  const sessionMilestones = session.job?.milestones;
+  const steps = useMemo(
+    () =>
+      collectPlainSteps({
+        steps: sessionSteps,
+        job: sessionMilestones ? { milestones: sessionMilestones } : undefined,
+      } as ComputerSession)
+        .slice(-8)
+        .reverse(),
+    [sessionSteps, sessionMilestones],
+  );
 
   const runAction = (body: Record<string, unknown>) => {
     const actionToken = clientRef.current?.beginAction();
@@ -92,7 +113,11 @@ export function LiveWindow({
     const px = ((e.clientX - rect.left) / rect.width) * 100;
     const py = ((e.clientY - rect.top) / rect.height) * 100;
     setClickMark({ x: px, y: py });
-    window.setTimeout(() => setClickMark(null), 500);
+    if (clickMarkTimerRef.current !== null) window.clearTimeout(clickMarkTimerRef.current);
+    clickMarkTimerRef.current = window.setTimeout(() => {
+      clickMarkTimerRef.current = null;
+      setClickMark(null);
+    }, 500);
     const nx = Math.max(0, Math.min(999, Math.round((px / 100) * 1000)));
     const ny = Math.max(0, Math.min(999, Math.round((py / 100) * 1000)));
     runAction({
@@ -222,4 +247,4 @@ export function LiveWindow({
       )}
     </aside>
   );
-}
+});

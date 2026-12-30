@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const HELPER_SCRIPT: &str = r#"
-import dbus, json, os, shutil, subprocess, sys, time, uuid
+import dbus, json, os, shutil, subprocess, sys, threading, time, uuid
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
@@ -259,27 +259,66 @@ def open_pipewire_fd(session_path):
 
 class PipeWireGrabber:
     """Persistent GStreamer PipeWire appsink for ~2ms damage-driven silent screen grabs."""
+    IDLE_PAUSE_SECS = 15.0
+
     def __init__(self):
+        self._lock = threading.RLock()
         self.pipeline = None
         self.sink = None
         self.session_path = None
         self.node_id = None
         self.last_sample = None
+        self._paused = False
+        self._last_grab = 0.0
+        self._idle_timer = None
 
-    def stop(self):
-        self.last_sample = None
-        self.sink = None
-        if self.pipeline is not None:
+    def _cancel_idle_timer(self):
+        timer = self._idle_timer
+        self._idle_timer = None
+        if timer is not None:
             try:
-                # Without this import the stop failed silently, and letting go of a running pipeline
-                # crashed the helper on every reconnect.
-                from gi.repository import Gst
-                self.pipeline.set_state(Gst.State.NULL)
+                timer.cancel()
             except Exception:
                 pass
-            self.pipeline = None
-        self.session_path = None
-        self.node_id = None
+
+    def _arm_idle_timer(self):
+        self._cancel_idle_timer()
+        timer = threading.Timer(self.IDLE_PAUSE_SECS, self._pause_if_idle)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _pause_if_idle(self):
+        with self._lock:
+            if self.pipeline is None or self._paused:
+                return
+            if (time.monotonic() - self._last_grab) < (self.IDLE_PAUSE_SECS - 0.5):
+                return
+            try:
+                from gi.repository import Gst
+                self.pipeline.set_state(Gst.State.PAUSED)
+                self._paused = True
+                self.last_sample = None
+            except Exception:
+                pass
+
+    def stop(self):
+        with self._lock:
+            self._cancel_idle_timer()
+            self._paused = False
+            self.last_sample = None
+            self.sink = None
+            if self.pipeline is not None:
+                try:
+                    # Without this import the stop failed silently, and letting go of a running pipeline
+                    # crashed the helper on every reconnect.
+                    from gi.repository import Gst
+                    self.pipeline.set_state(Gst.State.NULL)
+                except Exception:
+                    pass
+                self.pipeline = None
+            self.session_path = None
+            self.node_id = None
 
     def _ensure(self, sess_path, node_id):
         from gi.repository import Gst
@@ -294,7 +333,18 @@ class PipeWireGrabber:
             if bus_g and bus_g.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS):
                 self.stop()
             else:
-                return False
+                if self._paused:
+                    ret = self.pipeline.set_state(Gst.State.PLAYING)
+                    if ret == Gst.StateChangeReturn.FAILURE:
+                        self.stop()
+                    else:
+                        self._paused = False
+                        first = self.sink.emit('try-pull-sample', 2 * Gst.SECOND)
+                        if first is not None:
+                            self.last_sample = first
+                        return True
+                else:
+                    return False
         self.stop()
         fd = open_pipewire_fd(sess_path)
         pipeline = Gst.Pipeline.new('tm-persistent-pw')
@@ -335,6 +385,7 @@ class PipeWireGrabber:
         self.sink = sink
         self.session_path = sess_s
         self.node_id = nid
+        self._paused = False
         first = sink.emit('try-pull-sample', 3 * Gst.SECOND)
         if first is not None:
             self.last_sample = first
@@ -343,40 +394,44 @@ class PipeWireGrabber:
     def grab(self, sess_path, node_id, out_path, fmt='ppm', wait_ms=0):
         from gi.repository import Gst
         from PIL import Image
-        was_new = self._ensure(sess_path, node_id)
-        pulled = None
-        for _ in range(4):
-            s = self.sink.emit('try-pull-sample', 0)
-            if s is None:
-                break
-            pulled = s
-        if pulled is None and not was_new and wait_ms > 0:
-            pulled = self.sink.emit('try-pull-sample', int(wait_ms) * Gst.MSECOND)
-        if pulled is not None:
-            self.last_sample = pulled
-        sample = pulled or self.last_sample or self.sink.get_property('last-sample')
-        if sample is None:
-            raise RuntimeError('no PipeWire sample available')
-        caps = sample.get_caps()
-        st = caps.get_structure(0) if caps else None
-        w = int(st.get_value('width')) if st else 0
-        h = int(st.get_value('height')) if st else 0
-        buf = sample.get_buffer()
-        if not buf or w <= 0 or h <= 0:
-            raise RuntimeError('invalid PipeWire sample buffer')
-        ok, mapinfo = buf.map(Gst.MapFlags.READ)
-        if not ok:
-            raise RuntimeError('failed to map PipeWire buffer')
-        try:
-            stride = max(w * 4, len(mapinfo.data) // h)
-            img = Image.frombuffer('RGB', (w, h), mapinfo.data, 'raw', 'BGRX', stride, 1)
-            if fmt == 'ppm':
-                img.save(out_path, format='PPM')
-            else:
-                img.save(out_path, format='PNG', compress_level=1)
-        finally:
-            buf.unmap(mapinfo)
-        return w, h
+        with self._lock:
+            self._cancel_idle_timer()
+            was_new = self._ensure(sess_path, node_id)
+            pulled = None
+            for _ in range(4):
+                s = self.sink.emit('try-pull-sample', 0)
+                if s is None:
+                    break
+                pulled = s
+            if pulled is None and not was_new and wait_ms > 0:
+                pulled = self.sink.emit('try-pull-sample', int(wait_ms) * Gst.MSECOND)
+            if pulled is not None:
+                self.last_sample = pulled
+            sample = pulled or self.last_sample or self.sink.get_property('last-sample')
+            if sample is None:
+                raise RuntimeError('no PipeWire sample available')
+            caps = sample.get_caps()
+            st = caps.get_structure(0) if caps else None
+            w = int(st.get_value('width')) if st else 0
+            h = int(st.get_value('height')) if st else 0
+            buf = sample.get_buffer()
+            if not buf or w <= 0 or h <= 0:
+                raise RuntimeError('invalid PipeWire sample buffer')
+            ok, mapinfo = buf.map(Gst.MapFlags.READ)
+            if not ok:
+                raise RuntimeError('failed to map PipeWire buffer')
+            try:
+                stride = max(w * 4, len(mapinfo.data) // h)
+                img = Image.frombuffer('RGB', (w, h), mapinfo.data, 'raw', 'BGRX', stride, 1)
+                if fmt == 'ppm':
+                    img.save(out_path, format='PPM')
+                else:
+                    img.save(out_path, format='PNG', compress_level=1)
+            finally:
+                buf.unmap(mapinfo)
+            self._last_grab = time.monotonic()
+            self._arm_idle_timer()
+            return w, h
 
 _pw_grabber = PipeWireGrabber()
 _pw_action_ts = 0.0

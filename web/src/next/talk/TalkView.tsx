@@ -444,7 +444,7 @@ export default function TalkView({ bot, botId, botName, onClose }: { bot: Bot | 
       <div className="tm-talk-ground">
         <WorldStage botId={botId} mode="talk" mood={mood} onWorld={onWorld} />
         <button type="button" className="tm-talk-bot" onClick={tap} aria-label={line}>
-          <BotMark bot={bot} state={mood} size={220} markRef={markRef} mouthRef={mouthRef} />
+          {!live && <BotMark bot={bot} state={mood} size={220} markRef={markRef} mouthRef={mouthRef} />}
         </button>
         {!live && <svg className="tm-talk-line" viewBox="0 0 1000 80" preserveAspectRatio="none" aria-hidden>
           <path ref={wave} d={FLAT} vectorEffect="non-scaling-stroke" />

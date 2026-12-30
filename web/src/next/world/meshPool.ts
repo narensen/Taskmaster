@@ -11,19 +11,44 @@ import { LIGHT } from "./quality";
  */
 
 /** One for each kind, so an island and the bot on it are built side by side. */
+const WORKER_IDLE_MS = 15_000;
 const workers = new Map<MeshWorkerRequest["kind"], Worker>();
+const activeCounts = new Map<MeshWorkerRequest["kind"], number>();
+const idleTimers = new Map<MeshWorkerRequest["kind"], number>();
 // The phone app is one page with no files beside it (`tmHost` is set there), so it has no worker to load.
 let workerBroken = "tmHost" in globalThis;
 let blueprintWorkerBroken = false;
 let nextReqId = 1;
 
-const pending = new Map<number, { resolve: (v: unknown) => void; reject: (err: unknown) => void }>();
+const pending = new Map<number, { kind: MeshWorkerRequest["kind"]; resolve: (v: unknown) => void; reject: (err: unknown) => void }>();
 const inflightIslands = new Map<string, Promise<Built>>();
 const inflightBlueprints = new Map<BotShape, Promise<void>>();
 
 /** Whether an island can be built without holding up the page. */
 export function buildsAside(): boolean {
   return !workerBroken && typeof Worker !== "undefined";
+}
+
+function clearIdleTimer(kind: MeshWorkerRequest["kind"]) {
+  const timer = idleTimers.get(kind);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    idleTimers.delete(kind);
+  }
+}
+
+function scheduleIdleTerminate(kind: MeshWorkerRequest["kind"]) {
+  clearIdleTimer(kind);
+  const timer = setTimeout(() => {
+    idleTimers.delete(kind);
+    if ((activeCounts.get(kind) ?? 0) > 0) return;
+    const w = workers.get(kind);
+    if (w) {
+      w.terminate();
+      workers.delete(kind);
+    }
+  }, WORKER_IDLE_MS) as unknown as number;
+  idleTimers.set(kind, timer);
 }
 
 function getWorker(kind: MeshWorkerRequest["kind"]): Worker | null {
@@ -37,13 +62,18 @@ function getWorker(kind: MeshWorkerRequest["kind"]): Worker | null {
       const slot = pending.get(msg.reqId);
       if (!slot) return;
       pending.delete(msg.reqId);
+      const nextCount = Math.max(0, (activeCounts.get(slot.kind) ?? 1) - 1);
+      activeCounts.set(slot.kind, nextCount);
+      if (nextCount === 0) scheduleIdleTerminate(slot.kind);
       if (msg.ok) slot.resolve(msg.data);
       else slot.reject(new Error(msg.error));
     };
     w.onerror = (err) => {
       workerBroken = true;
+      for (const k of idleTimers.keys()) clearIdleTimer(k);
       for (const each of workers.values()) each.terminate();
       workers.clear();
+      activeCounts.clear();
       for (const slot of pending.values()) slot.reject(err);
       pending.clear();
     };
@@ -58,8 +88,11 @@ function getWorker(kind: MeshWorkerRequest["kind"]): Worker | null {
 function send<T>(req: MeshWorkerRequest): Promise<T> {
   const w = getWorker(req.kind);
   if (!w) return Promise.reject(new Error("worker unavailable"));
+  clearIdleTimer(req.kind);
+  activeCounts.set(req.kind, (activeCounts.get(req.kind) ?? 0) + 1);
   return new Promise<T>((resolve, reject) => {
     pending.set(req.reqId, {
+      kind: req.kind,
       resolve: (v) => resolve(v as T),
       reject,
     });

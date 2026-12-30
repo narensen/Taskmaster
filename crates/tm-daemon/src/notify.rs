@@ -589,12 +589,43 @@ fn inbox_path() -> Option<PathBuf> {
     }
 }
 
+static INBOX_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+type InboxCacheEntry = (PathBuf, Option<(u64, u128)>, Vec<InboxNotification>);
+static INBOX_CACHE: OnceLock<Mutex<Option<InboxCacheEntry>>> = OnceLock::new();
+
+fn inbox_file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+/// Monotonic revision bumped on every inbox mutation, for cheap ETag / cache validation.
+pub fn inbox_rev() -> u64 {
+    INBOX_REV.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn load_inbox_locked(path: Option<&Path>) -> Vec<InboxNotification> {
     if let Some(p) = path {
-        crate::log::read_private(p)
+        let stamp = inbox_file_stamp(p);
+        let cache = INBOX_CACHE.get_or_init(|| Mutex::new(None));
+        if let Some((ref cp, cstamp, ref items)) = *cache.lock().unwrap()
+            && cp == p
+            && cstamp == stamp
+        {
+            return items.clone();
+        }
+        let items: Vec<InboxNotification> = crate::log::read_private(p)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        *cache.lock().unwrap() = Some((p.to_path_buf(), stamp, items.clone()));
+        items
     } else {
         memory_inbox().lock().unwrap().clone()
     }
@@ -603,9 +634,13 @@ fn load_inbox_locked(path: Option<&Path>) -> Vec<InboxNotification> {
 fn save_inbox_locked(path: Option<&Path>, items: &[InboxNotification]) {
     if let Some(p) = path {
         let _ = crate::log::write_private_json(p, &items);
+        let stamp = inbox_file_stamp(p);
+        let cache = INBOX_CACHE.get_or_init(|| Mutex::new(None));
+        *cache.lock().unwrap() = Some((p.to_path_buf(), stamp, items.to_vec()));
     } else {
         *memory_inbox().lock().unwrap() = items.to_vec();
     }
+    INBOX_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 pub fn push_inbox(kind: &str, title: &str, detail: &str, route: Option<&str>) {

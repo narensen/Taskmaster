@@ -11,6 +11,7 @@ import { Cloud, useMusing } from "../room/ThoughtCloud";
 import { humanizeStep } from "../store/humanize";
 import { stepWord } from "../store/thoughtLine";
 import type { Label, World, WorldMode } from "./engine";
+import { kickPortraits } from "./portraits";
 import { subscribeWorld, worldFailed, worldRuns } from "./support";
 import "./world.css";
 
@@ -77,8 +78,14 @@ const Mull = memo(function Mull({ id, world }: { id: string; world: World }) {
   }, [id]));
   const musing = useMusing(!word);
   useEffect(() => {
+    let lastX = Number.NaN;
+    let lastY = Number.NaN;
     world.setHead((x, y) => {
-      if (spot.current) spot.current.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
+      if (!spot.current) return;
+      if (Math.abs(x - lastX) < 0.5 && Math.abs(y - lastY) < 0.5) return;
+      lastX = x;
+      lastY = y;
+      spot.current.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
     });
     return () => world.setHead(null);
   }, [world]);
@@ -160,6 +167,7 @@ export const WorldStage = memo(function WorldStage({
       mine.attach(el);
       setWorld(mine);
       onWorld?.(mine);
+      kickPortraits();
     };
     if (loaded) take(loaded);
     else {
@@ -217,10 +225,20 @@ export const WorldStage = memo(function WorldStage({
   }, []);
   useEffect(() => {
     if (!world || mode !== "overview") return;
+    const prevPos = new Map<string, { x: number; y: number }>();
     world.setLabels((list: Label[]) => {
       for (const l of list) {
         const el = labels.current.get(l.id);
-        if (el) el.style.transform = `translate(${l.x.toFixed(1)}px, ${l.y.toFixed(1)}px) translateX(-50%)`;
+        if (!el) continue;
+        const prev = prevPos.get(l.id);
+        if (prev && Math.abs(l.x - prev.x) < 0.5 && Math.abs(l.y - prev.y) < 0.5) continue;
+        if (prev) {
+          prev.x = l.x;
+          prev.y = l.y;
+        } else {
+          prevPos.set(l.id, { x: l.x, y: l.y });
+        }
+        el.style.transform = `translate(${l.x.toFixed(1)}px, ${l.y.toFixed(1)}px) translateX(-50%)`;
       }
     });
     return () => world.setLabels(null);

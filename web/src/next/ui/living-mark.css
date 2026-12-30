@@ -19,4 +19,5 @@
 .tm-rail-bot:hover .tm-living > .is-rest:not(.is-solid) { animation: tm-bot-hop 3.2s var(--ease-out) 1; }
 
 :root[data-tm-hidden="true"] .tm-reel img,
-:root[data-talk-open="true"] .tm-reel img { animation-play-state: paused !important; }
+:root[data-talk-open="true"] .tm-reel img,
+.tm-living.is-offscreen .tm-reel img { animation-play-state: paused !important; }

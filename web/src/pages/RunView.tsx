@@ -530,12 +530,35 @@ export function RunView({ id }: { id: string }) {
   const [feedbackItems, setFeedbackItems] = useState<FeedbackContextItem[]>(() => readRunDraft(id).feedback);
   const [feedbackChecks, setFeedbackChecks] = useState<FeedbackCheckItem[]>([]);
   const [availableFeedbackWorkers, setAvailableFeedbackWorkers] = useState<string[]>([]);
-  const [draftText, setDraftText] = useState<string>(() => readRunDraft(id).text);
-  const draftTextRef = useRef<string>(draftText);
-  draftTextRef.current = draftText;
+  const draftTextRef = useRef<string>(readRunDraft(id).text);
   const composerChipsRef = useRef<Chip[]>([]);
   const composerAttachmentsRef = useRef<Chip[]>([]);
   const [draftClientId, setDraftClientId] = useState<string>(() => readRunDraft(id).clientId);
+  const feedbackItemsRef = useRef<FeedbackContextItem[]>(feedbackItems);
+  feedbackItemsRef.current = feedbackItems;
+  const draftClientIdRef = useRef<string>(draftClientId);
+  draftClientIdRef.current = draftClientId;
+  const draftSaveTimerRef = useRef<number | null>(null);
+  const cancelDraftPersist = useCallback(() => {
+    if (draftSaveTimerRef.current !== null) {
+      window.clearTimeout(draftSaveTimerRef.current);
+      draftSaveTimerRef.current = null;
+    }
+  }, []);
+  const scheduleDraftPersist = useCallback(
+    (runId: string) => {
+      cancelDraftPersist();
+      draftSaveTimerRef.current = window.setTimeout(() => {
+        draftSaveTimerRef.current = null;
+        writeRunDraft(runId, {
+          text: draftTextRef.current,
+          feedback: feedbackItemsRef.current,
+          clientId: draftClientIdRef.current,
+        });
+      }, 300);
+    },
+    [cancelDraftPersist],
+  );
   const [sendingNote, setSendingNote] = useState(false);
   const [terminalWorker, setTerminalWorker] = useState<string | null>(null);
   const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
@@ -582,12 +605,33 @@ export function RunView({ id }: { id: string }) {
     return () => window.clearInterval(timer);
   }, [loadElicitations, detail?.phase, detail?.active, elicitations.length]);
 
+  // Flush any pending debounced draft text before switching runs, reloading, or unmounting.
+  useEffect(() => {
+    const flushPendingDraft = () => {
+      if (draftSaveTimerRef.current !== null) {
+        window.clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+        writeRunDraft(id, {
+          text: draftTextRef.current,
+          feedback: feedbackItemsRef.current,
+          clientId: draftClientIdRef.current,
+        });
+      }
+    };
+    window.addEventListener("beforeunload", flushPendingDraft);
+    window.addEventListener("pagehide", flushPendingDraft);
+    return () => {
+      window.removeEventListener("beforeunload", flushPendingDraft);
+      window.removeEventListener("pagehide", flushPendingDraft);
+      flushPendingDraft();
+    };
+  }, [id]);
+
   // Restore persisted draft (text + feedback chips + idempotency clientId) on run switch/reload.
   const restoredDraftRunRef = useRef<string | null>(null);
   useEffect(() => {
     const saved = readRunDraft(id);
     setFeedbackItems(saved.feedback);
-    setDraftText(saved.text);
     draftTextRef.current = saved.text;
     composerChipsRef.current = [];
     composerAttachmentsRef.current = [];
@@ -658,8 +702,9 @@ export function RunView({ id }: { id: string }) {
   }, [id, detail, narrow]);
 
   useEffect(() => {
-    writeRunDraft(id, { text: draftText, feedback: feedbackItems, clientId: draftClientId });
-  }, [id, draftText, feedbackItems, draftClientId]);
+    cancelDraftPersist();
+    writeRunDraft(id, { text: draftTextRef.current, feedback: feedbackItems, clientId: draftClientId });
+  }, [id, feedbackItems, draftClientId, cancelDraftPersist]);
 
   // Check owner routing, ambiguity, and stale diff anchors whenever attached feedback changes.
   useEffect(() => {
@@ -840,7 +885,7 @@ export function RunView({ id }: { id: string }) {
   const current = turns[turns.length - 1]!;
   const turnLedger = useMemo(() => (current.at ? ledgerEntries.filter((e) => e.at >= current.at!) : ledgerEntries), [ledgerEntries, current.at]);
   const list = useSurfaces(detail, shown, turnLedger, data.entriesVersion, current.start);
-  const allSurfaces = useMemo(() => {
+  const pastSurfaces = useMemo(() => {
     const byId = new Map<string, Surface>();
     if (detail) {
       for (let i = 0; i < turns.length - 1; i++) {
@@ -851,9 +896,15 @@ export function RunView({ id }: { id: string }) {
         }
       }
     }
+    return byId;
+  }, [detail, turns, shown, ledgerEntries]);
+
+  const allSurfaces = useMemo(() => {
+    if (pastSurfaces.size === 0) return list;
+    const byId = new Map<string, Surface>(pastSurfaces);
     for (const s of list) byId.set(s.id, s);
     return [...byId.values()];
-  }, [detail, turns, shown, ledgerEntries, list]);
+  }, [pastSurfaces, list]);
 
   // Raise Agents badge when a new subagent appears; never reopen a dismissed inspector or steal focus.
   useEffect(() => {
@@ -1435,8 +1486,9 @@ export function RunView({ id }: { id: string }) {
       try {
         await api.reviewRun(id, text);
         composer.current?.clear();
-        setDraftText("");
+        cancelDraftPersist();
         draftTextRef.current = "";
+        writeRunDraft(id, { text: "", feedback: feedbackItemsRef.current, clientId: draftClientIdRef.current });
         composerChipsRef.current = [];
         composerAttachmentsRef.current = [];
         setReviewStarted((n) => n + 1);
@@ -1503,7 +1555,7 @@ export function RunView({ id }: { id: string }) {
       setFeedbackItems([]);
       setFeedbackChecks([]);
       setStagedFiles([]);
-      setDraftText("");
+      cancelDraftPersist();
       draftTextRef.current = "";
       composerChipsRef.current = [];
       composerAttachmentsRef.current = [];
@@ -1616,7 +1668,7 @@ export function RunView({ id }: { id: string }) {
       reveal={revealTurn?.n === turn.n ? revealTurn.agent : null}
       entries={shown} detail={detail} ledger={ledgerEntries}
       onEditFromHere={handleEditFromHere} onForkFromHere={handleForkFromHere}
-      onOpenTurnDiff={(n) => openTurnDiff(n)} />;
+      onOpenTurnDiff={openTurnDiff} />;
   };
 
   const terminalStack = (
@@ -2545,10 +2597,13 @@ export function RunView({ id }: { id: string }) {
           agents={["master", "workers", "reviewer", "verifier", ...pages.map((p) => `worker:${p}`)]}
           suggestion={settled ? detail.suggestion?.text : undefined}
           onChange={(m) => {
-            setDraftText(m.text);
+            const prev = draftTextRef.current;
             draftTextRef.current = m.text;
             composerChipsRef.current = m.chips;
             composerAttachmentsRef.current = m.attachments;
+            if (m.text !== prev) {
+              scheduleDraftPersist(id);
+            }
           }}
           placeholder={
             settled

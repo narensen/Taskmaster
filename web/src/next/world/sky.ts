@@ -51,6 +51,7 @@ export function duskPaper(accent: string): string {
   return night(0.252, 0.044 * Math.min(1, c / 0.12), h);
 }
 
+const MAX_CACHE = 64;
 const cache = new Map<string, Sky>();
 
 export function skyFor(accent: string, theme: "light" | "dark"): Sky {
@@ -63,6 +64,10 @@ export function skyFor(accent: string, theme: "light" | "dark"): Sky {
     theme === "light"
       ? { top: fromLch(0.875, 0.062 * k, h), low: fromLch(0.945, 0.034 * k, h), paper: fromLch(0.988, 0.006 * k, h) }
       : { top: night(0.17, 0.034 * k, h), low: night(0.312, 0.06 * k, h), paper: fromLch(0.205, 0.012 * k, h) };
+  if (cache.size >= MAX_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
   cache.set(key, sky);
   return sky;
 }

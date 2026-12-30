@@ -7,7 +7,13 @@
 .tm-ed-day { margin-bottom: 28px; }
 .tm-ed-day h2 { margin: 0 0 6px; font-size: var(--text-sm); font-weight: 600; color: var(--muted); }
 .tm-ed-day ul, .tm-ed-recipes, .tm-ed-files, .tm-ed-commands { margin: 0; padding: 0; list-style: none; }
-.tm-ed-job { border-bottom: 1px solid var(--rule); }
+.tm-ed-job {
+  margin-inline: -4px;
+  padding-inline: 4px;
+  border-bottom: 1px solid var(--rule);
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 72px;
+}
 .tm-ed-job-head { display: flex; align-items: center; gap: 10px; }
 .tm-ed-job-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 13px 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
 .tm-ed-job-words { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  canOneClickInstall,
   isChatOnlyModel,
   isLocalEngine,
   nextModelForEngineChange,
@@ -108,4 +109,114 @@ test("partitionEngines puts reachable local servers in installed and unreachable
   assert.equal(isLocalEngine(installed[0].id), true);
   assert.deepEqual(notInstalled.map((e) => e.id), ["vllm"]);
   assert.equal(notInstalled[0].catalog?.install, "vllm serve <model> --port 8000");
+});
+
+test("canOneClickInstall checks supported engines and respects explicit status.can_install", () => {
+  for (const id of ["claude", "codex", "grok", "agy", "opencode", "ollama"]) {
+    assert.equal(canOneClickInstall({ id }), true, `expected ${id} to support one-click install`);
+  }
+  for (const id of ["openrouter", "lmstudio", "vllm"]) {
+    assert.equal(canOneClickInstall({ id }), false, `expected ${id} not to support one-click install`);
+  }
+  assert.equal(
+    canOneClickInstall({
+      id: "vllm",
+      status: {
+        id: "vllm",
+        name: "vLLM",
+        installed: false,
+        path: null,
+        version: null,
+        signed_in: null,
+        account: null,
+        latest: null,
+        update_available: null,
+        can_install: true,
+        missing_runtimes: [],
+        notes: [],
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    canOneClickInstall({
+      id: "claude",
+      status: {
+        id: "claude",
+        name: "Claude Code",
+        installed: false,
+        path: null,
+        version: null,
+        signed_in: null,
+        account: null,
+        latest: null,
+        update_available: null,
+        can_install: false,
+        missing_runtimes: [],
+        notes: [],
+      },
+    }),
+    false,
+  );
+});
+
+test("partitionEngines attaches canInstall and activeJob on missing engines", () => {
+  const runningJob = {
+    id: "job-grok-1",
+    kind: "provider",
+    target: "grok",
+    action: "install",
+    state: "running",
+    steps: [{ label: "Download Grok Build", command: "curl ...", state: "running" }],
+    output: "Downloading...",
+    prompt: { url: null, code: null },
+    accepts_input: false,
+    exit_code: null,
+    error: null,
+    started: "2026-12-30T00:00:00Z",
+    finished: null,
+  };
+
+  const { installed, notInstalled } = partitionEngines(
+    [
+      {
+        id: "grok",
+        name: "Grok Build",
+        installed: false,
+        path: null,
+        version: null,
+        signed_in: null,
+        account: null,
+        latest: null,
+        update_available: null,
+        missing_runtimes: [],
+        notes: [],
+      },
+      {
+        id: "lmstudio",
+        name: "LM Studio",
+        installed: false,
+        path: null,
+        version: null,
+        signed_in: null,
+        account: null,
+        latest: null,
+        update_available: null,
+        missing_runtimes: [],
+        notes: [],
+      },
+    ],
+    [],
+    [],
+    [runningJob],
+    (id) => id,
+  );
+
+  assert.equal(installed.length, 0);
+  const grok = notInstalled.find((e) => e.id === "grok");
+  const lmstudio = notInstalled.find((e) => e.id === "lmstudio");
+  assert.equal(grok?.canInstall, true);
+  assert.equal(grok?.activeJob?.id, "job-grok-1");
+  assert.equal(lmstudio?.canInstall, false);
+  assert.equal(lmstudio?.activeJob, undefined);
 });

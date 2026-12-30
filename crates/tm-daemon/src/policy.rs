@@ -5,7 +5,9 @@
 //! denied file globs, fetch allow/deny lists, USD spend caps, cross-family review requirements,
 //! and custom redaction literals.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Context;
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -134,9 +136,17 @@ impl Policy {
     }
 }
 
-fn first_matching_glob(globs: &[String], path: &str) -> Option<String> {
-    if globs.is_empty() {
-        return None;
+struct CompiledGlobSet {
+    set: GlobSet,
+    valid: Vec<String>,
+}
+
+static GLOBSET_CACHE: OnceLock<Mutex<HashMap<Vec<String>, Arc<CompiledGlobSet>>>> = OnceLock::new();
+
+fn cached_glob_set(globs: &[String]) -> Option<Arc<CompiledGlobSet>> {
+    let cache = GLOBSET_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache.lock().unwrap().get(globs).cloned() {
+        return Some(existing);
     }
     let mut builder = GlobSetBuilder::new();
     let mut valid = Vec::new();
@@ -146,9 +156,23 @@ fn first_matching_glob(globs: &[String], path: &str) -> Option<String> {
             valid.push(g.clone());
         }
     }
-    let set: GlobSet = builder.build().ok()?;
-    let idx = set.matches(path).into_iter().next()?;
-    valid.get(idx).cloned()
+    let set = builder.build().ok()?;
+    let compiled = Arc::new(CompiledGlobSet { set, valid });
+    let mut guard = cache.lock().unwrap();
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(globs.to_vec(), Arc::clone(&compiled));
+    Some(compiled)
+}
+
+fn first_matching_glob(globs: &[String], path: &str) -> Option<String> {
+    if globs.is_empty() {
+        return None;
+    }
+    let compiled = cached_glob_set(globs)?;
+    let idx = compiled.set.matches(path).into_iter().next()?;
+    compiled.valid.get(idx).cloned()
 }
 
 /// Minimal, dependency-free TOML parser for `taskmaster.policy.toml` supporting flat keys,

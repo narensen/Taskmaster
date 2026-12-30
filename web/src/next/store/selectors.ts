@@ -65,7 +65,15 @@ function sameNeedItem(a: NeedItem, b: NeedItem): boolean {
   return false;
 }
 
+const stateNeedsVersion = new WeakMap<StoreState, number>();
+
+/** Stamp a store state with a needsVersion that only increments when sessions/cards/status/handoff/limit change. */
+export function markNeedsVersion(state: StoreState, version: number): void {
+  stateNeedsVersion.set(state, version);
+}
+
 let cachedNeedsInputs: {
+  needsVersion: number | undefined;
   sessions: StoreState["sessions"];
   sessionDetails: StoreState["sessionDetails"];
   inboxCards: StoreState["inboxCards"];
@@ -75,19 +83,27 @@ let cachedNeedsInputs: {
 
 /**
  * Single source of truth for all open asks across bots.
- * Memoized by input references and reconciled by item key so React 19 `useSyncExternalStore`
- * keeps the same array reference whenever open asks did not change.
- * Frequency x cardinality: store updates that touch sessions/details/cards x total sessions + cards.
+ * Memoized by needsVersion (so routine streaming steps/activity updates stay O(1) cached)
+ * with reference fallback for synthetic test states, and reconciled by item key so React 19
+ * `useSyncExternalStore` keeps the same array reference whenever open asks did not change.
+ * Frequency x cardinality: store updates that touch needs-relevant data x total sessions + cards.
  */
 export function selectNeeds(state: StoreState): NeedItem[] {
-  if (
-    cachedNeedsInputs &&
-    cachedNeedsInputs.sessions === state.sessions &&
-    cachedNeedsInputs.sessionDetails === state.sessionDetails &&
-    cachedNeedsInputs.inboxCards === state.inboxCards &&
-    cachedNeedsInputs.cardsByBot === state.cardsByBot
-  ) {
-    return cachedNeedsInputs.result;
+  const needsVersion = stateNeedsVersion.get(state);
+  if (cachedNeedsInputs) {
+    if (needsVersion !== undefined && cachedNeedsInputs.needsVersion === needsVersion) {
+      return cachedNeedsInputs.result;
+    }
+    if (
+      needsVersion === undefined &&
+      cachedNeedsInputs.needsVersion === undefined &&
+      cachedNeedsInputs.sessions === state.sessions &&
+      cachedNeedsInputs.sessionDetails === state.sessionDetails &&
+      cachedNeedsInputs.inboxCards === state.inboxCards &&
+      cachedNeedsInputs.cardsByBot === state.cardsByBot
+    ) {
+      return cachedNeedsInputs.result;
+    }
   }
   const items: NeedItem[] = [];
   const seen = new Set<string>();
@@ -154,6 +170,7 @@ export function selectNeeds(state: StoreState): NeedItem[] {
   const prevResult = cachedNeedsInputs?.result ?? EMPTY_NEEDS;
   const result = reconcileByKey(prevResult, items, (item) => item.key, sameNeedItem);
   cachedNeedsInputs = {
+    needsVersion,
     sessions: state.sessions,
     sessionDetails: state.sessionDetails,
     inboxCards: state.inboxCards,
@@ -377,46 +394,106 @@ export interface BotRailStatus {
   runningStartedAt: number | null;
 }
 
-const botRailStatusCache = new Map<string, BotRailStatus>();
+interface BotRailStatusEntry {
+  sessions: ComputerSessionSummary[];
+  routines: ComputerRoutine[];
+  needs: NeedItem[];
+  runningId: string | null;
+  runningStartedAt: number | null;
+  latestId: string | null;
+  latestStatus: string | null;
+  dayKey: number;
+  result: BotRailStatus;
+}
+
+const botRailStatusCache = new Map<string, BotRailStatusEntry>();
+let lastPrunedBots: Bot[] | null = null;
 
 /**
  * Stable per-bot status snapshot for one rail row.
- * Frequency x cardinality: store notifications x visible rail bots (~12); returns the same object when unchanged.
+ * Memoized by per-bot inputs before calling resolveNonRunningStatus / nextScheduledRoutine / formatNextTime.
+ * Frequency x cardinality: store notifications x visible rail bots (~12); O(1) on cache hits.
  */
 export function selectBotRailStatus(state: StoreState, botId: string): BotRailStatus {
+  if (state.bots !== lastPrunedBots && state.bots.length > 0) {
+    lastPrunedBots = state.bots;
+    const botMap = selectBotMap(state.bots);
+    for (const key of botRailStatusCache.keys()) {
+      if (key !== DEFAULT_BOT_ID && !botMap.has(key)) {
+        botRailStatusCache.delete(key);
+      }
+    }
+  }
+
   const id = normalizeBotId(botId);
   const botSessions = indexSessionsByBot(state.sessions).get(id) ?? EMPTY_SESSIONS;
   const running = botSessions.findLast((s) => (state.sessionDetails[s.id]?.status ?? s.status) === "running");
-
-  let nextState: BotMoodState;
-  let nextLine: string;
-  let runningStartedAt: number | null;
+  const prev = botRailStatusCache.get(id);
 
   if (running) {
-    nextState = "working";
-    nextLine = "";
-    runningStartedAt = running.created_at;
-  } else {
-    const botRoutines = indexRoutinesByBot(state.routines).get(id) ?? EMPTY_ROUTINES;
-    const botNeeds = selectNeedsByBot(state).get(id) ?? EMPTY_NEEDS;
-    const resolved = resolveNonRunningStatus(botSessions, botRoutines, botNeeds, state.sessionDetails);
-    nextState = resolved.state;
-    nextLine = resolved.line;
-    runningStartedAt = null;
+    if (prev && prev.runningId === running.id && prev.runningStartedAt === running.created_at) {
+      prev.sessions = botSessions;
+      return prev.result;
+    }
+    const result: BotRailStatus =
+      prev && prev.result.state === "working" && prev.result.line === "" && prev.result.runningStartedAt === running.created_at
+        ? prev.result
+        : { state: "working", line: "", runningStartedAt: running.created_at };
+    botRailStatusCache.set(id, {
+      sessions: botSessions,
+      routines: prev?.routines ?? EMPTY_ROUTINES,
+      needs: prev?.needs ?? EMPTY_NEEDS,
+      runningId: running.id,
+      runningStartedAt: running.created_at,
+      latestId: null,
+      latestStatus: null,
+      dayKey: 0,
+      result,
+    });
+    return result;
   }
 
-  const prev = botRailStatusCache.get(id);
+  const botRoutines = indexRoutinesByBot(state.routines).get(id) ?? EMPTY_ROUTINES;
+  const botNeeds = selectNeedsByBot(state).get(id) ?? EMPTY_NEEDS;
+  const latest = botSessions.findLast((s) => s.origin !== "checkin");
+  const latestId = latest?.id ?? null;
+  const latestStatus = latest ? (state.sessionDetails[latest.id]?.status ?? latest.status) : null;
+  const dayKey = Math.floor(Date.now() / 86_400_000);
+
   if (
     prev &&
-    prev.state === nextState &&
-    prev.line === nextLine &&
-    prev.runningStartedAt === runningStartedAt
+    prev.runningId === null &&
+    prev.sessions === botSessions &&
+    prev.routines === botRoutines &&
+    prev.needs === botNeeds &&
+    prev.latestId === latestId &&
+    prev.latestStatus === latestStatus &&
+    (prev.result.state !== "asleep" || prev.dayKey === dayKey)
   ) {
-    return prev;
+    return prev.result;
   }
-  const next: BotRailStatus = { state: nextState, line: nextLine, runningStartedAt };
-  botRailStatusCache.set(id, next);
-  return next;
+
+  const resolved = resolveNonRunningStatus(botSessions, botRoutines, botNeeds, state.sessionDetails);
+  const result: BotRailStatus =
+    prev &&
+    prev.result.state === resolved.state &&
+    prev.result.line === resolved.line &&
+    prev.result.runningStartedAt === null
+      ? prev.result
+      : { state: resolved.state, line: resolved.line, runningStartedAt: null };
+
+  botRailStatusCache.set(id, {
+    sessions: botSessions,
+    routines: botRoutines,
+    needs: botNeeds,
+    runningId: null,
+    runningStartedAt: null,
+    latestId,
+    latestStatus,
+    dayKey,
+    result,
+  });
+  return result;
 }
 
 /** Day line marks for one bot: finished work today (left) and upcoming promises with times (right). */

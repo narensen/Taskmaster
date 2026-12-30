@@ -242,16 +242,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [focused, setFocused] = useState(false);
   const historyAt = useRef<number | null>(null);
   const saved = useRef<Range | null>(null);
+  const inputHandledRef = useRef(false);
 
   const pages = useMemo(() => props.pages ?? [], [props.pages]);
   const agents = useMemo(() => props.agents ?? ["master", "worker", "mid", "reviewer", "verifier"], [props.agents]);
 
-  const sync = () => {
+  const sync = (): string => {
     const el = ref.current;
-    if (!el) return;
-    const blank = !el.textContent?.trim() && !el.querySelector("[data-chip]");
+    if (!el) return "";
+    const { text, chips } = serialize(el);
+    const trimmed = text.trim();
+    const blank = !trimmed && chips.length === 0;
     setEmpty(blank);
-    props.onChange?.(read());
+    props.onChange?.({ text: trimmed, chips, attachments });
+    return text;
   };
 
   const caretRange = (): Range | null => {
@@ -477,13 +481,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [popup?.mode, popup?.query, pages, agents]);
 
-  const detect = () => {
+  const detect = (wholeText?: string) => {
     const range = caretRange();
     if (!range || !ref.current) return setPopup(null);
     saved.current = range.cloneRange();
     const node = range.startContainer;
     const before = node.nodeType === Node.TEXT_NODE ? (node.textContent ?? "").slice(0, range.startOffset) : "";
-    const whole = serialize(ref.current).text;
+    const whole = wholeText ?? serialize(ref.current).text;
     const slash = /^\/([\w-]*)$/.exec(whole.trimStart());
     if (slash && before.endsWith(`/${slash[1]}`)) return setPopup({ mode: "/", query: slash[1]! });
     const m = /(?:^|[\s\u00a0(])([@#$])([\w./:-]*)$/.exec(before);
@@ -705,11 +709,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         data-empty={empty ? "true" : "false"}
         spellCheck
         onInput={() => {
-          sync();
-          detect();
+          inputHandledRef.current = true;
+          const whole = sync();
+          detect(whole);
           historyAt.current = null;
         }}
         onKeyUp={(e) => {
+          if (inputHandledRef.current) {
+            inputHandledRef.current = false;
+            return;
+          }
           if (!["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key)) detect();
         }}
         onClick={(e) => {

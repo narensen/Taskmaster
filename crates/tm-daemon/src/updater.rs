@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,94 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_REPO: &str = "narensen/Taskmaster";
+pub const AUTO_CHECK_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_TARBALL_BYTES: u64 = 250 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct CachedCheck {
+    repo: String,
+    include_prerelease: bool,
+    checked_at: Instant,
+    result: UpdateCheck,
+}
+
+#[derive(Debug, Default)]
+struct CheckCache {
+    entry: Option<CachedCheck>,
+}
+
+impl CheckCache {
+    const fn new() -> Self {
+        Self { entry: None }
+    }
+
+    fn get(
+        &self,
+        repo: &str,
+        include_prerelease: bool,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<UpdateCheck> {
+        let entry = self.entry.as_ref()?;
+        if entry.repo == repo
+            && entry.include_prerelease == include_prerelease
+            && now.saturating_duration_since(entry.checked_at) < ttl
+        {
+            Some(entry.result.clone())
+        } else {
+            None
+        }
+    }
+
+    fn put(&mut self, repo: String, include_prerelease: bool, now: Instant, result: UpdateCheck) {
+        self.entry = Some(CachedCheck {
+            repo,
+            include_prerelease,
+            checked_at: now,
+            result,
+        });
+    }
+}
+
+static CHECK_CACHE: Mutex<CheckCache> = Mutex::new(CheckCache::new());
+
+fn check_cache() -> MutexGuard<'static, CheckCache> {
+    CHECK_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// True when automatic update checks are disabled by environment (`TASKMASTER_OFFLINE` or
+/// `TASKMASTER_NO_AUTO_UPDATE`).
+pub fn auto_update_disabled_by_env() -> bool {
+    if crate::settings::offline_env_enabled() {
+        return true;
+    }
+    std::env::var("TASKMASTER_NO_AUTO_UPDATE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
+fn offline_noop_check(repo: &str) -> UpdateCheck {
+    let current = current_version().to_string();
+    UpdateCheck {
+        repo: repo.to_string(),
+        current_version: current.clone(),
+        latest_version: current.clone(),
+        tag: format!("v{current}"),
+        update_available: false,
+        prerelease: false,
+        release_url: String::new(),
+        published_at: None,
+        notes: String::new(),
+        asset_name: None,
+        asset_url: None,
+        sha256sums_url: None,
+    }
+}
 
 /// Current compiled daemon version.
 pub fn current_version() -> &'static str {
@@ -194,8 +281,7 @@ pub fn parse_github_release(repo: &str, release: &Value, current: &str) -> anyho
     })
 }
 
-/// Check GitHub Releases for a newer Taskmaster build.
-pub fn check_release(repo_override: Option<&str>, include_prerelease: bool) -> anyhow::Result<UpdateCheck> {
+fn resolve_repo(repo_override: Option<&str>) -> anyhow::Result<String> {
     let repo = repo_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -204,6 +290,32 @@ pub fn check_release(repo_override: Option<&str>, include_prerelease: bool) -> a
     if !valid_repo_slug(&repo) {
         bail!("invalid GitHub repository `{repo}`: expected `owner/name`");
     }
+    Ok(repo)
+}
+
+/// Check GitHub Releases for a newer Taskmaster build, with optional auto-check TTL caching
+/// and offline/opt-out short-circuiting.
+pub fn check_release_with_options(
+    repo_override: Option<&str>,
+    include_prerelease: bool,
+    auto: bool,
+) -> anyhow::Result<UpdateCheck> {
+    let repo = resolve_repo(repo_override)?;
+    if auto && auto_update_disabled_by_env() {
+        return Ok(offline_noop_check(&repo));
+    }
+    if auto
+        && let Some(cached) =
+            check_cache().get(&repo, include_prerelease, Instant::now(), AUTO_CHECK_CACHE_TTL)
+    {
+        return Ok(cached);
+    }
+    check_release(Some(&repo), include_prerelease)
+}
+
+/// Check GitHub Releases for a newer Taskmaster build.
+pub fn check_release(repo_override: Option<&str>, include_prerelease: bool) -> anyhow::Result<UpdateCheck> {
+    let repo = resolve_repo(repo_override)?;
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
     let url = if include_prerelease {
         format!("https://api.github.com/repos/{repo}/releases?per_page=10")
@@ -233,7 +345,9 @@ pub fn check_release(repo_override: Option<&str>, include_prerelease: bool) -> a
     } else {
         val
     };
-    parse_github_release(&repo, &release, current_version())
+    let check = parse_github_release(&repo, &release, current_version())?;
+    check_cache().put(repo, include_prerelease, Instant::now(), check.clone());
+    Ok(check)
 }
 
 /// Verify `tarball_bytes` against `expected_name` inside `SHA256SUMS.txt`.
@@ -501,5 +615,50 @@ mod tests {
         assert!(!valid_repo_slug("https://github.com/narensen/Taskmaster"));
         assert!(!valid_repo_slug("bad/repo/extra"));
         assert!(!valid_repo_slug("nope"));
+    }
+
+    #[test]
+    fn check_cache_hits_within_ttl_and_misses_on_mismatch_or_expiry() {
+        let mut cache = CheckCache::new();
+        let t0 = Instant::now();
+        let sample = offline_noop_check("narensen/Taskmaster");
+        cache.put("narensen/Taskmaster".into(), false, t0, sample.clone());
+
+        // Hit within TTL.
+        assert_eq!(
+            cache.get("narensen/Taskmaster", false, t0 + Duration::from_secs(60), AUTO_CHECK_CACHE_TTL),
+            Some(sample)
+        );
+        // Miss on different repo.
+        assert_eq!(
+            cache.get("other/repo", false, t0 + Duration::from_secs(60), AUTO_CHECK_CACHE_TTL),
+            None
+        );
+        // Miss on different prerelease flag.
+        assert_eq!(
+            cache.get("narensen/Taskmaster", true, t0 + Duration::from_secs(60), AUTO_CHECK_CACHE_TTL),
+            None
+        );
+        // Miss at/after TTL expiry.
+        assert_eq!(
+            cache.get("narensen/Taskmaster", false, t0 + AUTO_CHECK_CACHE_TTL, AUTO_CHECK_CACHE_TTL),
+            None
+        );
+    }
+
+    #[test]
+    fn offline_noop_check_reports_up_to_date_without_assets() {
+        let check = offline_noop_check("narensen/Taskmaster");
+        assert!(!check.update_available);
+        assert_eq!(check.repo, "narensen/Taskmaster");
+        assert_eq!(check.current_version, current_version());
+        assert_eq!(check.latest_version, current_version());
+        assert_eq!(check.tag, format!("v{}", current_version()));
+        assert!(check.release_url.is_empty());
+        assert!(check.notes.is_empty());
+        assert!(check.published_at.is_none());
+        assert!(check.asset_name.is_none());
+        assert!(check.asset_url.is_none());
+        assert!(check.sha256sums_url.is_none());
     }
 }

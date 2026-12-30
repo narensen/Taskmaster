@@ -73,20 +73,33 @@ fn lan_ipv4() -> Option<Ipv4Addr> {
 }
 
 /// This machine's Tailscale IPv4 address and MagicDNS name, when Tailscale is running.
+/// Cached with a 45 s TTL so polled connect endpoints never spawn `tailscale status` per request.
 pub fn tailscale_identity() -> (Option<Ipv4Addr>, Option<String>) {
-    let ip = super::tailscale_ipv4().ok();
-    if ip.is_none() {
-        return (None, None);
+    type TailscaleCacheEntry = (Instant, (Option<Ipv4Addr>, Option<String>));
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<TailscaleCacheEntry>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some((at, ref val)) = *cache.lock().unwrap()
+        && at.elapsed() < Duration::from_secs(45)
+    {
+        return val.clone();
     }
-    let dns = std::process::Command::new("tailscale")
-        .args(["status", "--json", "--self", "--peers=false"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
-        .and_then(|status| status["Self"]["DNSName"].as_str().map(|name| name.trim_end_matches('.').to_string()))
-        .filter(|name| !name.is_empty());
-    (ip, dns)
+    let ip = super::tailscale_ipv4().ok();
+    let result = if ip.is_none() {
+        (None, None)
+    } else {
+        let dns = std::process::Command::new("tailscale")
+            .args(["status", "--json", "--self", "--peers=false"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
+            .and_then(|status| status["Self"]["DNSName"].as_str().map(|name| name.trim_end_matches('.').to_string()))
+            .filter(|name| !name.is_empty());
+        (ip, dns)
+    };
+    *cache.lock().unwrap() = Some((Instant::now(), result.clone()));
+    result
 }
 
 fn url_for(ip: IpAddr, port: u16) -> String {
@@ -914,7 +927,9 @@ async fn call_tool(app: &Arc<App>, name: &str, args: &Value) -> Result<Value, St
             let id = arg(args, "run")?.to_string();
             let limit = Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(60)).min(WAIT_MAX);
             let started = Instant::now();
+            let mut watch_rx = app.live().watch(&id);
             loop {
+                let _ = watch_rx.borrow_and_update();
                 let now = detail(id.clone()).await?;
                 if done_waiting(&now) || started.elapsed() >= limit {
                     let mut status = status_of(&now, &base);
@@ -922,7 +937,12 @@ async fn call_tool(app: &Arc<App>, name: &str, args: &Value) -> Result<Value, St
                     status["timed_out"] = json!(!done_waiting(&now));
                     return Ok(status);
                 }
-                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let remaining = limit.saturating_sub(started.elapsed());
+                let wait = remaining.min(Duration::from_secs(2));
+                tokio::select! {
+                    _ = watch_rx.changed() => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
         }
         "taskmaster_read_run" => {
@@ -1033,8 +1053,17 @@ pub async fn mcp(State(app): State<Arc<App>>, body: String) -> Response {
         "tools/list" => Ok(json!({ "tools": tools() })),
         "resources/list" => Ok(json!({ "resources": mcp_resources() })),
         "resources/read" => {
-            let uri = params["uri"].as_str().unwrap_or_default();
-            read_mcp_resource(&app, uri).map_err(|msg| (-32602, msg))
+            let uri = params["uri"].as_str().unwrap_or_default().to_string();
+            let app_bg = app.clone();
+            let ctx = app.ctx();
+            match tokio::task::spawn_blocking(move || {
+                super::SCOPED_PROJECT.sync_scope(ctx, || read_mcp_resource(&app_bg, &uri))
+            })
+            .await
+            {
+                Ok(res) => res.map_err(|msg| (-32602, msg)),
+                Err(err) => Err((-32603, err.to_string())),
+            }
         }
         "prompts/list" => Ok(json!({ "prompts": mcp_prompts() })),
         "prompts/get" => {

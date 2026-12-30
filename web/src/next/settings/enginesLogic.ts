@@ -20,8 +20,21 @@ export const ENGINE_ORDER = [
 
 export const LOCAL_ENGINE_IDS = new Set(["ollama", "lmstudio", "vllm"]);
 
+export const ONE_CLICK_ENGINE_IDS = new Set([
+  "claude",
+  "codex",
+  "grok",
+  "agy",
+  "opencode",
+  "ollama",
+]);
+
 export function isLocalEngine(id: string): boolean {
   return LOCAL_ENGINE_IDS.has(id);
+}
+
+export function canOneClickInstall(entry: Pick<EngineEntry, "id" | "status">): boolean {
+  return entry.status?.can_install ?? ONE_CLICK_ENGINE_IDS.has(entry.id);
 }
 
 /**
@@ -60,6 +73,7 @@ export interface EngineEntry {
   name: string;
   installed: boolean;
   local: boolean;
+  canInstall: boolean;
   status?: ProviderStatus;
   catalog?: Provider;
   usage?: ProviderUsageEntry;
@@ -99,6 +113,7 @@ export function partitionEngines(
       name: status?.name || cat?.name || fallbackName(id),
       installed: isInstalled,
       local: isLocalEngine(id),
+      canInstall: canOneClickInstall({ id, status }),
       status,
       catalog: cat,
       usage: usageById.get(id),

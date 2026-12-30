@@ -104,8 +104,12 @@ describe("LiveScreenClient and FramePresenter", () => {
       ["h1", "h2", "h3"],
     );
     assert.ok(urls.length >= 2, "expected seamless reconnect after stream close");
-    for (const u of urls) {
-      assert.equal(u, "http://127.0.0.1:47737/api/computer/screen/stream?session_id=sess-bot-a");
+    assert.equal(urls[0], "http://127.0.0.1:47737/api/computer/screen/stream?session_id=sess-bot-a");
+    for (const u of urls.slice(1)) {
+      assert.equal(
+        u,
+        "http://127.0.0.1:47737/api/computer/screen/stream?session_id=sess-bot-a&since_hash=h2",
+      );
     }
   });
 

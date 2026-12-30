@@ -218,7 +218,23 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
       if (version !== loadVersion.current) return;
       setBots(botsList);
       setSessions(sessList);
-      setMessages(msgRows.filter(row => row.via !== "local-stream"));
+      const nextMessages = msgRows.filter(row => row.via !== "local-stream");
+      setMessages((prev) => {
+        if (prev.length === nextMessages.length) {
+          const prevTail = prev[prev.length - 1];
+          const nextTail = nextMessages[nextMessages.length - 1];
+          if (!prevTail && !nextTail) return prev;
+          if (
+            prevTail &&
+            nextTail &&
+            prevTail.message_key === nextTail.message_key &&
+            prevTail.text === nextTail.text
+          ) {
+            return prev;
+          }
+        }
+        return nextMessages;
+      });
       setLiveReply(previous => {
         const latest = msgRows.find(row => row.via === "local-stream" &&
           sessList.some(session => session.id === row.session_id && session.status === "running"));
@@ -271,6 +287,16 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
     const foreground = AppState.addEventListener("change", state => {
       if (state === "active") void loadData(true);
     });
+    return () => {
+      stopped = true;
+      ++loadVersion.current;
+      clearTimeout(timer);
+      foreground.remove();
+    };
+  }, [client, activeBot.id, loadData]);
+
+  const activeSessionId = activeSession?.id;
+  useEffect(() => {
     setLiveReply(null);
     // One open chat × every word that arrives. The screen redraws ten times a second at most.
     let newest: BotMessageRow | null = null;
@@ -296,16 +322,12 @@ export function BotChat({ theme, client, repoFiles, runContext, initialBot, back
         );
       },
       onComputerState: (nextSessions) => setSessions(nextSessions),
-    });
+    }, activeSessionId);
     return () => {
-      stopped = true;
-      ++loadVersion.current;
-      clearTimeout(timer);
       clearTimeout(drawing);
-      foreground.remove();
       sub.close();
     };
-  }, [client, activeBot.id, loadData]);
+  }, [client, activeBot.id, activeSessionId]);
 
   // Speak blocked / handoff / done / failed events once per event when autoSpeak is on.
   useEffect(() => {

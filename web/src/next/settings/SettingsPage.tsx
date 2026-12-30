@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useSyncExternalStore, type Component
 import { ArrowLeft, ChevronRight } from "lucide-react";
 import { useMarker } from "../motion/move";
 import { go } from "../store/router";
+import { EnginesSection } from "./EnginesSection";
 import { SectionGuard, SectionLoading } from "./sectionShared";
 import "./settings.css";
 
@@ -20,32 +21,24 @@ interface SectionDef {
   label: string;
   description: string;
   component: ComponentType;
+  preload?: () => void;
 }
 
-const EnginesSection = lazy(() =>
-  import("./EnginesSection").then((m) => ({ default: m.EnginesSection })),
-);
-const ConnectionsSection = lazy(() =>
-  import("./ConnectionsSection").then((m) => ({ default: m.ConnectionsSection })),
-);
-const DevicesSection = lazy(() =>
-  import("./DevicesSection").then((m) => ({ default: m.DevicesSection })),
-);
-const VoiceSection = lazy(() =>
-  import("./VoiceSection").then((m) => ({ default: m.VoiceSection })),
-);
-const CheckinsSection = lazy(() =>
-  import("./CheckinsSection").then((m) => ({ default: m.CheckinsSection })),
-);
-const MemorySection = lazy(() =>
-  import("./MemorySection").then((m) => ({ default: m.MemorySection })),
-);
-const AppearanceSection = lazy(() =>
-  import("./AppearanceSection").then((m) => ({ default: m.AppearanceSection })),
-);
-const AdvancedSection = lazy(() =>
-  import("./AdvancedSection").then((m) => ({ default: m.AdvancedSection })),
-);
+const loadConnections = () => import("./ConnectionsSection");
+const loadDevices = () => import("./DevicesSection");
+const loadVoice = () => import("./VoiceSection");
+const loadCheckins = () => import("./CheckinsSection");
+const loadMemory = () => import("./MemorySection");
+const loadAppearance = () => import("./AppearanceSection");
+const loadAdvanced = () => import("./AdvancedSection");
+
+const ConnectionsSection = lazy(() => loadConnections().then((m) => ({ default: m.ConnectionsSection })));
+const DevicesSection = lazy(() => loadDevices().then((m) => ({ default: m.DevicesSection })));
+const VoiceSection = lazy(() => loadVoice().then((m) => ({ default: m.VoiceSection })));
+const CheckinsSection = lazy(() => loadCheckins().then((m) => ({ default: m.CheckinsSection })));
+const MemorySection = lazy(() => loadMemory().then((m) => ({ default: m.MemorySection })));
+const AppearanceSection = lazy(() => loadAppearance().then((m) => ({ default: m.AppearanceSection })));
+const AdvancedSection = lazy(() => loadAdvanced().then((m) => ({ default: m.AdvancedSection })));
 
 const SECTIONS: SectionDef[] = [
   {
@@ -59,42 +52,49 @@ const SECTIONS: SectionDef[] = [
     label: "Connections",
     description: "Connected accounts, tools, and what each bot may use.",
     component: ConnectionsSection,
+    preload: () => { void loadConnections(); },
   },
   {
     id: "devices",
     label: "Devices",
     description: "Pair a phone or browser, and manage signed-in devices.",
     component: DevicesSection,
+    preload: () => { void loadDevices(); },
   },
   {
     id: "voice",
     label: "Voice",
     description: "Dictation, spoken replies, and wake word.",
     component: VoiceSection,
+    preload: () => { void loadVoice(); },
   },
   {
     id: "check-ins",
     label: "Check-ins",
     description: "Morning catch-up, quiet hours, and how often bots write first.",
     component: CheckinsSection,
+    preload: () => { void loadCheckins(); },
   },
   {
     id: "memory",
     label: "Memory",
     description: "What your bots remember about you.",
     component: MemorySection,
+    preload: () => { void loadMemory(); },
   },
   {
     id: "appearance",
     label: "Appearance",
     description: "Theme, motion, text size, and spacing.",
     component: AppearanceSection,
+    preload: () => { void loadAppearance(); },
   },
   {
     id: "advanced",
     label: "Advanced",
     description: "Approvals, sandbox, export, logs, and updates.",
     component: AdvancedSection,
+    preload: () => { void loadAdvanced(); },
   },
 ];
 
@@ -176,6 +176,8 @@ export function SettingsPage({
                     type="button"
                     className={`tm-settings-item ${isCurrent ? "is-current" : ""}`}
                     aria-current={isCurrent ? "page" : undefined}
+                    onPointerEnter={item.preload}
+                    onFocus={item.preload}
                     onClick={() => go(`/settings/${item.id}`)}
                     data-testid={`settings-nav-${item.id}`}
                   >

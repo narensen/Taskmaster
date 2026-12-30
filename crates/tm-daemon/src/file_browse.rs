@@ -2,13 +2,18 @@
 //! Nothing is read until the person opens a folder, and only what they pick is copied.
 
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 /// 1 folder per click × its entries. A folder longer than this is cut, newest first, and says so.
 const MAX_ENTRIES: usize = 1500;
+const MAX_SCAN: usize = MAX_ENTRIES * 2;
+const PLACES_CACHE_TTL: Duration = Duration::from_secs(30);
+type PlacesCacheEntry = (Instant, PathBuf, Vec<Place>);
+static PLACES_CACHE: OnceLock<Mutex<Option<PlacesCacheEntry>>> = OnceLock::new();
 const MAX_RECENT: usize = 48;
 /// The width of a small picture. The window shows them at about half of this.
 const THUMB_W: u32 = 320;
@@ -23,7 +28,7 @@ pub struct Entry {
     pub modified: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Place {
     pub id: String,
     pub name: String,
@@ -62,6 +67,13 @@ fn entry(path: &Path) -> Option<Entry> {
 
 /// The person's own folders, by the names their desktop gives them.
 fn places(home: &Path) -> Vec<Place> {
+    let cache = PLACES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, cached_home, cached_places)) = cache.lock().unwrap().as_ref()
+        && cached_home == home
+        && at.elapsed() < PLACES_CACHE_TTL
+    {
+        return cached_places.clone();
+    }
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
     let dirs = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
     let named = |key: &str, usual: &str| {
@@ -97,6 +109,7 @@ fn places(home: &Path) -> Vec<Place> {
             }
         }
     }
+    *cache.lock().unwrap() = Some((Instant::now(), home.to_path_buf(), out.clone()));
     out
 }
 
@@ -158,12 +171,22 @@ pub fn open(path: Option<&str>, hidden: bool) -> Result<Folder> {
         std::io::ErrorKind::NotFound => anyhow::anyhow!("This folder isn’t there any more."),
         _ => anyhow::anyhow!("This folder could not be opened."),
     })?;
-    folder.entries = list
-        .flatten()
-        .filter(|e| hidden || !e.file_name().to_string_lossy().starts_with('.'))
-        .filter_map(|e| entry(&e.path()))
-        .collect();
-    if folder.entries.len() > MAX_ENTRIES {
+    let mut scanned = 0usize;
+    let mut hit_scan_cap = false;
+    for item in list.flatten() {
+        if !hidden && item.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        scanned += 1;
+        if scanned > MAX_SCAN {
+            hit_scan_cap = true;
+            break;
+        }
+        if let Some(ent) = entry(&item.path()) {
+            folder.entries.push(ent);
+        }
+    }
+    if hit_scan_cap || folder.entries.len() > MAX_ENTRIES {
         folder.entries.sort_unstable_by_key(|e| (!e.dir, std::cmp::Reverse(e.modified)));
         folder.entries.truncate(MAX_ENTRIES);
         folder.cut = true;

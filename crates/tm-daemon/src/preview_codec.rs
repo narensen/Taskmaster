@@ -4,6 +4,8 @@
 //! and `execute_action_with_capture` still return compact `<=1280px` JPEG previews and frame
 //! hashes instead of multi-megabyte raw frames.
 
+use std::sync::OnceLock;
+
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
@@ -196,6 +198,62 @@ fn next_pnm_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
         *pos += 1;
     }
     (*pos > start).then(|| &bytes[start..*pos])
+}
+
+/// Fast native 32x18 luma thumbnail directly from raw P6 PPM / P5 PGM bytes (<0.05 ms,
+/// zero full-frame copy, zero `/dev/shm`, zero Python). Pixels inside `mask_rects`
+/// (`[x, y, w, h]`) are zeroed so moving overlay pills/glow are ignored.
+pub fn fast_luma_thumb_32x18(bytes: &[u8], mask_rects: &[[i64; 4]]) -> Option<Vec<u8>> {
+    if !(bytes.starts_with(b"P6") || bytes.starts_with(b"P5")) {
+        return None;
+    }
+    let mut pos = 0usize;
+    let magic = next_pnm_token(bytes, &mut pos)?;
+    let is_rgb = match magic {
+        b"P6" => true,
+        b"P5" => false,
+        _ => return None,
+    };
+    let w: usize = std::str::from_utf8(next_pnm_token(bytes, &mut pos)?).ok()?.parse().ok()?;
+    let h: usize = std::str::from_utf8(next_pnm_token(bytes, &mut pos)?).ok()?.parse().ok()?;
+    let maxval: u32 = std::str::from_utf8(next_pnm_token(bytes, &mut pos)?).ok()?.parse().ok()?;
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || maxval != 255 {
+        return None;
+    }
+    if pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let stride = if is_rgb { 3 } else { 1 };
+    let need = w.checked_mul(h)?.checked_mul(stride)?;
+    let raw = bytes.get(pos..pos + need)?;
+
+    const TW: usize = 32;
+    const TH: usize = 18;
+    let mut out = Vec::with_capacity(TW * TH);
+    for gy in 0..TH {
+        let sy = ((gy * h + h / 2) / TH).min(h - 1);
+        let sy_i = sy as i64;
+        let row_off = sy * w;
+        for gx in 0..TW {
+            let sx = ((gx * w + w / 2) / TW).min(w - 1);
+            let sx_i = sx as i64;
+            let masked = mask_rects.iter().any(|&[rx, ry, rw, rh]| {
+                sx_i >= rx && sx_i < rx + rw && sy_i >= ry && sy_i < ry + rh
+            });
+            if masked {
+                out.push(0);
+            } else if is_rgb {
+                let off = (row_off + sx) * 3;
+                let r = raw[off] as u32;
+                let g = raw[off + 1] as u32;
+                let b = raw[off + 2] as u32;
+                out.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+            } else {
+                out.push(raw[row_off + sx]);
+            }
+        }
+    }
+    Some(out)
 }
 
 pub(crate) fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -730,32 +788,41 @@ impl JpegWriter {
     }
 }
 
+fn dct_cos_table() -> &'static [f64; 64] {
+    static TABLE: OnceLock<[f64; 64]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let u = i / 8;
+            let x = (i % 8) as f64;
+            let cu = if u == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            0.5 * cu * (((2.0 * x + 1.0) * (u as f64) * std::f64::consts::PI) / 16.0).cos()
+        })
+    })
+}
+
 fn fdct_quant(block: &[f64; 64], quant_zz: &[f64; 64]) -> [i32; 64] {
+    let c_table = dct_cos_table();
     let mut tmp = [0.0f64; 64];
     let mut dct = [0.0f64; 64];
-    let c_table = std::array::from_fn::<f64, 64, _>(|i| {
-        let u = (i / 8) as f64;
-        let x = (i % 8) as f64;
-        (((2.0 * x + 1.0) * u * std::f64::consts::PI) / 16.0).cos()
-    });
     for r in 0..8 {
+        let row = r * 8;
         for u in 0..8 {
+            let cu = u * 8;
             let mut sum = 0.0;
             for x in 0..8 {
-                sum += block[r * 8 + x] * c_table[u * 8 + x];
+                sum += block[row + x] * c_table[cu + x];
             }
-            let cu = if u == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
-            tmp[r * 8 + u] = 0.5 * cu * sum;
+            tmp[row + u] = sum;
         }
     }
     for v in 0..8 {
-        let cv = if v == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+        let cv = v * 8;
         for u in 0..8 {
             let mut sum = 0.0;
             for y in 0..8 {
-                sum += tmp[y * 8 + u] * c_table[v * 8 + y];
+                sum += tmp[y * 8 + u] * c_table[cv + y];
             }
-            dct[v * 8 + u] = 0.5 * cv * sum;
+            dct[cv + u] = sum;
         }
     }
     let mut out = [0i32; 64];

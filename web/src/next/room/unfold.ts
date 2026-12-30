@@ -32,7 +32,10 @@ export function useUnfold(
   const count = ids.length;
   const done = whole || turns >= count;
   // A turn whose text is still on its way says nothing yet about the room it will take.
-  const loaded = useStore(useCallback((s) => ids.slice(-turns).every((id) => Boolean(s.sessionDetails[id])), [ids, turns]));
+  // Once unfolded, short-circuit in O(1) so completed rooms stop scanning sessionDetails on every store tick.
+  const loaded = useStore(
+    useCallback((s) => done || ids.slice(-turns).every((id) => Boolean(s.sessionDetails[id])), [done, ids, turns]),
+  );
 
   const show = useCallback((next: number) => {
     hold();

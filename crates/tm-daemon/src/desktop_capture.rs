@@ -110,38 +110,58 @@ pub async fn list_os_windows() -> Vec<OsWindowInfo> {
     {
         return parse_wmctrl_windows(&String::from_utf8_lossy(&out.stdout));
     }
-    if let Ok(out) = tokio::process::Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--name", "."])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
+    if let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--name", "."])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
         && out.status.success()
     {
-        let mut wins = Vec::new();
-        for wid in String::from_utf8_lossy(&out.stdout).lines().take(24) {
-            let wid = wid.trim();
-            if wid.is_empty() {
-                continue;
-            }
-            let title = tokio::process::Command::new("xdotool")
-                .args(["getwindowname", wid])
-                .output()
-                .await
+        let wids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .take(8)
+            .map(str::to_string)
+            .collect();
+        let mut wins = Vec::with_capacity(wids.len());
+        for wid in wids {
+            let name_fut = tokio::time::timeout(
+                Duration::from_millis(400),
+                tokio::process::Command::new("xdotool")
+                    .args(["getwindowname", &wid])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .output(),
+            );
+            let pid_fut = tokio::time::timeout(
+                Duration::from_millis(400),
+                tokio::process::Command::new("xdotool")
+                    .args(["getwindowpid", &wid])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .output(),
+            );
+            let (name_res, pid_res) = tokio::join!(name_fut, pid_fut);
+            let title = name_res
                 .ok()
+                .and_then(Result::ok)
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("Window {wid}"));
-            let pid = tokio::process::Command::new("xdotool")
-                .args(["getwindowpid", wid])
-                .output()
-                .await
+            let pid = pid_res
                 .ok()
+                .and_then(Result::ok)
                 .filter(|o| o.status.success())
                 .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
                 .unwrap_or(0);
             wins.push(OsWindowInfo {
-                id: wid.to_string(),
+                id: wid,
                 desktop: "0".into(),
                 pid,
                 host: "local".into(),
@@ -160,7 +180,11 @@ pub async fn capture_os_snapshot(
     title_query: Option<&str>,
     attach_data_url: bool,
 ) -> SnapshotResult {
-    let windows = list_os_windows().await;
+    let windows = if mode == "window" {
+        list_os_windows().await
+    } else {
+        Vec::new()
+    };
     let target_win = window_id
         .and_then(|wid| windows.iter().find(|w| w.id == wid))
         .or_else(|| {
@@ -237,13 +261,35 @@ pub async fn capture_os_snapshot(
         }
     }
 
-    let mut bytes = std::fs::read(&out_file).unwrap_or_default();
-    if crate::computer_use::is_black_frame(&bytes) {
-        bytes.clear();
+    let out_file_read = out_file.clone();
+    let (bytes_len, is_black, data_url) = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&out_file_read).unwrap_or_default();
+        if bytes.is_empty() {
+            let _ = std::fs::remove_file(&out_file_read);
+            return (0usize, false, None);
+        }
+        if crate::computer_use::is_black_frame(&bytes) {
+            let _ = std::fs::remove_file(&out_file_read);
+            return (0usize, true, None);
+        }
+        let data_url = if attach_data_url {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            Some(format!("data:image/png;base64,{encoded}"))
+        } else {
+            None
+        };
+        if let Some(dir) = out_file_read.parent() {
+            prune_old_snapshots(dir, 20);
+        }
+        (bytes.len(), false, data_url)
+    })
+    .await
+    .unwrap_or((0, false, None));
+
+    if is_black {
         notes.push(crate::computer_use::BLACK_SCREEN.into());
     }
-    if bytes.is_empty() {
-        let _ = std::fs::remove_file(&out_file);
+    if bytes_len == 0 {
         return SnapshotResult {
             ok: false,
             mode: mode.to_string(),
@@ -262,19 +308,12 @@ pub async fn capture_os_snapshot(
         };
     }
 
-    let data_url = if attach_data_url {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        Some(format!("data:image/png;base64,{encoded}"))
-    } else {
-        None
-    };
-
     SnapshotResult {
         ok: true,
         mode: mode.to_string(),
         path: Some(out_file.display().to_string()),
         relative: rel,
-        bytes: bytes.len(),
+        bytes: bytes_len,
         window_title: target_win.map(|w| w.title.clone()),
         captured_at: rfc3339_now(),
         data_url,
@@ -436,11 +475,44 @@ pub fn signal_process(pid: u32, signal: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn prune_old_snapshots(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut snaps: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("snap-") && name.ends_with(".png") {
+                Some((name, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if snaps.len() <= keep {
+        return;
+    }
+    snaps.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in snaps.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn dir_size(path: &Path) -> u64 {
-    let mut total = 0u64;
+    dir_size_bounded(path, 32)
+}
+
+fn dir_size_bounded(path: &Path, depth: usize) -> u64 {
+    if depth == 0 {
+        return 0;
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
     if meta.is_file() {
         return meta.len();
     }
@@ -448,11 +520,21 @@ fn dir_size(path: &Path) -> u64 {
         let Ok(rd) = std::fs::read_dir(path) else {
             return 0;
         };
+        let mut total = 0u64;
         for entry in rd.flatten() {
-            total = total.saturating_add(dir_size(&entry.path()));
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                "node_modules" | "target" | ".git" | ".venv" | "venv"
+            ) {
+                continue;
+            }
+            total = total.saturating_add(dir_size_bounded(&entry.path(), depth - 1));
         }
+        return total;
     }
-    total
+    0
 }
 
 fn daemon_state_dir() -> Option<PathBuf> {

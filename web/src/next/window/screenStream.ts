@@ -22,11 +22,20 @@ export const EARLY_STREAM_CLOSE_MS = 1_000;
 const WATCHDOG_INTERVAL_MS = 500;
 const ERROR_BACKOFF_MS = [250, 500, 1_000, 2_000];
 
+type Uint8ArrayWithFromBase64 = Uint8ArrayConstructor & {
+  fromBase64?: (str: string) => Uint8Array<ArrayBuffer>;
+};
+
 export function base64ToBlob(mime: string, b64: string): Blob {
   const clean = b64.includes(",") ? b64.slice(b64.indexOf(",") + 1) : b64;
+  const fromBase64 = (Uint8Array as Uint8ArrayWithFromBase64).fromBase64;
+  if (typeof fromBase64 === "function") {
+    return new Blob([fromBase64(clean)], { type: mime || "image/jpeg" });
+  }
   const bin = atob(clean);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
     bytes[i] = bin.charCodeAt(i);
   }
   return new Blob([bytes], { type: mime || "image/jpeg" });
@@ -450,7 +459,8 @@ export class LiveScreenClient {
     this.controller = controller;
     const epoch = this.frameEpoch;
     const startedAt = this.now();
-    const url = `${this.baseUrl()}/api/computer/screen/stream?session_id=${encodeURIComponent(this.sessionId)}`;
+    const baseStreamUrl = `${this.baseUrl()}/api/computer/screen/stream?session_id=${encodeURIComponent(this.sessionId)}`;
+    const url = this.lastHash ? `${baseStreamUrl}&since_hash=${encodeURIComponent(this.lastHash)}` : baseStreamUrl;
     try {
       const res = await this.fetchImpl(url, {
         method: "GET",

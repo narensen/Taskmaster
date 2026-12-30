@@ -1,6 +1,6 @@
-import { Check, Cpu, Undo2 } from "lucide-react";
+import { Check, Cpu, Loader2, Undo2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api } from "../../api";
+import { api, followJob, type SetupJob } from "../../api";
 import { store } from "../store/clientStore";
 import { go } from "../store/router";
 import { filesAreHere } from "../ui/filesHere";
@@ -76,6 +76,10 @@ function Engine({ botId, botName }: { botId: string; botName: string }) {
   // Installed, but its program does not say whether somebody is signed in.
   const [found, setFound] = useState<string[]>([]);
   const [local, setLocal] = useState<LocalModel | null>(null);
+  const [installJob, setInstallJob] = useState<SetupJob | null>(null);
+  const [startingInstall, setStartingInstall] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const handledInstallIdRef = useRef<string | null>(null);
   const look = useCallback(() => {
     void api.setup().then(({ providers }) => {
       const here = providers.filter((p) => p.installed && !LOCAL.test(p.id));
@@ -85,11 +89,73 @@ function Engine({ botId, botName }: { botId: string; botName: string }) {
     void everyday.localModel().then(setLocal, () => undefined);
   }, []);
   useEffect(() => look(), [look]);
+  const installJobId = installJob?.id ?? null;
+  const installJobRunning = installJob?.state === "running";
+  useEffect(() => {
+    if (!installJobId || !installJobRunning) return;
+    const onUpdate = (next: SetupJob) => {
+      setInstallJob(next);
+      if (next.state === "running") return;
+      if (handledInstallIdRef.current === next.id) return;
+      handledInstallIdRef.current = next.id;
+      if (next.state === "done") {
+        void everyday.fetchLocalModel().then(look, look);
+      } else if (next.state === "cancelled") {
+        setInstallError("Ollama install stopped.");
+      } else {
+        setInstallError(next.error || "Couldn’t install Ollama on this computer.");
+      }
+    };
+    return followJob(installJobId, onUpdate, () => {
+      void api.job(installJobId).then(onUpdate).catch(() => undefined);
+    });
+  }, [installJobId, installJobRunning, look]);
+  const startOllamaInstall = async () => {
+    if (startingInstall || installJobRunning) return;
+    setStartingInstall(true);
+    setInstallError(null);
+    try {
+      const started = await api.startProviderJob("ollama", "install");
+      setInstallJob(started);
+      if (started.state === "done") {
+        handledInstallIdRef.current = started.id;
+        await everyday.fetchLocalModel().then(look, look);
+      } else if (started.state !== "running") {
+        setInstallError(started.error || "Couldn’t install Ollama on this computer.");
+      }
+    } catch (e) {
+      setInstallError(problem(e, "Couldn’t start installing Ollama."));
+    } finally {
+      setStartingInstall(false);
+    }
+  };
   const fetching = local?.fetching.state === "fetching";
   useEffect(() => {
     if (!fetching) return;
-    const timer = window.setInterval(() => void everyday.localModel().then(setLocal, () => undefined), 1000);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const poll = () => {
+      void everyday.localModel().then(setLocal, () => undefined);
+    };
+    const sync = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      if (timer === null) timer = window.setInterval(poll, 1000);
+    };
+    const onVis = () => {
+      sync();
+      if (!document.hidden) poll();
+    };
+    sync();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      if (timer !== null) window.clearInterval(timer);
+    };
   }, [fetching]);
   const use = async (model: string) => {
     if (await store.updateBot(botId, { harness: "ollama", model })) {
@@ -118,11 +184,44 @@ function Engine({ botId, botName }: { botId: string; botName: string }) {
             {fetching && <progress value={part} max={100} aria-label="Download" />}
           </button>
         ) : (
-          <a className="tm-ed-choice" href="https://ollama.com/download" target="_blank" rel="noreferrer"><strong><Cpu size={14} aria-hidden /> Get a free one</strong><small>Install Ollama, then come back here. It runs on this computer.</small></a>
+          <button
+            type="button"
+            className="tm-ed-choice"
+            data-testid="first-install-ollama"
+            disabled={startingInstall || installJobRunning}
+            onClick={() => void startOllamaInstall()}
+          >
+            {startingInstall || installJobRunning ? (
+              <>
+                <strong><Loader2 size={14} className="tm-spin" aria-hidden /> Installing Ollama…</strong>
+                <small>{installJob?.steps.find((s) => s.state === "running")?.label ?? "Setting up Ollama on this computer…"}</small>
+              </>
+            ) : (
+              <>
+                <strong><Cpu size={14} aria-hidden /> Get a free one</strong>
+                <small>Installs Ollama and {local.suggested} on this computer. Nothing leaves it.</small>
+              </>
+            )}
+          </button>
         )}
       </div>
       {f.state === "failed" && <p className="tm-problem" role="alert">{f.error}</p>}
-      {!local.running && <button type="button" className="tm-btn-text" onClick={look}>Look again</button>}
+      {installError && (
+        <>
+          <p className="tm-problem" role="alert">{installError}</p>
+          <span style={{ display: "inline-flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+            <button type="button" className="tm-btn-text" onClick={() => void startOllamaInstall()}>
+              Try again
+            </button>
+            <a className="tm-btn-text" href="https://ollama.com/download" target="_blank" rel="noreferrer">
+              Download Ollama manually
+            </a>
+          </span>
+        </>
+      )}
+      {!local.running && !installError && !installJobRunning && (
+        <button type="button" className="tm-btn-text" onClick={look}>Look again</button>
+      )}
     </section>
   );
 }

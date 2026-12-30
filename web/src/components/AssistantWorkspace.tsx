@@ -257,7 +257,11 @@ function humanizeActivityHint(toolRaw: string, summaryRaw: string): string {
   return "Working on it";
 }
 
+const reasoningHintsCache = new WeakMap<ComputerSession, string[]>();
+
 function buildReasoningHints(turn: ComputerSession): string[] {
+  const cached = reasoningHintsCache.get(turn);
+  if (cached) return cached;
   const hints: string[] = [];
   const pushUnique = (text: string) => {
     const clean = text.trim();
@@ -281,6 +285,7 @@ function buildReasoningHints(turn: ComputerSession): string[] {
       if (h) pushUnique(h);
     }
   }
+  reasoningHintsCache.set(turn, hints);
   return hints;
 }
 
@@ -428,10 +433,13 @@ export function AssistantWorkspace({
   const [sessionId] = useState(() => new URLSearchParams(window.location.search).get("session"));
   const [missingSession, setMissingSession] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const nearBottomRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const textareaExpandedRef = useRef(false);
 
   useEffect(() => {
     if (initialBotId !== selectedBotId) {
+      nearBottomRef.current = true;
       setSelectedBotId(initialBotId);
       setMissingSession(false);
       setHandoffError(null);
@@ -604,6 +612,25 @@ export function AssistantWorkspace({
     () => bots.find((b) => b.id === selectedBotId) ?? bots.find((b) => b.id === "taskmaster-pa") ?? null,
     [bots, selectedBotId],
   );
+  const turnModel3d = (activeBot?.model_3d || (currentBotId === "taskmaster-pa" ? "chad" : "lumi")) as BotModel3D;
+  const turnColors = useMemo(
+    () => ({
+      ...(activeBot?.colors ?? DEFAULT_MODEL_COLORS[turnModel3d] ?? DEFAULT_MODEL_COLORS.chad),
+      bg: "transparent",
+    }),
+    [activeBot?.colors, turnModel3d],
+  );
+  const reasoningHintsByTurn = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const turn of visibleTurns) {
+      const isLive = isLiveJob(turn);
+      const showProgress = isLive && !turn.is_inline && (turn.id === activeSession?.id || turn.status === "paused");
+      if (!showProgress) {
+        map.set(turn.id, buildReasoningHints(turn));
+      }
+    }
+    return map;
+  }, [visibleTurns, activeSession?.id]);
   const refreshedModels = useRef(new Set<string>());
   useEffect(() => {
     const pairs: [string, string][] = [];
@@ -1274,14 +1301,33 @@ export function AssistantWorkspace({
       openedLink.current = true;
       return;
     }
+    if (!nearBottomRef.current) return;
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [visibleTurns.length, latestStepCount, latestActivityCount, activeSession?.status, activeSession?.id, latestTurn?.id, sessionId, openPage]);
 
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (!draft) {
+      if (textareaExpandedRef.current) {
+        el.style.height = "";
+        textareaExpandedRef.current = false;
+      }
+      return;
+    }
+    if (!textareaExpandedRef.current && !draft.includes("\n")) {
+      if (draft.length < 28 || el.scrollHeight <= el.clientHeight) {
+        return;
+      }
+      const next = Math.min(el.scrollHeight, 160);
+      el.style.height = `${next}px`;
+      textareaExpandedRef.current = true;
+      return;
+    }
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    const next = Math.min(el.scrollHeight, 160);
+    el.style.height = `${next}px`;
+    textareaExpandedRef.current = next > 44 || draft.includes("\n");
   }, [draft]);
 
   const clearActiveBotChat = async () => {
@@ -1536,6 +1582,7 @@ export function AssistantWorkspace({
       }
       return;
     }
+    nearBottomRef.current = true;
     setLaunching(true);
     setSendingPrompt(prompt);
     setDraft("");
@@ -2698,7 +2745,15 @@ export function AssistantWorkspace({
           </div>
         ) : (
           <>
-            <div className="comp-messages" role="log" aria-live="polite">
+            <div
+              className="comp-messages"
+              role="log"
+              aria-live="polite"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+              }}
+            >
               <div className="comp-messages-inner">
                 {visibleTurns.map((turn, turnIndex) => {
                   const isLatestTurn = turnIndex === visibleTurns.length - 1;
@@ -2709,7 +2764,7 @@ export function AssistantWorkspace({
                   const showProgress = isLive && !turn.is_inline && (turn.id === activeSession?.id || turn.status === "paused");
                   // Stream updates × visible turns. The live timeline already has
                   // milestones, so skip scanning its steps for a hidden second list.
-                  const reasoningHints = showProgress ? [] : buildReasoningHints(turn);
+                  const reasoningHints = showProgress ? [] : (reasoningHintsByTurn.get(turn.id) ?? []);
                   const latestHint = showProgress ? undefined : reasoningHints[reasoningHints.length - 1]
                     ?? (mainAgent?.activity?.length
                       ? humanizeActivityHint("", mainAgent.activity[mainAgent.activity.length - 1] ?? "")
@@ -2738,11 +2793,6 @@ export function AssistantWorkspace({
                   const t3Failure = isFailed && !isLimit && turn.error?.includes("T3 Code");
                   const goalFailed = isFailed && !isLimit && turn.verification?.verified === false &&
                     turn.error?.startsWith("Goal unverified.");
-                  const turnModel3d = (activeBot?.model_3d || (currentBotId === "taskmaster-pa" ? "chad" : "lumi")) as BotModel3D;
-                  const turnColors = {
-                    ...(activeBot?.colors ?? DEFAULT_MODEL_COLORS[turnModel3d] ?? DEFAULT_MODEL_COLORS.chad),
-                    bg: "transparent",
-                  };
 
                   return (
                     <div key={turn.id} ref={turn.id === sessionId ? linkedTurn : null} className="comp-turn">

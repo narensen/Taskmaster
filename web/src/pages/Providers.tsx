@@ -339,6 +339,8 @@ function ProviderCard({
   const [endpointDraft, setEndpointDraft] = useState("");
   const [savingKey, setSavingKey] = useState(false);
   const isApiKeyProvider = id === "openrouter";
+  const isLocalProvider = id === "ollama" || id === "lmstudio" || id === "vllm";
+  const canInstallLocal = status?.can_install ?? id === "ollama";
   const saveEndpoint = async (baseUrl: string) => {
     setSavingKey(true);
     try {
@@ -421,6 +423,12 @@ function ProviderCard({
                 </button>
               )}
             </>
+          ) : isLocalProvider ? (
+            !installed && status && canInstallLocal ? (
+              <button className="primary small" disabled={busy} onClick={() => void start("install")}>
+                Install
+              </button>
+            ) : null
           ) : status && (
             <>
               {!installed && (

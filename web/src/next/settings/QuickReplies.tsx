@@ -1,9 +1,8 @@
 import { Select } from "../ui/Select";
-import { useEffect, useState } from "react";
-import { api, type ComputerSettings, type ModelChoice } from "../../api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, followJob, type ComputerSettings, type ModelChoice, type SetupJob } from "../../api";
+import { everyday } from "../everyday/everydayApi";
 import { SectionError, SettingSubsection, SettingSwitch } from "./sectionShared";
-
-const SUGGESTED = "qwen3.5:4b";
 
 function normalizeLocalModels(raw: Array<ModelChoice | string> | undefined): ModelChoice[] {
   const seen = new Set<string>();
@@ -24,19 +23,166 @@ export function QuickReplies() {
   const [models, setModels] = useState<ModelChoice[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [setupPhase, setSetupPhase] = useState<"idle" | "installing" | "downloading">("idle");
+  const [setupNote, setSetupNote] = useState("");
+  const [installJob, setInstallJob] = useState<SetupJob | null>(null);
+  const mountedRef = useRef(true);
+  const handledJobIdRef = useRef<string | null>(null);
+
+  const refreshModels = useCallback(async () => {
+    try {
+      const list = await api.nativeProviders();
+      if (mountedRef.current) {
+        setModels(normalizeLocalModels(list.find((p) => p.id === "ollama")?.local_models));
+      }
+    } catch {
+      if (mountedRef.current) setModels([]);
+    }
+  }, []);
 
   useEffect(() => {
-    let live = true;
+    mountedRef.current = true;
     api.computerSettings()
-      .then((s) => live && setSettings(s))
-      .catch(() => live && setError("Couldn’t load quick replies."));
-    api.nativeProviders()
-      .then((r) => live && setModels(normalizeLocalModels(r.find((p) => p.id === "ollama")?.local_models)))
-      .catch(() => live && setModels([]));
+      .then((s) => mountedRef.current && setSettings(s))
+      .catch(() => mountedRef.current && setError("Couldn’t load quick replies."));
+    void refreshModels();
     return () => {
-      live = false;
+      mountedRef.current = false;
     };
+  }, [refreshModels]);
+
+  const startModelDownload = useCallback(async () => {
+    if (!mountedRef.current) return;
+    setSetupPhase("downloading");
+    setSetupNote("Starting download…");
+    setError(null);
+    try {
+      await everyday.fetchLocalModel();
+    } catch {
+      if (mountedRef.current) {
+        setSetupPhase("idle");
+        setSetupNote("");
+        setError("Couldn’t start downloading the local model. Try again.");
+      }
+    }
   }, []);
+
+  const installJobId = installJob?.id ?? null;
+  const installJobRunning = installJob?.state === "running";
+
+  useEffect(() => {
+    if (!installJobId || !installJobRunning) return;
+    const handleUpdate = (next: SetupJob) => {
+      if (!mountedRef.current) return;
+      setInstallJob(next);
+      const step = next.steps.find((s) => s.state === "running");
+      if (next.state === "running") {
+        setSetupNote(step?.label || "Installing Ollama…");
+        return;
+      }
+      if (handledJobIdRef.current === next.id) return;
+      handledJobIdRef.current = next.id;
+      if (next.state === "done") {
+        void startModelDownload();
+      } else {
+        setSetupPhase("idle");
+        setSetupNote("");
+        setError(next.error || "Couldn’t finish installing Ollama.");
+      }
+    };
+    return followJob(installJobId, handleUpdate, () => {
+      void api.job(installJobId).then(handleUpdate).catch(() => undefined);
+    });
+  }, [installJobId, installJobRunning, startModelDownload]);
+
+  useEffect(() => {
+    if (setupPhase !== "downloading") return;
+    let timer: number | null = null;
+    const poll = () => {
+      void everyday.localModel().then((lm) => {
+        if (!mountedRef.current) return;
+        const { fetching } = lm;
+        if (lm.models.length > 0 || fetching.state === "ready") {
+          setSetupPhase("idle");
+          setSetupNote("");
+          void refreshModels();
+          return;
+        }
+        if (fetching.state === "failed") {
+          setSetupPhase("idle");
+          setSetupNote("");
+          setError(fetching.error || "Couldn’t download the local model.");
+          return;
+        }
+        if (fetching.total > 0) {
+          const pct = Math.min(100, Math.round((fetching.done / fetching.total) * 100));
+          setSetupNote(`Downloading, ${pct}%`);
+        } else {
+          setSetupNote(`Downloading ${lm.suggested || "local model"}…`);
+        }
+      }, () => undefined);
+    };
+    const sync = () => {
+      if (document.hidden) {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      if (timer === null) timer = window.setInterval(poll, 1000);
+    };
+    const onVis = () => {
+      sync();
+      if (!document.hidden) poll();
+    };
+    poll();
+    sync();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [setupPhase, refreshModels]);
+
+  const installFreeLocalModel = async () => {
+    if (setupPhase !== "idle") return;
+    setError(null);
+    setSetupPhase("installing");
+    setSetupNote("Checking Ollama…");
+    try {
+      const lm = await everyday.localModel();
+      if (!mountedRef.current) return;
+      if (lm.running) {
+        if (lm.models.length > 0) {
+          setSetupPhase("idle");
+          setSetupNote("");
+          await refreshModels();
+          return;
+        }
+        await startModelDownload();
+        return;
+      }
+      setSetupNote("Installing Ollama…");
+      const started = await api.startProviderJob("ollama", "install");
+      if (!mountedRef.current) return;
+      setInstallJob(started);
+      if (started.state === "done") {
+        handledJobIdRef.current = started.id;
+        await startModelDownload();
+      } else if (started.state !== "running") {
+        setSetupPhase("idle");
+        setSetupNote("");
+        setError(started.error || "Couldn’t finish installing Ollama.");
+      }
+    } catch {
+      if (mountedRef.current) {
+        setSetupPhase("idle");
+        setSetupNote("");
+        setError("Couldn’t start installing the local model. Try again.");
+      }
+    }
+  };
 
   const save = async (patch: Partial<ComputerSettings>) => {
     if (!settings) return;
@@ -74,7 +220,9 @@ export function QuickReplies() {
             <div className="tm-setting-label">Answer small talk on this computer</div>
             {models.length === 0 && (
               <p className="tm-setting-desc">
-                No local model found. Install Ollama, then run <code>ollama pull {SUGGESTED}</code>.
+                {setupPhase === "idle"
+                  ? "No local model installed yet. Set up a free local model on this computer."
+                  : setupNote || "Setting up local model…"}
               </p>
             )}
           </div>
@@ -86,6 +234,23 @@ export function QuickReplies() {
             testId="quick-replies-switch"
           />
         </div>
+        {models.length === 0 && (
+          <div className="tm-setting-row">
+            <button
+              type="button"
+              className="tm-btn-accent"
+              disabled={setupPhase !== "idle"}
+              onClick={() => void installFreeLocalModel()}
+              data-testid="quick-replies-install"
+            >
+              {setupPhase === "installing"
+                ? "Installing Ollama…"
+                : setupPhase === "downloading"
+                  ? setupNote || "Downloading…"
+                  : "Install free local model"}
+            </button>
+          </div>
+        )}
         {on && options.length > 0 && (
           <div className="tm-setting-row">
             <label className="tm-setting-label" htmlFor="quick-replies-model">Model</label>

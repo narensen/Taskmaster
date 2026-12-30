@@ -9,7 +9,7 @@ import {
   normalizeBotId,
   selectBotStatus,
   selectDayLine,
-  selectNeeds,
+  selectNeedsByBot,
 } from "../store/selectors";
 import type { BotMoodState, ComputerWait, DayMark, NeedItem, QueuedMessage, ScreenFrame, StoreState } from "../store/types";
 import { isOpenWait } from "../store/waitsApi";
@@ -166,8 +166,7 @@ export function selectRoomStatus(state: StoreState, botId: string): RoomStatusSl
     }
   }
   const botRoutines = getBotRoutines(state.routines, botId);
-  const allNeeds = selectNeeds(state);
-  const botNeeds = allNeeds.length === 0 ? EMPTY_NEEDS : allNeeds.filter((n) => n.botId === botId);
+  const botNeeds = selectNeedsByBot(state).get(botId) ?? EMPTY_NEEDS;
   const { state: mood, line } = selectBotStatus(botSessions, botRoutines, botNeeds, 0, state.sessionDetails);
   return {
     state: mood,
@@ -290,6 +289,7 @@ const dayLineCache = new Map<
     value: RoomDayLineSlice;
   }
 >();
+let lastDayLineBots: StoreState["bots"] | null = null;
 
 function settledSessionsKey(sessions: ComputerSessionSummary[]): string {
   let key = "";
@@ -303,6 +303,15 @@ function settledSessionsKey(sessions: ComputerSessionSummary[]): string {
 }
 
 export function selectRoomDayLine(state: StoreState, botId: string): RoomDayLineSlice {
+  if (state.bots !== lastDayLineBots) {
+    lastDayLineBots = state.bots;
+    if (state.bots.length > 0 && dayLineCache.size > 0) {
+      const live = new Set(state.bots.map((b) => normalizeBotId(b.id)));
+      for (const key of dayLineCache.keys()) {
+        if (!live.has(key)) dayLineCache.delete(key);
+      }
+    }
+  }
   const botSessions = getBotSessions(state.sessions, botId);
   const botRoutines = getBotRoutines(state.routines, botId);
   const nowMs = Date.now();
@@ -335,23 +344,53 @@ export function selectTrailingCards(state: StoreState, botId: string, lastId: st
   return trailing.length === 0 ? EMPTY_CARDS : trailing;
 }
 
+const trailingAsksCache = new WeakMap<ComputerSessionSummary[], Map<string, ComputerSessionSummary[]>>();
+const openWaitsCache = new WeakMap<ComputerWait[], ComputerWait[]>();
+const queuedByBotCache = new WeakMap<QueuedMessage[], Map<string, QueuedMessage[]>>();
+const latestReplyCache = new WeakMap<ComputerSession, { botName: string; value: string }>();
+
 /** A question of a turn that is not the last one would sit far above, so it is asked at the end. */
 export function selectTrailingAsks(state: StoreState, botId: string, lastId: string | null): ComputerSessionSummary[] {
-  const asks = getBotSessions(state.sessions, botId).filter((s) => s.id !== lastId && s.status === "needs_human" && s.handoff);
-  return asks.length === 0 ? EMPTY_SESSIONS : asks;
+  const botSessions = getBotSessions(state.sessions, botId);
+  if (botSessions.length === 0) return EMPTY_SESSIONS;
+  let byLast = trailingAsksCache.get(botSessions);
+  if (!byLast) {
+    byLast = new Map();
+    trailingAsksCache.set(botSessions, byLast);
+  }
+  const key = lastId ?? "";
+  const hit = byLast.get(key);
+  if (hit) return hit;
+  const asks = botSessions.filter((s) => s.id !== lastId && s.status === "needs_human" && s.handoff);
+  const result = asks.length === 0 ? EMPTY_SESSIONS : asks;
+  byLast.set(key, result);
+  return result;
 }
 
 export function selectRoomOpenWaits(state: StoreState, botId: string): ComputerWait[] {
   const list = indexWaitsByBot(state.waits).get(botId);
   if (!list || list.length === 0) return EMPTY_WAITS;
+  const hit = openWaitsCache.get(list);
+  if (hit) return hit;
   const open = list.filter(isOpenWait);
-  return open.length === 0 ? EMPTY_WAITS : open;
+  const result = open.length === 0 ? EMPTY_WAITS : open;
+  openWaitsCache.set(list, result);
+  return result;
 }
 
 export function selectRoomQueuedMessages(state: StoreState, botId: string): QueuedMessage[] {
   if (state.queuedMessages.length === 0) return EMPTY_QUEUED;
-  const list = state.queuedMessages.filter((q) => q.botId === botId);
-  return list.length === 0 ? EMPTY_QUEUED : list;
+  let map = queuedByBotCache.get(state.queuedMessages);
+  if (!map) {
+    map = new Map();
+    for (const q of state.queuedMessages) {
+      const bucket = map.get(q.botId);
+      if (bucket) bucket.push(q);
+      else map.set(q.botId, [q]);
+    }
+    queuedByBotCache.set(state.queuedMessages, map);
+  }
+  return map.get(botId) ?? EMPTY_QUEUED;
 }
 
 export function selectLatestSettledReply(state: StoreState, botId: string, botName: string): string {
@@ -360,8 +399,13 @@ export function selectLatestSettledReply(state: StoreState, botId: string, botNa
   if (!last) return "";
   const detail = state.sessionDetails[last.id];
   if (detail?.status === "done" && detail.final_reply) {
+    const name = botName || "Bot";
+    const hit = latestReplyCache.get(detail);
+    if (hit && hit.botName === name) return hit.value;
     const lead = isBotFirst(detail) ? `, ${nonUserSessionLabel(detail)}` : " replied";
-    return `${botName || "Bot"}${lead}: ${plainPreview(detail.final_reply, 180)}`;
+    const value = `${name}${lead}: ${plainPreview(detail.final_reply, 180)}`;
+    latestReplyCache.set(detail, { botName: name, value });
+    return value;
   }
   return "";
 }

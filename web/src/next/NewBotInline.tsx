@@ -84,7 +84,7 @@ export function NewBotInline({
             className={`tm-new-bot-shape ${shape === s ? "is-picked" : ""}`}
             onClick={() => setShape(s)}
           >
-            <BotMark shape={s} color={color} size={34} />
+            <BotMark shape={s} color={color} size={34} flat />
           </button>
         ))}
       </div>

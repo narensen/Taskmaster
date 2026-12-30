@@ -29,8 +29,11 @@ use crate::time::rfc3339_now;
 pub const MAX_CACHED_RUNS: usize = 8;
 /// Cached runs idle longer than this are evicted on the next read (P4).
 const CACHE_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
-/// Per-run writer flush interval (P3).
+/// Per-run writer disk flush interval (P3).
 const WRITER_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+/// Short micro-coalesce window for in-memory SSE publication so tight bursts coalesce
+/// while interactive token streaming still wakes SSE viewers within ~2 ms.
+const COALESCE_PUBLISH_INTERVAL: Duration = Duration::from_millis(2);
 /// Per-run writer byte threshold before an immediate flush (P3).
 const WRITER_FLUSH_BYTES: usize = 64 * 1024;
 /// How long a held split-secret carry waits with no follow-up delta before flushing.
@@ -46,9 +49,11 @@ pub struct RunSeq {
 }
 
 struct Cached {
-    /// Bytes of the file already parsed.
+    /// Bytes of the file already represented in `entries` (including bytes buffered in `BufWriter`).
     offset: u64,
     entries: Vec<Value>,
+    /// Pre-stubbed, pre-serialized SSE wire JSON per entry (1:1 with `entries`).
+    wire: Vec<Arc<str>>,
     last_used: Instant,
     use_seq: u64,
 }
@@ -58,8 +63,46 @@ impl Default for Cached {
         Self {
             offset: 0,
             entries: Vec::new(),
+            wire: Vec::new(),
             last_used: Instant::now(),
             use_seq: 0,
+        }
+    }
+}
+
+fn needs_wire_stub(entry: &Value) -> bool {
+    match entry["kind"].as_str() {
+        Some("thought") => entry["text"].as_str().map(str::len).unwrap_or(0) > 360,
+        Some("output" | "tool_diff") => {
+            entry["text"].as_str().map(str::len).unwrap_or(0) > 2048
+                || entry["diff"].as_str().map(str::len).unwrap_or(0) > 2048
+        }
+        _ => false,
+    }
+}
+
+fn wire_for_entry(entry: &Value, index: usize, pre_serialized: Option<&str>) -> Arc<str> {
+    if !needs_wire_stub(entry)
+        && let Some(raw) = pre_serialized
+    {
+        return Arc::from(raw);
+    }
+    Arc::from(crate::api::desk::stub_large_output(entry, index).to_string())
+}
+
+fn evict_live_cache(cache: &mut HashMap<String, Cached>, keep: &str, now: Instant) {
+    cache.retain(|k, entry| k == keep || now.saturating_duration_since(entry.last_used) <= CACHE_IDLE_TTL);
+    while cache.len() > MAX_CACHED_RUNS {
+        let victim = cache
+            .iter()
+            .filter(|(k, _)| k.as_str() != keep)
+            .min_by_key(|(_, entry)| entry.use_seq)
+            .map(|(k, _)| k.clone());
+        match victim {
+            Some(key) => {
+                cache.remove(&key);
+            }
+            None => break,
         }
     }
 }
@@ -134,8 +177,8 @@ impl SignalHub {
 
 pub struct Live {
     store: Arc<dyn Store>,
-    cache: Mutex<HashMap<String, Cached>>,
-    cache_seq: AtomicU64,
+    cache: Arc<Mutex<HashMap<String, Cached>>>,
+    cache_seq: Arc<AtomicU64>,
     /// Serializes note read-modify-writes and turn wakeups without ever blocking transcript pushes.
     notes_lock: Mutex<()>,
     writers: Mutex<HashMap<String, WriterHandle>>,
@@ -323,8 +366,8 @@ impl Live {
     pub fn new(store: Arc<dyn Store>) -> Self {
         Live {
             store,
-            cache: Mutex::new(HashMap::new()),
-            cache_seq: AtomicU64::new(0),
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache_seq: Arc::new(AtomicU64::new(0)),
             notes_lock: Mutex::new(()),
             writers: Mutex::new(HashMap::new()),
             calls: AtomicU64::new(0),
@@ -415,11 +458,13 @@ impl Live {
         let flushed = Arc::new(AtomicU64::new(0));
         let store = self.store.clone();
         let hub = self.hub.clone();
+        let cache = self.cache.clone();
+        let cache_seq = self.cache_seq.clone();
         let run_id = run.to_string();
         let flushed_bg = flushed.clone();
         let _ = std::thread::Builder::new()
             .name(format!("tm-live-{}", &run_id[..run_id.len().min(16)]))
-            .spawn(move || run_writer_loop(run_id, store, hub, rx, flushed_bg));
+            .spawn(move || run_writer_loop(run_id, store, hub, cache, cache_seq, rx, flushed_bg));
         WriterHandle { tx, enqueued, flushed }
     }
 
@@ -560,6 +605,7 @@ impl Live {
                     *cached = Cached {
                         offset: 0,
                         entries: Vec::new(),
+                        wire: Vec::new(),
                         last_used: now,
                         use_seq: seq,
                     };
@@ -572,6 +618,10 @@ impl Live {
                             continue;
                         }
                         if let Ok(value) = serde_json::from_slice::<Value>(line) {
+                            let idx = cached.entries.len();
+                            let raw_str = std::str::from_utf8(line).ok();
+                            let wire = wire_for_entry(&value, idx, raw_str);
+                            cached.wire.push(wire);
                             cached.entries.push(value);
                         }
                     }
@@ -583,23 +633,36 @@ impl Live {
             let result = cached.entries[from..].to_vec();
 
             // Evict stale and least-recently-used runs (P4).
-            cache.retain(|k, entry| k == run || now.saturating_duration_since(entry.last_used) <= CACHE_IDLE_TTL);
-            while cache.len() > MAX_CACHED_RUNS {
-                let victim = cache
-                    .iter()
-                    .filter(|(k, _)| k.as_str() != run)
-                    .min_by_key(|(_, entry)| entry.use_seq)
-                    .map(|(k, _)| k.clone());
-                match victim {
-                    Some(key) => {
-                        cache.remove(&key);
-                    }
-                    None => break,
-                }
-            }
+            evict_live_cache(&mut cache, run, now);
 
             return (total, result);
         }
+    }
+
+    /// Non-blocking in-memory read of pre-stubbed, pre-serialized SSE wire JSON entries.
+    /// Returns `None` when `run` is not in the in-memory cache (caller falls back to disk).
+    pub fn read_wire_mem(&self, run: &str, after: usize) -> Option<(usize, Vec<Arc<str>>)> {
+        let now = Instant::now();
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut cache = self.cache.lock().unwrap();
+        let cached = cache.get_mut(run)?;
+        cached.last_used = now;
+        cached.use_seq = seq;
+        let total = cached.wire.len();
+        let from = after.min(total);
+        Some((total, cached.wire[from..].to_vec()))
+    }
+
+    /// Read pre-stubbed, pre-serialized SSE wire JSON entries, syncing from disk when needed.
+    pub fn read_wire(&self, run: &str, after: usize) -> (usize, Vec<Arc<str>>) {
+        let _ = self.read(run, usize::MAX);
+        let cache = self.cache.lock().unwrap();
+        let Some(cached) = cache.get(run) else {
+            return (0, Vec::new());
+        };
+        let total = cached.wire.len();
+        let from = after.min(total);
+        (total, cached.wire[from..].to_vec())
     }
 
     /// Read one transcript entry by index without cloning the rest of the transcript (P5).
@@ -932,6 +995,9 @@ struct RunWriterState {
     key: String,
     store: Arc<dyn Store>,
     hub: Arc<SignalHub>,
+    cache: Arc<Mutex<HashMap<String, Cached>>>,
+    cache_seq: Arc<AtomicU64>,
+    mem_dirty: bool,
     flushed_seq: Arc<AtomicU64>,
     seen_seq: u64,
     out: Option<BufWriter<Box<dyn Write + Send>>>,
@@ -941,20 +1007,30 @@ struct RunWriterState {
     pending_lines: usize,
     /// Calls whose full `agent` tag has already been written on `start` (P2).
     announced: HashSet<(String, u64)>,
-    /// Coalescing buffer for consecutive `text`/`thought` deltas within the 50ms window (P2).
+    /// Coalescing buffer for consecutive `text`/`thought` deltas within the burst batch (P2).
     coalesce: HashMap<(String, u64, String), CoalescedDelta>,
     /// Split-secret carry window held across delta emissions (P3).
     carry: HashMap<(String, u64, String), CarryEntry>,
 }
 
 impl RunWriterState {
-    fn new(run: String, store: Arc<dyn Store>, hub: Arc<SignalHub>, flushed_seq: Arc<AtomicU64>) -> Self {
+    fn new(
+        run: String,
+        store: Arc<dyn Store>,
+        hub: Arc<SignalHub>,
+        cache: Arc<Mutex<HashMap<String, Cached>>>,
+        cache_seq: Arc<AtomicU64>,
+        flushed_seq: Arc<AtomicU64>,
+    ) -> Self {
         let key = Live::key(&run, "agents.jsonl");
         Self {
             run,
             key,
             store,
             hub,
+            cache,
+            cache_seq,
+            mem_dirty: false,
             flushed_seq,
             seen_seq: 0,
             out: None,
@@ -966,6 +1042,42 @@ impl RunWriterState {
             coalesce: HashMap::new(),
             carry: HashMap::new(),
         }
+    }
+
+    fn ensure_mem_cached(&self) {
+        if self.cache.lock().unwrap().contains_key(&self.run) {
+            return;
+        }
+        let now = Instant::now();
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut init = Cached {
+            offset: 0,
+            entries: Vec::new(),
+            wire: Vec::new(),
+            last_used: now,
+            use_seq: seq,
+        };
+        if let Ok(Some((_, fresh))) = self.store.read_from(&self.key, 0)
+            && !fresh.is_empty()
+        {
+            let whole = fresh.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+            for line in fresh[..whole].split(|b| *b == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_slice::<Value>(line) {
+                    let idx = init.entries.len();
+                    let raw_str = std::str::from_utf8(line).ok();
+                    let wire = wire_for_entry(&value, idx, raw_str);
+                    init.wire.push(wire);
+                    init.entries.push(value);
+                }
+            }
+            init.offset = whole as u64;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        cache.entry(self.run.clone()).or_insert(init);
+        evict_live_cache(&mut cache, &self.run, now);
     }
 
     fn ensure_open(&mut self) {
@@ -1019,6 +1131,7 @@ impl RunWriterState {
             object.insert("v".into(), json!(2));
         }
         let line = serde_json::to_string(&fields).unwrap_or_default();
+        self.ensure_mem_cached();
         self.ensure_open();
         if let Some(writer) = self.out.as_mut() {
             if let Err(err) = writer.write_all(line.as_bytes()).and_then(|_| writer.write_all(b"\n")) {
@@ -1030,8 +1143,33 @@ impl RunWriterState {
         } else {
             self.fallback_batch.push(line.clone());
         }
+        let now = Instant::now();
+        let seq = self.cache_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(cached) = cache.get_mut(&self.run) {
+                let idx = cached.entries.len();
+                let wire = wire_for_entry(&fields, idx, Some(&line));
+                cached.wire.push(wire);
+                cached.entries.push(fields);
+                cached.offset += (line.len() + 1) as u64;
+                cached.last_used = now;
+                cached.use_seq = seq;
+            }
+        }
         self.buffered_bytes += line.len() + 1;
         self.pending_lines += 1;
+        self.mem_dirty = true;
+    }
+
+    fn publish_mem(&mut self, flush_coalesced: bool) {
+        if flush_coalesced {
+            self.flush_all_coalesced();
+        }
+        if self.mem_dirty {
+            self.mem_dirty = false;
+            self.hub.notify_agents(&self.run);
+        }
     }
 
     fn emit_text_with_carry(&mut self, key: (String, u64, String), agent: &Value, delta: &str) {
@@ -1160,7 +1298,10 @@ impl RunWriterState {
             }
             self.buffered_bytes = 0;
             self.pending_lines = 0;
-            self.hub.notify_agents(&self.run);
+            if self.mem_dirty {
+                self.mem_dirty = false;
+                self.hub.notify_agents(&self.run);
+            }
         }
         self.flushed_seq.store(self.seen_seq, Ordering::SeqCst);
     }
@@ -1174,14 +1315,25 @@ fn run_writer_loop(
     run: String,
     store: Arc<dyn Store>,
     hub: Arc<SignalHub>,
+    cache: Arc<Mutex<HashMap<String, Cached>>>,
+    cache_seq: Arc<AtomicU64>,
     rx: mpsc::Receiver<WriterCmd>,
     flushed_seq: Arc<AtomicU64>,
 ) {
-    let mut state = RunWriterState::new(run, store, hub, flushed_seq);
+    let mut state = RunWriterState::new(run, store, hub, cache, cache_seq, flushed_seq);
     let mut pending_since: Option<Instant> = None;
+    let mut coalesce_since: Option<Instant> = None;
     loop {
-        let has_pending = state.pending_lines > 0 || !state.coalesce.is_empty();
-        if has_pending {
+        if !state.coalesce.is_empty() {
+            let since = *coalesce_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= COALESCE_PUBLISH_INTERVAL {
+                state.publish_mem(true);
+                coalesce_since = None;
+            }
+        } else {
+            coalesce_since = None;
+        }
+        if state.pending_lines > 0 {
             let since = *pending_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= WRITER_FLUSH_INTERVAL {
                 state.flush_disk();
@@ -1191,12 +1343,14 @@ fn run_writer_loop(
         } else {
             pending_since = None;
         }
-        let timeout = if let Some(since) = pending_since {
-            WRITER_FLUSH_INTERVAL.saturating_sub(since.elapsed())
-        } else if !state.carry.is_empty() {
-            CARRY_IDLE_FLUSH
-        } else {
-            WRITER_IDLE_EXIT
+        let timeout = match (coalesce_since, pending_since) {
+            (Some(c), Some(p)) => COALESCE_PUBLISH_INTERVAL
+                .saturating_sub(c.elapsed())
+                .min(WRITER_FLUSH_INTERVAL.saturating_sub(p.elapsed())),
+            (Some(c), None) => COALESCE_PUBLISH_INTERVAL.saturating_sub(c.elapsed()),
+            (None, Some(p)) => WRITER_FLUSH_INTERVAL.saturating_sub(p.elapsed()),
+            (None, None) if !state.carry.is_empty() => CARRY_IDLE_FLUSH,
+            (None, None) => WRITER_IDLE_EXIT,
         };
         match rx.recv_timeout(timeout) {
             Ok(cmd) => {
@@ -1212,24 +1366,48 @@ fn run_writer_loop(
                         WriterCmd::Flush { ack } => acks.push(ack),
                     }
                 }
+                // Wake SSE streams immediately for any entries already written to memory.
+                state.publish_mem(false);
                 if !acks.is_empty() {
                     state.flush_disk();
                     pending_since = None;
+                    coalesce_since = None;
                     for ack in acks {
                         let _ = ack.send(());
                     }
-                } else if state.pending_lines > 0 || !state.coalesce.is_empty() {
-                    let since = *pending_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= WRITER_FLUSH_INTERVAL {
-                        state.flush_disk();
+                } else {
+                    if !state.coalesce.is_empty() {
+                        let since = *coalesce_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= COALESCE_PUBLISH_INTERVAL {
+                            state.publish_mem(true);
+                            coalesce_since = None;
+                        }
+                    } else {
+                        coalesce_since = None;
+                    }
+                    if state.pending_lines > 0 {
+                        let since = *pending_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= WRITER_FLUSH_INTERVAL {
+                            state.flush_disk();
+                            pending_since = None;
+                        }
+                    } else {
                         pending_since = None;
                     }
-                } else {
-                    pending_since = None;
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if state.pending_lines > 0 || !state.coalesce.is_empty() {
+                if !state.coalesce.is_empty() {
+                    state.publish_mem(true);
+                    coalesce_since = None;
+                    if state.pending_lines > 0 {
+                        let since = *pending_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= WRITER_FLUSH_INTERVAL {
+                            state.flush_disk();
+                            pending_since = None;
+                        }
+                    }
+                } else if state.pending_lines > 0 {
                     state.flush_disk();
                     pending_since = None;
                 } else if !state.carry.is_empty() {

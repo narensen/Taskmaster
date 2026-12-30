@@ -36,8 +36,7 @@
   :root:not([data-motion="reduced"]) .tm-cloud-tail i:nth-child(1) { animation-delay: 0.25s; }
 }
 :root[data-tm-hidden="true"] .tm-cloud i,
-:root[data-talk-open="true"] .tm-shell :root[data-theme="dark"] .tm-cloud { --cloud: color-mix(in oklab, var(--bot-accent) 24%, var(--paper)); }
-.tm-cloud i { animation: none !important; }
+:root[data-talk-open="true"] .tm-shell .tm-cloud i { animation: none !important; }
 @keyframes tm-cloud-in { from { opacity: 0; transform: scale(0.6); } }
 @keyframes tm-cloud-line { from { opacity: 0; transform: translateY(5px); } }
 @keyframes tm-cloud-puff { 50% { transform: translateY(-2.5px) scale(1.07); } }

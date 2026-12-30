@@ -9150,7 +9150,8 @@ impl Driver {
 
     fn push_event(&mut self, event: Event) -> anyhow::Result<()> {
         self.events.push(event.clone());
-        self.save_events()?;
+        self.records.append_event(&self.id, &event)?;
+        self.live.notify_events(&self.id);
         let commands = self.run.step(event);
         for command in commands.into_iter().rev() {
             self.pending.push_front(command);
@@ -9492,6 +9493,8 @@ impl Driver {
         retry_at_unix: Option<u64>,
     ) -> anyhow::Result<()> {
         let mut units = self.unit_checkpoints.clone();
+        // Read transcript once outside the page loop instead of O(pages × transcript_len).
+        let mut transcript_cache: Option<Vec<serde_json::Value>> = None;
         for (page_id, page_run) in &self.run.pages {
             let entry = units.entry(page_id.clone()).or_default();
             if entry.status != "paused_quota" && entry.status != "needs_auth" {
@@ -9510,8 +9513,9 @@ impl Driver {
                 entry.error = None;
             }
             if entry.last_tool_result.is_none() {
+                let entries = transcript_cache.get_or_insert_with(|| self.live.read(&self.id, 0).1);
                 let agent_id = self.agent_id(page_id, None);
-                entry.last_tool_result = extract_last_tool_result(&self.live, &self.id, &agent_id);
+                entry.last_tool_result = extract_last_tool_result_from(entries, &agent_id);
             }
             entry.updated_at_unix = now_unix_secs();
         }
@@ -9537,12 +9541,6 @@ impl Driver {
             updated_at_unix: now_unix_secs(),
         };
         self.records.save_run_state(&self.id, &state)
-    }
-
-    fn save_events(&self) -> anyhow::Result<()> {
-        self.records.save_events(&self.id, &self.events)?;
-        self.live.notify_events(&self.id);
-        Ok(())
     }
 
     fn save_changes(&self) -> anyhow::Result<()> {
@@ -10259,8 +10257,12 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn extract_last_tool_result(live: &Live, run: &str, agent_id: &str) -> Option<String> {
-    let (_, entries) = live.read(run, 0);
+fn extract_last_tool_result(live: &Live, run_id: &str, agent_id: &str) -> Option<String> {
+    let (_, entries) = live.read(run_id, 0);
+    extract_last_tool_result_from(&entries, agent_id)
+}
+
+fn extract_last_tool_result_from(entries: &[serde_json::Value], agent_id: &str) -> Option<String> {
     for entry in entries.iter().rev() {
         let matches_agent = match entry.get("agent") {
             Some(serde_json::Value::Object(obj)) => obj.get("id").and_then(|v| v.as_str()) == Some(agent_id),

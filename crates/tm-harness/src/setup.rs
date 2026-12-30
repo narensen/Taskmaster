@@ -63,7 +63,27 @@ pub struct Step {
 
 impl Step {
     fn script(label: &str, script: &str) -> Step {
-        Step { label: label.into(), program: "/bin/sh".into(), args: vec!["-c".into(), script.into()], terminal: false }
+        if cfg!(windows) {
+            let shell = resolve_binary("pwsh")
+                .or_else(|_| resolve_binary("powershell.exe"))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "powershell.exe".to_string());
+            Step {
+                label: label.into(),
+                program: shell,
+                args: vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-ExecutionPolicy".into(),
+                    "Bypass".into(),
+                    "-Command".into(),
+                    script.into(),
+                ],
+                terminal: false,
+            }
+        } else {
+            Step { label: label.into(), program: "/bin/sh".into(), args: vec!["-c".into(), script.into()], terminal: false }
+        }
     }
 
     fn cli(label: &str, binary: &str, args: &[&str], terminal: bool) -> Step {
@@ -74,6 +94,13 @@ impl Step {
     pub fn command_line(&self) -> String {
         if self.program == "/bin/sh" && self.args.first().map(String::as_str) == Some("-c") {
             return self.args.get(1).cloned().unwrap_or_default();
+        }
+        let lower_prog = self.program.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        if matches!(lower_prog.as_str(), "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe")
+            && let Some(pos) = self.args.iter().position(|a| a.eq_ignore_ascii_case("-Command"))
+            && let Some(script) = self.args.get(pos + 1)
+        {
+            return script.clone();
         }
         let name = std::path::Path::new(&self.program).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         std::iter::once(name).chain(self.args.iter().cloned()).collect::<Vec<_>>().join(" ")
@@ -87,8 +114,15 @@ pub struct Runtime {
     pub binary: &'static str,
     pub version_args: &'static [&'static str],
     pub install: &'static str,
+    pub install_win: &'static str,
     /// What it is for, in one line.
     pub used_for: &'static str,
+}
+
+impl Runtime {
+    pub fn install_for_platform(&self) -> &'static str {
+        if cfg!(windows) { self.install_win } else { self.install }
+    }
 }
 
 /// Node from nodejs.org: the current LTS line's tarball for this machine, checked against
@@ -115,6 +149,183 @@ tar -xzf "$tmp/$file" -C "$dest" --strip-components 1
 for bin in node npm npx corepack; do ln -sf "$dest/bin/$bin" "$HOME/.local/bin/$bin"; done
 "$dest/bin/node" --version"#;
 
+const NODE_INSTALL_WIN: &str = r#"$ErrorActionPreference = 'Stop'
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+$base = 'https://nodejs.org/dist/latest-v24.x'
+$tmp = Join-Path $env:TEMP ("tm-node-" + [System.Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+try {
+    $sumsPath = Join-Path $tmp 'SHASUMS256.txt'
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/SHASUMS256.txt" -OutFile $sumsPath
+    $match = Select-String -Path $sumsPath -Pattern "node-v[0-9.]+-win-$arch\.zip" | Select-Object -First 1
+    if (-not $match) { throw "no Node build for win-$arch" }
+    $parts = ($match.Line.Trim() -split '\s+')
+    $want = $parts[0].ToLowerInvariant()
+    $file = $parts[1]
+    Write-Output "downloading $file"
+    $zipPath = Join-Path $tmp $file
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/$file" -OutFile $zipPath
+    $have = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($want -ne $have) { throw "checksum mismatch for $file" }
+    Write-Output "checksum ok"
+    $extractDir = Join-Path $tmp 'extract'
+    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+    $inner = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+    $dest = Join-Path $env:LOCALAPPDATA 'taskmaster\runtimes\node'
+    if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+    New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force | Out-Null
+    Move-Item -Path $inner.FullName -Destination $dest
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not $userPath -or ($userPath -split ';' | Where-Object { $_ -ieq $dest }).Count -eq 0) {
+        $nextPath = if ([string]::IsNullOrWhiteSpace($userPath)) { $dest } else { "$userPath;$dest" }
+        [Environment]::SetEnvironmentVariable('Path', $nextPath, 'User')
+    }
+    & (Join-Path $dest 'node.exe') --version
+} finally {
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}"#;
+
+const PYTHON_INSTALL_WIN: &str = r#"$ErrorActionPreference = 'Stop'
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+    irm https://astral.sh/uv/install.ps1 | iex
+}
+$uv = (Get-Command uv -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+if (-not $uv) { $uv = Join-Path $env:USERPROFILE '.local\bin\uv.exe' }
+& $uv python install --default"#;
+
+const OLLAMA_START_UNIX: &str = r#"set -eu
+if curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+  echo "Ollama is already running."
+  exit 0
+fi
+echo "Starting Ollama server..."
+nohup ollama serve >/dev/null 2>&1 </dev/null &
+i=0
+while [ "$i" -lt 40 ]; do
+  if curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+    echo "Ollama is ready."
+    exit 0
+  fi
+  sleep 0.5
+  i=$((i + 1))
+done
+echo "Ollama did not answer on http://127.0.0.1:11434 within 20s"
+exit 1"#;
+
+const OLLAMA_INSTALL_UNIX: &str = r#"set -eu
+os=$(uname -s)
+case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "unsupported machine $(uname -m)"; exit 1 ;; esac
+mkdir -p "$HOME/.local/bin"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if [ "$os" = "Linux" ]; then
+  dest="${XDG_DATA_HOME:-$HOME/.local/share}/taskmaster/runtimes/ollama"
+  rm -rf "$dest" && mkdir -p "$dest"
+  if command -v zstd >/dev/null 2>&1; then
+    echo "Downloading Ollama for linux-$arch (.tar.zst)..."
+    curl -fL --progress-bar "https://ollama.com/download/ollama-linux-$arch.tar.zst" -o "$tmp/ollama.tar.zst"
+    zstd -dc "$tmp/ollama.tar.zst" | tar -xf - -C "$dest"
+  else
+    echo "Downloading Ollama for linux-$arch (.tgz)..."
+    curl -fL --progress-bar "https://ollama.com/download/ollama-linux-$arch.tgz" -o "$tmp/ollama.tgz"
+    tar -xzf "$tmp/ollama.tgz" -C "$dest"
+  fi
+  if [ -x "$dest/bin/ollama" ]; then
+    ln -sf "$dest/bin/ollama" "$HOME/.local/bin/ollama"
+  elif [ -x "$dest/ollama" ]; then
+    ln -sf "$dest/ollama" "$HOME/.local/bin/ollama"
+  else
+    echo "ollama binary not found in archive"
+    exit 1
+  fi
+elif [ "$os" = "Darwin" ]; then
+  echo "Downloading Ollama for macOS..."
+  curl -fL --progress-bar "https://ollama.com/download/Ollama-darwin.zip" -o "$tmp/Ollama-darwin.zip"
+  mkdir -p "$HOME/Applications"
+  rm -rf "$HOME/Applications/Ollama.app"
+  if command -v ditto >/dev/null 2>&1; then
+    ditto -xk "$tmp/Ollama-darwin.zip" "$HOME/Applications"
+  else
+    unzip -oq "$tmp/Ollama-darwin.zip" -d "$HOME/Applications"
+  fi
+  ln -sf "$HOME/Applications/Ollama.app/Contents/Resources/ollama" "$HOME/.local/bin/ollama"
+  open -gj "$HOME/Applications/Ollama.app" >/dev/null 2>&1 || true
+else
+  echo "unsupported system $os"
+  exit 1
+fi
+if ! curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+  echo "Starting Ollama server..."
+  nohup "$HOME/.local/bin/ollama" serve >/dev/null 2>&1 </dev/null &
+fi
+i=0
+while [ "$i" -lt 40 ]; do
+  if curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+    echo "Ollama is ready."
+    exit 0
+  fi
+  sleep 0.5
+  i=$((i + 1))
+done
+echo "Ollama did not answer on http://127.0.0.1:11434 within 20s"
+exit 1"#;
+
+const OLLAMA_START_WIN: &str = r#"$ErrorActionPreference = 'Stop'
+try {
+    Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:11434/api/version' -TimeoutSec 2 | Out-Null
+    Write-Output 'Ollama is already running.'
+    exit 0
+} catch {}
+$exe = (Get-Command ollama.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+if (-not $exe) { $exe = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe' }
+Write-Output 'Starting Ollama server...'
+Start-Process -FilePath $exe -ArgumentList 'serve' -WindowStyle Hidden
+for ($i = 0; $i -lt 40; $i++) {
+    Start-Sleep -Milliseconds 500
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:11434/api/version' -TimeoutSec 2 | Out-Null
+        Write-Output 'Ollama is ready.'
+        exit 0
+    } catch {}
+}
+throw 'Ollama did not answer on http://127.0.0.1:11434 within 20s'"#;
+
+const OLLAMA_INSTALL_WIN: &str = r#"$ErrorActionPreference = 'Stop'
+$exe = Join-Path $env:TEMP 'OllamaSetup.exe'
+Write-Output 'Downloading Ollama installer...'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://ollama.com/download/OllamaSetup.exe' -OutFile $exe
+try {
+    Write-Output 'Installing Ollama...'
+    Start-Process -Wait -FilePath $exe -ArgumentList '/SP-','/VERYSILENT','/NORESTART'
+} finally {
+    Remove-Item -Force $exe -ErrorAction SilentlyContinue
+}
+$ready = $false
+try {
+    Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:11434/api/version' -TimeoutSec 2 | Out-Null
+    $ready = $true
+} catch {}
+if (-not $ready) {
+    $bin = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
+    if (-not (Test-Path $bin)) {
+        $bin = (Get-Command ollama.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+    }
+    if ($bin) {
+        Write-Output 'Starting Ollama server...'
+        Start-Process -FilePath $bin -ArgumentList 'serve' -WindowStyle Hidden
+    }
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 500
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:11434/api/version' -TimeoutSec 2 | Out-Null
+            $ready = $true
+            break
+        } catch {}
+    }
+}
+if (-not $ready) { throw 'Ollama did not answer on http://127.0.0.1:11434 within 20s' }
+Write-Output 'Ollama is ready.'"#;
+
 pub const RUNTIMES: [Runtime; 3] = [
     Runtime {
         id: "node",
@@ -122,6 +333,7 @@ pub const RUNTIMES: [Runtime; 3] = [
         binary: "node",
         version_args: &["--version"],
         install: NODE_INSTALL,
+        install_win: NODE_INSTALL_WIN,
         used_for: "JavaScript builds, dev servers, npx MCP servers",
     },
     Runtime {
@@ -130,6 +342,7 @@ pub const RUNTIMES: [Runtime; 3] = [
         binary: "bun",
         version_args: &["--version"],
         install: "curl -fsSL https://bun.sh/install | bash",
+        install_win: "irm https://bun.sh/install.ps1 | iex",
         used_for: "Bun projects and skills that call bun",
     },
     Runtime {
@@ -138,6 +351,7 @@ pub const RUNTIMES: [Runtime; 3] = [
         binary: "python3",
         version_args: &["--version"],
         install: "set -eu\ncommand -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh\n\"$(command -v uv || echo \"$HOME/.local/bin/uv\")\" python install --default",
+        install_win: PYTHON_INSTALL_WIN,
         used_for: "Python projects, ruff, skills with Python scripts",
     },
 ];
@@ -146,21 +360,49 @@ pub fn runtime(id: &str) -> Option<&'static Runtime> {
     RUNTIMES.iter().find(|r| r.id == id)
 }
 
+/// Whether Taskmaster can install or start this provider in one click.
+pub fn can_install_provider(id: &str) -> bool {
+    matches!(id, "claude" | "agy" | "grok" | "codex" | "opencode" | "ollama")
+}
+
 /// The steps that carry out `action` for the provider `id`. `None` for an unknown
 /// provider, or an action that does not apply in this state (updating what is missing).
 pub fn provider_steps(id: &str, action: Action) -> Option<Vec<Step>> {
+    if id == "ollama" {
+        return match action {
+            Action::Install => {
+                let (label, script) = if resolve_binary("ollama").is_ok() {
+                    ("Starting Ollama", if cfg!(windows) { OLLAMA_START_WIN } else { OLLAMA_START_UNIX })
+                } else {
+                    ("Installing Ollama", if cfg!(windows) { OLLAMA_INSTALL_WIN } else { OLLAMA_INSTALL_UNIX })
+                };
+                Some(vec![
+                    Step::script(label, script),
+                    Step::cli("Checking the install", "ollama", &["--version"], false),
+                ])
+            }
+            Action::Update => {
+                let script = if cfg!(windows) { OLLAMA_INSTALL_WIN } else { OLLAMA_INSTALL_UNIX };
+                Some(vec![
+                    Step::script("Updating Ollama", script),
+                    Step::cli("Checking the install", "ollama", &["--version"], false),
+                ])
+            }
+            Action::Login => None,
+        };
+    }
     let spec = spec(id)?;
     let installed = resolve_binary(spec.binary).is_ok();
     Some(match action {
         Action::Install => {
             let mut steps: Vec<Step> = spec
-                .needs
+                .needs_for_platform()
                 .iter()
                 .filter_map(|need| runtime(need))
                 .filter(|rt| resolve_binary(rt.binary).is_err())
-                .map(|rt| Step::script(&format!("Installing {}", rt.name), rt.install))
+                .map(|rt| Step::script(&format!("Installing {}", rt.name), rt.install_for_platform()))
                 .collect();
-            steps.push(Step::script(&format!("Installing {}", spec.name), spec.install));
+            steps.push(Step::script(&format!("Installing {}", spec.name), spec.install_for_platform()));
             steps.push(Step::cli("Checking the install", spec.binary, spec.version, false));
             steps
         }
@@ -175,14 +417,77 @@ pub fn provider_steps(id: &str, action: Action) -> Option<Vec<Step>> {
 /// The steps that install a runtime. `None` for an unknown one.
 pub fn runtime_steps(id: &str) -> Option<Vec<Step>> {
     let rt = runtime(id)?;
-    Some(vec![Step::script(&format!("Installing {}", rt.name), rt.install), Step::cli("Checking the install", rt.binary, rt.version_args, false)])
+    Some(vec![Step::script(&format!("Installing {}", rt.name), rt.install_for_platform()), Step::cli("Checking the install", rt.binary, rt.version_args, false)])
+}
+
+/// The current user's home directory on Linux, macOS, and Windows.
+pub fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    let drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+    let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+    let mut full = drive;
+    full.push(path);
+    Some(PathBuf::from(full))
 }
 
 /// Where installers put programs. A job runs with these in front of `PATH`, so a step can
 /// use what an earlier one installed.
 pub fn install_dirs() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new() };
-    [".local/bin", ".bun/bin", ".opencode/bin", ".grok/bin", ".codex/bin", ".npm-global/bin"].iter().map(|d| home.join(d)).collect()
+    let mut dirs = Vec::new();
+    if cfg!(windows) {
+        if let Some(home) = home_dir() {
+            for parts in [
+                [".local", "bin"],
+                [".claude", "bin"],
+                [".codex", "bin"],
+                [".grok", "bin"],
+                [".opencode", "bin"],
+                [".bun", "bin"],
+                [".cargo", "bin"],
+            ] {
+                dirs.push(home.join(parts[0]).join(parts[1]));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            dirs.push(local.join("agy").join("bin"));
+            dirs.push(local.join("Programs").join("Ollama"));
+            dirs.push(local.join("Programs").join("nodejs"));
+            dirs.push(local.join("taskmaster").join("runtimes").join("node"));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            dirs.push(roaming.join("npm"));
+        }
+    } else {
+        if let Some(home) = home_dir() {
+            for parts in [
+                [".local", "bin"],
+                [".claude", "bin"],
+                [".bun", "bin"],
+                [".opencode", "bin"],
+                [".grok", "bin"],
+                [".codex", "bin"],
+                [".npm-global", "bin"],
+                [".cargo", "bin"],
+            ] {
+                dirs.push(home.join(parts[0]).join(parts[1]));
+            }
+            let xdg_data = std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local").join("share"));
+            dirs.push(xdg_data.join("taskmaster").join("runtimes").join("ollama").join("bin"));
+            dirs.push(home.join("Applications").join("Ollama.app").join("Contents").join("Resources"));
+        }
+        dirs.push(PathBuf::from("/Applications/Ollama.app/Contents/Resources"));
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    dirs
 }
 
 /// `PATH` for a job: the install directories, then the daemon's own.
@@ -198,6 +503,7 @@ pub struct ProviderStatus {
     pub id: String,
     pub name: String,
     pub installed: bool,
+    pub can_install: bool,
     pub path: Option<String>,
     pub version: Option<String>,
     /// `None` when the CLI cannot say without starting a session.
@@ -510,6 +816,7 @@ async fn local_server_status(id: &str) -> ProviderStatus {
     let mut status = ProviderStatus {
         id: id.into(),
         name,
+        can_install: can_install_provider(id),
         ..Default::default()
     };
     if base_url.is_empty() {
@@ -570,7 +877,12 @@ pub async fn provider_status(id: &str) -> ProviderStatus {
     let Some(spec) = spec(id) else {
         return ProviderStatus { id: id.into(), name: id.into(), notes: vec![format!("unknown harness `{id}`")], ..Default::default() };
     };
-    let mut status = ProviderStatus { id: spec.id.into(), name: spec.name.into(), ..Default::default() };
+    let mut status = ProviderStatus {
+        id: spec.id.into(),
+        name: spec.name.into(),
+        can_install: can_install_provider(spec.id),
+        ..Default::default()
+    };
     if spec.id == "openrouter" {
         let has_key = crate::openrouter::has_api_key();
         status.installed = true;
@@ -579,8 +891,13 @@ pub async fn provider_status(id: &str) -> ProviderStatus {
         status.account = has_key.then(|| "API key configured".into());
         return status;
     }
-    status.missing_runtimes =
-        spec.needs.iter().filter_map(|n| runtime(n)).filter(|rt| resolve_binary(rt.binary).is_err()).map(|rt| rt.id.to_string()).collect();
+    status.missing_runtimes = spec
+        .needs_for_platform()
+        .iter()
+        .filter_map(|n| runtime(n))
+        .filter(|rt| resolve_binary(rt.binary).is_err())
+        .map(|rt| rt.id.to_string())
+        .collect();
     let Ok(path) = resolve_binary(spec.binary) else { return status };
     let program = path.display().to_string();
     status.installed = true;
@@ -761,7 +1078,16 @@ async fn latest_version(spec: &Provider, program: &str) -> anyhow::Result<Option
     let value = match spec.latest {
         Latest::Npm(package) => {
             let url = format!("https://registry.npmjs.org/{package}/latest");
-            let text = probe("curl", &["-fsSL", "--max-time", "2", &url]).await?;
+            let text = tokio::task::spawn_blocking(move || {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(2))
+                    .timeout(Duration::from_secs(2))
+                    .build();
+                let resp = agent.get(&url).call().map_err(|err| anyhow::anyhow!("{err}"))?;
+                resp.into_string().map_err(|err| anyhow::anyhow!("{err}"))
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))??;
             json_in(&text).and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
         }
         Latest::GrokCheck => {
@@ -899,14 +1225,50 @@ mod tests {
     fn node_is_checked_against_its_published_sums() {
         assert!(NODE_INSTALL.contains("SHASUMS256.txt"));
         assert!(NODE_INSTALL.contains("checksum mismatch"));
+        assert!(NODE_INSTALL_WIN.contains("SHASUMS256.txt"));
+        assert!(NODE_INSTALL_WIN.contains("Get-FileHash"));
     }
 
     #[test]
     fn a_step_shows_the_command_a_person_would_type() {
         let step = Step::script("x", "curl -fsSL https://example.com | bash");
         assert_eq!(step.command_line(), "curl -fsSL https://example.com | bash");
+        let ps = Step {
+            label: "x".into(),
+            program: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-Command".into(),
+                "irm https://claude.ai/install.ps1 | iex".into(),
+            ],
+            terminal: false,
+        };
+        assert_eq!(ps.command_line(), "irm https://claude.ai/install.ps1 | iex");
         let step = Step { label: "x".into(), program: "/home/u/.local/bin/codex".into(), args: vec!["login".into(), "--device-auth".into()], terminal: true };
         assert_eq!(step.command_line(), "codex login --device-auth");
+    }
+
+    #[test]
+    fn ollama_and_cross_platform_installers_are_configured() {
+        let steps = provider_steps("ollama", Action::Install).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps.last().unwrap().label, "Checking the install");
+
+        for id in ["claude", "agy", "grok", "codex", "opencode", "ollama"] {
+            assert!(can_install_provider(id), "{id} should be one-click installable");
+        }
+        for id in ["openrouter", "lmstudio", "vllm"] {
+            assert!(!can_install_provider(id), "{id} should not be one-click installable");
+        }
+
+        for id in crate::HARNESSES {
+            let p = spec(id).unwrap();
+            assert!(!p.install.is_empty(), "{id} unix install");
+            assert!(!p.install_win.is_empty(), "{id} windows install");
+        }
     }
 
     #[tokio::test]

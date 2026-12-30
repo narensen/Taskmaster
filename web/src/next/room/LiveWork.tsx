@@ -44,18 +44,37 @@ const ElapsedClock = memo(function ElapsedClock({ startUnix }: { startUnix: numb
   );
 });
 
+const stepLabelCache = new WeakMap<ComputerSession["steps"][number], string>();
+const milestoneLabelCache = new WeakMap<
+  NonNullable<NonNullable<ComputerSession["job"]>["milestones"]>[number],
+  string
+>();
+const plainStepsCache = new WeakMap<ComputerSession, string[]>();
+
 export function collectPlainSteps(turn: ComputerSession): string[] {
+  const cached = plainStepsCache.get(turn);
+  if (cached) return cached;
   const lines: string[] = [];
-  const push = (line: string) => {
-    const clean = withoutSilentWord(line).trim();
+  const push = (clean: string) => {
     if (clean && lines[lines.length - 1] !== clean) lines.push(clean);
   };
   for (const m of turn.job?.milestones ?? []) {
-    if (m.text?.trim()) push(m.text.trim());
+    let clean = milestoneLabelCache.get(m);
+    if (clean === undefined) {
+      clean = m.text?.trim() ? withoutSilentWord(m.text.trim()).trim() : "";
+      milestoneLabelCache.set(m, clean);
+    }
+    push(clean);
   }
   for (const st of turn.steps ?? []) {
-    push(humanizeStep(st.tool, st.summary));
+    let clean = stepLabelCache.get(st);
+    if (clean === undefined) {
+      clean = withoutSilentWord(humanizeStep(st.tool, st.summary)).trim();
+      stepLabelCache.set(st, clean);
+    }
+    push(clean);
   }
+  plainStepsCache.set(turn, lines);
   return lines;
 }
 

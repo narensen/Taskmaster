@@ -18,6 +18,10 @@ let reconnectDelayMs = 1000;
 let reconnectTimer = null;
 let tabSyncTimer = null;
 let busyCount = 0;
+let lastHelloHash = "";
+let showingCache = undefined;
+
+const CONTENT_MISS = "__tm_content_miss__";
 
 async function loadSettings() {
   const data = await chrome.storage.local.get({
@@ -97,11 +101,30 @@ async function postJson(path, body, settingsOverride) {
   return json;
 }
 
-async function sendHello() {
+function hashHelloState(sid, paused, activeTabId, tabs) {
+  let h = 2166136261;
+  const mix = (str) => {
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+  };
+  mix(`${sid}|${paused ? 1 : 0}|${activeTabId ?? ""}|${tabs.length}`);
+  for (const t of tabs) {
+    mix(`|${t.id},${t.window_id},${t.active ? 1 : 0},${t.status},${t.url},${t.title}`);
+  }
+  return String(h >>> 0);
+}
+
+async function sendHello(force = false) {
   if (!connected || !sessionId) return;
   try {
     const cfg = await loadSettings();
     const { tabs, activeTabId } = await listTabsSummary();
+    const nextHash = hashHelloState(sessionId, cfg.paused, activeTabId, tabs);
+    if (!force && nextHash === lastHelloHash) {
+      return;
+    }
     await postJson(
       "/api/extension/hello",
       {
@@ -114,6 +137,7 @@ async function sendHello() {
       },
       cfg
     );
+    lastHelloHash = nextHash;
     updateBadge(cfg.paused);
   } catch {
     // Will recover on next reconnect/heartbeat.
@@ -146,9 +170,13 @@ async function resolveTargetTab(tabId) {
     }
   };
   const front = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const frontTab = front[0];
+  if (frontTab && /^https?:/i.test(frontTab.url || "") && !own(frontTab)) {
+    return frontTab;
+  }
   const rest = await chrome.tabs.query({});
   rest.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
-  const tab = [...front, ...rest].find((t) => /^https?:/i.test(t.url || "") && !own(t)) || front[0] || rest[0];
+  const tab = rest.find((t) => /^https?:/i.test(t.url || "") && !own(t)) || frontTab || rest[0];
   if (tab) return tab;
   throw new Error("No active Chrome tab found");
 }
@@ -174,19 +202,29 @@ async function ensureContentScript(tabId) {
 }
 
 async function runContentMethod(tabId, methodName, args) {
-  await ensureContentScript(tabId);
-  const results = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: (method, payload) => {
-      const api = window.__taskmasterExt;
-      if (!api || typeof api[method] !== "function") {
-        return { ok: false, error: `Missing content method: ${method}` };
-      }
-      return api[method](payload || {});
-    },
-    args: [methodName, args || {}],
-  });
-  return results?.[0]?.result ?? null;
+  const invoke = () =>
+    chrome.scripting.executeScript({
+      target: { tabId },
+      func: (version, miss, method, payload) => {
+        const api = window.__taskmasterExt;
+        if (!api || api.version !== version) {
+          return miss;
+        }
+        if (typeof api[method] !== "function") {
+          return { ok: false, error: `Missing content method: ${method}` };
+        }
+        return api[method](payload || {});
+      },
+      args: [EXT_VERSION, CONTENT_MISS, methodName, args || {}],
+    });
+  let results = await invoke();
+  let out = results?.[0]?.result ?? null;
+  if (out === CONTENT_MISS) {
+    await ensureContentScript(tabId);
+    results = await invoke();
+    out = results?.[0]?.result ?? null;
+  }
+  return out;
 }
 
 function waitForTabComplete(tabId, timeoutMs = 8000) {
@@ -293,11 +331,15 @@ async function executeCommand(method, params = {}) {
       return { ...dom, tab_id: tab.id };
     }
     // The person shows how something is done. Kept across a restart of this worker, never longer than they show.
-    case "record.start":
-      await chrome.storage.session.set({ showing: Date.now() });
+    case "record.start": {
+      const startedAt = Date.now();
+      showingCache = startedAt;
+      await chrome.storage.session.set({ showing: startedAt });
       await watchTab((await resolveTargetTab()).id).catch(() => {});
       return { ok: true };
+    }
     case "record.stop": {
+      showingCache = null;
       await chrome.storage.session.remove("showing");
       for (const t of await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] })) {
         chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, func: () => window.__taskmasterShow?.stop() }).catch(() => {});
@@ -462,18 +504,14 @@ async function executeCommand(method, params = {}) {
       assertAutomatableUrl(tab.url);
       const ms = Number(params.ms || 0);
       if (ms > 0) await sleep(ms);
-      const needle = String(params.text || "").trim().toLowerCase();
+      const needle = String(params.text || "").trim();
       const timeoutMs = Math.min(Math.max(Number(params.timeout_ms || 5000), 200), 15000);
       if (needle) {
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-          const dom = await runContentMethod(tab.id, "snapshotDom", { include_text: true, max_elements: 20 });
-          if (String(dom?.page_text || "").toLowerCase().includes(needle)) {
-            return { ok: true, matched_text: params.text, url: dom.url, challenge_detected: dom.challenge_detected };
-          }
-          await sleep(200);
-        }
-        return { ok: false, matched_text: params.text, timed_out: true };
+        const res = await runContentMethod(tab.id, "waitForText", {
+          text: params.text,
+          timeout_ms: timeoutMs,
+        });
+        return res || { ok: false, matched_text: params.text, timed_out: true };
       }
       await sleep(180);
       return { ok: true, settled: true };
@@ -581,13 +619,17 @@ function disconnectStream() {
   }
   connected = false;
   sessionId = null;
+  lastHelloHash = "";
   updateBadge(false);
 }
 
 function scheduleReconnect() {
   if (reconnectTimer) return;
   const delay = reconnectDelayMs;
-  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);
+  reconnectDelayMs =
+    reconnectDelayMs < 15000
+      ? Math.min(reconnectDelayMs * 2, 15000)
+      : Math.min(reconnectDelayMs * 2, 60000);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connectStream();
@@ -644,7 +686,8 @@ async function connectStream() {
         try {
           const parsed = JSON.parse(rawData);
           sessionId = parsed.session_id || null;
-          sendHello();
+          lastHelloHash = "";
+          sendHello(true);
         } catch {
           // Ignore malformed connected frame.
         }
@@ -751,10 +794,10 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM) {
-    if (!connected && !streamAbort) {
+    if (!connected && !streamAbort && !reconnectTimer) {
       connectStream();
     } else if (connected) {
-      sendHello();
+      sendHello(false);
     }
   }
 });
@@ -764,10 +807,21 @@ chrome.tabs.onRemoved.addListener(scheduleTabSync);
 chrome.tabs.onActivated.addListener(scheduleTabSync);
 const LONGEST_SHOW_MS = 20 * 60 * 1000;
 
+async function getShowing() {
+  if (showingCache === undefined) {
+    const { showing } = await chrome.storage.session.get("showing");
+    showingCache = typeof showing === "number" ? showing : null;
+  }
+  if (showingCache && Date.now() - showingCache > LONGEST_SHOW_MS) {
+    showingCache = null;
+  }
+  return showingCache;
+}
+
 /** Only the tab in front, and only while something is shown. Taskmaster's own page is left out. */
 async function watchTab(tabId) {
-  const { showing } = await chrome.storage.session.get("showing");
-  if (!showing || Date.now() - showing > LONGEST_SHOW_MS) return;
+  const showing = await getShowing();
+  if (!showing) return;
   const tab = await chrome.tabs.get(tabId);
   if (!tab.active || tab.incognito || !/^https?:/i.test(tab.url || "") || new URL(tab.url).host === new URL((await loadSettings()).daemonUrl).host) return;
   await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["show.js"] });
@@ -810,7 +864,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         remoteStatus,
       });
     } else if (msg.type === "seen") {
-      const { showing } = await chrome.storage.session.get("showing");
+      const showing = await getShowing();
       if (showing) await postJson("/api/extension/seen", msg.seen, cfg);
       sendResponse({ ok: true });
     } else if (msg.type === "pair") {

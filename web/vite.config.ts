@@ -43,11 +43,58 @@ function precompress(): Plugin {
   };
 }
 
+const NEXT_PRELOAD_CHUNKS = new Set(["entry", "vendor-react", "shared-core", "next-core"]);
+
+/** Inject modulepreload / style preload links for the Next shell chunks into index.html. */
+function preloadNextShell(): Plugin {
+  let base = "/";
+  return {
+    name: "taskmaster-preload-next",
+    apply: "build",
+    enforce: "post",
+    configResolved(config: ResolvedConfig) {
+      base = config.base.endsWith("/") ? config.base : `${config.base}/`;
+    },
+    generateBundle(_options, bundle) {
+      const htmlAsset = bundle["index.html"];
+      if (!htmlAsset || htmlAsset.type !== "asset" || typeof htmlAsset.source !== "string") return;
+
+      const jsHrefs: string[] = [];
+      const cssHrefs = new Set<string>();
+
+      for (const item of Object.values(bundle)) {
+        if (item.type === "chunk" && NEXT_PRELOAD_CHUNKS.has(item.name)) {
+          jsHrefs.push(`${base}${item.fileName}`);
+          if (item.name === "entry") {
+            const importedCss = (item as { viteMetadata?: { importedCss?: Set<string> } }).viteMetadata?.importedCss;
+            if (importedCss) {
+              for (const css of importedCss) cssHrefs.add(`${base}${css}`);
+            }
+          }
+        } else if (item.type === "asset" && item.fileName.endsWith(".css") && /(?:^|\/)entry[-.]/.test(item.fileName)) {
+          cssHrefs.add(`${base}${item.fileName}`);
+        }
+      }
+
+      const html = htmlAsset.source;
+      const tags: string[] = [];
+      for (const href of jsHrefs) {
+        if (!html.includes(href)) tags.push(`    <link rel="modulepreload" crossorigin href="${href}" />`);
+      }
+      for (const href of cssHrefs) {
+        if (!html.includes(href)) tags.push(`    <link rel="preload" as="style" crossorigin href="${href}" />`);
+      }
+      if (tags.length === 0) return;
+      htmlAsset.source = html.replace("</head>", `${tags.join("\n")}\n  </head>`);
+    },
+  };
+}
+
 // `npm run dev` talks to a daemon on this machine: `tm-daemon serve <project>`.
 const daemon = process.env.TASKMASTER_DAEMON ?? "http://127.0.0.1:8737";
 
 export default defineConfig({
-  plugins: [react(), precompress()],
+  plugins: [react(), preloadNextShell(), precompress()],
   server: { proxy: { "/api": { target: daemon, changeOrigin: true } } },
   build: {
     outDir: "dist",

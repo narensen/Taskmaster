@@ -191,13 +191,33 @@ pub fn save_api_key(key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn short_http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build())
+}
+
+fn mcp_call_http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).build())
+}
+
+fn stream_http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(600))
+            .build()
+    })
+}
+
 /// Fetch the live OpenRouter model catalog (`GET /api/v1/models`). Public endpoint; attaches
 /// the API key when present.
 pub async fn fetch_models(base_url: &str) -> anyhow::Result<Vec<ModelChoice>> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let key = load_api_key();
     let text = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
+        let agent = short_http_agent();
         let mut req = agent.get(&url).set("Accept", "application/json");
         if let Some(k) = key {
             req = req.set("Authorization", &format!("Bearer {k}"));
@@ -349,7 +369,7 @@ fn push_filtered_content(turn: &mut StreamTurn, chunk: &str, events: &mpsc::Send
                 let before = turn.think_buf[..idx].to_string();
                 if !before.is_empty() {
                     turn.text.push_str(&before);
-                    let _ = events.try_send(HarnessEvent::Text { text: before });
+                    let _ = events.blocking_send(HarnessEvent::Text { text: before });
                 }
                 turn.think_buf.drain(..idx + tag_len);
                 turn.in_think = true;
@@ -362,7 +382,7 @@ fn push_filtered_content(turn: &mut StreamTurn, chunk: &str, events: &mpsc::Send
                 let ready = turn.think_buf[..flush_end].to_string();
                 turn.think_buf.drain(..flush_end);
                 turn.text.push_str(&ready);
-                let _ = events.try_send(HarnessEvent::Text { text: ready });
+                let _ = events.blocking_send(HarnessEvent::Text { text: ready });
             }
             break;
         } else {
@@ -373,7 +393,7 @@ fn push_filtered_content(turn: &mut StreamTurn, chunk: &str, events: &mpsc::Send
             if let Some((idx, tag_len)) = earliest {
                 let thought = turn.think_buf[..idx].to_string();
                 if !thought.is_empty() {
-                    let _ = events.try_send(HarnessEvent::Thought { text: thought });
+                    let _ = events.blocking_send(HarnessEvent::Thought { text: thought });
                 }
                 turn.think_buf.drain(..idx + tag_len);
                 turn.in_think = false;
@@ -384,7 +404,7 @@ fn push_filtered_content(turn: &mut StreamTurn, chunk: &str, events: &mpsc::Send
             if flush_end > 0 {
                 let thought = turn.think_buf[..flush_end].to_string();
                 turn.think_buf.drain(..flush_end);
-                let _ = events.try_send(HarnessEvent::Thought { text: thought });
+                let _ = events.blocking_send(HarnessEvent::Thought { text: thought });
             }
             break;
         }
@@ -397,10 +417,10 @@ fn flush_filtered_content(turn: &mut StreamTurn, events: &mpsc::Sender<HarnessEv
     }
     let rem = std::mem::take(&mut turn.think_buf);
     if turn.in_think {
-        let _ = events.try_send(HarnessEvent::Thought { text: rem });
+        let _ = events.blocking_send(HarnessEvent::Thought { text: rem });
     } else {
         turn.text.push_str(&rem);
-        let _ = events.try_send(HarnessEvent::Text { text: rem });
+        let _ = events.blocking_send(HarnessEvent::Text { text: rem });
     }
 }
 
@@ -469,7 +489,7 @@ fn apply_sse_chunk(
                 .and_then(Value::as_str)
                 && !reasoning.is_empty()
             {
-                let _ = events.try_send(HarnessEvent::Thought { text: reasoning.to_string() });
+                let _ = events.blocking_send(HarnessEvent::Thought { text: reasoning.to_string() });
             }
             if let Some(content) = delta.get("content").and_then(Value::as_str)
                 && !content.is_empty()
@@ -505,7 +525,7 @@ async fn discover_mcp_tools(dict: &DictionaryAccess) -> Vec<Value> {
     let url = dict.url.clone();
     let token = dict.bearer_token.clone();
     tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+        let agent = short_http_agent();
         let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
         let Ok(resp) = agent
             .post(&url)
@@ -558,7 +578,7 @@ async fn call_mcp_tool(dict: &DictionaryAccess, name: &str, args: Value) -> anyh
     let name = name.to_string();
     tokio::task::spawn_blocking(move || {
         // A command runs for hours and a question waits for the person, so only the connection has a clock.
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).build();
+        let agent = mcp_call_http_agent();
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -799,10 +819,16 @@ async fn run_builtin_file_tool(
                 *denied += 1;
                 return Some("permission denied".into());
             }
-            let canon_cwd = crate::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            let mut files = Vec::new();
-            walk_files(&canon_cwd, &dir, &mut files, 200);
-            files.sort();
+            let cwd_buf = cwd.to_path_buf();
+            let files = tokio::task::spawn_blocking(move || {
+                let canon_cwd = crate::paths::canonicalize(&cwd_buf).unwrap_or(cwd_buf);
+                let mut files = Vec::new();
+                walk_files(&canon_cwd, &dir, &mut files, 200);
+                files.sort();
+                files
+            })
+            .await
+            .unwrap_or_default();
             Some(files.join("\n"))
         }
         "grep_files" => {
@@ -825,24 +851,31 @@ async fn run_builtin_file_tool(
                 *denied += 1;
                 return Some("permission denied".into());
             }
-            let canon_cwd = crate::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            let mut files = Vec::new();
-            walk_files(&canon_cwd, &canon_cwd, &mut files, 500);
-            let mut hits = Vec::new();
-            for rel in files {
-                if hits.len() >= 100 {
-                    break;
-                }
-                let Ok(text) = std::fs::read_to_string(canon_cwd.join(&rel)) else { continue };
-                for (i, line) in text.lines().enumerate() {
-                    if line.contains(query) {
-                        hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
-                        if hits.len() >= 100 {
-                            break;
+            let cwd_buf = cwd.to_path_buf();
+            let query_owned = query.to_string();
+            let hits = tokio::task::spawn_blocking(move || {
+                let canon_cwd = crate::paths::canonicalize(&cwd_buf).unwrap_or(cwd_buf);
+                let mut files = Vec::new();
+                walk_files(&canon_cwd, &canon_cwd, &mut files, 500);
+                let mut hits = Vec::new();
+                for rel in files {
+                    if hits.len() >= 100 {
+                        break;
+                    }
+                    let Ok(text) = std::fs::read_to_string(canon_cwd.join(&rel)) else { continue };
+                    for (i, line) in text.lines().enumerate() {
+                        if line.contains(&query_owned) {
+                            hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+                            if hits.len() >= 100 {
+                                break;
+                            }
                         }
                     }
                 }
-            }
+                hits
+            })
+            .await
+            .unwrap_or_default();
             Some(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
         }
         "write_file" => {
@@ -975,7 +1008,7 @@ impl OpenRouterSession {
                         t.note_spawned();
                     }
                     // Silence ends it, never the length of the answer.
-                    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(600)).build();
+                    let agent = stream_http_agent();
                     #[allow(clippy::result_large_err)]
                     let send_req = |payload: &Value| {
                         agent

@@ -226,6 +226,7 @@ pub(crate) mod alerts;
 mod call_clock;
 pub(crate) mod calls;
 mod code;
+mod code_git;
 pub(crate) mod duplex;
 pub(crate) mod auth_api;
 pub(crate) mod connect;
@@ -872,6 +873,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/code", get(code::overview))
         .route("/api/code/projects", post(code::add_project).delete(code::drop_project))
         .route("/api/code/find", get(code::find))
+        .route("/api/code/branches", get(code_git::project_branches))
         .route("/api/code/engine", get(code::engine))
         .route("/api/code/search", get(code::search))
         .route("/api/code/attached", get(code::attached))
@@ -888,7 +890,11 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/code/threads/{id}/rewind", post(code::rewind))
         .route("/api/code/threads/{id}/split", post(code::split))
         .route("/api/code/threads/{id}/later", post(code::later))
-        .route("/api/code/threads/{id}/diff", get(code::diff))
+        .route("/api/code/threads/{id}/diff", get(code_git::diff))
+        .route("/api/code/threads/{id}/commits", get(code_git::commits))
+        .route("/api/code/threads/{id}/branches", get(code_git::thread_branches))
+        .route("/api/code/threads/{id}/branch", post(code_git::switch_branch))
+        .route("/api/code/threads/{id}/own-branch", post(code_git::own_branch))
         .route("/api/code/threads/{id}/restore", post(code::restore))
         .route("/api/code/threads/{id}/git", get(code::git))
         .route("/api/code/threads/{id}/tree", get(code::tree))

@@ -47,11 +47,11 @@ use crate::code_threads::{Answer, Change, Commit, New, Open, Said, Threads, file
 /// A picture or a log; a whole video is not for a coding agent.
 const ATTACH: usize = 12 * 1024 * 1024;
 
-fn threads(app: &App) -> Result<Arc<Threads>, ApiError> {
+pub(super) fn threads(app: &App) -> Result<Arc<Threads>, ApiError> {
     app.code.clone().ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "There is no home folder to keep threads in."))
 }
 
-fn one(app: &App, id: &str) -> Result<Arc<Open>, ApiError> {
+pub(super) fn one(app: &App, id: &str) -> Result<Arc<Open>, ApiError> {
     threads(app)?.get(id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "There is no such thread."))
 }
 
@@ -106,7 +106,7 @@ pub async fn admin_answer(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Stri
 }
 
 /// Git and the disk may be slow; they do not hold up anybody else's request.
-async fn aside<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
+pub(super) async fn aside<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("It stopped: {err}")))?.map_err(no)
 }
 
@@ -152,7 +152,7 @@ pub async fn drop_project(State(app): State<Arc<App>>, Query(body): Query<Folder
 }
 
 /// Only folders the person put here; asking about one is not a way to read the rest of the disk.
-fn known(app: &App, threads: &Threads, root: &PathBuf) -> Result<(), ApiError> {
+pub(super) fn known(app: &App, threads: &Threads, root: &PathBuf) -> Result<(), ApiError> {
     if threads.projects().contains(root) || *root == app.project() || threads.all().iter().any(|t| t["cwd"] == json!(root)) {
         return Ok(());
     }
@@ -325,18 +325,6 @@ pub async fn unqueue(State(app): State<Arc<App>>, UrlPath((id, at)): UrlPath<(St
     ok(json!({ "said": threads(&app)?.unqueue(&id, at).map_err(no)? }))
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct DiffOf {
-    turn: Option<usize>,
-    path: Option<String>,
-}
-
-pub async fn diff(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(query): Query<DiffOf>) -> Reply {
-    let thread = one(&app, &id)?.view();
-    aside(move || Ok(json!(crate::code_threads::diff(&thread, query.turn, query.path.as_deref())))).await.and_then(ok)
-}
-
 #[derive(Deserialize)]
 pub struct Restore {
     turn: usize,
@@ -356,8 +344,8 @@ pub async fn git(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> R
 }
 
 pub async fn commit(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Commit>) -> Reply {
-    let thread = one(&app, &id)?.view();
-    let commit = aside(move || crate::code_threads::commit(&thread, &body)).await?;
+    let (threads, thread) = (threads(&app)?, one(&app, &id)?.view());
+    let commit = aside(move || threads.quietly(&thread, false, || crate::code_threads::commit(&thread, &body))).await?;
     ok(json!({ "commit": commit }))
 }
 

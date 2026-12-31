@@ -98,7 +98,8 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "engine": { "type": "string", "description": "Optional engine id. Leave out to use the project's newest thread engine or the first installed one" },
                 "model": { "type": "string", "description": "Optional model id when the person asked for one" },
                 "own_branch": { "type": "boolean", "description": "Work on a separate git branch and worktree" },
-                "mode": { "type": "string", "enum": ["ask", "free"], "description": "ask or free (default free); full is never granted to bots" }
+                "mode": { "type": "string", "enum": ["ask", "free"], "description": "ask or free (default free); full is never granted to bots" },
+                "then": { "type": "string", "description": crate::waits::THEN }
             } }
         }),
         json!({
@@ -107,7 +108,8 @@ pub(crate) fn definitions() -> Vec<Value> {
             "inputSchema": { "type": "object", "required": ["thread_id", "message"], "properties": {
                 "thread_id": thread,
                 "message": { "type": "string" },
-                "now": { "type": "boolean", "description": "If true, deliver now (steer mid-turn or interrupt and go first), as in the Code API" }
+                "now": { "type": "boolean", "description": "If true, deliver now (steer mid-turn or interrupt and go first), as in the Code API" },
+                "then": { "type": "string", "description": crate::waits::THEN }
             } }
         }),
         json!({
@@ -767,7 +769,7 @@ pub(crate) async fn start_thread(threads: &Arc<Threads>, bot_id: &str, args: &Va
         "engine": engine,
         "mode": mode,
         "state": "working",
-        "next": "Started. It is watched for you, and its result comes to you. Do not poll it: do other work, or end your turn and tell the person what runs.",
+        "next": "Started. It is watched for you. Do not poll it: do other work, or end your turn and tell the person what runs. You are woken when it is done only if you gave `then`; otherwise the person gets the result.",
     }))
 }
 
@@ -805,7 +807,7 @@ pub(crate) fn send_thread(threads: &Arc<Threads>, bot_id: &str, args: &Value) ->
         "thread_id": id,
         "link": format!("/code/{id}"),
         "state": state,
-        "next": "Delivered. It is watched for you, and its result comes to you. Do not poll it: do other work, or end your turn and tell the person what runs.",
+        "next": "Delivered. It is watched for you. Do not poll it: do other work, or end your turn and tell the person what runs. You are woken when it is done only if you gave `then`; otherwise the person gets the result.",
     }))
 }
 

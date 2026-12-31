@@ -6759,7 +6759,7 @@ impl SteerAware {
                     title,
                     link,
                     deadline: None,
-                    then: None,
+                    then: t3::text(args, "then"),
                 });
             }
         }
@@ -6799,7 +6799,7 @@ impl SteerAware {
                     title,
                     link,
                     deadline: None,
-                    then: None,
+                    then: ct::text(args, "then"),
                 });
             }
         }

@@ -45,7 +45,7 @@ pub(crate) fn allows(said: &str) -> bool {
 }
 
 /// Told to every bot that has these tools.
-pub(crate) const GUIDE: &str = "\n- T3 Code (a separate app, for when the person names it): only through `t3_code_*`, never by screen, shell or web. New work: `t3_code_start` with its project. More on a thread: `t3_code_threads`, then `t3_code_send`. Another thread: `computer_schedule(action='wait_for', kind='t3_thread')`. What waits is in `queue` of `t3_code_read`: never guess it. Not authorized: the person connects it in Devices -> T3 Code MCP.\n- In both, work you give is watched for you: never poll it, its result comes to you. Check it with `code_read` or `t3_code_read` before you call it done. Nothing is sent or queued unless the tool answered `ok` this turn. Name threads `[title](link)`.";
+pub(crate) const GUIDE: &str = "\n- T3 Code (a separate app, for when the person names it): only through `t3_code_*`, never by screen, shell or web. New work: `t3_code_start` with its project. More on a thread: `t3_code_threads`, then `t3_code_send`. Another thread: `computer_schedule(action='wait_for', kind='t3_thread')`. What waits is in `queue` of `t3_code_read`: never guess it. Not authorized: the person connects it in Devices -> T3 Code MCP.\n- In both, work you give is watched for you: never poll it. What comes after goes in `then`. Check with `code_read` or `t3_code_read` before you call it done. Nothing is sent or queued unless the tool answered `ok` this turn. Name threads `[title](link)`.";
 
 pub(crate) fn definitions(elsewhere: bool) -> Vec<Value> {
     let thread = json!({ "type": "string", "description": "The thread's id" });
@@ -85,7 +85,8 @@ pub(crate) fn definitions(elsewhere: bool) -> Vec<Value> {
                 "title": { "type": "string", "description": "A few words" },
                 "model": { "type": "string", "description": "Only when the person asked for one, e.g. `opus` or `gemini-4-neon`. Otherwise the last one used in that project" },
                 "effort": { "type": "string", "description": "Only when the person asked for one, e.g. `high`" },
-                "own_copy": { "type": "boolean", "description": "Work in a separate git worktree. Use it when another thread is at work in the same project" }
+                "own_copy": { "type": "boolean", "description": "Work in a separate git worktree. Use it when another thread is at work in the same project" },
+                "then": { "type": "string", "description": crate::waits::THEN }
             } }
         }),
         json!({
@@ -94,7 +95,8 @@ pub(crate) fn definitions(elsewhere: bool) -> Vec<Value> {
             "inputSchema": { "type": "object", "required": ["thread_id", "message"], "properties": {
                 "thread_id": thread,
                 "message": { "type": "string" },
-                "when": { "type": "string", "enum": ["auto", "queue", "steer", "restart"], "description": "auto (default): now if it can. queue: after its current work. steer: into the work it is doing. restart: drop the current work and do this" }
+                "when": { "type": "string", "enum": ["auto", "queue", "steer", "restart"], "description": "auto (default): now if it can. queue: after its current work. steer: into the work it is doing. restart: drop the current work and do this" },
+                "then": { "type": "string", "description": crate::waits::THEN }
             } }
         }),
         json!({
@@ -411,7 +413,7 @@ fn given(out: T3PromptResult, new: bool, place: Option<usize>) -> Value {
             None => "working".into(),
         },
         "note": out.note,
-        "next": format!("{} It is watched for you, and its result comes to you. Do not poll it: do other work, or end your turn and tell the person what runs.", if new { "Started." } else { "Delivered." }),
+        "next": format!("{} It is watched for you. Do not poll it: do other work, or end your turn and tell the person what runs. You are woken when it is done only if you gave `then`; otherwise the person gets the result.", if new { "Started." } else { "Delivered." }),
     })
 }
 

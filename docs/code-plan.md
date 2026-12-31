@@ -82,9 +82,9 @@ Known limits: agy, grok and opencode cannot hear a message in the middle of a tu
 ## Stage 5. What T3 Code does not have
 
 - `.flow`: on 160 past changes of this repository it names a right file first 21% of the time and within ten 61% (plain word search: 12% and 54%). Improve it on several repositories, use git history (files that change together) and measure whether agents really finish sooner with it. Give it to every engine as a tool, not only as a first hint.
-- Bots work with coding threads: start one, read it, answer it, and tell the person how it went. AFK Mode over a coding thread, with the goal checked at the end.
+- Bots work with coding threads (`code_*`). Done: start, read, go on, answer a question, stop; what comes after a piece of work is said with `then`, and the bot is woken for it. Permissions, passwords and full access stay with the person. A bot in AFK Mode does the same without asking.
 - Going back never overwrites what the person changed. Kept, and made right by stage 1.
-- Code on the phone: threads, changes, answers.
+- Code on the phone. Done: threads, one thread with its work, changes, answers, limits and new threads, over the direct connection only. An administrator password is answered on the computer. An app older than 2.18.0 does not show it.
 
 ## Later, or not
 

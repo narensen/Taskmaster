@@ -1236,6 +1236,9 @@ fn for_the_bot(report: &WaitReport) -> String {
     }
 }
 
+/// What a tool that gives work to a coding thread says about its `then`.
+pub(crate) const THEN: &str = "What YOU do once this work is done, as complete instructions for yourself: check the result, send the next part to the same thread, start what comes after. Required whenever anything of the person's request is left after this piece. Left out, the person gets the result and you do nothing more.";
+
 /// The words that start the job after a wait. `whole` is the other bot's full answer.
 fn next_step(report: &WaitReport, whole: Option<&str>, open_goal: bool) -> String {
     let mut task = for_the_bot(report);

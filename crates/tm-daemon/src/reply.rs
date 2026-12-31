@@ -1497,13 +1497,83 @@ pub fn limit_of(text: &str) -> Option<ProviderLimit> {
     })
 }
 
-/// The same for the reply of a turn that ended well. "You're not signed in yet: Google needs your
-/// password" is the bot talking about a website. An engine that is itself signed out, or out of
-/// credit, says so in a line or two and has done nothing before it.
+/// The same for the reply of a turn that ended well. An ordinary coding answer that talks
+/// about rate limits, quotas, or sign-in (especially after real work, with code blocks, or
+/// across multiple lines) is not a provider limit.
 pub fn limit_of_answer(text: &str, worked: bool) -> Option<ProviderLimit> {
-    let hit = limit_of(text)?;
-    let own_words = worked || text.lines().filter(|l| !l.trim().is_empty()).count() > 2;
-    (!own_words || !matches!(hit.kind, LimitKind::Auth | LimitKind::Balance)).then_some(hit)
+    let raw = text.trim();
+    let hit = limit_of(raw)?;
+    let non_empty_lines = raw.lines().filter(|l| !l.trim().is_empty()).count();
+    let has_code_block = raw.contains("```");
+    if matches!(hit.kind, LimitKind::Auth | LimitKind::Balance) {
+        let own_words = worked || non_empty_lines > 2 || has_code_block;
+        return (!own_words).then_some(hit);
+    }
+    let tail = raw.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(raw);
+    if has_code_block || non_empty_lines > 2 || raw.chars().count() > 320 {
+        // Multi-line, long, or code-bearing answers only count as a limit when the provider
+        // appended its own unmistakable limit banner as the final line (e.g. Antigravity's ⚠ notice).
+        return (is_provider_limit_banner(tail) && tm_harness::detect_quota_or_rate_limit(tail).is_some())
+            .then_some(hit);
+    }
+    let looks_like_provider_notice = hit.reset.is_some()
+        || hit.retry_after_secs.is_some()
+        || raw.lines().any(is_provider_limit_banner);
+    looks_like_provider_notice.then_some(hit)
+}
+
+/// True when `line` is phrased as a provider-emitted quota/rate-limit banner rather than
+/// agent prose talking about rate limits or quotas.
+fn is_provider_limit_banner(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('⚠') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "agy_error:",
+        "error:",
+        "api error",
+        "http 429",
+        "status 429",
+        "status: 429",
+        "429 ",
+        "resource_exhausted",
+        "you've hit your",
+        "you have hit your",
+        "claude is at its usage limit",
+        "individual quota reached",
+        "quota reached",
+        "quota exceeded",
+        "quota exhausted",
+        "rate limit exceeded",
+        "rate limit reached",
+        "too many requests",
+        "credit balance is too low",
+        "out of credits",
+        "usage limit",
+        "spend limit",
+        "insufficient_quota",
+        "rate_limit",
+    ];
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    const UNMISTAKABLE: &[&str] = &[
+        "individual quota reached",
+        "you've hit your usage",
+        "you have hit your usage",
+        "agy_error:",
+        "resource_exhausted",
+        "insufficient_quota",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "credit balance is too low",
+    ];
+    UNMISTAKABLE.iter().any(|p| lower.contains(p))
 }
 
 fn has_answer_json(text: &str) -> bool {
@@ -1999,5 +2069,59 @@ Ready to start once you approve!
                 .unwrap_or_else(|| panic!("expected LimitKind::Auth for {engine}: {text:?}"));
             assert_eq!(hit.kind, LimitKind::Auth, "wrong kind for {engine}: {text:?}");
         }
+    }
+
+    #[test]
+    fn coding_answers_mentioning_rate_limit_or_quota_are_not_limits() {
+        let not_limits = [
+            // Short summary after real work
+            ("I added rate limit middleware in src/http.rs.", true),
+            ("Fixed the quota exceeded error handler and ran cargo test.", true),
+            ("Done. The API now returns HTTP 429 when the rate limit is hit.", true),
+            // Plain prose explaining a concept
+            ("A rate limit caps how many requests a client can send in a window.", false),
+            // Code block with limit words on first and last lines
+            (
+                "Here is the rate limit middleware:\n```rust\nfn check_rate_limit() -> u16 { 429 }\n```\nThe quota exceeded branch is covered by unit tests.",
+                true,
+            ),
+            (
+                "Here is the rate limit middleware:\n```rust\nfn check_rate_limit() -> u16 { 429 }\n```\nThe quota exceeded branch is covered by unit tests.",
+                false,
+            ),
+            // Long multi-line coding answer mentioning rate limit on first line and quota on last line
+            (
+                "Added rate limit handling across the API client.\n\n1. Added retry backoff.\n2. Updated docs.\n\nAll tests pass, including the quota exceeded case.",
+                true,
+            ),
+            (
+                "Added rate limit handling across the API client.\n\n1. Added retry backoff.\n2. Updated docs.\n\nAll tests pass, including the quota exceeded case.",
+                false,
+            ),
+        ];
+        for (text, worked) in not_limits {
+            assert!(
+                limit_of_answer(text, worked).is_none(),
+                "coding answer (worked={worked}) falsely flagged as limit: {text:?}"
+            );
+        }
+
+        // Real provider limits still surface.
+        assert_eq!(
+            limit_of_answer("You've hit your usage limit. Resets 6:30 PM.", true).unwrap().kind,
+            LimitKind::Quota
+        );
+        assert_eq!(
+            limit_of_answer("Rate limit exceeded. Try again in 30s.", true).unwrap().kind,
+            LimitKind::RateLimit
+        );
+        let agy = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 135h35m54s.";
+        assert_eq!(limit_of_answer(agy, true).unwrap().kind, LimitKind::Quota);
+        let appended = format!("Updated `src/api.rs` with tests.\n\n```rust\nfn f() {{}}\n```\n\n{agy}");
+        assert_eq!(limit_of_answer(&appended, true).unwrap().kind, LimitKind::Quota);
+        assert_eq!(
+            limit_of_answer("Not logged in. Please run /login", false).unwrap().kind,
+            LimitKind::Auth
+        );
     }
 }

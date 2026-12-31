@@ -192,6 +192,22 @@ pub(crate) fn run_cmd_with_timeout(
     bail!("{label} timed out after {}s and was killed: {tail}", timeout.as_secs());
 }
 
+pub(crate) fn run_git_os_with_stdin(
+    repo: &Path,
+    args: &[std::ffi::OsString],
+    envs: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(["-c", "core.askPass="]).args(args);
+    apply_noninteractive_git_env(&mut cmd);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    run_cmd_with_timeout(&mut cmd, stdin_bytes, timeout, "git")
+}
+
 pub(crate) fn run_git_with_stdin(
     repo: &Path,
     args: &[&str],
@@ -261,6 +277,29 @@ pub fn git(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
 
 pub fn is_repo(path: &Path) -> bool {
     path.join(".git").exists()
+}
+
+/// Top-level working tree and relative subfolder prefix (with trailing `/` when non-empty)
+/// for `path` inside a git repository.
+pub fn repo_prefix(path: &Path) -> Option<(PathBuf, String)> {
+    let out = git_readonly(path, &["rev-parse", "--show-toplevel", "--show-prefix"]).ok()?;
+    let mut lines = out.split('\n');
+    let top = lines.next()?.trim();
+    if top.is_empty() {
+        return None;
+    }
+    let prefix = lines.next().unwrap_or("").trim_end_matches('\r').to_string();
+    Some((PathBuf::from(top), prefix))
+}
+
+/// Top-level working tree of the git repository containing `path`, if any.
+pub fn repo_root(path: &Path) -> Option<PathBuf> {
+    repo_prefix(path).map(|(top, _)| top)
+}
+
+/// True when `path` is a git repository or a subfolder inside one.
+pub fn in_repo(path: &Path) -> bool {
+    repo_root(path).is_some()
 }
 
 /// Refuse to commit into a repository that has no author. This does not set one.
@@ -1332,7 +1371,7 @@ pub fn is_copyable_env_filename(name: &str) -> bool {
         && !lower.ends_with(".orig")
 }
 
-fn copy_env_files_in_dir(src_dir: &Path, dst_dir: &Path) -> usize {
+fn copy_env_files_in_dir(check_git_ignore: bool, src_dir: &Path, dst_dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(src_dir) else {
         return 0;
     };
@@ -1347,6 +1386,17 @@ fn copy_env_files_in_dir(src_dir: &Path, dst_dir: &Path) -> usize {
         // Refuse symlinks so a symlinked `.env` cannot pull arbitrary host files into a worktree.
         let Ok(meta) = std::fs::symlink_metadata(&src) else { continue };
         if !meta.file_type().is_file() {
+            continue;
+        }
+        if check_git_ignore
+            && !run_git_timeout(
+                src_dir,
+                &["check-ignore", "-q", "--", name_str],
+                &[("GIT_OPTIONAL_LOCKS", "0")],
+                TIMEOUT_DEFAULT,
+            )
+            .is_ok_and(|o| o.status.success())
+        {
             continue;
         }
         let dst = dst_dir.join(name_str);
@@ -1367,9 +1417,11 @@ fn copy_env_files_in_dir(src_dir: &Path, dst_dir: &Path) -> usize {
 }
 
 /// Copy host `.env` / `.env.*` runtime files into a worktree with `0600` permissions (never
-/// following symlinks and never overwriting files already tracked in git).
+/// following symlinks, never overwriting files already tracked in git, and in a git repo
+/// only copying files that git ignores).
 pub fn copy_env_files(project: &Path, tree: &Path) -> usize {
-    let mut total = copy_env_files_in_dir(project, tree);
+    let check_ignore = in_repo(project);
+    let mut total = copy_env_files_in_dir(check_ignore, project, tree);
     let Ok(entries) = std::fs::read_dir(project) else {
         return total;
     };
@@ -1382,7 +1434,7 @@ pub fn copy_env_files(project: &Path, tree: &Path) -> usize {
         let sub_src = entry.path();
         let sub_dst = tree.join(s);
         if sub_src.is_dir() && sub_dst.is_dir() {
-            total += copy_env_files_in_dir(&sub_src, &sub_dst);
+            total += copy_env_files_in_dir(check_ignore, &sub_src, &sub_dst);
         }
     }
     total

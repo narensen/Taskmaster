@@ -81,7 +81,7 @@ fn git_bytes_with_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> anyh
 
 /// True when a checkpoint ref already exists for `(run, turn)`.
 pub fn exists(repo: &Path, run: &str, turn: usize) -> bool {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return false;
     }
     git::git(repo, &["rev-parse", "--verify", "--quiet", &turn_ref(run, turn)]).is_ok()
@@ -89,7 +89,7 @@ pub fn exists(repo: &Path, run: &str, turn: usize) -> bool {
 
 /// True when a branch checkpoint ref already exists for `(run, turn)`.
 pub fn branch_exists(repo: &Path, run: &str, turn: usize) -> bool {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return false;
     }
     git::git(repo, &["rev-parse", "--verify", "--quiet", &branch_ref(run, turn)]).is_ok()
@@ -182,9 +182,10 @@ fn capture_into_ref(
     ref_name: &str,
     stage: &str,
 ) -> anyhow::Result<Option<String>> {
-    if !git::is_repo(repo) {
+    let Some(top) = git::repo_root(repo) else {
         return Ok(None);
-    }
+    };
+    let repo = top.as_path();
     let _ = git::ensure_exclude(repo);
     let rand = crate::secret::random_hex(4).unwrap_or_else(|_| "0".into());
     let real_index = git::git_path(repo, "index");
@@ -331,7 +332,7 @@ pub fn capture_branch_after(repo: &Path, run: &str, turn: usize, branch: &str) -
 }
 
 fn capture_branch_into_ref(repo: &Path, ref_name: &str, branch: &str) -> anyhow::Result<Option<String>> {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return Ok(None);
     }
     let full = format!("refs/heads/{branch}");
@@ -369,7 +370,7 @@ pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
 /// Resolve the exact before/after commit pair for a turn-scoped diff.
 /// Never falls back to the whole-run diff when checkpoints are missing or history diverged.
 pub fn turn_range(repo: &Path, run: &str, turn: usize) -> TurnDiffRange {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return TurnDiffRange::Unavailable {
             reason: "This project is not a git repository, so turn-scoped diffs are unavailable.".into(),
         };
@@ -439,9 +440,10 @@ pub fn turn_range(repo: &Path, run: &str, turn: usize) -> TurnDiffRange {
 /// Removes non-ignored files created after the checkpoint and restores modified/deleted files,
 /// while leaving `HEAD` and branch commits untouched.
 pub fn restore(repo: &Path, run: &str, turn: usize) -> anyhow::Result<String> {
-    if !git::is_repo(repo) {
+    let Some(top) = git::repo_root(repo) else {
         bail!("project is not a git repository");
-    }
+    };
+    let repo = top.as_path();
     let r = turn_ref(run, turn);
     let commit = git::git(repo, &["rev-parse", "--verify", "--quiet", &r])
         .with_context(|| format!("no checkpoint saved for turn {turn}"))?
@@ -518,7 +520,7 @@ pub fn restore(repo: &Path, run: &str, turn: usize) -> anyhow::Result<String> {
 
 /// Restore a run's branch ref to its checkpoint before `turn`, if one was captured.
 pub fn restore_branch(repo: &Path, run: &str, turn: usize, branch: &str) -> anyhow::Result<bool> {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return Ok(false);
     }
     let r = branch_ref(run, turn);
@@ -553,7 +555,7 @@ fn prune_empty_parents(root: &Path, mut dir: Option<&Path>) {
 /// List all turn checkpoints currently saved for `run`, sorted by turn ascending.
 /// Parses all refs under `refs/taskmaster/checkpoints/<run>/` in a single `git for-each-ref` call.
 pub fn list(repo: &Path, run: &str) -> Vec<CheckpointInfo> {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return Vec::new();
     }
     let prefix = ref_prefix(run);
@@ -630,7 +632,7 @@ pub fn list(repo: &Path, run: &str) -> Vec<CheckpointInfo> {
 
 /// Delete checkpoint refs for `run` whose turn number is `>= from_turn`.
 pub fn prune_from(repo: &Path, run: &str, from_turn: usize) {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return;
     }
     let prefix = ref_prefix(run);
@@ -652,7 +654,7 @@ pub fn prune_from(repo: &Path, run: &str, from_turn: usize) {
 
 /// Delete all hidden checkpoint refs belonging to `run` (called when a run is removed).
 pub fn prune_run(repo: &Path, run: &str) {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return;
     }
     let prefix = ref_prefix(run);

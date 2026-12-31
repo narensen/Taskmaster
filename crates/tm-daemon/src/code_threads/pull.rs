@@ -460,7 +460,7 @@ fn is_insider(comment: &Value) -> bool {
 }
 
 /// Words of others in a fence that nothing inside them can close.
-fn fenced(kind: &str, text: &str) -> String {
+pub(super) fn fenced(kind: &str, text: &str) -> String {
     let mut longest = 0;
     let mut run = 0;
     for c in text.chars() {

@@ -1226,6 +1226,12 @@ fn is_disallowed_token(tok: &str) -> bool {
         "finish_goal",
         "render_ui_preview",
         "schedule_task",
+        "code_threads",
+        "code_read",
+        "code_start",
+        "code_send",
+        "code_answer",
+        "code_stop",
     ];
     if TOOLS_EXACT.contains(&low.as_str()) {
         return true;

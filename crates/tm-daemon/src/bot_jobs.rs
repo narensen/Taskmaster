@@ -254,6 +254,10 @@ pub fn milestone_for_step(tool: &str, summary: &str) -> Option<String> {
         ("t3_code_send", _) => Some("Told T3 Code to go on".into()),
         ("t3_code_answer", _) => Some("Answered a question from T3 Code".into()),
         ("t3_code_stop", _) => Some("Stopped a T3 Code thread".into()),
+        ("code_start", _) => Some("Started a new coding thread".into()),
+        ("code_send", _) => Some("Told a coding thread to go on".into()),
+        ("code_answer", _) => Some("Answered a question from a coding thread".into()),
+        ("code_stop", _) => Some("Stopped a coding thread".into()),
         ("spawn_agent" | "spawn_agents", _) => Some("Started helper agents".into()),
         ("computer_files", _) => {
             let act = summary.split_whitespace().nth(1).unwrap_or("");
@@ -293,6 +297,7 @@ pub fn humanize_action(tool: &str, summary: &str) -> String {
         ("use_terminal", _) => "running a terminal command".into(),
         ("read_file", _) => "reading its notes".into(),
         (t, _) if t.starts_with("t3_code_") => "looking at T3 Code".into(),
+        ("code_threads" | "code_read" | "code_start" | "code_send" | "code_answer" | "code_stop", _) => "working in Code".into(),
         (t, _) if t.starts_with("doc_") => "working on the document".into(),
         ("request_human_intervention", _) => "waiting on you".into(),
         _ => "working".into(),

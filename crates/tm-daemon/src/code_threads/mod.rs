@@ -13,6 +13,7 @@
 //! Costs: a word from the model is appended to one string and sent to the open viewers of that thread (usually
 //! one). The list of threads is sent only when a thread changes state, never per word.
 
+pub(crate) mod bot_tools;
 pub mod files;
 pub mod pull;
 pub mod ship;
@@ -53,6 +54,7 @@ use crate::admin::Admin;
 use crate::secret::random_hex;
 use crate::time::rfc3339_now;
 
+pub use bot_tools::CodeThreadTools;
 pub use live::Answer;
 pub use scopes::{BranchesView, CommitPage, DiffOpts, DiffScope, branches, commits, diff_with_opts};
 pub use work::{Commit, Diffed, commit, diff, merge, status};
@@ -999,6 +1001,9 @@ impl Threads {
                 }
                 let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
                 if !matches!(entry["kind"].as_str(), Some("person" | "text")) {
+                    continue;
+                }
+                if entry["kind"] == "person" && !entry["by"].is_null() {
                     continue;
                 }
                 let text = entry["text"].as_str().unwrap_or_default();

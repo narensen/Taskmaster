@@ -156,7 +156,7 @@ pub const CAME_BACK: &str = "The person is back and AFK Mode is off. Ask them ag
 pub fn is_work(tool: &str) -> bool {
     !matches!(
         tool,
-        "tell_person" | "finish_goal" | "report_milestone" | "whats_going_on" | "t3_code_threads" | "t3_code_read" | "t3_code_status" | "t3_code_environments" | "update_steps" | "list_bots" | "read_file" | "view_file" | "list_dir"
+        "tell_person" | "finish_goal" | "report_milestone" | "whats_going_on" | "t3_code_threads" | "t3_code_read" | "t3_code_status" | "t3_code_environments" | "code_threads" | "code_read" | "update_steps" | "list_bots" | "read_file" | "view_file" | "list_dir"
             | "grep" | "grep_search" | "ToolSearch" | "Read" | "Glob" | "Grep" | "TodoWrite"
     )
 }

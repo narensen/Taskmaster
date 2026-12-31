@@ -148,6 +148,19 @@ impl Script {
                     let said = gate.question(&[question("q", false), question("s", true)]).await;
                     tx.send(HarnessEvent::Text { text: format!("{:?}", said.map(|all| all.into_iter().map(|s| s.words.join("+")).collect::<Vec<_>>())) }).await?;
                 }
+                "choice" => {
+                    let q = Question {
+                        id: "c".into(),
+                        text: rest.into(),
+                        choices: vec![
+                            tm_harness::live::Choice { label: "Red".into(), about: "Warm".into() },
+                            tm_harness::live::Choice { label: "Blue".into(), about: "Cool".into() },
+                        ],
+                        ..Default::default()
+                    };
+                    let said = gate.question(&[q]).await;
+                    tx.send(HarnessEvent::Text { text: format!("{:?}", said.map(|all| all.into_iter().map(|s| s.words.join("+")).collect::<Vec<_>>())) }).await?;
+                }
                 "why" => {
                     let ask = PermissionRequest { tool: "shell".into(), kind: ToolKind::Execute, paths: vec![], command: Some(rest.into()), url: None };
                     let (yes, why) = gate.answer(&ask).await;
@@ -236,9 +249,9 @@ impl Harness for Script {
     }
 }
 
-struct Desk {
-    dir: PathBuf,
-    threads: Arc<Threads>,
+pub(super) struct Desk {
+    pub(super) dir: PathBuf,
+    pub(super) threads: Arc<Threads>,
     script: Script,
 }
 
@@ -253,7 +266,7 @@ fn threads_of(dir: &Path, script: &Script) -> Arc<Threads> {
     Threads::at(dir.join("code"), Arc::new(move |name| if name == "nobody" { anyhow::bail!("unknown") } else { Ok(Arc::new(script.clone()) as Arc<dyn Harness>) }))
 }
 
-fn desk() -> Desk {
+pub(super) fn desk() -> Desk {
     let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("tm-code-{}", random_hex(6).unwrap()));
     let project = dir.join("shop");
     std::fs::create_dir_all(project.join("src")).unwrap();
@@ -288,7 +301,7 @@ impl Desk {
     }
 }
 
-async fn until(what: &str, mut f: impl FnMut() -> bool) {
+pub(super) async fn until(what: &str, mut f: impl FnMut() -> bool) {
     let began = Instant::now();
     while !f() {
         assert!(began.elapsed() < Duration::from_secs(20), "waited for: {what}");
@@ -296,7 +309,7 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-async fn rest(open: &Open) {
+pub(super) async fn rest(open: &Open) {
     until("the thread to rest", || !open.gear.lock().unwrap().busy).await;
 }
 

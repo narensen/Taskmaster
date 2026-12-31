@@ -19,6 +19,9 @@ use tokio::sync::mpsc;
 
 use crate::{Harness, HarnessEvent, PermissionGate, RunSummary, Usage, WorkerTask};
 
+#[path = "codex_live.rs"]
+mod codex_live;
+
 /// The Dictionary token reaches Codex through this variable, never the command line.
 const TOKEN_ENV: &str = "TASKMASTER_DICTIONARY_TOKEN";
 
@@ -398,9 +401,12 @@ impl Harness for Codex {
     async fn run_kept(
         &self,
         task: WorkerTask,
-        _gate: Arc<dyn PermissionGate>,
+        gate: Arc<dyn PermissionGate>,
         events: mpsc::Sender<HarnessEvent>,
     ) -> (anyhow::Result<RunSummary>, Option<Box<dyn crate::Session>>) {
+        if task.live.is_some() {
+            return codex_live::run_kept(self, task, gate, events).await;
+        }
         let prompt = task.framed_brief();
         match self.execute(&task, &prompt, true, None, events, task.timeout).await {
             Ok((summary, Some(thread_id), model_used)) if summary.ok => {
@@ -429,9 +435,12 @@ impl Harness for Codex {
         session_id: &str,
         prompt: String,
         task: WorkerTask,
-        _gate: Arc<dyn PermissionGate>,
+        gate: Arc<dyn PermissionGate>,
         events: mpsc::Sender<HarnessEvent>,
     ) -> (anyhow::Result<RunSummary>, Option<Box<dyn crate::Session>>) {
+        if task.live.is_some() {
+            return codex_live::resume_kept(self, session_id, prompt, task, gate, events).await;
+        }
         match self.execute(&task, &prompt, true, Some(session_id), events, task.timeout).await {
             Ok((summary, next_id, model_used)) if summary.ok => {
                 let id = next_id.unwrap_or_else(|| session_id.to_string());

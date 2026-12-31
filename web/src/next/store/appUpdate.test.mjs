@@ -153,4 +153,39 @@ test("shouldShowShellUpdateCard and shouldShowSettingsUpdateDot cover all update
     shouldShowShellUpdateCard({ status: "done", version: "3.1.0", canInstall: true, dismissedVersion: null, doneDismissed: true }),
     false,
   );
+
+  // Install failed: only stays in rail card when triggered from the rail and not dismissed
+  assert.equal(
+    shouldShowShellUpdateCard({
+      status: "install-failed",
+      version: "3.1.0",
+      canInstall: true,
+      dismissedVersion: null,
+      doneDismissed: false,
+      installSource: "rail",
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowShellUpdateCard({
+      status: "install-failed",
+      version: "3.1.0",
+      canInstall: true,
+      dismissedVersion: null,
+      doneDismissed: true,
+      installSource: "rail",
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowShellUpdateCard({
+      status: "install-failed",
+      version: "3.1.0",
+      canInstall: true,
+      dismissedVersion: null,
+      doneDismissed: false,
+      installSource: "settings",
+    }),
+    false,
+  );
 });

@@ -1351,6 +1351,147 @@ test("Advanced: the desktop app reports its own download and its own errors", as
   expect(await page.evaluate(() => "__progress" in window)).toBe(false);
 });
 
+test("Advanced: automatic desktop updates surface in the rail, dismiss cleanly, and persist auto-update", async ({
+  openFixture,
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const w = window as unknown as Record<string, unknown>;
+    const calls: string[] = [];
+    w.__updateCalls = calls;
+    w.__TAURI__ = {
+      core: {
+        invoke: async (command: string, args?: Record<string, unknown>) => {
+          calls.push(command);
+          if (command === "app_version") return "4.0.0";
+          if (command === "get_pending_update") return null;
+          if (command === "get_auto_update") return localStorage.getItem("__test_auto_update") !== "0";
+          if (command === "set_auto_update") {
+            const enabled = Boolean(args?.enabled);
+            localStorage.setItem("__test_auto_update", enabled ? "1" : "0");
+            return enabled;
+          }
+          if (command === "install_update") {
+            return new Promise((_, reject) => {
+              w.__failRailInstall = reject;
+            });
+          }
+          throw new Error(`unknown ${command}`);
+        },
+      },
+      event: {
+        listen: async (name: string, cb: unknown) => {
+          if (name === "update-available") w.__onUpdateAvailable = cb;
+          if (name === "update-progress") w.__onUpdateProgress = cb;
+          return () => {};
+        },
+      },
+    };
+  });
+  await mockSettingsApi(page);
+  await openFixture("/");
+
+  // Quiet initially when no update is pending.
+  await expect(page.getByTestId("rail-update-card")).toHaveCount(0);
+
+  // Desktop background updater emits a pre-downloaded ready release.
+  await page.evaluate(() =>
+    (window as unknown as { __onUpdateAvailable: (e: unknown) => void }).__onUpdateAvailable({
+      payload: { version: "4.1.0", current: "4.0.0", date: null, notes: "Faster updates.", ready: true },
+    }),
+  );
+
+  const card = page.getByTestId("rail-update-card");
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("Update ready");
+  await expect(card).toContainText("v4.1.0");
+  await expect(page.getByTestId("rail-update-install")).toHaveText("Restart to update");
+
+  // Dismissing hides the rail card for 4.1.0 and leaves a subtle dot on Settings.
+  await page.getByTestId("rail-update-dismiss").click();
+  await expect(card).toHaveCount(0);
+  await expect(page.getByTestId("rail-settings-update-dot")).toBeVisible();
+
+  // Opening Settings -> Advanced shows the synced ready update and auto-update toggle.
+  await page.getByTestId("rail-settings").click();
+  await page.getByTestId("settings-nav-advanced").click();
+  await expect(page.getByTestId("advanced-update-status")).toHaveText("Update ready to install: 4.1.0.");
+  await expect(page.getByTestId("advanced-update-install")).toHaveText("Restart to update");
+
+  const autoSwitch = page.getByTestId("advanced-auto-update-switch");
+  await expect(autoSwitch).toHaveAttribute("aria-checked", "true");
+  await autoSwitch.click();
+  await expect(autoSwitch).toHaveAttribute("aria-checked", "false");
+  const calls = await page.evaluate(() => (window as unknown as { __updateCalls: string[] }).__updateCalls);
+  expect(calls).toContain("set_auto_update");
+
+  // Preference persists across reload.
+  await page.reload();
+  await expect(page.getByTestId("advanced-auto-update-switch")).toHaveAttribute("aria-checked", "false");
+
+  // A newer release (4.2.0) re-surfaces the rail card even though 4.1.0 was dismissed.
+  await page.evaluate(() =>
+    (window as unknown as { __onUpdateAvailable: (e: unknown) => void }).__onUpdateAvailable({
+      payload: { version: "4.2.0", current: "4.0.0", date: null, notes: null, ready: false },
+    }),
+  );
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("v4.2.0");
+  await expect(page.getByTestId("rail-update-install")).toHaveText("Update & restart");
+
+  // Clicking install from the rail reports errors cleanly in the rail with a retry button.
+  await page.getByTestId("rail-update-install").click();
+  await page.evaluate(() => (window as unknown as { __failRailInstall: (e: string) => void }).__failRailInstall("network lost"));
+  await expect(page.getByTestId("rail-update-error")).toContainText("Couldn’t install the update. Network lost.");
+  await expect(page.getByTestId("rail-update-retry")).toBeVisible();
+});
+
+test("Advanced: browser automatic update check finds a new release quietly and installs from the rail", async ({
+  openFixture,
+  page,
+}) => {
+  const autoUrls: string[] = [];
+  await mockSettingsApi(page, { updateCheck: NEWER });
+  await page.route("**/api/update/check*", (route) => {
+    autoUrls.push(route.request().url());
+    return route.fulfill({ json: NEWER });
+  });
+  await page.route("**/api/update/progress", (route) =>
+    route.fulfill({ json: { progress: { downloaded: 24_000_000, total: 48_000_000 } } }),
+  );
+  await page.route("**/api/update/apply", (route) =>
+    route.fulfill({
+      json: {
+        repo: "narensen/Taskmaster",
+        updated_from: "3.0.0",
+        updated_to: "3.1.0",
+        bin_dir: "/usr/local/bin",
+        restart_required: true,
+        verified_sha256: true,
+      },
+    }),
+  );
+
+  await page.clock.install();
+  await openFixture("/");
+  await expect(page.getByTestId("next-shell")).toBeVisible();
+  // No network call during boot.
+  expect(autoUrls).toHaveLength(0);
+
+  // Fast-forward past the quiet 15 s startup delay, then resume normal timers.
+  await page.clock.fastForward(16_000);
+  await expect.poll(() => autoUrls.some((u) => u.includes("auto=true"))).toBe(true);
+
+  const card = page.getByTestId("rail-update-card");
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("Update available");
+  await expect(card).toContainText("v3.1.0");
+
+  await page.getByTestId("rail-update-install").click();
+  await expect(card).toContainText("Update installed");
+  await expect(card).toContainText("Restart Taskmaster to finish applying.");
+});
+
 test("Advanced: approvals, sandbox, export, logs, diagnostics, updates, and More in Studio link", async ({
   openFixture,
   page,

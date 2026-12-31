@@ -15,6 +15,7 @@
 //! [`api`] is the HTTP surface a frontend talks to.
 
 pub mod acp_server;
+pub mod admin;
 pub mod afk;
 pub mod agent_tools;
 pub mod api;

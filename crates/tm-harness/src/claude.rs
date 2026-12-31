@@ -24,6 +24,9 @@ use tokio::sync::mpsc;
 use crate::sandbox::Sandbox;
 use crate::{Harness, HarnessEvent, PermissionGate, RunSummary, Usage, WorkerTask};
 
+#[path = "claude_live.rs"]
+mod claude_live;
+
 #[derive(Clone)]
 pub struct ClaudeCode {
     pub binary: String,
@@ -443,9 +446,12 @@ impl Harness for ClaudeCode {
     async fn run_kept(
         &self,
         task: WorkerTask,
-        _gate: Arc<dyn PermissionGate>,
+        gate: Arc<dyn PermissionGate>,
         events: mpsc::Sender<HarnessEvent>,
     ) -> (anyhow::Result<RunSummary>, Option<Box<dyn crate::Session>>) {
+        if task.live.is_some() {
+            return claude_live::run_kept(self.clone(), task, gate, events).await;
+        }
         let prompt = task.framed_brief_for(&Self::run_code_tool(&task));
         match self.execute(&task, &prompt, true, None, events, task.timeout).await {
             Ok((summary, Some(session_id), model_used)) if summary.ok => {
@@ -474,9 +480,12 @@ impl Harness for ClaudeCode {
         session_id: &str,
         prompt: String,
         task: WorkerTask,
-        _gate: Arc<dyn PermissionGate>,
+        gate: Arc<dyn PermissionGate>,
         events: mpsc::Sender<HarnessEvent>,
     ) -> (anyhow::Result<RunSummary>, Option<Box<dyn crate::Session>>) {
+        if task.live.is_some() {
+            return claude_live::resume_kept(self.clone(), session_id, prompt, task, gate, events).await;
+        }
         match self.execute(&task, &prompt, true, Some(session_id), events, task.timeout).await {
             Ok((summary, next_id, model_used)) if summary.ok => {
                 let id = next_id.unwrap_or_else(|| session_id.to_string());

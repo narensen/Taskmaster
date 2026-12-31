@@ -54,7 +54,16 @@ async function phone(page: Page, state: { threads: Row[]; logs: Record<string, R
   const of = (method: string, end: RegExp) => calls.filter((c) => c.method === method && end.test(c.path));
   return { of, calls, errors, tab: () => page.getByRole("navigation", { name: "Screens" }).getByRole("button", { name: /Code$/ }).click() };
 }
-const shot = (page: Page, name: string) => (process.env.SHOTS_DIR ? page.screenshot({ path: `${process.env.SHOTS_DIR}/${name}.png` }) : undefined);
+const shot = async (page: Page, name: string) => {
+  if (!process.env.SHOTS_DIR) return;
+  await page.waitForTimeout(700);
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.waitForTimeout(600);
+    await page.screenshot({ path: `${process.env.SHOTS_DIR}/${name}-${colorScheme}.png` });
+  }
+  await page.emulateMedia({ colorScheme: "light" });
+};
 
 test("threads stand by project, and one shows its work, its files and its lines", async ({ page }) => {
   const p = await phone(page, { threads: [thread("a"), thread("b", { title: "Rename the store", asks: [{ id: "q", tool: "shell", command: "rm -rf dist" }], state: "asking" })], logs: { a: done } });
@@ -75,7 +84,6 @@ test("threads stand by project, and one shows its work, its files and its lines"
   const sheet = page.getByRole("dialog", { name: "Changes of this message" });
   await expect(sheet.locator('.pc-patch [data-kind="del"]')).toContainText("return sum;");
   await expect(sheet.locator('.pc-patch [data-kind="add"] i').first()).toHaveText("4");
-  await page.waitForTimeout(500);
   await shot(page, "phone-code-changes");
   await page.evaluate(() => window.tmBack?.());
   await expect(sheet).toHaveCount(0);
@@ -147,7 +155,6 @@ test("a new thread starts with what the last one had, but never with full access
   await sheet.getByLabel("What should change?").fill("Add a search");
   await expect(sheet.getByLabel("Model")).toBeVisible();
   await sheet.getByLabel("Model").selectOption("big");
-  await page.waitForTimeout(400);
   await shot(page, "phone-code-new");
   await sheet.getByRole("button", { name: "Start" }).click();
   await expect(page.getByRole("region", { name: "Thread Add a search" })).toBeVisible();
@@ -156,10 +163,12 @@ test("a new thread starts with what the last one had, but never with full access
 });
 
 test("a limit says when it ends, and offers another engine", async ({ page }) => {
-  const limit = [done[0]!, entry(1, 1, "end", { state: "failed", text: "429", limit: { kind: "quota", engine: "codex", text: "429", reset_secs: 3600 } })];
+  const limit = [done[0]!, entry(1, 1, "end", { state: "failed", text: "429", limit: { kind: "quota", engine: "codex", text: "429", after: 3600 } })];
   const p = await phone(page, { threads: [thread("a", { state: "failed" })], logs: { a: limit } });
   await p.tab();
   await page.getByRole("button", { name: /Fix the total/ }).click();
+  await expect(page.getByRole("button", { name: "Switch" })).toBeVisible();
+  await expect(page.getByText(/^It is back at/)).toBeVisible();
   await shot(page, "phone-code-limit");
   await page.getByRole("button", { name: "Switch" }).click();
   await page.getByRole("dialog").getByLabel("Engine").selectOption("claude");
@@ -181,6 +190,14 @@ test("a notice opens its thread, and a lost connection says so and comes back", 
   // A quiet thread is not asked for from its beginning, only from its last message on.
   expect(p.of("GET", /\/log\?after=0$/).length).toBeGreaterThan(0);
   expect(p.errors).toEqual([]);
+});
+
+test("what a bot asked for says whose words they are", async ({ page }) => {
+  const p = await phone(page, { threads: [thread("a")], logs: { a: [entry(0, 1, "person", { text: "Add a test for the tax", files: [], by: "bot:tester", from: "Scout" }), ...done.slice(3)] } });
+  await p.tab();
+  await page.getByRole("button", { name: /Fix the total/ }).click();
+  await expect(page.getByText("From Scout")).toBeVisible();
+  await expect(page.locator(".cloud-msg-user")).toHaveText("Add a test for the tax");
 });
 
 test("an app that cannot carry Code does not show it", async ({ page }) => {

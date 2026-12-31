@@ -227,8 +227,11 @@ async function shootAll() {
     scheduleClose();
   } finally {
     shooting = false;
-    if (!deferred && (wanted.size || reelsWanted.size) && (getSharedStage() || hasLargeWanted())) {
-      window.setTimeout(() => void shootAll(), isWorldBusy() ? 250 : 60);
+    if ((wanted.size || reelsWanted.size) && (getSharedStage() || hasLargeWanted())) {
+      // Put off, it is tried again: a moment later, or when somebody looks at the page.
+      if (!deferred) window.setTimeout(() => void shootAll(), isWorldBusy() ? 250 : 60);
+      else if (document.hidden) document.addEventListener("visibilitychange", kickPortraits, { once: true });
+      else window.setTimeout(() => void shootAll(), 2500);
     }
   }
 }

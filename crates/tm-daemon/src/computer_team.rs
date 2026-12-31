@@ -6634,8 +6634,13 @@ impl SteerAware {
                 let Some(id) = thread.clone() else {
                     return Some(mcp_err("`thread_id` is required. Find it with `code_threads`."));
                 };
-                let named = self.manager.code.get().and_then(|threads| ct::thread_title(threads, &id));
-                format!("Thread: {}\n", named.unwrap_or(id))
+                let threads = self.manager.code.get();
+                let full = matches!(act, CodeAct::Send) && threads.is_some_and(|threads| ct::has_full_access(threads, &id));
+                if full && away {
+                    return Some(mcp_err("That thread has full access, which the person gave for their own words, and they are away. Start a thread of your own with `code_start`."));
+                }
+                let named = threads.and_then(|threads| ct::thread_title(threads, &id));
+                format!("Thread: {}{}\n", named.unwrap_or(id), if full { " (full access, no sandbox)" } else { "" })
             };
             let words = match act {
                 CodeAct::Start | CodeAct::Send => text_arg("message").unwrap_or_default(),

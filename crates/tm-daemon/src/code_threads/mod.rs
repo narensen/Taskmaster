@@ -1003,9 +1003,6 @@ impl Threads {
                 if !matches!(entry["kind"].as_str(), Some("person" | "text")) {
                     continue;
                 }
-                if entry["kind"] == "person" && !entry["by"].is_null() {
-                    continue;
-                }
                 let text = entry["text"].as_str().unwrap_or_default();
                 let low = text.to_lowercase();
                 let Some(at) = low.find(&words) else { continue };

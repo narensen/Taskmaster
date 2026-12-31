@@ -40,6 +40,8 @@ type HearLimits = Box<dyn Fn(&str, &RateLimitReport) + Send + Sync>;
 /// How an agent reaches this service, and what the service knows that threads do not.
 pub struct Door {
     pub url: String,
+    /// What a bot is called, by its id.
+    pub bot_name: fn(&str) -> Option<String>,
     pub engines: Box<dyn Fn() -> BoxFuture<'static, Vec<ProviderReport>> + Send + Sync>,
     /// Hears what an engine says is left of the account, for the page about usage.
     pub limits: HearLimits,

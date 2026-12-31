@@ -1060,9 +1060,9 @@ impl Threads {
             .log()
             .entries
             .iter()
-            .find(|e| e["kind"] == "person" && e["by"].is_null())
+            .find(|e| e["kind"] == "person" && (e["by"].is_null() || super::bot_tools::is_bot_by(e["by"].as_str())))
             .and_then(|e| e["text"].as_str().map(str::to_string))
-            .or_else(|| thread.queue.iter().find(|s| s.by.is_none()).map(|s| s.text.clone()))
+            .or_else(|| thread.queue.iter().find(|s| s.by.is_none() || super::bot_tools::is_bot_by(s.by.as_deref())).map(|s| s.text.clone()))
         else {
             return;
         };

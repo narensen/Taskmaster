@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { World } from "../src/next/world/engine";
+import { kickPortraits } from "../src/next/world/portraits";
 import { subscribeWorld, worldFailed, worldRuns } from "../src/next/world/support";
 import "../src/next/world/world.css";
 import type { ComputerSessionSummary } from "../../mobile/src/types";
@@ -41,6 +42,7 @@ export const Stage = memo(function Stage({ bots, botId, latest, dark, map, pick,
         mine = theWorld();
         mine.attach(el);
         setWorld(mine);
+        kickPortraits();
       })
       .catch(worldFailed);
     return () => {

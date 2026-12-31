@@ -10,7 +10,7 @@
 //! PATCH  /api/code/threads/{id}            title, engine, model, effort, mode, pinned, done, unread, sleeps
 //! DELETE /api/code/threads/{id}?sure=1
 //! GET    /api/code/threads/{id}/stream     the last entries, then each change; with `list=1` also /events
-//! GET    /api/code/threads/{id}/log?before= older entries; /entries/{n} one of them, whole
+//! GET    /api/code/threads/{id}/log?before= older entries, ?after= from one entry on; /entries/{n} one of them, whole
 //! POST   /api/code/threads/{id}/say        {text, files, now}
 //! POST   /api/code/threads/{id}/stop
 //! POST   /api/code/threads/{id}/asks/{ask} {yes, all, always, why, said}

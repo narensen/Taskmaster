@@ -1266,3 +1266,23 @@ async fn a_long_request_gets_a_name_and_a_chosen_name_stays() {
     desk.threads.name_it(&id).await;
     assert_eq!(open.view().title, "Mine");
 }
+
+/// A phone asks for the last message again and again. It gets no more than that, and never a whole long log.
+#[tokio::test]
+async fn a_log_can_be_read_from_one_entry_on() {
+    let d = desk();
+    let open = d.start(d.about("say one")).await;
+    rest(&open).await;
+    let all = open.page_from(0);
+    let count = all["entries"].as_array().unwrap().len();
+    assert_eq!((all["from"].as_u64(), count), (Some(0), open.log().entries.len()));
+    let end = open.page_from(count - 1);
+    assert_eq!((end["from"].as_u64(), end["entries"].as_array().unwrap().len()), (Some(count as u64 - 1), 1));
+    assert!(open.page_from(count + 50)["entries"].as_array().unwrap().is_empty());
+    for n in 0..PAGE + 5 {
+        open.write(json!({ "kind": "text", "text": n.to_string() }));
+    }
+    let long = open.page_from(0);
+    assert_eq!(long["entries"].as_array().unwrap().len(), PAGE);
+    assert!(long["from"].as_u64().unwrap() > 0);
+}

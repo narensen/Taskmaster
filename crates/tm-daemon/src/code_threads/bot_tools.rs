@@ -65,7 +65,7 @@ pub(crate) fn text(args: &Value, key: &str) -> Option<String> {
 }
 
 /// Told to every bot that has coding tools, right beside the T3 Code guide.
-pub(crate) const GUIDE: &str = "\n- Code (Taskmaster's own coding threads): for work in code of a project that is in Code, use `code_*` FIRST (`code_threads`, `code_read`, `code_start`, `code_send`, `code_answer`, `code_stop`). Use `t3_code_*` only when the person names T3 Code. New piece of work: `code_start` with a project from `code_threads`. More on an existing thread: `code_send`. Work you start or send is watched for you: never poll it; do other work or end your turn, and its result comes to you. Then check that result with `code_read` before calling it done. Permission asks, administrator cards and secrets can only be answered by the person in Code.";
+pub(crate) const GUIDE: &str = "\n- Code (Taskmaster's own coding threads): for work on a project's code. `code_threads` to find, `code_start` for new work, `code_send` to go on. Permissions and secrets there are the person's to answer.";
 
 pub(crate) fn definitions() -> Vec<Value> {
     let thread = json!({ "type": "string", "description": "The thread's id" });
@@ -204,6 +204,11 @@ pub(crate) fn resolve_project(threads: &Threads, named: &str) -> anyhow::Result<
             );
         }
     }
+}
+
+/// The person let this thread do anything. That was for their own words.
+pub(crate) fn has_full_access(threads: &Threads, id: &str) -> bool {
+    threads.get(id).is_some_and(|open| open.view().mode == Mode::Full)
 }
 
 pub(crate) fn thread_title(threads: &Threads, id: &str) -> Option<String> {
@@ -1454,13 +1459,8 @@ mod tests {
         rest(&open).await;
         assert_eq!(open.view().turns, 3, "bot messages must not batch together as helper reports");
 
-        // `search` does not match a bot's own prompt as the person's words.
-        assert!(d.threads.search("unique_bot_prompt_only", 10).is_empty());
-
-        // `name_it` ignores bot-authored messages (does not treat them as the person's words).
-        let title_before = open.view().title;
-        d.threads.name_it(&id).await;
-        assert_eq!(open.view().title, title_before);
+        // The person finds a bot's thread by what the bot asked for.
+        assert_eq!(d.threads.search("unique_bot_prompt_only", 10).len(), 1);
     }
 
     #[tokio::test]

@@ -241,7 +241,10 @@ impl Threads {
             let mut entry = json!({ "kind": "person", "text": said.text, "files": said.files, "engine": thread.engine, "model": thread.model, "mode": thread.mode });
             if let Some(by) = &said.by {
                 entry["by"] = json!(by);
-                entry["from"] = json!(self.get(by).map(|t| t.view().title));
+                entry["from"] = json!(match by.strip_prefix("bot:") {
+                    Some(bot) => self.door.get().and_then(|d| (d.bot_name)(bot)),
+                    None => self.get(by).map(|t| t.view().title),
+                });
             }
             open.write(entry);
         }

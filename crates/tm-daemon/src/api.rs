@@ -644,6 +644,7 @@ impl Server {
             let cache = app.providers.clone();
             code.open_door(crate::code_threads::tools::Door {
                 url: format!("http://{}/mcp/code", SocketAddr::new(host, addr.port())),
+                bot_name: |id| crate::bots::BotStore::global().get(id).map(|b| b.name),
                 engines: Box::new(move || {
                     let cache = cache.clone();
                     Box::pin(async move { cache.reports(false).await })

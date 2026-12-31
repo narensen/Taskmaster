@@ -130,7 +130,9 @@ export function parts(turn: Turn): { person?: Entry; told: Entry[]; helpers: Ent
   // What a subagent did stands under the step that called it.
   const under = new Map<string, Entry[]>();
   for (const e of turn.entries) if (e.under) under.set(e.under, [...(under.get(e.under) ?? []), e]);
-  const work = turn.entries.filter((e) => !e.under && (WORK.has(e.kind) || (e.kind === "person" && e.mid) || (e.kind === "compacted" && !notes.includes(e))));
+  // The question and the list have a place of their own.
+  const twice = (e: Entry) => e.kind === "tool" && (/^AskUserQuestion$/i.test(e.name ?? "") || (Boolean(plan) && /^(TodoWrite|Task(Create|Update|List|Get))$/i.test(e.name ?? "")));
+  const work = turn.entries.filter((e) => !e.under && !twice(e) && (WORK.has(e.kind) || (e.kind === "person" && e.mid) || (e.kind === "compacted" && !notes.includes(e))));
   let cut = work.length;
   while (cut > 0 && work[cut - 1]!.kind === "text") cut--;
   return { person, told, helpers, places, plan, steps: work.slice(0, cut), under, answer: work.slice(cut), end, back, notes };

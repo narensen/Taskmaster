@@ -277,6 +277,9 @@ struct ActiveTurn {
     /// An agent in the background reported since the last answer, so the engine may go on by itself in a moment.
     reported: bool,
     said: HashMap<String, String>,
+    /// Words were written and no tool was used since, and a new message has begun.
+    wrote: bool,
+    anew: bool,
     events: mpsc::Sender<HarnessEvent>,
     reply: oneshot::Sender<anyhow::Result<RunSummary>>,
     timeout: Duration,
@@ -314,6 +317,8 @@ impl ActiveTurn {
             answered: false,
             resting: false,
             reported: false,
+            wrote: false,
+            anew: false,
             events,
             reply,
             timeout,
@@ -1384,6 +1389,7 @@ impl IoContext {
                         if let Some(turn) = self.active_turn.as_mut() {
                             turn.streamed_text.remove(&parent_key);
                             turn.streamed_thinking.remove(&parent_key);
+                            turn.anew |= parent.is_none();
                         }
                     }
                     Some("content_block_delta") => {
@@ -1395,7 +1401,9 @@ impl IoContext {
                                     if let Some(turn) = self.active_turn.as_mut() {
                                         turn.streamed_text.insert(parent_key.clone());
                                     }
-                                    delta_events.push(HarnessEvent::Text { text: text.to_string() });
+                                    // A second message of its own begins a new paragraph.
+                                    let gap = parent.is_none() && self.active_turn.as_mut().is_some_and(|t| std::mem::take(&mut t.anew) & std::mem::replace(&mut t.wrote, true));
+                                    delta_events.push(HarnessEvent::Text { text: if gap { format!("\n\n{text}") } else { text.to_string() } });
                                 }
                             }
                             Some("thinking_delta") => {
@@ -1437,6 +1445,7 @@ impl IoContext {
                                 && let Some(turn) = self.active_turn.as_mut()
                             {
                                 turn.tools.insert(id.clone());
+                                turn.wrote = false;
                             }
                             if let Some(steps) = self.tasks.on_tool_use(id, name, input) {
                                 block_events.push(HarnessEvent::Steps(steps));
@@ -2305,6 +2314,7 @@ while True:
     emit({
         "type": "result", "subtype": "success", "is_error": False, "session_id": session_id,
         "num_turns": 1, "total_cost_usd": 0.002, "usage": {"input_tokens": 15, "output_tokens": 7},
+        "user_message_uuids": [puuid],
     })
 
     if "DIE_AFTER_TURN" in prompt:

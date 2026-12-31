@@ -40,7 +40,7 @@ export function Memory({ thread, can, onCompact }: { thread: CodeThread; can: bo
   );
 }
 
-const clock = (at: Date) => (at.toDateString() === new Date().toDateString() ? "" : `${at.toLocaleDateString([], { weekday: "long" })} `) + at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const clock = (at: Date) => (at.toDateString() === new Date().toDateString() ? "" : `${at.toLocaleDateString([], { weekday: "long" })} `) + at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 export const clockOf = (secs: number) => clock(new Date(secs * 1000));
 
 /** Said once there is little left, before it runs out in the middle of something. */

@@ -429,7 +429,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
           {[thread, ...helpers].flatMap((t) => (t.admin ?? []).map((ask) => <AdminCard key={`${ask.id}/${ask.tries_left}`} ask={ask} />))}
           {thread.behind && <p className="tm-code-behind" role="status" data-testid="code-behind">Waits until “{thread.behind}” is done, because both work in {fileName(thread.cwd)}. A thread on a branch of its own does not have to wait.</p>}
           <Compose ref={writer} draftKey={id} root={thread.cwd} engines={engines} setting={thread} onSetting={(next) => void change(next)} busy={busy} asking={asks.length + (thread.admin?.length ?? 0) > 0}
-            steers={steers} compacts={compacts ? compact : undefined} meter={<Memory thread={thread} can={Boolean(compacts) && !busy} onCompact={compact} />}
+            steers={steers} compacts={compacts && !busy ? compact : undefined} meter={<Memory thread={thread} can={Boolean(compacts) && !busy} onCompact={compact} />}
             placeholder={busy && steers ? "Say something. It reads this while it works." : busy ? "Say what comes next. It waits its turn." : thread.mode === "plan" ? "Ask, or plan the next step" : "What next?"} onSend={sendAll} notes={notes.length} inputRef={composerRef} said={said} onEdit={thread.queue.length && !thread.queue.at(-1)!.by ? () => unqueue(thread.queue.length - 1) : undefined}
             onStop={() => void code.stop(id).catch((e) => complain(e, "It could not be stopped."))}
             above={<>{notes.length > 0 && (

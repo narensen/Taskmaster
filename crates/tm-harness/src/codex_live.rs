@@ -1924,6 +1924,9 @@ for raw in sys.stdin:
         text = params.get("input", [{}])[0].get("text", "")
         if active_turn is None or expected != active_turn:
             send({"id": mid, "error": {"code": -32000, "message": "turn is not active"}})
+        elif text.startswith("I said no to"):
+            # The reason of a no. The turn goes on.
+            send({"id": mid, "result": {"turnId": active_turn}})
         elif "DROP_BEFORE_READ" in text:
             # Acknowledge RPC, then immediately finish the turn WITHOUT emitting userMessage!
             send({"id": mid, "result": {"turnId": active_turn}})

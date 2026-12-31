@@ -9,18 +9,21 @@
 //! It prints the pairing code. `FIXTURE_DELAY_MS` sets the pause (default 350).
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
 use tm_daemon::{PairingAuth, Records, Server, ServerOptions};
-use tm_harness::{Decision, Harness, HarnessEvent, PermissionGate, PermissionRequest, ToolKind, RunSummary, Usage, WorkerTask};
+use tm_harness::live::{Choice, Command, ContextUse, Live, Model, Offers, Question, Step, StepState};
+use tm_harness::{Decision, Freed, Harness, RateLimitReport, Session, HarnessEvent, PermissionGate, PermissionRequest, ToolKind, RunSummary, Usage, WorkerTask};
 use tokio::sync::mpsc;
 
 /// Create this file to make the next plan carry a page that asks for two risky tool calls.
 const ASK_FLAG: [&str; 1] = ["/workspace/t3setup/fixture-ask-tools"];
+
+static SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 struct Scripted {
     id: &'static str,
@@ -58,9 +61,102 @@ const PLAN: &str = r##"{"contracts":[{"path":"contracts/types.ts","content":"exp
 "estimate":{"tokens":0,"usd":0},
 "dictionary":[{"key":"shop-theme","kind":"hint","summary":"black and white theme","content":"export const theme = { ink: \"#000\", paper: \"#fff\" };\n","stack":"next"}]}"##;
 
+/// The live line of `claude` and `codex` here: as much of one as the screens need.
+#[derive(Default)]
+struct Wire {
+    /// Said while a turn runs.
+    mid: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    halt: tokio::sync::Notify,
+    used: AtomicU64,
+    marks: AtomicUsize,
+}
+
+#[async_trait]
+impl Live for Wire {
+    fn offers(&self) -> Offers {
+        Offers { steer: true, questions: true, approvals: true, compact: true, fork: true }
+    }
+    async fn steer(&self, text: String) -> anyhow::Result<()> {
+        self.mid.lock().unwrap().as_ref().ok_or_else(|| anyhow::anyhow!("no turn"))?.send(text)?;
+        Ok(())
+    }
+    async fn interrupt(&self) -> anyhow::Result<()> {
+        self.halt.notify_one();
+        Ok(())
+    }
+    async fn compact(&self) -> anyhow::Result<()> {
+        tokio::time::sleep(pause() * 4).await;
+        self.used.store(9_000, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn context(&self) -> anyhow::Result<ContextUse> {
+        Ok(ContextUse { used: self.used.load(Ordering::SeqCst), window: Some(200_000) })
+    }
+    async fn commands(&self) -> anyhow::Result<Vec<Command>> {
+        let of = |name: &str, about: &str, hint: &str, skill| Command { name: name.into(), about: about.into(), hint: hint.into(), skill };
+        Ok(vec![
+            of("review", "Read the changes of this branch and say what is wrong with them", "[pull request]", false),
+            of("init", "Write down how this project is built and tested", "", false),
+            of("write-tests", "Tests for what changed, in the style of the ones that are there", "<file>", true),
+        ])
+    }
+    async fn models(&self) -> anyhow::Result<Vec<Model>> {
+        let of = |id: &str, name: &str, standard| Model { id: id.into(), name: name.into(), efforts: ["low", "medium", "high"].map(String::from).into(), default_effort: Some("medium".into()), standard, ..Default::default() };
+        Ok(vec![of("default", "Default", true), of("quick", "Quick", false)])
+    }
+    async fn fork(&self, mark: &str) -> anyhow::Result<String> {
+        Ok(format!("from-{mark}"))
+    }
+    async fn limits(&self) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+/// An agent that stays open between messages.
+struct Kept {
+    id: String,
+    wire: Arc<Wire>,
+    cwd: PathBuf,
+    tools: Option<tm_harness::DictionaryAccess>,
+    gate: Arc<dyn PermissionGate>,
+}
+
+#[async_trait]
+impl Session for Kept {
+    async fn follow_up(&mut self, text: String, events: mpsc::Sender<HarnessEvent>, _: Duration) -> anyhow::Result<RunSummary> {
+        let (tx, mut heard) = mpsc::unbounded_channel();
+        *self.wire.mid.lock().unwrap() = Some(tx);
+        let _ = tokio::time::timeout(Duration::ZERO, self.wire.halt.notified()).await;
+        let brief = text.strip_prefix("[[taskmaster-code-thread]]\n").unwrap_or(&text);
+        let done = tokio::select! {
+            done = partner(brief, self.tools.as_ref(), &self.cwd, &self.gate, &events, Some((&self.wire, &mut heard))) => done,
+            () = self.wire.halt.notified() => Ok(RunSummary::default()),
+        };
+        self.wire.mid.lock().unwrap().take();
+        if done.as_ref().is_ok_and(|d| d.ok) {
+            let used = self.wire.used.fetch_add(5_200, Ordering::SeqCst) + 5_200;
+            let _ = events.send(HarnessEvent::Context(ContextUse { used, window: Some(200_000) })).await;
+            let _ = events.send(HarnessEvent::Mark(format!("m{}", self.wire.marks.fetch_add(1, Ordering::SeqCst)))).await;
+        }
+        done
+    }
+    fn rebind_gate(&mut self, gate: Arc<dyn PermissionGate>) {
+        self.gate = gate;
+    }
+    fn session_id(&self) -> Option<&str> {
+        Some(&self.id)
+    }
+    async fn close(self: Box<Self>) -> Freed {
+        Freed::default()
+    }
+}
+
 /// A coding thread's agent does what the message says, line by line: `think <text>`, `read <file>`, `write <file> <text>`
-/// (`\\n` is a new line), `run <command>`, `tool <name> <json>` one of Taskmaster's own tools, `slow <n>` for n words with a pause between them, `wait <seconds>`, `limit`. Other lines are said.
-async fn partner(brief: &str, tools: Option<&tm_harness::DictionaryAccess>, cwd: &std::path::Path, gate: &Arc<dyn PermissionGate>, events: &mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
+/// (`\\n` is a new line), `run <command>`, `tool <name> <json>` one of Taskmaster's own tools, `slow <n>` for n words with a pause between them, `wait <seconds>`, `limit`.
+/// With a live line also `ask <json>` for questions, `list -a|*b|+c` its to-do list, `inside <text>` a subagent, `listen` until something is said
+/// to it, `fill <tokens>` and `left <percent>`. Other lines are said.
+async fn partner(brief: &str, tools: Option<&tm_harness::DictionaryAccess>, cwd: &std::path::Path, gate: &Arc<dyn PermissionGate>, events: &mpsc::Sender<HarnessEvent>, mut live: Option<(&Wire, &mut mpsc::UnboundedReceiver<String>)>) -> anyhow::Result<RunSummary> {
+    let brief = brief.strip_prefix("Rules:").and_then(|b| b.split_once("\n\n")).map_or(brief, |(_, b)| b);
     let brief = brief.strip_prefix("Files whose words match").and_then(|b| b.split_once("\n\n")).map_or(brief, |(_, b)| b);
     for (i, line) in brief.rsplit("The person says now:\n").next().unwrap_or(brief).rsplit("The task:\n").next().unwrap_or(brief).lines().enumerate() {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -108,6 +204,44 @@ async fn partner(brief: &str, tools: Option<&tm_harness::DictionaryAccess>, cwd:
                     say(events, text(&format!("word {n}, "))).await;
                 }
             }
+            "ask" => {
+                let asked: Vec<serde_json::Value> = serde_json::from_str(rest)?;
+                let word = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+                let questions: Vec<Question> = asked.iter().enumerate().map(|(i, q)| Question {
+                    id: format!("q{i}"), title: word(&q["title"]), text: word(&q["text"]),
+                    choices: q["choices"].as_array().into_iter().flatten().map(|c| Choice { label: word(&c[0]), about: word(&c[1]) }).collect(),
+                    several: q["several"] == true, free: q["free"] != false, secret: q["secret"] == true,
+                }).collect();
+                say(events, HarnessEvent::ToolCall { id: id.clone(), name: "AskUserQuestion".into(), input: json!({ "questions": asked }) }).await;
+                let said = gate.question(&questions).await;
+                let words = said.map_or("Nobody answered.".to_string(), |all| all.iter().zip(&questions).map(|(s, q)| if q.secret { format!("a secret of {} letters", s.words.concat().len()) } else { s.words.join(" and ") }).collect::<Vec<_>>().join("; "));
+                say(events, HarnessEvent::ToolResult { id, text: "Answered".into(), diff: None }).await;
+                say(events, text(&format!("You said: {words}.\n"))).await;
+            }
+            "list" => {
+                let steps = rest.split('|').map(|s| Step { text: s[1..].into(), state: match &s[..1] { "+" => StepState::Done, "*" => StepState::Doing, _ => StepState::Waiting } }).collect();
+                say(events, HarnessEvent::Steps(steps)).await;
+            }
+            "inside" => {
+                say(events, HarnessEvent::ToolCall { id: id.clone(), name: "Task".into(), input: json!({ "description": rest, "subagent_type": "general-purpose" }) }).await;
+                for event in [
+                    HarnessEvent::ToolCall { id: format!("{id}-r"), name: "Read".into(), input: json!({ "file_path": cwd.join("README.md") }) },
+                    HarnessEvent::ToolResult { id: format!("{id}-r"), text: "A shop.".into(), diff: None },
+                    text(&format!("I looked into it: {rest}.")),
+                ] {
+                    say(events, HarnessEvent::Inside { under: id.clone(), event: Box::new(event) }).await;
+                }
+                say(events, HarnessEvent::ToolResult { id, text: format!("Done: {rest}"), diff: None }).await;
+            }
+            "listen" => {
+                if let Some((_, heard)) = live.as_mut()
+                    && let Some(said) = heard.recv().await
+                {
+                    say(events, text(&format!("I heard: {}\n", said.lines().last().unwrap_or_default()))).await;
+                }
+            }
+            "fill" => if let Some((wire, _)) = &live { wire.used.store(rest.parse()?, Ordering::SeqCst) },
+            "left" => say(events, HarnessEvent::RateLimit(RateLimitReport { window_7d_pct: rest.parse().ok(), reset_7d: Some("1900000000".into()), window_5h_pct: Some(12.0), ..Default::default() })).await,
             "wait" => tokio::time::sleep(Duration::from_secs(rest.parse().unwrap_or(1))).await,
             "limit" => anyhow::bail!("You've hit your usage limit. Resets 6:30 PM."),
             _ => say(events, text(&format!("{line}\n"))).await,
@@ -122,6 +256,34 @@ impl Harness for Scripted {
         self.id
     }
 
+    fn has_live(&self) -> bool {
+        matches!(self.id, "claude" | "codex")
+    }
+
+    async fn run_kept(&self, task: WorkerTask, gate: Arc<dyn PermissionGate>, events: mpsc::Sender<HarnessEvent>) -> (anyhow::Result<RunSummary>, Option<Box<dyn Session>>) {
+        if task.live.is_none() {
+            return (self.run(task, gate, events).await, None);
+        }
+        let id = format!("s{}", SESSIONS.fetch_add(1, Ordering::SeqCst));
+        let brief = if task.brief.is_empty() { String::new() } else { task.brief.clone() };
+        self.resume_kept(&id, brief, task, gate, events).await
+    }
+
+    async fn resume_kept(&self, id: &str, prompt: String, task: WorkerTask, gate: Arc<dyn PermissionGate>, events: mpsc::Sender<HarnessEvent>) -> (anyhow::Result<RunSummary>, Option<Box<dyn Session>>) {
+        let Some(line) = &task.live else { return (Err(anyhow::anyhow!("only a live session goes on")), None) };
+        let wire = Arc::new(Wire::default());
+        wire.marks.store(SESSIONS.fetch_add(100, Ordering::SeqCst), Ordering::SeqCst);
+        line.set(Some(wire.clone()));
+        let _ = events.send(HarnessEvent::SessionStarted { session_id: id.into() }).await;
+        let mut kept = Box::new(Kept { id: id.into(), wire, cwd: task.cwd, tools: task.dictionary, gate });
+        if prompt.is_empty() {
+            return (Ok(RunSummary { ok: true, ..Default::default() }), Some(kept));
+        }
+        let done = kept.follow_up(prompt, events, task.timeout).await;
+        let keep = done.is_ok();
+        (done, keep.then_some(kept as Box<dyn Session>))
+    }
+
     async fn run(
         &self,
         task: WorkerTask,
@@ -129,7 +291,7 @@ impl Harness for Scripted {
         events: mpsc::Sender<HarnessEvent>,
     ) -> anyhow::Result<RunSummary> {
         if task.brief.starts_with("[[taskmaster-code-thread]]") {
-            return partner(&task.brief["[[taskmaster-code-thread]]\n".len()..], task.dictionary.as_ref(), &task.cwd, &gate, &events).await;
+            return partner(&task.brief["[[taskmaster-code-thread]]\n".len()..], task.dictionary.as_ref(), &task.cwd, &gate, &events, None).await;
         }
         let brief = task.brief.clone();
         // A prompt that says so stops before any plan, so the UI can show a typed limit.

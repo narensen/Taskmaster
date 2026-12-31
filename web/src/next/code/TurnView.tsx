@@ -202,7 +202,7 @@ function resetWords(limit: NonNullable<Entry["limit"]>, at: string): string {
   if (limit.reset) return `It is back ${/^\d/.test(limit.reset) ? "at " : ""}${limit.reset}.`;
   if (!limit.after) return "";
   const when = new Date(new Date(at).getTime() + limit.after * 1000);
-  return `It is back at ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`;
+  return `It is back at ${when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`;
 }
 
 const Files = memo(function Files({ files, onOpen }: { files: Touched[]; onOpen: (path?: string) => void }) {

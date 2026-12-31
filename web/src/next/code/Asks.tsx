@@ -6,12 +6,13 @@ import { complain } from "./codeStore";
 const send = (thread: string, ask: Ask, answer: Parameters<typeof code.answer>[2]) => void code.answer(thread, ask.id, answer).catch((e) => complain(e, "The answer did not arrive."));
 
 /** The card may have the keys when nobody is writing. A draft keeps them. */
-function useKeys(of: React.RefObject<HTMLElement | null>, at: unknown) {
+function useKeys(of: React.RefObject<HTMLElement | null>, at: unknown, mine = false) {
   useEffect(() => {
+    if (mine) return of.current?.querySelector<HTMLElement>("[data-first]")?.focus({ preventScroll: true });
     const now = document.activeElement;
     const writes = now instanceof HTMLTextAreaElement || now instanceof HTMLInputElement ? now.value !== "" : now !== document.body && !of.current?.contains(now);
     if (!writes) of.current?.querySelector<HTMLElement>("[data-first]")?.focus({ preventScroll: true });
-  }, [of, at]);
+  }, [of, at]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
 /** What an agent waits for: a yes to a command, or answers to its questions. */
@@ -49,12 +50,14 @@ function Questions({ thread, ask, questions, who }: { thread: string; ask: Ask; 
   const mine = picked[q.id] ?? [];
   const words = own[q.id] ?? "";
   const last = at === questions.length - 1;
-  useKeys(box, `${ask.id}/${at}`);
+  const begun = useRef(false);
+  useKeys(box, `${ask.id}/${at}`, begun.current);
 
   const next = (now: string[], text = words) => {
     const all = { ...picked, [q.id]: now };
     const typed = { ...own, [q.id]: text };
     setPicked(all);
+    begun.current = true;
     if (!last) return setAt(at + 1);
     const said: Answered[] = questions.map((x) => ({ id: x.id, words: [...(all[x.id] ?? []), ...(typed[x.id]?.trim() ? [x.secret ? typed[x.id]! : typed[x.id]!.trim()] : [])] }));
     send(thread, ask, { yes: true, said });
@@ -66,10 +69,29 @@ function Questions({ thread, ask, questions, who }: { thread: string; ask: Ask; 
     next([label], "");
   };
   const can = mine.length > 0 || words.trim().length > 0;
+  const number = (e: Pick<globalThis.KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "preventDefault">) => {
+    const choice = /^[1-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey && q.choices[Number(e.key) - 1];
+    if (!choice) return false;
+    e.preventDefault();
+    pick(choice.label);
+    return true;
+  };
+  // Also when a button elsewhere was pressed last, as long as nobody writes. The first card has the keys.
+  const numbers = useRef(number);
+  numbers.current = number;
+  useEffect(() => {
+    const press = (e: globalThis.KeyboardEvent) => {
+      const at = e.target as HTMLElement;
+      if (e.defaultPrevented || box.current?.contains(at) || at.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(at.tagName) || document.querySelector(".tm-code-ask.is-question") !== box.current) return;
+      // Before the page takes it for the beginning of a message.
+      if (numbers.current(e)) e.stopPropagation();
+    };
+    window.addEventListener("keydown", press, true);
+    return () => window.removeEventListener("keydown", press, true);
+  }, []);
   const keys = (e: KeyboardEvent) => {
     const typing = (e.target as Element).tagName === "INPUT";
-    const nr = Number(e.key);
-    if (!typing && nr >= 1 && nr <= q.choices.length && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); e.stopPropagation(); return pick(q.choices[nr - 1]!.label); }
+    if (!typing && number(e)) { e.stopPropagation(); return; }
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     const all = [...box.current!.querySelectorAll<HTMLElement>(".tm-code-choice, .tm-code-own")];
     const i = all.indexOf(document.activeElement as HTMLElement);

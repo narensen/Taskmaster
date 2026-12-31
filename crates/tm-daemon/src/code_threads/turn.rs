@@ -490,9 +490,19 @@ impl Threads {
             }
             open.write(entry)
         };
-        if let Some((kind, words)) = words {
+        if let Some((kind, mut words)) = words.map(|(kind, words)| (kind, words.as_str())) {
             if kind == "text" && under.is_none() {
                 ear.said.push_str(words);
+            }
+            // What the person said in between stands between, at the end of the line that was being written.
+            if let Some((n, _)) = ear.at.get(who)
+                && under.is_none()
+                && let Some(done) = open.line_ends(*n, words)
+            {
+                open.append(*n, &words[..done]);
+                open.close_entry(*n);
+                ear.at.remove(who);
+                words = &words[done..];
             }
             match ear.at.get(who) {
                 Some((n, same)) if *same == kind => open.append(*n, words),
@@ -594,6 +604,15 @@ struct Ear {
 }
 
 impl Open {
+    /// Where in `words` the line that entry `n` is writing ends, when the person has said something since it began.
+    fn line_ends(&self, n: usize, words: &str) -> Option<usize> {
+        let log = self.log();
+        if !log.entries[n + 1..].iter().any(|e| e["mid"] == true && e["kind"] == "person") {
+            return None;
+        }
+        if log.entries[n]["text"].as_str().is_none_or(|t| t.ends_with('\n')) { Some(0) } else { words.find('\n').map(|i| i + 1) }
+    }
+
     /// The entry of a tool call in this turn. Looks back from the end, over this turn only.
     fn tool(&self, id: &str) -> Option<usize> {
         let turn = json!(self.view().turns);

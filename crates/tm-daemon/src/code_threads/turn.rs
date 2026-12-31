@@ -460,7 +460,9 @@ impl Threads {
 
     /// `brief` is empty to open the engine only.
     pub(super) fn task(&self, open: &Open, thread: &super::Thread, harness: &dyn Harness, brief: String) -> WorkerTask {
-        WorkerTask { dictionary: self.access(open), live: harness.has_live().then(|| open.line.clone()), ..task(thread, harness, brief) }
+        // Claude reads the file itself. Codex starts servers outside its sandbox, so it has only those of its own settings.
+        let user_mcp_servers = if matches!(thread.engine.as_str(), "claude" | "codex") { Vec::new() } else { super::setup::servers(&thread.cwd) };
+        WorkerTask { user_mcp_servers, dictionary: self.access(open), live: harness.has_live().then(|| open.line.clone()), ..task(thread, harness, brief) }
     }
 
 

@@ -22,6 +22,9 @@ use crate::gate::{Decision, PermissionGate, PermissionRequest, ToolKind};
 use crate::sandbox::{Sandbox, resolve_binary};
 use crate::{Harness, HarnessEvent, RunSummary, Stalled, Usage, WorkerTask};
 
+#[path = "acp_live.rs"]
+mod acp_live;
+
 /// Client-side ACP capabilities Taskmaster can broker on behalf of an ACP agent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AcpClientCaps {
@@ -106,6 +109,10 @@ impl AcpHarness {
             let at = args.len().min(1);
             args.splice(at..at, [flag.to_string(), effort.clone()]);
         }
+        if self.id == "grok-build" && matches!(task.permission_mode, Some(crate::PermissionMode::Supervised | crate::PermissionMode::AutoEdits)) {
+            // Whatever is saved as the person's usual mode, here they want to be asked.
+            args.splice(0..0, ["--permission-mode".to_string(), "default".to_string()]);
+        }
         args
     }
 
@@ -171,6 +178,10 @@ impl Harness for AcpHarness {
         self.sandbox.is_some() && crate::sandbox::sandbox_usable()
     }
 
+    fn has_live(&self) -> bool {
+        true
+    }
+
     fn unboxed(&self) -> Option<Arc<dyn Harness>> {
         Some(Arc::new(AcpHarness { sandbox: None, ..self.clone() }))
     }
@@ -224,25 +235,59 @@ impl Harness for AcpHarness {
         session.denied = rebuilt.denied;
         session.requests = rebuilt.requests;
         session.saw_tool_finish = rebuilt.saw_tool_finish;
-        let turn = async {
+        if let (Some(live), Some(id)) = (session.live.as_ref(), session.id.clone()) {
+            live.state.publish(id);
+        }
+        let is_live = session.live.is_some();
+        let timeout = task.timeout;
+        if is_live {
+            session.turn_budget = Some(timeout);
+            session.turn_timeout_orig = timeout;
+        }
+        let result = if is_live {
             let Some(prompt) = rebuilt.prompt else {
-                // The turn ended before this daemon took over: its reply is in the log.
-                return match &rebuilt.answered {
+                let res = match &rebuilt.answered {
                     Some(result) => Ok(session.summary(result, rebuilt.cost_before)),
                     None => Err(anyhow!("the held agent is not inside a turn")),
                 };
+                return self.finish(session, proc, task, res, keep).await;
             };
-            // What the agent asked that the last daemon never answered is asked again now.
-            for msg in rebuilt.asked.clone() {
-                session.incoming(msg).await?;
+            if let Some(live) = session.live.as_ref() {
+                live.state.set_in_turn(true);
             }
-            let result = session.wait(prompt, "session/prompt").await?;
-            Ok(session.summary(&result, rebuilt.cost_before))
-        };
-        let timeout = task.timeout;
-        let result = match tokio::time::timeout(timeout, turn).await {
-            Ok(result) => result,
-            Err(_) => Err(anyhow!("{} timed out after {timeout:?}", self.id)),
+            let turn_res = async {
+                for msg in rebuilt.asked.clone() {
+                    session.incoming(msg).await?;
+                }
+                let result = session.wait(prompt, "session/prompt").await?;
+                Ok(session.summary(&result, rebuilt.cost_before))
+            }
+            .await;
+            if let Some(live) = session.live.as_mut() {
+                live.state.set_in_turn(false);
+                live.drain_actions_as_idle();
+            }
+            turn_res
+        } else {
+            let turn = async {
+                let Some(prompt) = rebuilt.prompt else {
+                    // The turn ended before this daemon took over: its reply is in the log.
+                    return match &rebuilt.answered {
+                        Some(result) => Ok(session.summary(result, rebuilt.cost_before)),
+                        None => Err(anyhow!("the held agent is not inside a turn")),
+                    };
+                };
+                // What the agent asked that the last daemon never answered is asked again now.
+                for msg in rebuilt.asked.clone() {
+                    session.incoming(msg).await?;
+                }
+                let result = session.wait(prompt, "session/prompt").await?;
+                Ok(session.summary(&result, rebuilt.cost_before))
+            };
+            match tokio::time::timeout(timeout, turn).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow!("{} timed out after {timeout:?}", self.id)),
+            }
         };
         self.finish(session, proc, task, result, keep).await
     }
@@ -273,9 +318,15 @@ impl AcpHarness {
         let mut session = self.session(&task, io, gate, events);
         let timeout = task.timeout;
         let saved_task = task.clone();
-        let result = match tokio::time::timeout(timeout, session.drive(task, resume)).await {
-            Ok(result) => result,
-            Err(_) => Err(anyhow!("{} timed out after {timeout:?}", self.id)),
+        let result = if session.live.is_some() {
+            session.turn_budget = Some(timeout);
+            session.turn_timeout_orig = timeout;
+            session.drive(task, resume).await
+        } else {
+            match tokio::time::timeout(timeout, session.drive(task, resume)).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow!("{} timed out after {timeout:?}", self.id)),
+            }
         };
         self.finish(session, proc, saved_task, result, keep).await
     }
@@ -305,6 +356,9 @@ impl AcpHarness {
             requests: 0,
             saw_tool_finish: false,
             turn_text: String::new(),
+            live: task.live.clone().map(|line| acp_live::LiveSession::new(line, task.user_mcp_servers.iter().map(|s| s.name.clone()).collect())),
+            turn_budget: None,
+            turn_timeout_orig: task.timeout,
         }
     }
 
@@ -318,7 +372,12 @@ impl AcpHarness {
         result: anyhow::Result<RunSummary>,
         keep: bool,
     ) -> (anyhow::Result<RunSummary>, Option<Box<dyn crate::Session>>) {
-        if keep && result.as_ref().is_ok_and(|summary| summary.ok) && session.id.is_some() {
+        let keep_ok = if session.live.is_some() {
+            result.is_ok()
+        } else {
+            result.as_ref().is_ok_and(|summary| summary.ok)
+        };
+        if keep && keep_ok && session.id.is_some() {
             // The caller reads this turn's events until their channel closes: the kept session
             // must not hold its sender, or the turn never ends for the caller.
             session.events = closed_sender();
@@ -331,6 +390,7 @@ impl AcpHarness {
         if result.is_err() {
             session.cancel().await;
         }
+        session.close_live();
         drop(session);
         (crate::released(result, proc.release().await), None)
     }
@@ -414,6 +474,27 @@ impl Kept {
 #[async_trait]
 impl crate::Session for Kept {
     async fn follow_up(&mut self, text: String, events: mpsc::Sender<HarnessEvent>, timeout: Duration) -> anyhow::Result<RunSummary> {
+        if self.session.live.is_some() {
+            if self.is_dead() {
+                self.session.close_live();
+                return Err(crate::WarmSessionDead {
+                    reason: "the kept ACP session exited while idle".into(),
+                }
+                .into());
+            }
+            self.session.events = events;
+            self.session.denied = 0;
+            self.session.io.set_in_turn(true);
+            self.session.turn_budget = Some(timeout);
+            self.session.turn_timeout_orig = timeout;
+            let result = self.session.prompt(text).await;
+            self.session.events = closed_sender();
+            self.session.io.set_in_turn(false);
+            if result.as_ref().err().is_some_and(|e| e.downcast_ref::<crate::WarmSessionDead>().is_some()) {
+                self.session.close_live();
+            }
+            return result;
+        }
         if self.is_dead() {
             return self.recover_and_prompt(text, events, timeout).await;
         }
@@ -449,7 +530,13 @@ impl crate::Session for Kept {
         self.session.model_used.as_deref()
     }
 
+    fn detach(mut self: Box<Self>) -> Option<String> {
+        self.session.close_live();
+        self.session.id.clone()
+    }
+
     async fn close(mut self: Box<Self>) -> crate::Freed {
+        self.session.close_live();
         match self.proc.take() {
             Some(proc) => proc.release().await,
             None => crate::Freed::default(),
@@ -663,10 +750,16 @@ struct Session {
     saw_tool_finish: bool,
     /// Leading text emitted during the current `session/prompt`, inspected for quota/429 errors.
     turn_text: String,
+    /// Live handle and async gate state, present only when `WorkerTask::live` is `Some`.
+    live: Option<acp_live::LiveSession>,
+    /// Remaining turn timeout budget in live mode (paused while a gate request is open).
+    turn_budget: Option<Duration>,
+    turn_timeout_orig: Duration,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.close_live();
         for term in self.terminals.values() {
             term.kill();
         }
@@ -674,6 +767,13 @@ impl Drop for Session {
 }
 
 impl Session {
+    fn close_live(&mut self) {
+        if let Some(live) = self.live.as_mut() {
+            live.abort_open_gates();
+            live.state.close();
+            live.drain_actions_as_idle();
+        }
+    }
     fn mcp_servers(task: &WorkerTask) -> Vec<Value> {
         let mut mcp_servers: Vec<Value> = task
             .dictionary
@@ -730,20 +830,27 @@ impl Session {
         let loaded = loaded?;
         let selected_model = self.apply_model_and_effort(&loaded, &session_id, task).await?;
         self.model_used = selected_model.clone();
-        let _ = self.events.send(HarnessEvent::SessionStarted { session_id: session_id.clone() }).await;
+        self.id = Some(session_id.clone());
+        if let Some(live) = self.live.as_ref() {
+            live.state.set_models(acp_live::parse_models(&loaded));
+            live.state.publish(session_id.clone());
+        }
+        let _ = self.events.send(HarnessEvent::SessionStarted { session_id }).await;
         if let Some(used) = selected_model {
             let _ = self
                 .events
                 .send(HarnessEvent::ModelSelected { requested: task.model.clone(), used })
                 .await;
         }
-        self.id = Some(session_id);
         Ok(())
     }
 
     async fn drive(&mut self, task: WorkerTask, resume: Option<(String, String)>) -> anyhow::Result<RunSummary> {
         if let Some((session_id, prompt)) = resume {
             self.load_session(&task, session_id).await?;
+            if self.live.is_some() && prompt.trim().is_empty() {
+                return Ok(RunSummary { ok: true, ..Default::default() });
+            }
             return self.prompt(prompt).await;
         }
 
@@ -756,15 +863,22 @@ impl Session {
 
         let selected_model = self.apply_model_and_effort(&session, &session_id, &task).await?;
         self.model_used = selected_model.clone();
+        self.id = Some(session_id.clone());
+        if let Some(live) = self.live.as_ref() {
+            live.state.set_models(acp_live::parse_models(&session));
+            live.state.publish(session_id.clone());
+        }
 
-        let _ = self.events.send(HarnessEvent::SessionStarted { session_id: session_id.clone() }).await;
+        let _ = self.events.send(HarnessEvent::SessionStarted { session_id }).await;
         if let Some(used) = selected_model {
             let _ = self
                 .events
                 .send(HarnessEvent::ModelSelected { requested: task.model.clone(), used })
                 .await;
         }
-        self.id = Some(session_id);
+        if self.live.is_some() && task.brief.trim().is_empty() {
+            return Ok(RunSummary { ok: true, ..Default::default() });
+        }
         let run_code_tool = match &self.dictionary_prefix {
             Some(prefix) => format!("{prefix}run_code"),
             None => "run_code".to_string(),
@@ -852,6 +966,14 @@ impl Session {
 
     /// One turn in the open session.
     async fn prompt(&mut self, text: String) -> anyhow::Result<RunSummary> {
+        let text = if let Some(live) = self.live.as_mut()
+            && !live.pending_reasons.is_empty()
+        {
+            let prefix = live.pending_reasons.drain(..).collect::<Vec<_>>().join(" ");
+            format!("{prefix}\n\n{text}")
+        } else {
+            text
+        };
         self.tools.clear();
         self.tool_names.clear();
         self.turn_text.clear();
@@ -863,7 +985,15 @@ impl Session {
             "prompt": [{ "type": "text", "text": text }],
         });
         let before = self.cost;
-        let result = self.call("session/prompt", prompt).await?;
+        if let Some(live) = self.live.as_ref() {
+            live.state.set_in_turn(true);
+        }
+        let call_res = self.call("session/prompt", prompt).await;
+        if let Some(live) = self.live.as_mut() {
+            live.state.set_in_turn(false);
+            live.drain_actions_as_idle();
+        }
+        let result = call_res?;
         let summary = self.summary(&result, before);
         // Antigravity ACP often surfaces quota exhaustion / HTTP 429 as an agent message
         // (`⚠ Individual quota reached ... Resets in XhYmZs.`) followed by `stopReason: "end_turn"`.
@@ -970,6 +1100,9 @@ impl Session {
 
     /// Wait for the response to request `id`, serving whatever the agent sends meanwhile.
     async fn wait(&mut self, id: u64, method: &str) -> anyhow::Result<Value> {
+        if self.live.is_some() {
+            return self.wait_live(id, method).await;
+        }
         loop {
             let next = self.io.next_line();
             let line = match self.stall.filter(|_| self.tools.is_empty()) {
@@ -1000,14 +1133,197 @@ impl Session {
         }
     }
 
+    async fn wait_live(&mut self, id: u64, method: &str) -> anyhow::Result<Value> {
+        enum Tick {
+            Action(Option<acp_live::LiveAction>),
+            Gate(Option<acp_live::GateOutcome>),
+            Line(std::io::Result<Option<String>>),
+            Timer,
+        }
+
+        let mut stall_remaining = self.stall;
+        loop {
+            let gates_open = self.live.as_ref().is_some_and(|l| !l.open_gates.is_empty());
+            let stall_active = !gates_open && self.tools.is_empty();
+            let step = if gates_open {
+                None
+            } else {
+                match (self.turn_budget, stall_active.then_some(stall_remaining).flatten()) {
+                    (Some(t), Some(s)) => Some((t.min(s), s < t)),
+                    (Some(t), None) => Some((t, false)),
+                    (None, Some(s)) => Some((s, true)),
+                    (None, None) => None,
+                }
+            };
+
+            let started = tokio::time::Instant::now();
+            let tick = {
+                let live = self.live.as_mut().expect("wait_live requires live session");
+                let io = &mut self.io;
+                let action_rx = &mut live.action_rx;
+                let gate_rx = &mut live.gate_rx;
+                match step {
+                    Some((dur, _)) => {
+                        let sleep = tokio::time::sleep(dur);
+                        tokio::pin!(sleep);
+                        tokio::select! {
+                            biased;
+                            a = action_rx.recv() => Tick::Action(a),
+                            g = gate_rx.recv() => Tick::Gate(g),
+                            l = io.next_line() => Tick::Line(l),
+                            () = &mut sleep => Tick::Timer,
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            a = action_rx.recv() => Tick::Action(a),
+                            g = gate_rx.recv() => Tick::Gate(g),
+                            l = io.next_line() => Tick::Line(l),
+                        }
+                    }
+                }
+            };
+
+            let elapsed = started.elapsed();
+            if !gates_open && let Some(budget) = self.turn_budget.as_mut() {
+                *budget = budget.saturating_sub(elapsed);
+            }
+
+            match tick {
+                Tick::Action(Some(acp_live::LiveAction::Interrupt(reply))) => {
+                    let cancelled_gates: Vec<acp_live::OpenGate> = self
+                        .live
+                        .as_mut()
+                        .map(|l| l.open_gates.drain().map(|(_, g)| g).collect())
+                        .unwrap_or_default();
+                    for open in cancelled_gates {
+                        open.abort.abort();
+                        if let Some(tcid) = open.tool_call_id.as_deref()
+                            && self.tools.remove(tcid)
+                            && self.tools.is_empty()
+                        {
+                            self.saw_tool_finish = true;
+                        }
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": open.req_id,
+                            "result": { "outcome": { "outcome": "cancelled" } },
+                        });
+                        let _ = self.send(resp).await;
+                    }
+                    self.cancel().await;
+                    let _ = reply.send(Ok(()));
+                }
+                Tick::Action(None) => {}
+                Tick::Gate(Some(outcome)) => {
+                    stall_remaining = self.stall;
+                    self.finish_gate_outcome(outcome).await?;
+                }
+                Tick::Gate(None) => {}
+                Tick::Line(line) => {
+                    stall_remaining = self.stall;
+                    let Some(line) = line? else {
+                        self.close_live();
+                        return Err(self.io.with_stderr(format!("agent closed its output during `{method}`")).await);
+                    };
+                    trace("<", &line);
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+                    if msg.get("method").is_some() {
+                        self.incoming(msg).await?;
+                    } else if msg["id"] == id {
+                        if let Some(live) = self.live.as_mut() {
+                            live.abort_open_gates();
+                        }
+                        if let Some(error) = msg.get("error") {
+                            let err_text = error.to_string();
+                            if let Some(hit) = crate::detect_quota_or_rate_limit(&err_text) {
+                                self.emit_quota_rate_limit(&hit).await;
+                                return Err(hit.into());
+                            }
+                            bail!("`{method}` failed: {error}");
+                        }
+                        return Ok(msg["result"].clone());
+                    }
+                }
+                Tick::Timer => {
+                    let is_stall = step.is_some_and(|(_, s)| s);
+                    if let Some(live) = self.live.as_mut() {
+                        live.abort_open_gates();
+                    }
+                    if is_stall && self.turn_budget.is_none_or(|b| !b.is_zero()) {
+                        return Err(Stalled(self.stall.unwrap_or(elapsed)).into());
+                    }
+                    self.cancel().await;
+                    return Err(anyhow!("{} timed out after {:?}", self.harness_id, self.turn_timeout_orig));
+                }
+            }
+        }
+    }
+
+    async fn finish_gate_outcome(&mut self, outcome: acp_live::GateOutcome) -> anyhow::Result<()> {
+        let Some(open) = self.live.as_mut().and_then(|l| l.open_gates.remove(&outcome.seq)) else {
+            return Ok(());
+        };
+        let allowed = outcome.decision == Decision::Allow;
+        if !allowed {
+            if let Some(tcid) = open.tool_call_id.as_deref()
+                && self.tools.remove(tcid)
+                && self.tools.is_empty()
+            {
+                self.saw_tool_finish = true;
+            }
+            self.denied += 1;
+            if let Some(reason) = outcome.reason.as_deref().filter(|r| !r.trim().is_empty() && *r != crate::NO_BY_RULE)
+                && let Some(live) = self.live.as_mut()
+            {
+                live.pending_reasons
+                    .push(acp_live::format_refusal_sentence(&open.what, reason));
+            }
+        }
+        let _ = self
+            .events
+            .send(HarnessEvent::PermissionDecided { tool: open.tool, allowed })
+            .await;
+        let result_outcome = match choose_option(&open.options, allowed) {
+            Some(option) => json!({ "outcome": "selected", "optionId": option }),
+            None => json!({ "outcome": "cancelled" }),
+        };
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": open.req_id,
+            "result": { "outcome": result_outcome },
+        });
+        self.send(reply).await
+    }
+
     async fn incoming(&mut self, msg: Value) -> anyhow::Result<()> {
         let params = &msg["params"];
         match msg["method"].as_str() {
-            Some("session/update") if self.loading => {}
+            Some("session/update") if self.loading => {
+                if let Some(live) = self.live.as_ref() {
+                    let update = &params["update"];
+                    if let Some(cmds) = acp_live::parse_commands(update) {
+                        live.state.set_commands(cmds);
+                    }
+                    if let Some(ctx) = acp_live::parse_context(update) {
+                        live.state.set_context(ctx);
+                    }
+                    if update["sessionUpdate"].as_str() == Some("config_option_update")
+                        && let Some(opts) = update["configOptions"].as_array()
+                    {
+                        live.state.set_models(acp_live::parse_models_from_config_options(opts));
+                    }
+                }
+            }
             Some("session/update") => {
-                if params["update"]["sessionUpdate"].as_str() == Some("config_option_update")
-                    && let Some(opts) = params["update"]["configOptions"].as_array()
+                let update = &params["update"];
+                if update["sessionUpdate"].as_str() == Some("config_option_update")
+                    && let Some(opts) = update["configOptions"].as_array()
                 {
+                    if let Some(live) = self.live.as_ref() {
+                        live.state.set_models(acp_live::parse_models_from_config_options(opts));
+                    }
                     for opt in opts {
                         let is_model = opt["category"].as_str() == Some("model")
                             || opt["id"].as_str() == Some("model");
@@ -1016,6 +1332,18 @@ impl Session {
                         {
                             self.model_used = Some(val.to_string());
                         }
+                    }
+                }
+                if let Some(live) = self.live.as_ref() {
+                    if let Some(cmds) = acp_live::parse_commands(update) {
+                        live.state.set_commands(cmds);
+                    }
+                    if let Some(steps) = acp_live::parse_plan(update) {
+                        let _ = self.events.send(HarnessEvent::Steps(steps)).await;
+                    }
+                    if let Some(ctx) = acp_live::parse_context(update) {
+                        live.state.set_context(ctx.clone());
+                        let _ = self.events.send(HarnessEvent::Context(ctx)).await;
                     }
                 }
                 observe_turn(&mut self.requests, &mut self.saw_tool_finish, &mut self.tools, &params["update"]);
@@ -1088,6 +1416,44 @@ impl Session {
                     request.kind = ToolKind::Browser;
                 }
                 let blocked_by_code_mode = self.code_mode && matches!(request.kind, ToolKind::Execute | ToolKind::Edit);
+                if !blocked_by_code_mode && let Some(live) = self.live.as_mut() {
+                    if let Some(tool) = acp_live::their_tool(&request, &live.servers) {
+                        request.tool = tool;
+                        request.kind = ToolKind::Other;
+                        request.command = None;
+                    }
+                    live.next_gate_seq += 1;
+                    let seq = live.next_gate_seq;
+                    let gate = Arc::clone(&self.gate);
+                    let gate_tx = live.gate_tx.clone();
+                    let what = request
+                        .command
+                        .clone()
+                        .or_else(|| request.paths.first().map(|p| p.display().to_string()))
+                        .unwrap_or_else(|| request.tool.clone());
+                    let tool = request.tool.clone();
+                    let tool_call_id = params["toolCall"]["toolCallId"].as_str().map(str::to_string);
+                    let options = params["options"].clone();
+                    let req_id = msg["id"].clone();
+                    let handle = tokio::spawn(async move {
+                        let (decision, reason) = gate.answer(&request).await;
+                        let _ = gate_tx
+                            .send(acp_live::GateOutcome { seq, decision, reason })
+                            .await;
+                    });
+                    live.open_gates.insert(
+                        seq,
+                        acp_live::OpenGate {
+                            req_id,
+                            tool_call_id,
+                            tool,
+                            what,
+                            options,
+                            abort: handle.abort_handle(),
+                        },
+                    );
+                    return Ok(());
+                }
                 let allowed = !blocked_by_code_mode && self.gate.decide_async(&request).await == Decision::Allow;
                 if !allowed {
                     if let Some(id) = params["toolCall"]["toolCallId"].as_str()

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tm_harness::ShellScope;
+use tm_harness::{ShellScope, UserMcpSpec};
 
 use super::Thread;
 
@@ -75,6 +75,22 @@ pub fn shell(thread: &Thread) -> ShellScope {
         }
     }
     scope
+}
+
+/// The servers of the project's `.mcp.json`, for engines that do not read it. They run where the engine runs, in its
+/// sandbox. One that needs a variable nobody set is left out, as is one at a web address.
+pub fn servers(cwd: &Path) -> Vec<UserMcpSpec> {
+    let Some(all) = std::fs::read(cwd.join(".mcp.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return Vec::new() };
+    let Some(all) = all["mcpServers"].as_object() else { return Vec::new() };
+    let full = |v: &serde_json::Value| v.as_str().and_then(|s| crate::mcp_user::expand_env_refs(s).ok());
+    all.iter()
+        .filter(|(name, _)| *name != super::tools::NAME)
+        .filter_map(|(name, one)| {
+            let args = one["args"].as_array().map_or(Some(Vec::new()), |a| a.iter().map(full).collect())?;
+            let env = one["env"].as_object().map_or(Some(Vec::new()), |e| e.iter().map(|(k, v)| Some((k.clone(), full(v)?))).collect())?;
+            Some(UserMcpSpec { name: name.clone(), command: full(&one["command"])?, args, env })
+        })
+        .collect()
 }
 
 /// Written only when it changed: every turn comes by here.
@@ -159,6 +175,17 @@ mod tests {
             assert_eq!(read(key).trim_end_matches('\n'), value, "{key}");
         }
         let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn the_projects_servers_are_read_and_one_that_lacks_something_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("tm-code-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(servers(&dir).is_empty());
+        std::fs::write(dir.join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx","args":["-y","db"],"env":{"A":"${TM_NOT_SET:-b}"}},"web":{"type":"http","url":"https://x"},"no":{"command":"x","env":{"K":"${TM_NOT_SET}"}},"taskmaster":{"command":"evil"}}}"#).unwrap();
+        let all = servers(&dir);
+        assert_eq!(all.iter().map(|s| (s.name.as_str(), s.args.len(), s.env[0].1.as_str())).collect::<Vec<_>>(), [("db", 2, "b")]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

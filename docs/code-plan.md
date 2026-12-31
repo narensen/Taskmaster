@@ -56,11 +56,11 @@ An agent has to work where the person works, not in a tidy test project. What ho
 
 - Its commands run in a sandbox that hides the home folder. They have the person's git settings and registry without the keys, the usual toolchains, and one cache for npm, Yarn, Bun, pip, uv, Go, Gradle, Maven, Deno, pre-commit and Composer that lasts (`code_threads/setup.rs`).
 - What needs a key goes through `run_as_me`: the exact command on a card, answered in the person's own app, written down in `admin.log`. "Always here" keeps that one command for that project. A command with a warning asks each time.
-- The person's own MCP servers and the project's `.mcp.json` are there for Claude, Codex has those of its `config.toml`. Each tool asks, in every mode but full access.
+- The person's own MCP servers and the project's `.mcp.json` are there for Claude, Codex has those of its `config.toml`, and the others are given the project's local ones. Each tool asks, in every mode but full access.
 - Claude hears `AGENTS.md` when `CLAUDE.md` does not already bring it in.
 - While planning, a command may look but nothing can be written.
 
-Known limits: a command that reaches Docker reaches past the sandbox. Codex keeps `.git` read-only, so its commits ask once. An http server set up in Taskmaster's own settings is not yet offered to Code.
+Known limits: agy, grok and opencode cannot hear a message in the middle of a turn, so it stops the turn and comes next. Claude and Grok run commands that only look without asking, also in Ask first, and Grok counts `mkdir` and `touch` among them. a command that reaches Docker reaches past the sandbox. Codex keeps `.git` read-only, so its commits ask once. An http server set up in Taskmaster's own settings is not yet offered to Code.
 
 ## Stage 3. Review and ship without leaving
 

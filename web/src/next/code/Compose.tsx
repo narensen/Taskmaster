@@ -18,7 +18,7 @@ export interface Setting { engine: string; model: string | null; effort: string 
 
 const MODES: Record<Mode, { label: string; says: string }> = {
   plan: { label: "Plan", says: "Reads and answers. Changes nothing." },
-  ask: { label: "Ask first", says: "Edits files, and asks before it runs a command." },
+  ask: { label: "Ask first", says: "Edits files, and asks before a command that does more than look." },
   free: { label: "Work freely", says: "Edits and runs commands inside a sandbox." },
   full: { label: "Full access", says: "No sandbox: it can do whatever you can do in a terminal." },
 };

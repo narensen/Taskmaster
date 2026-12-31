@@ -11085,7 +11085,7 @@ for line in sys.stdin:
         std::fs::create_dir_all(&dir).unwrap();
         // Takes the password "good" and runs the rest as whoever runs this test.
         let sudo = dir.join("sudo");
-        std::fs::write(&sudo, "#!/bin/sh\ncase \"$*\" in *-n*) exit 1;; esac\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n").unwrap();
+        std::fs::write(&sudo, "#!/bin/sh\nfor a; do case $a in --) break;; -n) exit 1;; esac; done\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n").unwrap();
         std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
         let admin = Admin::with_sudo(dir.clone(), sudo);
         let mgr = Arc::new(ComputerTeamManager::new_ephemeral());

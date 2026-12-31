@@ -1,5 +1,6 @@
 //! One turn: save the files, give the message to the agent, write down what it does, save the files again.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -251,8 +252,8 @@ impl Threads {
         };
         let marks = std::mem::take(&mut *open.marks.lock().unwrap());
         let files = open.sort_out(&marks, files);
-        let (cwd2, turns) = (thread.cwd.clone(), thread.turns);
-        let total = tokio::task::spawn_blocking(move || super::work::total(&cwd2, &id, turns)).await.unwrap_or_default();
+        let (cwd2, turns, theirs) = (thread.cwd.clone(), thread.turns, open.view().theirs);
+        let total = tokio::task::spawn_blocking(move || super::work::total(&cwd2, &id, turns, &theirs)).await.unwrap_or_default();
 
         let mut end = json!({ "kind": "end", "secs": began.elapsed().as_secs(), "files": files, "turn": turn });
         let mut used = 0;
@@ -264,7 +265,9 @@ impl Threads {
             Some(Over { result: Ok(summary), said }) => {
                 used = summary.usage.total();
                 end["tokens"] = json!({ "input": summary.usage.input, "output": summary.usage.output, "cached": summary.usage.cache_read });
-                match reply::limit_of(&said) {
+                // Code about rate limits, or a word on a login page, is an answer like any other.
+                let worked = open.log().entries.iter().rev().take_while(|e| e["turn"] == turn).any(|e| e["kind"] == "tool");
+                match reply::limit_of_answer(&said, worked) {
                     Some(hit) => {
                         end["limit"] = limit(&thread.engine, hit);
                         State::Failed
@@ -477,9 +480,16 @@ impl Open {
     fn sort_out(&self, marks: &Marks, files: Vec<super::work::Touched>) -> Value {
         let cwd = self.view().cwd;
         let files: Vec<(bool, super::work::Touched)> = files.into_iter().map(|f| (marks.made(&cwd, &f.path), f)).collect();
+        // What the agent changed in any turn stays part of the work, whoever changed it after that.
+        let mut its: HashSet<String> = files.iter().filter(|(made, _)| *made).map(|(_, f)| f.path.clone()).collect();
+        for e in self.log().entries.iter().filter(|e| e["kind"] == "end") {
+            its.extend(e["files"].as_array().into_iter().flatten().filter(|f| f["theirs"] != true).filter_map(|f| f["path"].as_str()).map(str::to_string));
+        }
         self.edit(|t| {
-            t.theirs.retain(|p| !files.iter().any(|(_, f)| f.path == *p));
             t.theirs.extend(files.iter().filter(|(made, _)| !made).map(|(_, f)| f.path.clone()));
+            t.theirs.retain(|p| !its.contains(p));
+            t.theirs.sort();
+            t.theirs.dedup();
         });
         files
             .into_iter()

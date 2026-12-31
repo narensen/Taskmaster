@@ -118,7 +118,7 @@ pub async fn overview(State(app): State<Arc<App>>) -> Reply {
                 json!({
                     "path": p,
                     "name": p.file_name().map(|n| n.to_string_lossy()),
-                    "git": crate::git::is_repo(p) && crate::git::has_head(p),
+                    "git": crate::git::has_head(p),
                     "branch": crate::git::current_branch(p),
                 })
             })

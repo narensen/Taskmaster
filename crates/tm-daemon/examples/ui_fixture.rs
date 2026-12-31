@@ -59,7 +59,7 @@ const PLAN: &str = r##"{"contracts":[{"path":"contracts/types.ts","content":"exp
 "dictionary":[{"key":"shop-theme","kind":"hint","summary":"black and white theme","content":"export const theme = { ink: \"#000\", paper: \"#fff\" };\n","stack":"next"}]}"##;
 
 /// A coding thread's agent does what the message says, line by line: `think <text>`, `read <file>`, `write <file> <text>`
-/// (`\\n` is a new line), `run <command>`, `tool <name> <json>` one of Taskmaster's own tools, `slow <n>` for n words with a pause between them, `limit`. Other lines are said.
+/// (`\\n` is a new line), `run <command>`, `tool <name> <json>` one of Taskmaster's own tools, `slow <n>` for n words with a pause between them, `wait <seconds>`, `limit`. Other lines are said.
 async fn partner(brief: &str, tools: Option<&tm_harness::DictionaryAccess>, cwd: &std::path::Path, gate: &Arc<dyn PermissionGate>, events: &mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
     let brief = brief.strip_prefix("Files whose words match").and_then(|b| b.split_once("\n\n")).map_or(brief, |(_, b)| b);
     for (i, line) in brief.rsplit("The person says now:\n").next().unwrap_or(brief).rsplit("The task:\n").next().unwrap_or(brief).lines().enumerate() {
@@ -108,6 +108,7 @@ async fn partner(brief: &str, tools: Option<&tm_harness::DictionaryAccess>, cwd:
                     say(events, text(&format!("word {n}, "))).await;
                 }
             }
+            "wait" => tokio::time::sleep(Duration::from_secs(rest.parse().unwrap_or(1))).await,
             "limit" => anyhow::bail!("You've hit your usage limit. Resets 6:30 PM."),
             _ => say(events, text(&format!("{line}\n"))).await,
         }
@@ -238,7 +239,7 @@ fn harmless_sudo() -> anyhow::Result<()> {
     let dir = PathBuf::from(std::env::args().nth(1).expect("a project directory")).join(".taskmaster/bin");
     std::fs::create_dir_all(&dir)?;
     let sudo = dir.join("sudo");
-    std::fs::write(&sudo, "#!/bin/sh\ncase \"$*\" in *-n*) exit 1;; esac\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n")?;
+    std::fs::write(&sudo, "#!/bin/sh\nfor a; do case $a in --) break;; -n) exit 1;; esac; done\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n")?;
     std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755))?;
     let path = std::env::var("PATH").unwrap_or_default();
     // SAFETY: nothing else runs yet.

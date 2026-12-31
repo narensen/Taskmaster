@@ -535,8 +535,9 @@ pub(super) fn framed(thread: &Thread, said: &Said, from: Option<&Thread>) -> Str
 /// Give a helper's fresh copy the files as they are in the folder of the agent that asked, uncommitted work included.
 fn same_files(from: &Thread, helper: &Thread) -> anyhow::Result<()> {
     let now = checkpoints::capture(&from.cwd, &helper.id, 0)?.context("the folder could not be saved")?;
-    git::git(&helper.cwd, &["read-tree", "-u", "--reset", &now])?;
-    git::git(&helper.cwd, &["reset", "-q"])?;
+    let top = git::repo_root(&helper.cwd).context("the copy is not a git repository")?;
+    git::git(&top, &["read-tree", "-u", "--reset", &now])?;
+    git::git(&top, &["reset", "-q"])?;
     Ok(())
 }
 
@@ -554,14 +555,16 @@ fn take(me: &Thread, helper: &Arc<Open>) -> anyhow::Result<String> {
     }
     let mut args = vec!["--literal-pathspecs", "diff", "--binary", "--no-color", "--no-ext-diff", "--no-renames", &since, &now, "--"];
     args.extend(files.iter().map(|f| f.path.as_str()));
-    let patch = git::git(&it.cwd, &args)?;
+    // Bytes: a file need not be UTF-8.
+    let patch = git::git_bytes(&it.cwd, &args)?;
     let at = helper.dir.join("take.patch");
     std::fs::write(&at, &patch)?;
-    let top = git::git(&me.cwd, &["rev-parse", "--show-toplevel"])?;
-    let done = git::git(std::path::Path::new(top.trim()), &["apply", "--whitespace=nowarn", &at.display().to_string()]);
+    // The patch names files from the top of the repository, of which the project may be a folder.
+    let top = git::repo_root(&me.cwd).context("this folder is not a git repository")?;
+    let done = git::git(&top, &["apply", "--whitespace=nowarn", &at.display().to_string()]);
     let _ = std::fs::remove_file(&at);
     if let Err(err) = done {
-        let mut patch = patch;
+        let mut patch = String::from_utf8_lossy(&patch).into_owned();
         if let Some((end, _)) = patch.char_indices().nth(2 * REPORT) {
             patch.truncate(end);
             patch.push_str("\n… (cut)");

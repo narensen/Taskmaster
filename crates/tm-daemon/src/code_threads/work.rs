@@ -1,5 +1,7 @@
 //! The files of a thread: where it works, what it changed, the way back, and how the work gets home.
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -20,23 +22,35 @@ pub fn place(project: &Path, root: &Path, id: &str, title: &str, own_branch: boo
     if !own_branch {
         return Ok((project.to_path_buf(), None, None));
     }
-    if !git::is_repo(project) || !git::has_head(project) {
+    let Some((top, prefix)) = git::repo_prefix(project) else {
+        bail!("a branch of its own needs a git project with at least one commit");
+    };
+    if !git::has_head(&top) {
         bail!("a branch of its own needs a git project with at least one commit");
     }
     let from = from.map(str::trim).filter(|f| !f.is_empty());
     if from.is_some_and(|f| f.starts_with('-')) {
         bail!("that is not a branch");
     }
-    let base = from.map(str::to_string).or_else(|| git::current_branch(project));
+    let base = from.map(str::to_string).or_else(|| git::current_branch(&top));
     let slug: String = title.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let slug = slug.split('-').filter(|w| !w.is_empty()).take(6).collect::<Vec<_>>().join("-");
     let tail = id.rsplit('-').next().unwrap_or(id);
     let branch = format!("tm/{}{}", if slug.is_empty() { String::new() } else { format!("{slug}-") }, tail);
     let tree = root.join("trees").join(id);
     std::fs::create_dir_all(root.join("trees"))?;
-    git::open_branch(project, &tree, &branch, base.as_deref().unwrap_or("HEAD"))?;
-    git::borrow_node_modules(project, &tree);
-    Ok((tree, Some(branch), base))
+    git::open_branch(&top, &tree, &branch, base.as_deref().unwrap_or("HEAD"))?;
+    git::borrow_node_modules(&top, &tree);
+    let cwd = if prefix.is_empty() {
+        tree
+    } else {
+        let sub = tree.join(prefix.trim_end_matches('/'));
+        // Not there when nothing in it was ever committed.
+        std::fs::create_dir_all(&sub)?;
+        git::borrow_node_modules(project, &sub);
+        sub
+    };
+    Ok((cwd, Some(branch), base))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -50,18 +64,61 @@ fn safe_commit(rev: &str) -> bool {
     !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b)) && !rev.starts_with('-')
 }
 
+fn strip_prefix_str<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        Some(path)
+    } else {
+        path.strip_prefix(prefix)
+    }
+}
+
+fn strip_prefix_bytes<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if prefix.is_empty() {
+        Some(path)
+    } else {
+        path.strip_prefix(prefix)
+    }
+}
+
 pub fn files_between(cwd: &Path, a: &str, b: &str) -> Vec<Touched> {
     if a == b || !safe_commit(a) || !safe_commit(b) {
         return Vec::new();
     }
-    let out = git::git_readonly(cwd, &["diff", "--numstat", "--no-renames", "-z", a, b, "--"]).unwrap_or_default();
+    let Some((top, prefix)) = git::repo_prefix(cwd) else {
+        return Vec::new();
+    };
+    let scope = prefix.trim_end_matches('/');
+    let mut args = vec!["diff", "--numstat", "--no-renames", "-z", a, b, "--"];
+    if !scope.is_empty() {
+        args.push(scope);
+    }
+    let out = git::git_readonly(&top, &args).unwrap_or_default();
     out.split('\0')
         .filter_map(|line| {
             let mut parts = line.splitn(3, '\t');
             let (added, removed) = (parts.next()?.parse().unwrap_or(0), parts.next()?.parse().unwrap_or(0));
-            Some(Touched { path: parts.next()?.to_string(), added, removed })
+            let rel = strip_prefix_str(parts.next()?, &prefix)?;
+            Some(Touched { path: rel.to_string(), added, removed })
         })
         .filter(|f| !git::is_artifact(&f.path))
+        .collect()
+}
+
+fn files_between_raw(top: &Path, prefix: &str, a: &str, b: &str) -> Vec<Vec<u8>> {
+    if a == b || !safe_commit(a) || !safe_commit(b) {
+        return Vec::new();
+    }
+    let scope = prefix.trim_end_matches('/');
+    let mut args = vec!["diff", "--name-only", "--no-renames", "-z", a, b, "--"];
+    if !scope.is_empty() {
+        args.push(scope);
+    }
+    let out = git::git_bytes_readonly(top, &args).unwrap_or_default();
+    out.split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|raw| strip_prefix_bytes(raw, prefix.as_bytes()))
+        .filter(|rel| !git::is_artifact(&String::from_utf8_lossy(rel)))
+        .map(|rel| rel.to_vec())
         .collect()
 }
 
@@ -71,10 +128,10 @@ fn ends(cwd: &Path, id: &str, turns: usize) -> Option<(String, String)> {
     Some((known(checkpoints::turn_ref(id, 1))?, known(checkpoints::after_ref(id, turns)).or_else(|| known(checkpoints::turn_ref(id, turns)))?))
 }
 
-/// Lines added and removed since the thread began.
-pub fn total(cwd: &Path, id: &str, turns: usize) -> (usize, usize) {
+/// Lines added and removed since the thread began, without the files that are only the person's.
+pub fn total(cwd: &Path, id: &str, turns: usize, theirs: &[String]) -> (usize, usize) {
     let Some((a, b)) = ends(cwd, id, turns) else { return (0, 0) };
-    files_between(cwd, &a, &b).iter().fold((0, 0), |sum, f| (sum.0 + f.added, sum.1 + f.removed))
+    files_between(cwd, &a, &b).iter().filter(|f| !theirs.contains(&f.path)).fold((0, 0), |sum, f| (sum.0 + f.added, sum.1 + f.removed))
 }
 
 #[derive(Debug, Serialize)]
@@ -86,10 +143,38 @@ pub struct Diffed {
     pub why: Option<String>,
 }
 
+/// Verify that current HEAD is still a continuation of `checkpoint` (same branch, no history rewrite).
+/// Returns one plain sentence explaining why when it is not.
+fn check_continuation(cwd: &Path, checkpoint: &str, where_ran: &str) -> Result<(), String> {
+    let was_branch = checkpoints::checkpoint_branch(cwd, checkpoint);
+    let now_branch = git::current_branch(cwd);
+    match (was_branch.as_deref(), now_branch.as_deref()) {
+        (Some("(detached)"), Some(now)) => {
+            return Err(format!("The repository is now on branch `{now}`, not the detached HEAD where {where_ran} ran."));
+        }
+        (Some(was), Some(now)) if was != "(detached)" && was != now => {
+            return Err(format!("The repository is now on branch `{now}`, not `{was}` where {where_ran} ran."));
+        }
+        (Some(was), None) if was != "(detached)" => {
+            return Err(format!("The repository is on a detached HEAD instead of branch `{was}` where {where_ran} ran."));
+        }
+        _ => {}
+    }
+    if let (Some(was_head), Ok(now_head)) = (commit_at(cwd, &format!("{checkpoint}^1")), git::head(cwd))
+        && !checkpoints::is_ancestor(cwd, &was_head, &now_head)
+    {
+        return Err(match now_branch {
+            Some(b) => format!("History on branch `{b}` was rewritten since {where_ran} ran."),
+            None => format!("Git history was rewritten since {where_ran} ran."),
+        });
+    }
+    Ok(())
+}
+
 /// The change of one turn, or of the whole thread. `path` narrows it to one file, whole.
 pub fn diff(thread: &Thread, turn: Option<usize>, path: Option<&str>) -> Diffed {
     let nothing = |why: &str| Diffed { files: Vec::new(), patch: String::new(), cut: false, why: Some(why.into()) };
-    if !git::is_repo(&thread.cwd) {
+    if !git::in_repo(&thread.cwd) {
         return nothing("This folder is not a git repository, so changes cannot be shown or taken back.");
     }
     if thread.turns == 0 {
@@ -101,12 +186,32 @@ pub fn diff(thread: &Thread, turn: Option<usize>, path: Option<&str>) -> Diffed 
             checkpoints::TurnDiffRange::Unavailable { reason } => return nothing(&reason),
         },
         None => match ends(&thread.cwd, &thread.id, thread.turns) {
-            Some(ends) => ends,
+            Some((a, b)) => {
+                if let Err(why) = check_continuation(&thread.cwd, &a, "this thread") {
+                    return nothing(&why);
+                }
+                if let (Some(ab), Some(bb)) = (
+                    checkpoints::checkpoint_branch(&thread.cwd, &a),
+                    checkpoints::checkpoint_branch(&thread.cwd, &b),
+                ) && ab != bb
+                {
+                    return nothing(&format!("The thread crossed from branch `{ab}` to `{bb}`, so its whole diff cannot be shown."));
+                }
+                if let (Some(ah), Some(bh)) = (commit_at(&thread.cwd, &format!("{a}^1")), commit_at(&thread.cwd, &format!("{b}^1")))
+                    && !checkpoints::is_ancestor(&thread.cwd, &ah, &bh)
+                {
+                    return nothing("Git history was rewritten during this thread, so its whole diff cannot be shown.");
+                }
+                (a, b)
+            }
             None => return nothing("The files were not saved before this thread began."),
         },
     };
-    let files = files_between(&thread.cwd, &a, &b);
-    let mut args = vec!["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-renames", a.as_str(), b.as_str(), "--"];
+    let mut files = files_between(&thread.cwd, &a, &b);
+    if turn.is_none() {
+        files.retain(|f| !thread.theirs.contains(&f.path));
+    }
+    let mut args = vec!["--literal-pathspecs", "diff", "--relative", "--no-color", "--no-ext-diff", "--no-renames", a.as_str(), b.as_str(), "--"];
     let wanted: Vec<&str> = match path {
         Some(path) => vec![path],
         None => files.iter().map(|f| f.path.as_str()).collect(),
@@ -136,19 +241,33 @@ pub fn restore(thread: &Thread, turn: usize) -> anyhow::Result<Vec<String>> {
         bail!("there is no such turn");
     }
     let cwd = &thread.cwd;
+    let Some((top, prefix)) = git::repo_prefix(cwd) else {
+        bail!("this folder is not a git repository");
+    };
     let before = commit_at(cwd, &checkpoints::turn_ref(&thread.id, turn)).context("the files were not saved before that turn")?;
     let after = ends(cwd, &thread.id, thread.turns).context("the files were not saved after the last turn")?.1;
+    if let Err(why) = check_continuation(cwd, &before, &format!("turn {turn}")) {
+        bail!("{why}");
+    }
     checkpoints::capture(cwd, &undo_of(thread), turn)?;
-    let paths = files_between(cwd, &before, &after).into_iter().map(|f| f.path).collect::<Vec<_>>();
-    put_back(cwd, &before, &after, &paths)
+    let (theirs, paths): (Vec<_>, Vec<_>) = files_between_raw(&top, &prefix, &before, &after).into_iter().partition(|p| thread.theirs.iter().any(|t| t.as_bytes() == p));
+    let mut kept = put_back(&top, &prefix, &before, &after, &paths)?;
+    kept.extend(theirs.iter().map(|p| String::from_utf8_lossy(p).into_owned()));
+    Ok(kept)
 }
 
 /// Undo a [`restore`], again only for files nobody touched in between.
 pub fn unrestore(thread: &Thread, turn: usize) -> anyhow::Result<Vec<String>> {
+    let Some((top, prefix)) = git::repo_prefix(&thread.cwd) else {
+        bail!("this folder is not a git repository");
+    };
     let saved = commit_at(&thread.cwd, &checkpoints::turn_ref(&undo_of(thread), turn)).context("there is nothing to undo")?;
     let before = commit_at(&thread.cwd, &checkpoints::turn_ref(&thread.id, turn)).context("there is nothing to undo")?;
-    let paths = files_between(&thread.cwd, &before, &saved).into_iter().map(|f| f.path).collect::<Vec<_>>();
-    put_back(&thread.cwd, &saved, &before, &paths)
+    if let Err(why) = check_continuation(&thread.cwd, &saved, "the restore") {
+        bail!("{why}");
+    }
+    let paths = files_between_raw(&top, &prefix, &before, &saved);
+    put_back(&top, &prefix, &saved, &before, &paths)
 }
 
 fn undo_of(thread: &Thread) -> String {
@@ -159,81 +278,466 @@ fn commit_at(cwd: &Path, name: &str) -> Option<String> {
     git::git_readonly(cwd, &["rev-parse", "--verify", "--quiet", name]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// What a file is in a commit: its mode and its hash. `None` when it is not there.
-fn blob(cwd: &Path, commit: &str, path: &str) -> Option<(String, String)> {
-    let line = git::git_readonly(cwd, &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path]).ok()?;
-    let mut parts = line.split('\t').next()?.split(' ');
-    Some((parts.next()?.to_string(), parts.nth(1)?.to_string())).filter(|(mode, _)| !mode.is_empty())
+fn bytes_to_path(raw: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+    }
 }
 
-fn put_back(cwd: &Path, to: &str, expected: &str, paths: &[String]) -> anyhow::Result<Vec<String>> {
-    let mut kept = Vec::new();
-    for path in paths.iter().filter(|p| git::safe_rel(p)) {
-        let full = cwd.join(path);
-        let now = if full.symlink_metadata().is_ok() {
-            Some(git::git_readonly(cwd, &["hash-object", "--", path])?.trim().to_string())
-        } else {
-            None
+fn bytes_to_os(raw: &[u8]) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(raw).to_os_string()
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(raw).into_owned())
+    }
+}
+
+fn safe_rel_bytes(raw: &[u8]) -> bool {
+    if raw.is_empty() || raw.contains(&0) || raw[0] == b'/' || raw[0] == b'\\' {
+        return false;
+    }
+    for comp in raw.split(|&b| b == b'/' || b == b'\\') {
+        if comp.is_empty() || comp == b"." || comp == b".." {
+            return false;
+        }
+    }
+    raw != b".git" && !raw.starts_with(b".git/")
+}
+
+/// Read `(mode, oid)` for `repo_paths` from `commit` in a single `ls-tree` call.
+fn tree_entries(top: &Path, commit: &str, repo_paths: &[Vec<u8>]) -> HashMap<Vec<u8>, (String, String)> {
+    let mut map = HashMap::new();
+    if repo_paths.is_empty() {
+        return map;
+    }
+    let mut args: Vec<OsString> = vec![
+        OsString::from("-c"),
+        OsString::from("core.fsmonitor=false"),
+        OsString::from("--literal-pathspecs"),
+        OsString::from("ls-tree"),
+        OsString::from("-r"),
+        OsString::from("-z"),
+        OsString::from(commit),
+        OsString::from("--"),
+    ];
+    for p in repo_paths {
+        args.push(bytes_to_os(p));
+    }
+    let Ok(out) = git::run_git_os_with_stdin(top, &args, &[("GIT_OPTIONAL_LOCKS", "0")], None, git::TIMEOUT_DEFAULT) else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    for rec in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Some(tab) = rec.iter().position(|&b| b == b'\t') else { continue };
+        let header = String::from_utf8_lossy(&rec[..tab]);
+        let mut parts = header.split(' ');
+        let Some(mode) = parts.next() else { continue };
+        let _kind = parts.next();
+        let Some(oid) = parts.next() else { continue };
+        if !mode.is_empty() && !oid.is_empty() {
+            map.insert(rec[tab + 1..].to_vec(), (mode.to_string(), oid.to_string()));
+        }
+    }
+    map
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiskState {
+    Missing,
+    Dir,
+    Entry { mode: String, oid: String },
+}
+
+/// Returns the first ancestor component (as repo-relative bytes) that is a symlink on disk.
+fn symlink_ancestor(top: &Path, repo_path: &[u8]) -> Option<Vec<u8>> {
+    let mut cur = top.to_path_buf();
+    let mut acc = Vec::new();
+    let parts: Vec<&[u8]> = repo_path.split(|&b| b == b'/').collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        if !acc.is_empty() {
+            acc.push(b'/');
+        }
+        acc.extend_from_slice(part);
+        cur.push(bytes_to_path(part));
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Some(acc);
+        }
+    }
+    None
+}
+
+fn hash_bytes_as_blob(top: &Path, bytes: &[u8]) -> anyhow::Result<String> {
+    let out = git::run_git_with_stdin(
+        top,
+        &["-c", "core.fsmonitor=false", "hash-object", "--stdin"],
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        Some(bytes),
+        git::TIMEOUT_DEFAULT,
+    )?;
+    if !out.status.success() {
+        bail!("git hash-object failed: {}", git::tail_output(&out.stdout, &out.stderr, 2048));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn inspect_disk(top: &Path, repo_path: &[u8]) -> anyhow::Result<DiskState> {
+    let full = top.join(bytes_to_path(repo_path));
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(DiskState::Missing);
+            }
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ENOTDIR) {
+                return Ok(DiskState::Missing);
+            }
+            return Err(err.into());
+        }
+    };
+    if meta.file_type().is_dir() {
+        return Ok(DiskState::Dir);
+    }
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(&full)?;
+        #[cfg(unix)]
+        let raw_target = {
+            use std::os::unix::ffi::OsStrExt;
+            target.as_os_str().as_bytes().to_vec()
         };
-        let target = blob(cwd, to, path);
-        if now == target.as_ref().map(|b| b.1.clone()) {
+        #[cfg(not(unix))]
+        let raw_target = target.to_string_lossy().as_bytes().to_vec();
+        let oid = hash_bytes_as_blob(top, &raw_target)?;
+        return Ok(DiskState::Entry { mode: "120000".into(), oid });
+    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 { "100755" } else { "100644" }
+    };
+    #[cfg(not(unix))]
+    let mode = "100644";
+    // `git hash-object -- <path>` applies clean filters and CRLF normalization matching the tree.
+    let args = vec![
+        OsString::from("-c"),
+        OsString::from("core.fsmonitor=false"),
+        OsString::from("hash-object"),
+        OsString::from("--"),
+        bytes_to_os(repo_path),
+    ];
+    let out = git::run_git_os_with_stdin(top, &args, &[("GIT_OPTIONAL_LOCKS", "0")], None, git::TIMEOUT_DEFAULT)?;
+    if !out.status.success() {
+        bail!("git hash-object failed: {}", git::tail_output(&out.stdout, &out.stderr, 2048));
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(DiskState::Entry { mode: mode.into(), oid })
+}
+
+fn prune_empty_parents(root: &Path, mut dir: Option<&Path>) {
+    while let Some(d) = dir {
+        if d == root || !d.starts_with(root) {
+            break;
+        }
+        let is_empty = std::fs::read_dir(d).ok().and_then(|mut it| it.next()).is_none();
+        if !is_empty {
+            break;
+        }
+        if std::fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
+}
+
+struct TmpIndex(PathBuf);
+impl Drop for TmpIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let mut lock = self.0.as_os_str().to_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(lock);
+    }
+}
+
+/// Plan every change first, then apply deletes and `git checkout-index` via a temporary
+/// `GIT_INDEX_FILE` so the person's real index is never touched and one bad path never aborts
+/// the rest.
+fn put_back(top: &Path, prefix: &str, to: &str, expected: &str, rel_paths: &[Vec<u8>]) -> anyhow::Result<Vec<String>> {
+    let prefix_bytes = prefix.as_bytes();
+    let valid: Vec<(&[u8], Vec<u8>)> = rel_paths
+        .iter()
+        .filter(|rel| safe_rel_bytes(rel))
+        .map(|rel| {
+            let mut full = Vec::with_capacity(prefix_bytes.len() + rel.len());
+            full.extend_from_slice(prefix_bytes);
+            full.extend_from_slice(rel);
+            (rel.as_slice(), full)
+        })
+        .collect();
+    let repo_paths: Vec<Vec<u8>> = valid.iter().map(|(_, r)| r.clone()).collect();
+    let to_map = tree_entries(top, to, &repo_paths);
+    let exp_map = tree_entries(top, expected, &repo_paths);
+
+    // Phase 1: decide everything before writing a single byte.
+    let mut kept = Vec::new();
+    let mut failed = Vec::new();
+    let mut to_delete: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut to_checkout: Vec<(String, Vec<u8>)> = Vec::new();
+
+    // Pre-identify symlink paths scheduled for deletion so replacing a symlink with a dir/file works.
+    let mut deleting_symlinks: HashSet<Vec<u8>> = HashSet::new();
+    for (_, repo_path) in &valid {
+        let target = to_map.get(repo_path);
+        let exp = exp_map.get(repo_path);
+        if target.is_none()
+            && exp.is_some_and(|(m, _)| m == "120000")
+            && symlink_ancestor(top, repo_path).is_none()
+            && let Ok(DiskState::Entry { mode, oid }) = inspect_disk(top, repo_path)
+            && exp.is_some_and(|(em, eo)| *em == mode && *eo == oid)
+        {
+            deleting_symlinks.insert(repo_path.clone());
+        }
+    }
+
+    for (rel_bytes, repo_path) in &valid {
+        let rel_str = String::from_utf8_lossy(rel_bytes).into_owned();
+        let target = to_map.get(repo_path);
+        let exp = exp_map.get(repo_path);
+
+        // Leave submodule gitlinks alone and report them in kept.
+        if target.is_some_and(|(m, _)| m == "160000") || exp.is_some_and(|(m, _)| m == "160000") {
+            kept.push(rel_str);
             continue;
         }
-        if now != blob(cwd, expected, path).map(|b| b.1) {
-            kept.push(path.clone());
+
+        // Never traverse a symlinked parent directory unless that symlink itself is being replaced.
+        if let Some(anc) = symlink_ancestor(top, repo_path)
+            && !deleting_symlinks.contains(&anc)
+        {
+            failed.push(format!("{rel_str} (parent folder is a symlink)"));
             continue;
         }
-        match target {
-            None => std::fs::remove_file(&full).with_context(|| path.clone())?,
-            Some((mode, hash)) => {
-                let bytes = git::git_bytes_readonly(cwd, &["cat-file", "blob", &hash])?;
-                if let Some(dir) = full.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                std::fs::write(&full, bytes)?;
-                #[cfg(unix)]
-                if mode == "100755" {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755))?;
-                }
-                #[cfg(not(unix))]
-                let _ = mode;
+
+        let disk = match inspect_disk(top, repo_path) {
+            Ok(d) => d,
+            Err(err) => {
+                failed.push(format!("{rel_str} ({err})"));
+                continue;
+            }
+        };
+
+        let at_target = match (&disk, target) {
+            (DiskState::Missing, None) => true,
+            (DiskState::Entry { mode, oid }, Some((tm, toid))) => mode == tm && oid == toid,
+            _ => false,
+        };
+        if at_target {
+            continue;
+        }
+
+        let matches_expected = match (&disk, exp) {
+            (DiskState::Missing, None) => true,
+            // File replaced by a directory in `expected`: directory itself is not an entry in `expected`.
+            (DiskState::Dir, None) if target.is_some() => true,
+            (DiskState::Entry { mode, oid }, Some((em, eoid))) => mode == em && oid == eoid,
+            _ => false,
+        };
+        if !matches_expected {
+            kept.push(rel_str);
+            continue;
+        }
+
+        if target.is_none() {
+            to_delete.push((rel_str, repo_path.clone()));
+        } else {
+            to_checkout.push((rel_str, repo_path.clone()));
+        }
+    }
+
+    // Phase 2a: apply deletions first (frees paths for file<->dir swaps).
+    for (rel_str, repo_path) in &to_delete {
+        if symlink_ancestor(top, repo_path).is_some() {
+            failed.push(format!("{rel_str} (parent folder is a symlink)"));
+            continue;
+        }
+        let full = top.join(bytes_to_path(repo_path));
+        if let Err(err) = std::fs::remove_file(&full) {
+            failed.push(format!("{rel_str} ({err})"));
+        } else {
+            prune_empty_parents(top, full.parent());
+        }
+    }
+
+    // Phase 2b: check out target entries via a temporary GIT_INDEX_FILE.
+    let mut ready_checkout: Vec<(String, Vec<u8>)> = Vec::new();
+    for (rel_str, repo_path) in to_checkout {
+        if symlink_ancestor(top, &repo_path).is_some() {
+            failed.push(format!("{rel_str} (parent folder is a symlink)"));
+            continue;
+        }
+        let full = top.join(bytes_to_path(&repo_path));
+        if let Ok(meta) = std::fs::symlink_metadata(&full)
+            && meta.file_type().is_dir()
+        {
+            // Only replace the directory if deletions emptied it; otherwise user files live inside.
+            if std::fs::remove_dir(&full).is_err() {
+                kept.push(rel_str);
+                continue;
             }
         }
+        ready_checkout.push((rel_str, repo_path));
+    }
+
+    if !ready_checkout.is_empty() {
+        let rand = crate::secret::random_hex(4).unwrap_or_else(|_| "0".into());
+        let tmp_idx = std::env::temp_dir().join(format!("tm-putback-{}-{rand}.idx", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_idx);
+        let _guard = TmpIndex(tmp_idx.clone());
+        let idx_str = tmp_idx.to_string_lossy().into_owned();
+        let idx_env = [("GIT_INDEX_FILE", idx_str.as_str())];
+
+        let read_out = git::run_git_timeout(
+            top,
+            &["-c", "core.fsmonitor=false", "read-tree", to],
+            &idx_env,
+            git::TIMEOUT_DEFAULT,
+        )?;
+        if !read_out.status.success() {
+            bail!("git read-tree failed: {}", git::tail_output(&read_out.stdout, &read_out.stderr, 2048));
+        }
+
+        let mut batch = Vec::new();
+        for (_, repo_path) in &ready_checkout {
+            batch.extend_from_slice(repo_path);
+            batch.push(0);
+        }
+        let batch_out = git::run_git_with_stdin(
+            top,
+            &["-c", "core.fsmonitor=false", "checkout-index", "-f", "-z", "--stdin"],
+            &idx_env,
+            Some(&batch),
+            git::TIMEOUT_DEFAULT,
+        )?;
+        if !batch_out.status.success() {
+            // Fall back to per-path checkout so one bad path never prevents the rest.
+            for (rel_str, repo_path) in &ready_checkout {
+                let mut single = repo_path.clone();
+                single.push(0);
+                match git::run_git_with_stdin(
+                    top,
+                    &["-c", "core.fsmonitor=false", "checkout-index", "-f", "-z", "--stdin"],
+                    &idx_env,
+                    Some(&single),
+                    git::TIMEOUT_DEFAULT,
+                ) {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => failed.push(format!("{rel_str} ({})", git::tail_output(&o.stdout, &o.stderr, 256))),
+                    Err(err) => failed.push(format!("{rel_str} ({err})")),
+                }
+            }
+        }
+    }
+
+    if !failed.is_empty() {
+        bail!("Could not restore some files: {}.", failed.join(", "));
     }
     Ok(kept)
 }
 
-/// Files that are not committed, without what was only borrowed or built.
+/// Files that are not committed (within `cwd` when inside a subfolder), without build artifacts.
 fn loose(cwd: &Path) -> Vec<String> {
-    git::git_readonly(cwd, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
+    let Some((top, prefix)) = git::repo_prefix(cwd) else {
+        return Vec::new();
+    };
+    let scope = prefix.trim_end_matches('/');
+    let mut args = vec!["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"];
+    if !scope.is_empty() {
+        args.push("--");
+        args.push(scope);
+    }
+    git::git_readonly(&top, &args)
         .unwrap_or_default()
         .split('\0')
-        .filter_map(|l| l.get(3..).map(str::to_string))
+        .filter_map(|l| strip_prefix_str(l.get(3..)?, &prefix).map(str::to_string))
+        .filter(|p| !git::is_artifact(p))
+        .collect()
+}
+
+/// Files with unstaged or untracked working-tree changes in `cwd` (excluding already-staged-only paths).
+fn unstaged_or_untracked(cwd: &Path) -> Vec<String> {
+    let Some((top, prefix)) = git::repo_prefix(cwd) else {
+        return Vec::new();
+    };
+    let scope = prefix.trim_end_matches('/');
+    let mut args = vec!["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"];
+    if !scope.is_empty() {
+        args.push("--");
+        args.push(scope);
+    }
+    git::git_readonly(&top, &args)
+        .unwrap_or_default()
+        .split('\0')
+        .filter_map(|l| {
+            let bytes = l.as_bytes();
+            if bytes.len() < 4 {
+                return None;
+            }
+            let (x, y) = (bytes[0], bytes[1]);
+            if (x == b'?' && y == b'?') || (y != b' ' && y != b'?') {
+                strip_prefix_str(l.get(3..)?, &prefix).map(str::to_string)
+            } else {
+                None
+            }
+        })
         .filter(|p| !git::is_artifact(p))
         .collect()
 }
 
 /// What git says about the folder now.
 pub fn status(thread: &Thread) -> Value {
-    if !git::is_repo(&thread.cwd) {
+    if !git::in_repo(&thread.cwd) {
         return json!({ "git": false });
     }
     let count = |range: String| git::git_readonly(&thread.cwd, &["rev-list", "--count", &range, "--"]).ok().and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0);
     let branch = git::current_branch(&thread.cwd);
     let changed = loose(&thread.cwd);
     let up = git::git_readonly(&thread.cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).ok().map(|s| s.trim().to_string());
-    json!({
+    let base_exists = thread.base.as_ref().is_some_and(|b| {
+        !b.starts_with('-')
+            && git::git_readonly(&thread.cwd, &["rev-parse", "--verify", "--quiet", &format!("{b}^{{commit}}")]).is_ok()
+    });
+    let base_missing = thread.base.is_some() && !base_exists;
+    let ahead = if base_exists { thread.base.as_ref().map(|b| count(format!("{b}..HEAD"))) } else { None };
+    let behind = if base_exists { thread.base.as_ref().map(|b| count(format!("HEAD..{b}"))) } else { None };
+    let mut val = json!({
         "git": true,
         "branch": branch,
         "base": thread.base,
         "changed": changed,
-        "ahead": thread.base.as_ref().map(|b| count(format!("{b}..HEAD"))),
-        "behind": thread.base.as_ref().map(|b| count(format!("HEAD..{b}"))),
+        "ahead": ahead,
+        "behind": behind,
         "unpushed": up.as_ref().map(|u| count(format!("{u}..HEAD"))),
         "remote": git::remotes(&thread.cwd).ok().and_then(|r| r.first().map(|r| r.0.clone())),
         "pr": thread.pr,
-    })
+    });
+    if base_missing {
+        val["base_missing"] = json!(true);
+    }
+    val
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -244,8 +748,43 @@ pub struct Commit {
     pub paths: Vec<String>,
 }
 
+fn mid_operation_name(gdir: &Path) -> Option<&'static str> {
+    if gdir.join("rebase-merge").exists() || gdir.join("rebase-apply").exists() {
+        Some("rebase")
+    } else if gdir.join("CHERRY_PICK_HEAD").exists() {
+        Some("cherry-pick")
+    } else if gdir.join("REVERT_HEAD").exists() {
+        Some("revert")
+    } else {
+        None
+    }
+}
+
+fn restore_index_backup(real_index: &Option<PathBuf>, backup: &Option<Vec<u8>>) {
+    let Some(idx_path) = real_index else { return };
+    match backup {
+        Some(bytes) => {
+            let tmp = idx_path.with_file_name(format!(
+                "index.tm-restore-{}-{}",
+                std::process::id(),
+                crate::secret::random_hex(3).unwrap_or_else(|_| "0".into())
+            ));
+            if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, idx_path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(idx_path);
+        }
+    }
+}
+
 /// Commit what the thread changed, and nothing else that lies around in the folder.
 pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
+    let gdir = git::git_dir_path(&thread.cwd);
+    if let Some(op) = mid_operation_name(&gdir) {
+        bail!("Cannot commit while a {op} is in progress.");
+    }
     git::require_identity(&thread.cwd)?;
     let message = commit.message.trim();
     let message = if message.is_empty() { thread.title.as_str() } else { message };
@@ -258,17 +797,59 @@ pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
         bail!("a path leaves the project");
     }
     let dirty = loose(&thread.cwd);
-    let merging = git::git_dir_path(&thread.cwd).join("MERGE_HEAD").exists();
-    let paths: Vec<&str> = if merging { dirty.iter().map(String::as_str).collect() } else { paths.iter().filter(|p| dirty.contains(p)).map(String::as_str).collect() };
-    if paths.is_empty() {
-        bail!("nothing of this thread is left to commit");
-    }
-    git::git(&thread.cwd, &[&["--literal-pathspecs", "add", "--"], paths.as_slice()].concat())?;
-    if merging {
-        git::git(&thread.cwd, &["commit", "-q", "-m", message])?;
+    let merging = gdir.join("MERGE_HEAD").exists();
+
+    let to_stage: Vec<&str> = if merging {
+        let allowed: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let wt_dirty = unstaged_or_untracked(&thread.cwd);
+        let unrelated: Vec<&str> = wt_dirty.iter().map(String::as_str).filter(|p| !allowed.contains(p)).collect();
+        if !unrelated.is_empty() {
+            bail!(
+                "Cannot commit the merge because unrelated files have uncommitted changes: {}.",
+                unrelated.join(", ")
+            );
+        }
+        paths.iter().filter(|p| dirty.contains(p)).map(String::as_str).collect()
     } else {
-        // `--only`: what the person has staged for a commit of their own stays staged.
-        git::git(&thread.cwd, &[&["--literal-pathspecs", "commit", "-q", "-m", message, "--only", "--"], paths.as_slice()].concat())?;
+        let selected: Vec<&str> = paths.iter().filter(|p| dirty.contains(p)).map(String::as_str).collect();
+        if selected.is_empty() {
+            bail!("nothing of this thread is left to commit");
+        }
+        selected
+    };
+
+    // Back up the real index so a failing hook, signing failure, or add error leaves it byte-for-byte intact.
+    let real_index = git::git_path(&thread.cwd, "index");
+    let index_backup = real_index.as_ref().and_then(|p| std::fs::read(p).ok());
+
+    let res: anyhow::Result<()> = (|| {
+        if !to_stage.is_empty() {
+            let add_args = [&["--literal-pathspecs", "add", "--"], to_stage.as_slice()].concat();
+            let out = git::run_git_timeout(&thread.cwd, &add_args, &[], git::TIMEOUT_DEFAULT)?;
+            if !out.status.success() {
+                bail!("git add failed: {}", git::tail_output(&out.stdout, &out.stderr, 2048));
+            }
+        }
+        let commit_args: Vec<&str> = if merging {
+            vec!["commit", "-q", "-m", message]
+        } else {
+            // `--only`: what the person has staged for a commit of their own stays staged.
+            [&["--literal-pathspecs", "commit", "-q", "-m", message, "--only", "--"], to_stage.as_slice()].concat()
+        };
+        let out = git::run_git_timeout(&thread.cwd, &commit_args, &[], git::TIMEOUT_COMMIT)?;
+        if !out.status.success() {
+            let detail = git::tail_output(&out.stdout, &out.stderr, 2048);
+            if detail.is_empty() {
+                bail!("git commit failed");
+            }
+            bail!("{detail}");
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        restore_index_backup(&real_index, &index_backup);
+        return Err(err);
     }
     git::head(&thread.cwd)
 }
@@ -276,17 +857,48 @@ pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
 /// Bring the thread's branch into the branch it came from, in the project the person has open.
 pub fn merge(thread: &Thread) -> anyhow::Result<()> {
     let (branch, base) = (thread.branch.as_deref().context("this thread works in the project itself")?, thread.base.as_deref().context("the thread does not know its branch")?);
-    let here = git::current_branch(&thread.project);
+    let project_top = git::repo_root(&thread.project).unwrap_or_else(|| thread.project.clone());
+    let gdir = git::git_dir_path(&project_top);
+    if gdir.join("MERGE_HEAD").exists() {
+        bail!("The project has a merge in progress. Finish or abort it before merging.");
+    }
+    if let Some(op) = mid_operation_name(&gdir) {
+        bail!("The project has a {op} in progress. Finish or abort it before merging.");
+    }
+    let here = git::current_branch(&project_top);
     if here.as_deref() != Some(base) {
         bail!("the project is on `{}`, and this work goes to `{base}`. Switch the project to `{base}` first.", here.unwrap_or_else(|| "no branch".into()));
     }
+    if !loose(&project_top).is_empty() {
+        bail!("The project has uncommitted changes. Commit or stash them before merging.");
+    }
+    git::require_identity(&project_top)?;
     if !loose(&thread.cwd).is_empty() {
         bail!("commit the changes of this thread first");
     }
-    if !git::merge_branch(&thread.project, branch, &[]) {
+
+    let ff = git::run_git_timeout(&project_top, &["merge", "--ff-only", "--quiet", branch], &[], git::TIMEOUT_COMMIT)?;
+    if ff.status.success() {
+        return Ok(());
+    }
+    let msg = format!("taskmaster: merge {branch}");
+    let out = git::run_git_timeout(&project_top, &["merge", "--no-edit", "--quiet", "-m", &msg, branch], &[], git::TIMEOUT_COMMIT)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let conflicts = git::git_readonly(&project_top, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+    let has_conflicts = !conflicts.trim().is_empty();
+    let reason = git::tail_output(&out.stdout, &out.stderr, 2048);
+    if gdir.join("MERGE_HEAD").exists() {
+        let _ = git::git(&project_top, &["merge", "--abort"]);
+    }
+    if has_conflicts {
         bail!("`{branch}` does not go into `{base}` cleanly. Nothing was changed. Ask the agent to bring `{base}` into its branch and settle the conflicts.");
     }
-    Ok(())
+    if reason.is_empty() {
+        bail!("Could not merge `{branch}` into `{base}`.");
+    }
+    bail!("Could not merge `{branch}` into `{base}`: {reason}");
 }
 
 /// Bring what is new on the base branch into the thread's branch. Conflicts stay in the files for the agent.
@@ -309,16 +921,44 @@ pub fn update(thread: &Thread) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-fn gh(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new("gh").args(args).current_dir(cwd).env("GH_PROMPT_DISABLED", "1").output().context("GitHub's program `gh` is not installed")?;
+fn gh_bin(bin: &str, cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).current_dir(cwd).env("GH_PROMPT_DISABLED", "1");
+    let out = git::run_cmd_with_timeout(&mut cmd, None, git::TIMEOUT_NETWORK, "gh")
+        .map_err(|err| {
+            if err.to_string().contains("timed out") {
+                err
+            } else {
+                anyhow::anyhow!("GitHub's program `gh` is not installed")
+            }
+        })?;
     if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("{}", git::tail_output(&out.stdout, &out.stderr, 2048));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Prefer the branch's configured upstream remote, then `origin`, then the first remote.
+pub(crate) fn pick_push_remote(cwd: &Path, branch: &str) -> anyhow::Result<String> {
+    if let Ok(up) = git::git_readonly(cwd, &["config", "--get", &format!("branch.{branch}.remote")]) {
+        let up = up.trim();
+        if !up.is_empty() {
+            return Ok(up.to_string());
+        }
+    }
+    let remotes = git::remotes(cwd)?;
+    if let Some((name, _)) = remotes.iter().find(|(n, _)| n == "origin") {
+        return Ok(name.clone());
+    }
+    remotes.first().map(|r| r.0.clone()).context("the project has no remote to push to")
+}
+
 /// Push the thread's branch and open a pull request for it. Called only when the person pressed the button.
 pub fn pull_request(thread: &Thread, title: &str, body: &str, draft: bool) -> anyhow::Result<String> {
+    pull_request_with_gh(thread, title, body, draft, "gh")
+}
+
+pub(crate) fn pull_request_with_gh(thread: &Thread, title: &str, body: &str, draft: bool, gh_program: &str) -> anyhow::Result<String> {
     let branch = git::current_branch(&thread.cwd).context("there is no branch to push")?;
     let base = thread.base.clone().unwrap_or_default();
     if thread.branch.is_none() || branch == base {
@@ -327,7 +967,15 @@ pub fn pull_request(thread: &Thread, title: &str, body: &str, draft: bool) -> an
     if !loose(&thread.cwd).is_empty() {
         bail!("commit the changes of this thread first");
     }
-    let remote = git::remotes(&thread.cwd)?.first().map(|r| r.0.clone()).context("the project has no remote to push to")?;
+    let remote = pick_push_remote(&thread.cwd, &branch)?;
+    // Check `gh` is installed and signed in before pushing anything to the remote.
+    if let Err(err) = gh_bin(gh_program, &thread.cwd, &["auth", "status"]) {
+        let msg = err.to_string();
+        if msg.contains("not installed") || msg.contains("timed out") {
+            return Err(err);
+        }
+        bail!("GitHub's program `gh` is not signed in. Run `gh auth login` first.");
+    }
     git::push(&thread.cwd, &remote, &branch, None)?;
     if let Some(pr) = &thread.pr {
         return Ok(pr.clone());
@@ -340,12 +988,33 @@ pub fn pull_request(thread: &Thread, title: &str, body: &str, draft: bool) -> an
     if draft {
         args.push("--draft");
     }
-    let out = gh(&thread.cwd, &args)?;
+    let out = gh_bin(gh_program, &thread.cwd, &args)?;
     out.lines().rev().find(|l| l.starts_with("https://")).map(str::to_string).context("GitHub did not say where the pull request is")
+}
+
+/// Unlink borrowed dependency symlinks (`node_modules`, `.venv`, `venv`) at any depth inside
+/// `dir`, without descending into symlinks or `.git`.
+fn unlink_borrowed_links(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let name = entry.file_name();
+        let path = entry.path();
+        if ft.is_symlink() {
+            if matches!(name.to_str(), Some("node_modules" | ".venv" | "venv")) {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if ft.is_dir() && name != ".git" {
+            unlink_borrowed_links(&path);
+        }
+    }
 }
 
 /// Remove a thread's own folder and its saved files. Work that is nowhere else is kept unless `sure`.
 pub fn clear(thread: &Thread, sure: bool) -> anyhow::Result<()> {
+    let proj_top = git::repo_root(&thread.project).unwrap_or_else(|| thread.project.clone());
     if let Some(branch) = &thread.branch
         && thread.cwd.is_dir()
     {
@@ -359,18 +1028,14 @@ pub fn clear(thread: &Thread, sure: bool) -> anyhow::Result<()> {
                 bail!("`{branch}` has commits that are not in `{base}` yet");
             }
         }
+        let wt_root = git::repo_root(&thread.cwd).unwrap_or_else(|| thread.cwd.clone());
         // Installed packages are borrowed through links, which are not work.
-        for name in ["node_modules", ".venv", "venv"] {
-            let link = thread.cwd.join(name);
-            if link.is_symlink() {
-                let _ = std::fs::remove_file(link);
-            }
-        }
-        git::remove_worktree(&thread.project, &thread.cwd)?;
+        unlink_borrowed_links(&wt_root);
+        git::remove_worktree(&proj_top, &wt_root)?;
         // The branch itself stays when its commits are nowhere else, even when the person is sure: git can still find them.
-        let _ = git::git(&thread.project, &["branch", "-d", branch]);
+        let _ = git::git(&proj_top, &["branch", "-d", branch]);
     }
-    checkpoints::prune_run(&thread.project, &thread.id);
-    checkpoints::prune_run(&thread.project, &undo_of(thread));
+    checkpoints::prune_run(&proj_top, &thread.id);
+    checkpoints::prune_run(&proj_top, &undo_of(thread));
     Ok(())
 }

@@ -22,8 +22,8 @@ for (const theme of ["dark", "light"] as const) {
     await page.getByRole("option", { name: /Grok/i }).first().click();
     await page.getByTestId("code-input").fill([
       "I will split this in two.",
-      call("own_branch", "Prices with tax", `write tax-${theme}.ts export const tax = 0.2;\nslow 60\nThe tax is in its own file.`),
-      call("read_only", "Where prices are used", "slow 30\nOnly the basket uses them."),
+      call("own_branch", "Prices with tax", `write tax-${theme}.ts export const tax = 0.2;\nwait 5\nThe tax is in its own file.`),
+      call("read_only", "Where prices are used", "wait 3\nOnly the basket uses them."),
       "Both are on their way.",
     ].join("\n"));
     await page.getByTestId("code-input").press("Enter");

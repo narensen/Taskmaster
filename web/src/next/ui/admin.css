@@ -4,14 +4,15 @@
 .tm-admin-mark { flex-shrink: 0; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 12px; background: var(--room-tint-strong); color: var(--bot-accent-ink); }
 .tm-admin h4 { margin: 0; font-family: var(--font-display); font-size: 16px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.3; }
 .tm-admin p { margin: 0; font-size: var(--text-sm); line-height: 1.45; color: var(--ink-secondary); overflow-wrap: anywhere; }
-.tm-admin pre { margin: 0; padding: 10px 12px; max-height: 200px; overflow: auto; border-radius: var(--radius-sm); background: var(--surface-subtle); font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.tm-admin pre { margin: 0; padding: 10px 12px; max-height: 200px; overflow: auto; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--ink) 7%, transparent); font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .tm-admin .tm-admin-where { margin-top: -6px; font-size: var(--text-xs); color: var(--muted); }
 .tm-admin .tm-admin-warn, .tm-admin .tm-admin-bad { color: var(--danger); font-weight: 550; }
 .tm-admin-field { display: flex; flex-direction: column; gap: 5px; font-size: var(--text-xs); color: var(--ink-secondary); }
 .tm-admin-field .tm-input { width: min(100%, 340px); }
 .tm-admin-field [aria-invalid] { animation: tm-admin-no 380ms var(--ease-out); }
 .tm-admin-keep { display: flex; align-items: center; gap: 8px; font-size: var(--text-sm); cursor: pointer; }
-.tm-admin-keep input { accent-color: var(--bot-accent); width: 16px; height: 16px; }
+.tm-admin-keep input { accent-color: var(--bot-accent); width: 16px; height: 16px; margin: 0; }
+[data-theme="dark"] .tm-admin-keep input { color-scheme: dark; }
 .tm-admin footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .tm-admin footer small { font-size: var(--text-xs); color: var(--muted); }
 .tm-admin > a { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }

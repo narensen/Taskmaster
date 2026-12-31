@@ -186,7 +186,9 @@ button.tm-select.tm-code-pick:hover { background: var(--surface-hover); }
 .tm-code-helper > button:first-child { flex: 1; min-width: 0; display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; column-gap: 10px; align-items: center; padding: 9px 12px; border: 0; border-radius: inherit; background: none; text-align: left; cursor: pointer; }
 .tm-code-helper > button:first-child:hover:not(:disabled) { background: var(--surface-hover); }
 .tm-code-helper-logo { grid-row: 1 / 3; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 10px; background: var(--surface); box-shadow: 0 0 0 1px var(--rule); }
-.tm-code-helper[data-work] .tm-code-helper-logo { box-shadow: 0 0 0 1.5px var(--bot-accent); animation: tm-knot 1.5s ease-in-out infinite; }
+.tm-code-helper[data-work] .tm-code-helper-logo { position: relative; }
+.tm-code-helper[data-work] .tm-code-helper-logo::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: 0 0 0 1.5px var(--bot-accent); animation: tm-code-ring 1.6s ease-in-out infinite alternate; }
+@keyframes tm-code-ring { from { opacity: 0.35; } }
 .tm-code-helper-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); font-weight: 600; }
 .tm-code-helper-sub { grid-column: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--muted); }
 .tm-code-helper .tm-code-count { grid-column: 3; grid-row: 1 / 3; }

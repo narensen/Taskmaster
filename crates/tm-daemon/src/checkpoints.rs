@@ -8,7 +8,6 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, bail};
 use serde::Serialize;
@@ -57,34 +56,24 @@ fn ref_prefix(run: &str) -> String {
 }
 
 fn git_with_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> anyhow::Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().context("failed to run git")?;
+    let out = git::run_git_timeout(repo, args, envs, git::TIMEOUT_DEFAULT)?;
     if !out.status.success() {
         bail!(
             "git {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            git::tail_output(&out.stdout, &out.stderr, 2048)
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn git_bytes_with_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> anyhow::Result<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().context("failed to run git")?;
+    let out = git::run_git_timeout(repo, args, envs, git::TIMEOUT_DEFAULT)?;
     if !out.status.success() {
         bail!(
             "git {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            git::tail_output(&out.stdout, &out.stderr, 2048)
         );
     }
     Ok(out.stdout)
@@ -92,7 +81,7 @@ fn git_bytes_with_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> anyh
 
 /// True when a checkpoint ref already exists for `(run, turn)`.
 pub fn exists(repo: &Path, run: &str, turn: usize) -> bool {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return false;
     }
     git::git(repo, &["rev-parse", "--verify", "--quiet", &turn_ref(run, turn)]).is_ok()
@@ -100,7 +89,7 @@ pub fn exists(repo: &Path, run: &str, turn: usize) -> bool {
 
 /// True when a branch checkpoint ref already exists for `(run, turn)`.
 pub fn branch_exists(repo: &Path, run: &str, turn: usize) -> bool {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return false;
     }
     git::git(repo, &["rev-parse", "--verify", "--quiet", &branch_ref(run, turn)]).is_ok()
@@ -172,6 +161,20 @@ pub fn capture_after(repo: &Path, run: &str, turn: usize) -> anyhow::Result<Opti
     capture_into_ref(repo, run, turn, &after_ref(run, turn), "after")
 }
 
+/// Untracked regular files larger than 50 MiB are omitted from checkpoints and never removed on restore.
+pub const MAX_UNTRACKED_BYTES: u64 = 50 * 1024 * 1024;
+
+struct TmpIndexGuard(std::path::PathBuf);
+
+impl Drop for TmpIndexGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let mut lock = self.0.as_os_str().to_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(lock);
+    }
+}
+
 fn capture_into_ref(
     repo: &Path,
     run: &str,
@@ -179,30 +182,113 @@ fn capture_into_ref(
     ref_name: &str,
     stage: &str,
 ) -> anyhow::Result<Option<String>> {
-    if !git::is_repo(repo) {
+    let Some(top) = git::repo_root(repo) else {
         return Ok(None);
-    }
+    };
+    let repo = top.as_path();
     let _ = git::ensure_exclude(repo);
     let rand = crate::secret::random_hex(4).unwrap_or_else(|_| "0".into());
-    let tmp_idx = std::env::temp_dir().join(format!(
+    let real_index = git::git_path(repo, "index");
+    let idx_dir = real_index
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|d| d.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let tmp_idx = idx_dir.join(format!(
         "tm-ckpt-{}-{}-{}-{stage}-{rand}.idx",
         std::process::id(),
         run.replace('/', "_"),
         turn
     ));
     let _ = std::fs::remove_file(&tmp_idx);
+    let _guard = TmpIndexGuard(tmp_idx.clone());
+
+    // Seed from the real index so git's stat cache makes capture O(changed files).
+    if let Some(ref real) = real_index
+        && real.is_file()
+    {
+        // The copy keeps the age of the original. Git looks again at a file that changed in the second its index was
+        // written, and with a younger index it would take such a file for unchanged.
+        let age = std::fs::metadata(real).and_then(|m| m.modified());
+        let _ = std::fs::copy(real, &tmp_idx);
+        if let (Ok(age), Ok(copy)) = (age, std::fs::File::options().write(true).open(&tmp_idx)) {
+            let _ = copy.set_modified(age);
+        }
+    }
+
     let idx_str = tmp_idx.to_string_lossy().into_owned();
     let idx_env = [("GIT_INDEX_FILE", idx_str.as_str())];
 
-    let tree_res = (|| -> anyhow::Result<String> {
-        git_with_env(repo, &["add", "-A"], &idx_env)?;
-        let tree = git_with_env(repo, &["write-tree"], &idx_env)?;
-        Ok(tree.trim().to_string())
-    })();
-    let _ = std::fs::remove_file(&tmp_idx);
-    let tree = tree_res?;
+    // Stage tracked edits and resolve any unmerged entries in the temp index.
+    git_with_env(
+        repo,
+        &["-c", "core.fsmonitor=false", "-c", "splitIndex.sharedIndexExpire=never", "add", "-u"],
+        &idx_env,
+    )?;
 
-    let msg = format!("taskmaster checkpoint {run} turn {turn} ({stage})");
+    // Stage untracked non-ignored files, skipping regular files larger than 50 MiB.
+    let untracked_raw = git_bytes_with_env(
+        repo,
+        &["-c", "core.fsmonitor=false", "ls-files", "--others", "--exclude-standard", "-z"],
+        &[],
+    )?;
+    let mut small_untracked = Vec::new();
+    for entry in untracked_raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        #[cfg(unix)]
+        let rel_path = {
+            use std::os::unix::ffi::OsStrExt;
+            Path::new(std::ffi::OsStr::from_bytes(entry))
+        };
+        #[cfg(not(unix))]
+        let rel_path_owned = std::path::PathBuf::from(String::from_utf8_lossy(entry).into_owned());
+        #[cfg(not(unix))]
+        let rel_path = rel_path_owned.as_path();
+
+        let full = repo.join(rel_path);
+        if let Ok(meta) = std::fs::symlink_metadata(&full)
+            && meta.file_type().is_file()
+            && meta.len() > MAX_UNTRACKED_BYTES
+        {
+            continue;
+        }
+        small_untracked.extend_from_slice(entry);
+        small_untracked.push(0);
+    }
+    if !small_untracked.is_empty() {
+        let out = git::run_git_with_stdin(
+            repo,
+            &[
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "splitIndex.sharedIndexExpire=never",
+                "add",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            &idx_env,
+            Some(&small_untracked),
+            git::TIMEOUT_DEFAULT,
+        )?;
+        if !out.status.success() {
+            bail!("git add untracked failed: {}", git::tail_output(&out.stdout, &out.stderr, 2048));
+        }
+    }
+
+    let tree = git_with_env(
+        repo,
+        &["-c", "core.fsmonitor=false", "-c", "splitIndex.sharedIndexExpire=never", "write-tree"],
+        &idx_env,
+    )?
+    .trim()
+    .to_string();
+
+    let branch_line = match git::current_branch(repo) {
+        Some(b) => format!("Branch: {b}"),
+        None => "Branch: (detached)".to_string(),
+    };
+    let msg = format!("taskmaster checkpoint {run} turn {turn} ({stage})\n\n{branch_line}");
     let mut args = vec!["commit-tree", &tree];
     let head_sha = git::head(repo).ok();
     if let Some(ref parent) = head_sha {
@@ -231,6 +317,16 @@ fn capture_into_ref(
     Ok(Some(commit))
 }
 
+/// Branch recorded in a checkpoint commit's message, if present (None for older checkpoints).
+pub fn checkpoint_branch(repo: &Path, commit: &str) -> Option<String> {
+    let body = git::git_readonly(repo, &["log", "-1", "--format=%B", commit]).ok()?;
+    body.lines()
+        .find_map(|line| line.strip_prefix("Branch: "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Also record a run branch's commit SHA before `turn` so branched runs restore cleanly.
 pub fn capture_branch(repo: &Path, run: &str, turn: usize, branch: &str) -> anyhow::Result<Option<String>> {
     capture_branch_into_ref(repo, &branch_ref(run, turn), branch)
@@ -242,7 +338,7 @@ pub fn capture_branch_after(repo: &Path, run: &str, turn: usize, branch: &str) -
 }
 
 fn capture_branch_into_ref(repo: &Path, ref_name: &str, branch: &str) -> anyhow::Result<Option<String>> {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return Ok(None);
     }
     let full = format!("refs/heads/{branch}");
@@ -264,22 +360,23 @@ fn rev_verify(repo: &Path, r: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
     if ancestor == descendant {
         return true;
     }
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .status()
-        .is_ok_and(|s| s.success())
+    git::run_git_timeout(
+        repo,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        git::TIMEOUT_DEFAULT,
+    )
+    .is_ok_and(|o| o.status.success())
 }
 
 /// Resolve the exact before/after commit pair for a turn-scoped diff.
 /// Never falls back to the whole-run diff when checkpoints are missing or history diverged.
 pub fn turn_range(repo: &Path, run: &str, turn: usize) -> TurnDiffRange {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return TurnDiffRange::Unavailable {
             reason: "This project is not a git repository, so turn-scoped diffs are unavailable.".into(),
         };
@@ -349,9 +446,10 @@ pub fn turn_range(repo: &Path, run: &str, turn: usize) -> TurnDiffRange {
 /// Removes non-ignored files created after the checkpoint and restores modified/deleted files,
 /// while leaving `HEAD` and branch commits untouched.
 pub fn restore(repo: &Path, run: &str, turn: usize) -> anyhow::Result<String> {
-    if !git::is_repo(repo) {
+    let Some(top) = git::repo_root(repo) else {
         bail!("project is not a git repository");
-    }
+    };
+    let repo = top.as_path();
     let r = turn_ref(run, turn);
     let commit = git::git(repo, &["rev-parse", "--verify", "--quiet", &r])
         .with_context(|| format!("no checkpoint saved for turn {turn}"))?
@@ -366,9 +464,9 @@ pub fn restore(repo: &Path, run: &str, turn: usize) -> anyhow::Result<String> {
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
 
-    // 2. Collect current tracked + untracked (non-ignored) files in the checkout.
-    let cur_bytes = git::git_bytes(repo, &["ls-files", "--cached", "--others", "--exclude-standard", "-z"])?;
-    for raw in cur_bytes.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+    // 2. Collect current tracked and untracked (non-ignored) files in the checkout.
+    let tracked_bytes = git::git_bytes(repo, &["ls-files", "--cached", "-z"])?;
+    for raw in tracked_bytes.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         let rel = String::from_utf8_lossy(raw);
         if rel == ".git" || rel.starts_with(".git/") || rel == ".taskmaster" || rel.starts_with(".taskmaster/") {
             continue;
@@ -378,6 +476,25 @@ pub fn restore(repo: &Path, run: &str, turn: usize) -> anyhow::Result<String> {
             if full.is_file() || full.is_symlink() {
                 let _ = std::fs::remove_file(&full);
                 prune_empty_parents(repo, full.parent());
+            }
+        }
+    }
+    let untracked_bytes = git::git_bytes(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for raw in untracked_bytes.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let rel = String::from_utf8_lossy(raw);
+        if rel == ".git" || rel.starts_with(".git/") || rel == ".taskmaster" || rel.starts_with(".taskmaster/") {
+            continue;
+        }
+        if !ckpt_files.contains(rel.as_ref()) {
+            let full = repo.join(rel.as_ref());
+            if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                if meta.file_type().is_file() && meta.len() > MAX_UNTRACKED_BYTES {
+                    continue;
+                }
+                if meta.file_type().is_file() || meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&full);
+                    prune_empty_parents(repo, full.parent());
+                }
             }
         }
     }
@@ -409,7 +526,7 @@ pub fn restore(repo: &Path, run: &str, turn: usize) -> anyhow::Result<String> {
 
 /// Restore a run's branch ref to its checkpoint before `turn`, if one was captured.
 pub fn restore_branch(repo: &Path, run: &str, turn: usize, branch: &str) -> anyhow::Result<bool> {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return Ok(false);
     }
     let r = branch_ref(run, turn);
@@ -444,7 +561,7 @@ fn prune_empty_parents(root: &Path, mut dir: Option<&Path>) {
 /// List all turn checkpoints currently saved for `run`, sorted by turn ascending.
 /// Parses all refs under `refs/taskmaster/checkpoints/<run>/` in a single `git for-each-ref` call.
 pub fn list(repo: &Path, run: &str) -> Vec<CheckpointInfo> {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return Vec::new();
     }
     let prefix = ref_prefix(run);
@@ -521,7 +638,7 @@ pub fn list(repo: &Path, run: &str) -> Vec<CheckpointInfo> {
 
 /// Delete checkpoint refs for `run` whose turn number is `>= from_turn`.
 pub fn prune_from(repo: &Path, run: &str, from_turn: usize) {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return;
     }
     let prefix = ref_prefix(run);
@@ -543,7 +660,7 @@ pub fn prune_from(repo: &Path, run: &str, from_turn: usize) {
 
 /// Delete all hidden checkpoint refs belonging to `run` (called when a run is removed).
 pub fn prune_run(repo: &Path, run: &str) {
-    if !git::is_repo(repo) {
+    if !git::in_repo(repo) {
         return;
     }
     let prefix = ref_prefix(run);

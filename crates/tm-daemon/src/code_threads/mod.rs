@@ -21,6 +21,8 @@ mod turn;
 mod work;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod work_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};

@@ -513,10 +513,36 @@ async fn what_the_person_changes_while_the_agent_works_is_not_the_agents() {
     let mut theirs = open.view().theirs;
     theirs.sort();
     assert_eq!(theirs, ["a.txt", "notes.txt"]);
+    assert_eq!(work::diff(&open.view(), None, None).files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["mine.txt"]);
+    assert_eq!((open.view().added, open.view().removed), (1, 0));
     // Once the agent edits it too, it is part of the work.
     desk.say(&open, "write a.txt agent", false);
     rest(&open).await;
     assert_eq!(open.view().theirs, ["notes.txt"]);
+    // And stays part of it, whoever changes it last.
+    desk.say(&open, "person mine.txt person", false);
+    rest(&open).await;
+    assert_eq!(open.view().theirs, ["notes.txt"]);
+    // Going back leaves alone what is only theirs.
+    assert_eq!(work::restore(&open.view(), 1).unwrap(), ["notes.txt"]);
+    assert_eq!((desk.file("notes.txt"), desk.file("mine.txt")), ("person".into(), String::new()));
+}
+
+#[tokio::test]
+async fn a_helper_of_a_project_inside_a_repository_brings_its_changes_to_the_right_folder() {
+    let desk = desk();
+    let sub = desk.dir.join("shop/src");
+    let open = desk.start(New { project: sub.clone(), ..desk.about("write draft.txt mine\nsay Begun") }).await;
+    rest(&open).await;
+    let one = helper(&desk, &open, json!({ "place": "own_branch", "task": "write fresh.txt new\nsay Done" })).await;
+    let it = one.view();
+    assert!(it.cwd.ends_with("src") && it.cwd.join("draft.txt").exists(), "{}", it.cwd.display());
+    until("the report", || open.view().turns == 2).await;
+    rest(&open).await;
+    let (text, bad) = tool(&desk, &open, "helper_take", json!({ "id": it.id })).await;
+    assert!(!bad && text.contains("fresh.txt (+1 −0)"), "{text}");
+    assert_eq!(std::fs::read_to_string(sub.join("fresh.txt")).unwrap(), "new");
+    assert!(!desk.dir.join("shop/fresh.txt").exists());
 }
 
 #[tokio::test]
@@ -690,7 +716,7 @@ fn desk_with_sudo() -> Desk {
     use std::os::unix::fs::PermissionsExt;
     let mut desk = desk();
     let sudo = desk.dir.join("sudo");
-    std::fs::write(&sudo, "#!/bin/sh\ncase \"$*\" in *-n*) exit 1;; esac\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n").unwrap();
+    std::fs::write(&sudo, "#!/bin/sh\nfor a; do case $a in --) break;; -n) exit 1;; esac; done\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n").unwrap();
     std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
     let script = desk.script.clone();
     desk.threads = Threads::with_admin(desk.dir.join("code"), Arc::new(move |_| Ok(Arc::new(script.clone()) as Arc<dyn Harness>)), Admin::with_sudo(desk.dir.clone(), sudo));

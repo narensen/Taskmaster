@@ -853,8 +853,9 @@ impl Session {
     async fn call(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
-            .await?;
+        if let Err(err) = self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await {
+            return Err(self.io.with_stderr(format!("failed sending `{method}`: {err}")).await);
+        }
         self.wait(id, method).await
     }
 
@@ -869,7 +870,9 @@ impl Session {
                 },
                 None => next.await,
             };
-            let line = line?.ok_or_else(|| anyhow!("agent closed its output during `{method}`"))?;
+            let Some(line) = line? else {
+                return Err(self.io.with_stderr(format!("agent closed its output during `{method}`")).await);
+            };
             trace("<", &line);
             let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
             if msg.get("method").is_some() {

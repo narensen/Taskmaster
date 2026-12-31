@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -248,7 +248,7 @@ impl Stream {
                 return Ok((summary, self.session_id.clone(), self.model_used.clone()));
             }
         }
-        bail!("claude exited without a result event")
+        Err(io.with_stderr("claude exited without a result event").await)
     }
 
     /// Take in one line, sending its events when there is somewhere to send them (a replay of

@@ -1203,6 +1203,8 @@ pub enum HarnessEvent {
     Context(live::ContextUse),
     /// The engine made the conversation shorter, by itself or because it was asked.
     Compacted,
+    /// The engine's name for this place in the conversation, at the end of a turn. [`live::Live::fork`] goes back to it.
+    Mark(String),
     /// Something a subagent of the engine did, under the tool call `under` that started it.
     Inside { under: String, event: Box<HarnessEvent> },
 }
@@ -1428,6 +1430,11 @@ pub trait Harness: Send + Sync {
     /// computer. `None` when it has no sandbox of ours to leave.
     fn unboxed(&self) -> Option<Arc<dyn Harness>> {
         None
+    }
+
+    /// Whether [`WorkerTask::live`] does something here. See [`live`].
+    fn has_live(&self) -> bool {
+        false
     }
 
     /// Whether a call can wait for a person's answer. False when the program only streams.

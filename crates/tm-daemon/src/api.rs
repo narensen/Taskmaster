@@ -640,6 +640,14 @@ impl Server {
                     let cache = cache.clone();
                     Box::pin(async move { cache.reports(false).await })
                 }),
+                limits: {
+                    let app = Arc::downgrade(&app);
+                    Box::new(move |engine, report| {
+                        if let Some(app) = app.upgrade() {
+                            app.live().usage.record_report(engine, report);
+                        }
+                    })
+                },
             });
         }
         {
@@ -864,6 +872,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/code", get(code::overview))
         .route("/api/code/projects", post(code::add_project).delete(code::drop_project))
         .route("/api/code/find", get(code::find))
+        .route("/api/code/engine", get(code::engine))
         .route("/api/code/search", get(code::search))
         .route("/api/code/attached", get(code::attached))
         .route("/api/code/attach", post(code::attach).layer(upload))
@@ -875,6 +884,10 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/code/threads/{id}/stop", post(code::stop))
         .route("/api/code/threads/{id}/asks/{ask}", post(code::answer))
         .route("/api/code/threads/{id}/queue/{at}", axum::routing::delete(code::unqueue))
+        .route("/api/code/threads/{id}/compact", post(code::compact))
+        .route("/api/code/threads/{id}/rewind", post(code::rewind))
+        .route("/api/code/threads/{id}/split", post(code::split))
+        .route("/api/code/threads/{id}/later", post(code::later))
         .route("/api/code/threads/{id}/diff", get(code::diff))
         .route("/api/code/threads/{id}/restore", post(code::restore))
         .route("/api/code/threads/{id}/git", get(code::git))

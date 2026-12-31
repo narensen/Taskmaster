@@ -1,12 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode, type Ref } from "react";
-import { ArrowUp, FileCode2, FileText, GitBranch, Folder, Paperclip, Square, X } from "lucide-react";
+import { ArrowUp, Command as CommandMark, FileCode2, FileText, GitBranch, Folder, Paperclip, Sparkle, Square, X } from "lucide-react";
 import type { Provider } from "../../api";
 import { providerName } from "../../providers/logos";
-import { store } from "../store/clientStore";
 import { go } from "../store/router";
 import { Select, type Choice as Option } from "../ui/Select";
 import { filesAreHere } from "../ui/filesHere";
-import { canAsk, code, takesEffort, type Mode, type Place, type Said } from "./codeApi";
+import { code, takesEffort, type Command, type Mode, type Place, type Said } from "./codeApi";
+import { codeStore, useCode } from "./codeStore";
 import { isPicture, Pictures } from "./pictures";
 import { fileName } from "./TurnView";
 
@@ -23,6 +23,7 @@ const MODES: Record<Mode, { label: string; says: string }> = {
   full: { label: "Full access", says: "No sandbox: it can do whatever you can do in a terminal." },
 };
 
+const EFFORTS: Record<string, string> = { none: "No", minimal: "Least", low: "Low", medium: "Medium", high: "High", xhigh: "Very high", max: "Highest", ultra: "Ultra" };
 const FILES = ":files";
 const readDraft = (key: string) => {
   try { return localStorage.getItem(DRAFT + key) ?? ""; } catch { return ""; }
@@ -50,6 +51,19 @@ export function mentionAt(text: string, caret: number): { from: number; q: strin
   return m ? { from: caret - m[1]!.length - 1, q: m[1]! } : null;
 }
 
+/** The command being typed: `/` at the very beginning, `$` before any word. */
+export function commandAt(text: string, caret: number): { from: number; q: string; sign: "/" | "$" } | null {
+  const m = /^(\/)([\w:-]*)$/.exec(text.slice(0, caret)) ?? /(?:^|\s)(\$)([\w:-]*)$/.exec(text.slice(0, caret));
+  return m ? { from: caret - m[2]!.length - 1, q: m[2]!, sign: m[1] as "/" | "$" } : null;
+}
+
+/** Names that begin with what was typed, then those that hold it. */
+export function matching(all: Command[], q: string): Command[] {
+  const low = q.toLowerCase();
+  const rank = (c: Command) => { const n = c.name.toLowerCase(); return n.startsWith(low) ? 0 : n.split(/[:_-]/).some((w) => w.startsWith(low)) ? 1 : n.includes(low) ? 2 : 3; };
+  return all.map((c) => [rank(c), c] as const).filter(([r]) => r < 3).sort((a, b) => a[0] - b[0] || a[1].name.localeCompare(b[1].name)).map(([, c]) => c);
+}
+
 export interface Writer { add: (text: string, files?: string[]) => void; focus: () => void; pickEngine: () => void }
 interface Attached { key: string; name: string; path?: string; bad?: string; /** Of a picture that came from here. */ url?: string; /** Of a long paste, to put it into the box after all. */ words?: string }
 
@@ -61,7 +75,7 @@ const read = (file: File) => new Promise<string>((done, failed) => {
 });
 
 /** The box a message is written in, for a new thread and for one that exists. */
-export function Compose({ draftKey, root, engines, looking, setting, onSetting, place, onPlace, busy, asking, placeholder, onSend, onStop, onText, said, notes = 0, onEdit, above, ref, inputRef }: {
+export function Compose({ draftKey, root, engines, looking, setting, onSetting, place, onPlace, busy, steers, compacts, meter, asking, placeholder, onSend, onStop, onText, said, notes = 0, onEdit, above, ref, inputRef }: {
   draftKey: string;
   /** Where `@` looks for files. */
   root: string | null;
@@ -74,6 +88,11 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
   place?: "here" | "branch" | null;
   onPlace?: (place: "here" | "branch") => void;
   busy: boolean;
+  /** The agent reads a message while it works. */
+  steers?: boolean;
+  /** The conversation can be made shorter, which `/compact` does. */
+  compacts?: () => void;
+  meter?: ReactNode;
   asking?: boolean;
   placeholder: string;
   /** Resolves to false when it did not go. Then the words come back. */
@@ -97,6 +116,8 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
   const [found, setFound] = useState<Place[]>([]);
   const [at, setAt] = useState<{ from: number; q: string } | null>(null);
   const [active, setActive] = useState(0);
+  const [cmd, setCmd] = useState<ReturnType<typeof commandAt>>(null);
+  const catalog = useCode((s) => s.catalogs[`${setting.engine}|${root}`]);
   const chooser = useRef<HTMLInputElement>(null);
   const bar = useRef<HTMLDivElement>(null);
   const key = useRef(draftKey);
@@ -116,7 +137,11 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
     setText(readDraft(draftKey));
     setFiles(readFiles(draftKey));
     setAt(null);
+    setCmd(null);
   }, [draftKey]);
+  // An engine starts to answer this, so it is asked when the first sign is typed or the choice of models is near.
+  const near = () => codeStore.ask(setting.engine, root);
+  useEffect(() => { if (cmd) codeStore.ask(setting.engine, root); }, [cmd, setting.engine, root]);
   useEffect(() => {
     onText?.(text);
     const timer = window.setTimeout(() => keepDraft(key.current, text), 300);
@@ -151,6 +176,26 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
     requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(end, end); });
   };
 
+  // Codex calls its skills with `$` and has no `/` of its own here. The others know both by `/`.
+  const listed = useMemo(() => {
+    if (!cmd) return [];
+    const own = compacts && !catalog?.commands.some((c) => c.name === "compact") ? [{ name: "compact", about: "Make the conversation shorter", hint: "", skill: false }] : [];
+    const dollars = setting.engine === "codex";
+    return matching([...own, ...(catalog?.commands ?? [])].filter((c) => (cmd.sign === "$" ? dollars && c.skill : !dollars || !c.skill)), cmd.q).slice(0, 40);
+  }, [cmd, catalog, compacts, setting.engine]);
+  const seeking = Boolean(cmd) && catalog === null && !listed.length;
+  useEffect(() => setActive(0), [cmd?.q]);
+  const run = (c: Command) => {
+    if (!cmd) return;
+    const el = inputRef.current;
+    const put = `${cmd.sign}${c.name} `;
+    const rest = text.slice(el?.selectionStart ?? text.length);
+    setText(text.slice(0, cmd.from) + put + rest);
+    setCmd(null);
+    const end = cmd.from + put.length;
+    requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(end, end); });
+  };
+
   const take = (list: FileList | File[] | null, words?: string) => {
     for (const file of list ?? []) {
       const id = crypto.randomUUID();
@@ -168,6 +213,11 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
   const can = Boolean(setting.engine) && !(sending && place !== undefined) && !waits && (text.trim().length > 0 || notes > 0 || files.some((f) => f.path));
   const send = async (first = false) => {
     if (!can) return;
+    if (compacts && text.trim() === "/compact" && !busy) {
+      setText("");
+      setCmd(null);
+      return compacts();
+    }
     const said = { text: text.trim(), files: files.flatMap((f) => (f.path ? [f.path] : [])) };
     const were = files;
     const from = key.current;
@@ -217,6 +267,13 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
   const keys = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") plain.current = e.shiftKey;
+    if (cmd && listed.length) {
+      const to = { ArrowDown: active + 1, ArrowUp: active - 1 }[e.key];
+      if (to !== undefined) { e.preventDefault(); return setActive((to + listed.length) % listed.length); }
+      // Written out already: Enter sends it.
+      if (e.key === "Tab" || (e.key === "Enter" && listed[active]!.name !== cmd.q)) { e.preventDefault(); return run(listed[active]!); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return setCmd(null); }
+    }
     if (at && found.length) {
       const to = { ArrowDown: active + 1, ArrowUp: active - 1 }[e.key];
       if (to !== undefined) { e.preventDefault(); return setActive((to + found.length) % found.length); }
@@ -226,7 +283,8 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
     if (!e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && remember(e)) return e.preventDefault();
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void send(busy && (e.ctrlKey || e.metaKey));
+      const other = e.ctrlKey || e.metaKey;
+      void send(busy && (steers ? !other : other));
     }
   };
 
@@ -240,22 +298,23 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
       const usual = p.models.find((m) => m.default);
       all.push({ value: `${p.id}|`, label: providerName(p.id, p.name), note: usual ? usual.name : "Its own choice" });
       for (const m of p.models) if (!m.default) all.push({ value: `${p.id}|${m.id}`, label: m.name, note: providerName(p.id, p.name) });
+      // What the engine itself says it has, which is newer than any list of ours.
+      if (p.id === setting.engine) for (const m of catalog?.models ?? []) if (!m.standard && !p.models.some((k) => k.id === m.id)) all.push({ value: `${p.id}|${m.id}`, label: m.name || m.id, note: providerName(p.id, p.name) });
     }
     const mine = `${setting.engine}|${setting.model ?? ""}`;
     if (setting.engine && !all.some((o) => o.value === mine)) all.unshift({ value: mine, label: setting.model ?? providerName(setting.engine), note: providerName(setting.engine) });
     return all;
-  }, [engines, setting.engine, setting.model]);
+  }, [engines, setting.engine, setting.model, catalog]);
+  const efforts = (catalog?.models.find((m) => (setting.model ? m.id === setting.model : m.standard))?.efforts ?? []).filter(Boolean);
 
   const choose = (value: string) => {
     const cut = value.indexOf("|");
     const engine = value.slice(0, cut);
-    const mode = setting.mode === "ask" && !canAsk(engine) ? "plan" : setting.mode;
-    if (mode !== setting.mode) store.pushNotice(`${providerName(engine)} cannot stop to ask, so it only plans now. Choose how it may work beside its name.`);
-    onSetting({ engine, model: value.slice(cut + 1) || null, mode, ...(takesEffort(engine) ? {} : { effort: null }) });
+    onSetting({ engine, model: value.slice(cut + 1) || null, ...(takesEffort(engine) ? {} : { effort: null }) });
   };
 
   return (
-    <form className="tm-code-compose" onSubmit={(e) => { e.preventDefault(); void send(); }}
+    <form className="tm-code-compose" onSubmit={(e) => { e.preventDefault(); void send(busy && steers); }}
       onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }}
       onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); take(e.dataTransfer.files); } }}
       data-testid="code-composer">
@@ -268,6 +327,17 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
                 {hit.names.length ? <FileCode2 size={14} aria-hidden /> : <FileText size={14} aria-hidden />}
                 <span>{fileName(hit.path)}</span>
                 <small className="tm-mono">{hit.names.length ? hit.names.slice(0, 2).map(([name]) => name).join(", ") : hit.path.split("/").slice(0, -1).join("/")}</small>
+              </div>
+            ))}
+          </div>
+        )}
+        {cmd && (listed.length > 0 || seeking) && (
+          <div className="tm-code-mention" role="listbox" aria-label="Commands" id="code-commands">
+            {seeking ? <p>Asking {providerName(setting.engine)} what it can do…</p> : listed.map((c, i) => (
+              <div key={`${c.name}${c.skill}`} id={`code-command-${i}`} role="option" aria-selected={i === active} className={i === active ? "is-active" : ""} ref={(el) => { if (el && i === active) el.scrollIntoView({ block: "nearest" }); }} onPointerMove={() => i !== active && setActive(i)} onPointerDown={(e) => { e.preventDefault(); run(c); }}>
+                {c.skill ? <Sparkle size={14} aria-hidden /> : <CommandMark size={14} aria-hidden />}
+                <span>{cmd.sign}{c.name}{c.hint && <em> {c.hint}</em>}</span>
+                <small>{c.about}</small>
               </div>
             ))}
           </div>
@@ -285,28 +355,31 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
           </div>
         )}
         <div className="tm-composer-grow" data-replicated-value={text.endsWith("\n") ? `${text} ` : text}>
-          <textarea ref={inputRef} rows={1} value={text} placeholder={placeholder} aria-label={placeholder} aria-controls={at && found.length ? "code-mention" : undefined} aria-activedescendant={at && found.length ? `code-mention-${active}` : undefined}
-            onChange={(e) => { setText(e.target.value); setAt(mentionAt(e.target.value, e.target.selectionStart)); }}
-            onSelect={(e) => { if (at) setAt(mentionAt(e.currentTarget.value, e.currentTarget.selectionStart)); }}
-            onBlur={() => setAt(null)} onKeyDown={keys}
+          <textarea ref={inputRef} rows={1} value={text} placeholder={placeholder} aria-label={placeholder} aria-controls={cmd && listed.length ? "code-commands" : at && found.length ? "code-mention" : undefined} aria-activedescendant={cmd && listed.length ? `code-command-${active}` : at && found.length ? `code-mention-${active}` : undefined}
+            onChange={(e) => { setText(e.target.value); setAt(mentionAt(e.target.value, e.target.selectionStart)); setCmd(commandAt(e.target.value, e.target.selectionStart)); }}
+            onSelect={(e) => { if (cmd) setCmd(commandAt(e.currentTarget.value, e.currentTarget.selectionStart)); if (at) setAt(mentionAt(e.currentTarget.value, e.currentTarget.selectionStart)); }}
+            onBlur={() => { setAt(null); setCmd(null); }} onKeyDown={keys}
             onPaste={paste}
             data-testid="code-input" />
         </div>
         <input ref={chooser} type="file" multiple hidden onChange={(e) => { take([...(e.target.files ?? [])]); e.target.value = ""; }} />
-        <div className="tm-code-bar" ref={bar}>
+        <div className="tm-code-bar" ref={bar} onPointerEnter={near} onFocus={near}>
           <button type="button" className="tm-icon-btn" aria-label="Attach files" data-tip="Attach files" onClick={() => (filesAreHere() ? setPicking(true) : chooser.current?.click())}><Paperclip size={16} strokeWidth={1.7} aria-hidden /></button>
           {!setting.engine ? <span className="tm-code-seek">{looking ? "Finding your engines…" : <>No engine is installed. <a href="/settings/engines" onClick={(e) => { e.preventDefault(); go("/settings/engines"); }}>Get one</a></>}</span> : <Select className="tm-code-pick" aria-label="Engine and model" value={`${setting.engine}|${setting.model ?? ""}`} options={options} onChange={choose} data-testid="code-engine" />}
-          {takesEffort(setting.engine) && <Select className="tm-code-pick" aria-label="Effort" value={setting.effort ?? ""} options={[{ value: "", label: "Usual effort" }, { value: "low", label: "Low effort" }, { value: "medium", label: "Medium effort" }, { value: "high", label: "High effort" }]} onChange={(v) => onSetting({ effort: v || null })} />}
-          <Select className="tm-code-pick" aria-label="What it may do" value={setting.mode} options={(Object.keys(MODES) as Mode[]).filter((m) => m !== "ask" || canAsk(setting.engine)).map((m) => ({ value: m, label: MODES[m].label, note: MODES[m].says }))} onChange={(v) => onSetting({ mode: v as Mode })} data-testid="code-mode" />
+          {takesEffort(setting.engine) && <Select className="tm-code-pick" aria-label="Effort" value={setting.effort ?? ""} options={[{ value: "", label: "Usual effort" }, ...[...new Set([...(efforts.length ? efforts : ["low", "medium", "high"]), ...(setting.effort ? [setting.effort] : [])])].map((e) => ({ value: e, label: `${EFFORTS[e] ?? e} effort` }))]} onChange={(v) => onSetting({ effort: v || null })} />}
+          <Select className="tm-code-pick" aria-label="What it may do" value={setting.mode} options={(Object.keys(MODES) as Mode[]).map((m) => ({ value: m, label: MODES[m].label, note: MODES[m].says }))} onChange={(v) => onSetting({ mode: v as Mode })} data-testid="code-mode" />
           {place && onPlace && (
             <button type="button" className="tm-code-place" aria-pressed={place === "branch"} data-tip={place === "branch" ? "On a branch and in a folder of its own" : "In the project itself, beside you"} onClick={() => onPlace(place === "branch" ? "here" : "branch")} data-testid="code-place">
               {place === "branch" ? <GitBranch size={14} aria-hidden /> : <Folder size={14} aria-hidden />}{place === "branch" ? "Own branch" : "In the project"}
             </button>
           )}
           <span className="tm-code-gap" />
+          {meter}
           {busy && onStop && <button type="button" className="tm-btn-subtle" onClick={onStop} data-testid="code-stop"><Square size={12} strokeWidth={2} aria-hidden /> Stop</button>}
-          {busy && !asking && can && <button type="button" className="tm-btn-subtle" onClick={() => void send(true)} data-tip="Stop what it does and read this first" data-keys="Ctrl Enter" data-testid="code-now">Send now</button>}
-          <span className="tm-code-send" data-tip={why}><button type="submit" className="tm-btn-accent tm-send-btn" disabled={!can} data-testid="code-send"><ArrowUp size={15} strokeWidth={2} aria-hidden /> {busy ? "Queue" : "Send"}</button></span>
+          {busy && can && (steers
+            ? <button type="button" className="tm-btn-subtle" onClick={() => void send(false)} data-tip="It reads this when it is done" data-keys="Ctrl Enter" data-testid="code-after">After this</button>
+            : !asking && <button type="button" className="tm-btn-subtle" onClick={() => void send(true)} data-tip="Stop what it does and read this first" data-keys="Ctrl Enter" data-testid="code-now">Send now</button>)}
+          <span className="tm-code-send" data-tip={why}><button type="submit" className="tm-btn-accent tm-send-btn" disabled={!can} data-testid="code-send"><ArrowUp size={15} strokeWidth={2} aria-hidden /> {busy && !steers ? "Queue" : "Send"}</button></span>
         </div>
       </div>
       {secret && <p className="tm-code-warn" role="status" data-testid="code-secret">That looks like a key. {providerName(setting.engine)} would read it. <button type="button" className="tm-btn-text" onClick={() => setText((was) => was.replace(new RegExp(SECRET.source, "g"), "").trimEnd())}>Take it out</button></p>}

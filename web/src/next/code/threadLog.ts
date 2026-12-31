@@ -103,19 +103,37 @@ export class ThreadLog {
   }
 }
 
+const WORK = new Set<Entry["kind"]>(["text", "thought", "tool", "asked"]);
+
+/** Steps with what the person said in between, which is never folded away. */
+export function stretches(steps: Entry[]): Entry[][] {
+  const out: Entry[][] = [];
+  for (const e of steps) {
+    const last = out.at(-1);
+    if (e.kind === "person" || !last || last[0]!.kind === "person") out.push([e]);
+    else last.push(e);
+  }
+  return out;
+}
+
 /** A finished turn: what led to the answer, and the answer. */
-export function parts(turn: Turn): { person?: Entry; told: Entry[]; helpers: Entry[]; places?: Entry; steps: Entry[]; answer: Entry[]; end?: Entry; back: Entry[] } {
+export function parts(turn: Turn): { person?: Entry; told: Entry[]; helpers: Entry[]; places?: Entry; plan?: Entry; steps: Entry[]; under: Map<string, Entry[]>; answer: Entry[]; end?: Entry; back: Entry[]; notes: Entry[] } {
   // What helpers reported may come together with a message of the person, which is the last one then.
-  const told = turn.entries.filter((e) => e.kind === "person");
+  const told = turn.entries.filter((e) => e.kind === "person" && !e.mid);
   const person = told.at(-1);
   const helpers = turn.entries.filter((e) => e.kind === "helper");
   const places = turn.entries.find((e) => e.kind === "places");
   const end = turn.entries.findLast((e) => e.kind === "end");
   const back = turn.entries.filter((e) => e.kind === "restored");
-  const work = turn.entries.filter((e) => e.kind === "text" || e.kind === "thought" || e.kind === "tool");
+  const plan = turn.entries.findLast((e) => e.kind === "steps");
+  const notes = turn.entries.filter((e) => e.kind === "split" || (e.kind === "compacted" && (!end || e.n > end.n)));
+  // What a subagent did stands under the step that called it.
+  const under = new Map<string, Entry[]>();
+  for (const e of turn.entries) if (e.under) under.set(e.under, [...(under.get(e.under) ?? []), e]);
+  const work = turn.entries.filter((e) => !e.under && (WORK.has(e.kind) || (e.kind === "person" && e.mid) || (e.kind === "compacted" && !notes.includes(e))));
   let cut = work.length;
   while (cut > 0 && work[cut - 1]!.kind === "text") cut--;
-  return { person, told, helpers, places, steps: work.slice(0, cut), answer: work.slice(cut), end, back };
+  return { person, told, helpers, places, plan, steps: work.slice(0, cut), under, answer: work.slice(cut), end, back, notes };
 }
 
 export type StepKind = "run" | "edit" | "read" | "find" | "web" | "other";
@@ -152,6 +170,7 @@ export function step(entry: Pick<Entry, "name" | "input" | "diff">, cwd: string)
   const own = /taskmaster[_./:]+(engines|delegate|helper_\w+|run_as_admin|ask_for_secret|run_with_secret)$/.exec(name)?.[1];
   if (own === "run_as_admin" || own === "run_with_secret") return { kind: "run", verb: own === "run_as_admin" ? "Ran as administrator" : "Ran with a secret", what: first(input, ["command"]) };
   if (own) return { kind: "other", verb: OWN[own] ?? "Used Taskmaster", what: own === "delegate" ? first(input, ["title", "task"]) : first(input, ["label", "text"]) };
+  if (/^(task|agent|spawn_?agent|collab\w*|delegate_task)$/.test(name)) return { kind: "other", verb: "Subagent", what: first(input, ["description", "title", "prompt", "message", "task"]) };
   const command = typeof input === "string" && !/shell|bash|exec|command|run|terminal/.test(name) ? "" : first(input, ["command", "cmd", "CommandLine", "script"]);
   const query = first(input, ["pattern", "query", "Query", "regex", "q"]);
   const url = first(input, ["url", "Url", "uri"]);

@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { Provider } from "../../api";
 import { store } from "../store/clientStore";
-import { code, streamUrl, type CodeThread, type Mode, type Project } from "./codeApi";
+import { code, streamUrl, type Catalog, type CodeThread, type Mode, type Project } from "./codeApi";
 import { ThreadLog, type Frame, type Turn } from "./threadLog";
 
 interface Snapshot {
@@ -14,6 +14,8 @@ interface Snapshot {
   problem: string | null;
   /** The connection dropped. The browser tries again by itself. */
   away: boolean;
+  /** What each engine offers in a folder, by `engine|folder`, once it was asked. Null while it is. */
+  catalogs: Record<string, Catalog | null>;
   open: { id: string; turns: Turn[]; from: number; ready: boolean } | null;
 }
 
@@ -32,7 +34,7 @@ function knownEngines(): Provider[] {
 }
 
 class CodeStore {
-  private now: Snapshot = { projects: [], threads: [], engines: knownEngines(), looked: false, ready: false, problem: null, away: false, open: null };
+  private now: Snapshot = { projects: [], threads: [], engines: knownEngines(), looked: false, ready: false, problem: null, away: false, catalogs: {}, open: null };
   private heard = new Set<() => void>();
   private source: EventSource | null = null;
   private log = new ThreadLog();
@@ -104,6 +106,17 @@ class CodeStore {
       this.set({ engines, looked: true });
       try { localStorage.setItem(ENGINES, JSON.stringify(engines)); } catch { /* A private window forgets. */ }
     }, () => this.set({ looked: true }));
+  }
+
+  /** Ask an engine what it offers, once. It has to start for that, so only when somebody is about to need it. */
+  ask(engine: string, root: string | null) {
+    const key = `${engine}|${root}`;
+    if (!engine || !root || key in this.now.catalogs) return;
+    this.set({ catalogs: { ...this.now.catalogs, [key]: null } });
+    code.engine(engine, root).then((c) => this.set({ catalogs: { ...this.now.catalogs, [key]: c } }), () => {
+      const { [key]: _, ...rest } = this.now.catalogs;
+      this.set({ catalogs: rest });
+    });
   }
 
   /** Nobody can see the page: let go of the line, so that the daemon knows to call the person over. */

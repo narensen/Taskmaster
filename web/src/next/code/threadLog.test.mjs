@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { byFile, parts, step, ThreadLog } from "./threadLog.ts";
+import { byFile, parts, step, stretches, ThreadLog } from "./threadLog.ts";
 
 const e = (n, turn, kind, more = {}) => ({ n, turn, kind, at: "", ...more });
 
@@ -70,4 +70,19 @@ test("a long thread with a fast answer stays cheap", () => {
   const each = (performance.now() - began) / 600;
   assert.ok(each < 1, `a frame took ${each.toFixed(2)} ms`);
   assert.equal(log.turns.at(-1).entries[0].text.length, 600 * 20 * 5);
+});
+
+test("what is said in between stands where it was said, and a subagent under its step", () => {
+  const turn = { turn: 1, entries: [
+    e(0, 1, "person", { text: "do it" }), e(1, 1, "tool", { id: "a" }), e(2, 1, "tool", { id: "b", under: "a" }), e(3, 1, "text", { text: "sub", under: "a" }),
+    e(4, 1, "person", { text: "use tabs", mid: true }), e(5, 1, "nothing", { mid: true }), e(6, 1, "steps", { steps: [] }), e(7, 1, "tool", { id: "c" }), e(8, 1, "text", { text: "done" }), e(9, 1, "end"), e(10, 1, "compacted"),
+  ] };
+  const p = parts(turn);
+  assert.equal(p.person.text, "do it");
+  assert.deepEqual(p.steps.map((x) => x.n), [1, 4, 7]);
+  assert.deepEqual(stretches(p.steps).map((s) => s.map((x) => x.n)), [[1], [4], [7]]);
+  assert.deepEqual(p.under.get("a").map((x) => x.n), [2, 3]);
+  assert.deepEqual(p.answer.map((x) => x.n), [8]);
+  assert.deepEqual([p.plan.n, p.notes.map((x) => x.n)], [6, [10]]);
+  assert.equal(step({ name: "Task", input: { description: "Look at the tests" } }, "/x").what, "Look at the tests");
 });

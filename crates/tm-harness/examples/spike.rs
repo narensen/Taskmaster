@@ -70,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
                 | HarnessEvent::RateLimit(_)
                 | HarnessEvent::Steps(_)
                 | HarnessEvent::Context(_)
-                | HarnessEvent::Compacted
+                | HarnessEvent::Compacted | HarnessEvent::Mark(_)
                 | HarnessEvent::Inside { .. } => {}
                 HarnessEvent::ToolResult { id, text, diff } => {
                     let text: String = text.chars().take(120).collect();

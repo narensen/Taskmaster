@@ -3,7 +3,7 @@ import { ChevronRight, Square } from "lucide-react";
 import { ProviderLogo, providerName } from "../../providers/logos";
 import { go } from "../store/router";
 import { NextMarkdown } from "../ui/NextMarkdown";
-import { code, type Ask, type CodeThread, type Entry } from "./codeApi";
+import { code, type CodeThread, type Entry } from "./codeApi";
 import { complain, useCode } from "./codeStore";
 import { Copy } from "./Copy";
 import { Count } from "./TurnView";
@@ -19,22 +19,6 @@ export function helperWords(t: CodeThread): string {
   if (t.state === "failed") return "Did not finish";
   if (t.state === "stopped") return "Stopped";
   return atWork(t) ? "At work" : "Done";
-}
-
-/** A command an agent wants to run, and the answer to it. */
-export function AskCard({ thread, ask, who }: { thread: string; ask: Ask; who: string }) {
-  const answer = (yes: boolean, all: boolean) => void code.answer(thread, ask.id, yes, all).catch((e) => complain(e, "The answer did not arrive."));
-  return (
-    <div className="tm-code-ask" role="alertdialog" aria-label={`${who} asks`} data-testid="code-ask">
-      <p>{who} wants to {ask.command ? "run" : ask.url ? "open" : `use ${ask.tool}`}</p>
-      <pre className="tm-mono">{ask.command ?? ask.url ?? (ask.paths ?? []).join("\n")}</pre>
-      <div>
-        <button type="button" className="tm-btn-accent" onClick={() => answer(true, false)}>Yes</button>
-        <button type="button" className="tm-btn-subtle" onClick={() => answer(true, true)}>Yes to all for this message</button>
-        <button type="button" className="tm-btn-subtle" onClick={() => answer(false, false)}>No</button>
-      </div>
-    </div>
-  );
 }
 
 /** A helper where the agent called it, as it is now. */

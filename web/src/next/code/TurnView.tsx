@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { Brain, ChevronRight, CircleSlash, FileText, Globe, PencilLine, RotateCcw, Search, Sparkle, SquareTerminal, Target, Wrench, X } from "lucide-react";
+import { Bot, Brain, ChevronRight, CircleSlash, FileText, Globe, MessageCircleQuestion, PencilLine, RotateCcw, Search, Sparkle, Split, SquareTerminal, Target, Undo2, Wrench, X } from "lucide-react";
 import { providerName } from "../../providers/logos";
 import { formatElapsed, formatPosted } from "../store/humanize";
 import { go } from "../store/router";
@@ -9,8 +9,9 @@ import { complain } from "./codeStore";
 import { Copy } from "./Copy";
 import { DiffLines } from "./DiffLines";
 import { HelperCard, Report, threadPath } from "./Helpers";
+import { Later, Plan } from "./Live";
 import { isPicture, Pictures } from "./pictures";
-import { parts, shortCount, step, type StepKind, type Turn } from "./threadLog";
+import { parts, shortCount, step, stretches, type StepKind, type Turn } from "./threadLog";
 
 const ICONS: Record<StepKind, typeof FileText> = { run: SquareTerminal, edit: PencilLine, read: FileText, find: Search, web: Globe, other: Wrench };
 /** While it works, only this many of the newest steps stand there. A long turn may have hundreds. */
@@ -58,6 +59,50 @@ const ToolRow = memo(function ToolRow({ threadId, cwd, entry, live }: { threadId
   );
 });
 
+type Under = Map<string, Entry[]>;
+
+/** Work the engine gave to an agent of its own. Closed, it says what that one does now. */
+function Sub({ thread, entry, inner, under, live }: { thread: CodeThread; entry: Entry; inner: Entry[]; under: Under; live: boolean }) {
+  const [open, setOpen] = useState(false);
+  const { what } = step(entry, thread.cwd);
+  const running = entry.ok === undefined && live;
+  const last = inner.findLast((e) => e.kind === "tool");
+  const doing = running && last ? step(last, thread.cwd) : null;
+  const tools = inner.filter((e) => e.kind === "tool").length;
+  return (
+    <div className="tm-code-sub" data-open={open || undefined} data-testid="code-sub">
+      <div className="tm-code-step" data-kind="sub" data-running={running || undefined} data-failed={entry.ok === false || undefined}>
+        <button type="button" className="tm-code-step-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <Bot size={14} strokeWidth={1.8} aria-hidden />
+          <span className="tm-code-step-verb">Subagent</span>
+          <span className="tm-code-step-what">{what.split("\n")[0]}</span>
+          <small className="tm-tabular">{doing ? `${doing.verb} ${doing.what.split("\n")[0]!.split("/").pop()}` : `${tools} ${tools === 1 ? "step" : "steps"}`}</small>
+          <ChevronRight size={13} className="tm-code-turnable" aria-hidden />
+        </button>
+      </div>
+      {open && <div className="tm-code-sub-in"><Steps thread={thread} entries={inner} under={under} live={running} />{entry.out && <NextMarkdown text={entry.out} />}</div>}
+    </div>
+  );
+}
+
+/** What was asked, and what the person said to it. */
+function Asked({ entry }: { entry: Entry }) {
+  const [open, setOpen] = useState(false);
+  const all = entry.questions ?? [];
+  const said = all.map((q) => q.said.join(", ")).filter(Boolean).join(" · ");
+  return (
+    <div className="tm-code-step" data-kind="asked">
+      <button type="button" className="tm-code-step-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <MessageCircleQuestion size={14} strokeWidth={1.8} aria-hidden />
+        <span className="tm-code-step-verb">{said ? "You answered" : "You skipped"}</span>
+        <span className="tm-code-step-what">{said || all[0]?.text}</span>
+        <ChevronRight size={13} className="tm-code-turnable" aria-hidden />
+      </button>
+      {open && <dl className="tm-code-asked">{all.map((q, i) => <div key={i}><dt>{q.text}</dt><dd>{q.said.join(", ") || "No answer"}</dd></div>)}</dl>}
+    </div>
+  );
+}
+
 function count(diff: string): { added: number; removed: number } {
   let added = 0;
   let removed = 0;
@@ -85,14 +130,17 @@ const Thought = memo(function Thought({ entry, live }: { entry: Entry; live: boo
   );
 });
 
-function Steps({ thread, entries, live }: { thread: CodeThread; entries: Entry[]; live: boolean }) {
+function Steps({ thread, entries, under, live }: { thread: CodeThread; entries: Entry[]; under: Under; live: boolean }) {
   const [all, setAll] = useState(false);
   const cut = live && !all ? Math.max(0, entries.length - LIVE_STEPS) : 0;
   return (
     <div className="tm-code-steps">
       {cut > 0 && <button type="button" className="tm-btn-text" onClick={() => setAll(true)}>{cut} earlier {cut === 1 ? "step" : "steps"}</button>}
       {entries.slice(cut).map((e, i, shown) =>
-        e.kind === "tool" ? <ToolRow key={e.n} threadId={thread.id} cwd={thread.cwd} entry={e} live={live} />
+        e.kind === "tool" && under.has(e.id ?? "") ? <Sub key={e.n} thread={thread} entry={e} inner={under.get(e.id!)!} under={under} live={live} />
+        : e.kind === "asked" ? <Asked key={e.n} entry={e} />
+        : e.kind === "compacted" ? <p key={e.n} className="tm-code-mark">Its memory was full, so the conversation was made shorter for it.</p>
+        : e.kind === "tool" ? <ToolRow key={e.n} threadId={thread.id} cwd={thread.cwd} entry={e} live={live} />
         : e.kind === "thought" ? <Thought key={e.n} entry={e} live={live && i === shown.length - 1} />
         : <NextMarkdown key={e.n} text={e.text ?? ""} />)}
     </div>
@@ -115,6 +163,32 @@ function LiveFoot({ since }: { since: string }) {
     return () => window.clearInterval(timer);
   }, []);
   return <footer className="tm-code-foot tm-tabular">Working for {formatElapsed((now - Date.parse(since)) / 1000)}</footer>;
+}
+
+/** Steps, folded when they are over. With one or two there is nothing to put away. */
+function Stretch({ thread, entries, under, live, secs }: { thread: CodeThread; entries: Entry[]; under: Under; live: boolean; secs: number | null }) {
+  const [open, setOpen] = useState(false);
+  if (live || entries.length <= 2) return <Steps thread={thread} entries={entries} under={under} live={live} />;
+  return (
+    <div className="tm-code-worked">
+      <button type="button" className="tm-code-worked-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <ChevronRight size={13} className="tm-code-turnable" aria-hidden />
+        {entries.length} steps{secs !== null && ` in ${formatElapsed(secs)}`}
+      </button>
+      {open && <Steps thread={thread} entries={entries} under={under} live={false} />}
+    </div>
+  );
+}
+
+/** What the person said while it worked, where the agent heard it. */
+function Between({ entry }: { entry: Entry }) {
+  const files = (entry.files as string[] | undefined) ?? [];
+  return (
+    <div className="tm-code-said is-mid" data-sending={entry.sent === false || undefined} data-testid="code-mid">
+      {entry.text && <p>{entry.text}</p>}
+      {files.length > 0 && <div className="tm-code-said-files">{files.map((f) => <span key={f} title={f}>{fileName(f)}</span>)}</div>}
+    </div>
+  );
 }
 
 const LIMITS = {
@@ -151,20 +225,42 @@ const Files = memo(function Files({ files, onOpen }: { files: Touched[]; onOpen:
 
 const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", ").replace(/, ([^,]*)$/, " and $1"));
 
+const SplitFrom = ({ entry }: { entry: Entry }) => <p className="tm-code-mark"><Split size={12} aria-hidden /> Split off from <button type="button" className="tm-btn-text" onClick={() => go(threadPath(entry.id!))}>{entry.title}</button> here</p>;
+
+/** Messages the person took back. The agent does not know of them, and they can be read. */
+export function Cut({ turns, thread, does, last }: { turns: Turn[]; thread: CodeThread; does: TurnDoes; last: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const n = turns.length;
+  const note = turns.at(-1)!.entries.findLast((e) => e.kind === "rewound" && !e.undo);
+  return (
+    <section className="tm-code-cut" aria-label="Taken back" data-testid="code-cut">
+      <p>
+        <button type="button" className="tm-code-worked-head" aria-expanded={open} onClick={() => setOpen(!open)}><ChevronRight size={13} className="tm-code-turnable" aria-hidden />{n === 1 ? "A message was" : `${n} messages were`} taken back{note?.files ? ", and the files with it" : ""}</button>
+        {last && <button type="button" className="tm-btn-text" disabled={busy} onClick={() => { setBusy(true); code.unwind(thread.id).catch((e) => complain(e, "That could not be undone.")).finally(() => setBusy(false)); }}><Undo2 size={12} aria-hidden /> Undo</button>}
+      </p>
+      {note?.kept && note.kept.length > 0 && <p className="tm-code-theirs">Left alone, because you changed {note.kept.length === 1 ? "it" : "them"} since: {note.kept.map(fileName).join(", ")}.</p>}
+      {open && turns.map((t) => <TurnView key={t.turn} thread={thread} turn={t} last={false} does={does} />)}
+    </section>
+  );
+}
+
 export interface TurnDoes {
   changes: (turn: number, path?: string) => void;
-  back: (turn: number, undo: boolean) => void;
+  /** Undo of files that were put back. */
+  undo: (turn: number) => void;
+  /** Ask how far to go back, beside the button that was pressed. */
+  back: (turn: number, by: HTMLElement) => void;
+  split: (turn: number) => void;
   again: (turn: Turn) => void;
   switchEngine: () => void;
   build: () => void;
 }
 
 export const TurnView = memo(function TurnView({ thread, turn, last, does }: { thread: CodeThread; turn: Turn; last: boolean; does: TurnDoes }) {
-  const { person, told, helpers, places, steps, answer, end, back } = parts(turn);
+  const { person, told, helpers, places, plan, steps, under, answer, end, back, notes } = parts(turn);
   const live = last && !end && (thread.state === "working" || thread.state === "asking");
-  // With one or two steps there is nothing to put away.
-  const [open, setOpen] = useState(false);
-  const fold = !live && steps.length > 2;
+  const pieces = stretches(steps);
   const touched = (end?.files as Touched[] | undefined) ?? [];
   const files = touched.filter((f) => !f.theirs);
   const theirs = touched.filter((f) => f.theirs).map((f) => fileName(f.path));
@@ -184,7 +280,10 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
           {person.text && <p>{person.text}</p>}
           {shots.length > 0 && <div className="tm-code-said-files"><Pictures shots={shots} /></div>}
           {others.length > 0 && <div className="tm-code-said-files">{others.map((f) => <span key={f} title={f}>{fileName(f)}</span>)}</div>}
-          {person.text && <Copy text={person.text} what="this message" />}
+          <span className="tm-code-said-do">
+            {person.text && <Copy text={person.text} what="this message" />}
+            {!person.by && !live && <button type="button" className="tm-icon-btn tm-code-copy" aria-label="Take this message back" data-tip="Take it back and write it anew" onClick={(e) => does.back(turn.turn, e.currentTarget)} data-testid="code-rewrite"><PencilLine size={13} aria-hidden /></button>}
+          </span>
         </div>
       )}
       {places?.places && (
@@ -192,25 +291,19 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
           <Target size={13} strokeWidth={1.9} aria-hidden /> Pointed at {places.places.slice(0, 3).map((p, i) => <span key={p.path}><code className="tm-mono" title={p.path}>{fileName(p.path)}</code>{i < Math.min(places.places!.length, 3) - 1 && ","}</span>)}{places.places.length > 3 && ` and ${places.places.length - 3} more`}
         </p>
       )}
-      {fold ? (
-        <div className="tm-code-worked">
-          <button type="button" className="tm-code-worked-head" onClick={() => setOpen(!open)} aria-expanded={open}>
-            <ChevronRight size={13} className="tm-code-turnable" aria-hidden />
-            {steps.length} steps in {formatElapsed(secs)}
-          </button>
-          {open && <Steps thread={thread} entries={steps} live={false} />}
-        </div>
-      ) : steps.length > 0 && <Steps thread={thread} entries={steps} live={live} />}
+      {pieces.map((piece, i) => piece[0]!.kind === "person" ? <Between key={piece[0]!.n} entry={piece[0]!} />
+        : <Stretch key={piece[0]!.n} thread={thread} entries={piece} under={under} live={live && i === pieces.length - 1} secs={pieces.length === 1 ? secs : null} />)}
       {helpers.length > 0 && <div className="tm-code-helpers">{helpers.map((e) => <HelperCard key={e.n} entry={e} />)}</div>}
       {answer.map((e) => <NextMarkdown key={e.n} text={e.text ?? ""} />)}
       {live && !answer.length && thread.state === "working" && !steps.some((e) => e.kind === "tool" && e.ok === undefined) && <p className="tm-code-wait"><i /><i /><i /><span className="sr-only">Working</span></p>}
       {live && person && thread.state === "working" && <LiveFoot since={person.at} />}
+      {plan && !live && <Plan entry={plan} live={false} />}
       {files.length > 0 && <Files files={files} onOpen={(path) => does.changes(turn.turn, path)} />}
       {theirs.length > 0 && <p className="tm-code-theirs">{listed(theirs)} changed too, but not by the agent. {theirs.length === 1 ? "It is" : "They are"} left alone when you go back or commit.</p>}
       {end?.limit && (
         <div className="tm-code-limit" role="status">
           <p><strong>{LIMITS[end.limit.kind](providerName(end.limit.engine))}</strong> {resetWords(end.limit, end.at)}</p>
-          {last && <div><button type="button" className="tm-btn-subtle" onClick={does.switchEngine}>Switch</button><button type="button" className="tm-btn-accent" onClick={() => does.again(turn)}>Retry</button></div>}
+          {last && <div><button type="button" className="tm-btn-subtle" onClick={does.switchEngine}>Switch</button><Later thread={thread} when={end.limit.when} /><button type="button" className="tm-btn-accent" onClick={() => does.again(turn)}>Retry</button></div>}
         </div>
       )}
       {end?.text && !end.limit && (
@@ -223,16 +316,18 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
           {answer.length > 0 && <Copy text={() => answer.map((e) => e.text ?? "").join("\n\n")} what="the answer" />}
           <span title={new Date(end.at).toLocaleString()}>{[formatPosted(Date.parse(end.at)), formatElapsed(secs), tokenWords(end.tokens), used ?? (person?.engine && person.engine !== thread.engine ? providerName(person.engine) : null)].filter(Boolean).join(" · ")}</span>
           {last && person?.mode === "plan" && !went && answer.length > 0 && <button type="button" className="tm-btn-accent" onClick={does.build} data-testid="code-build"><Sparkle size={13} aria-hidden /> Build it</button>}
-          {files.length > 0 && <button type="button" className="tm-btn-text tm-code-back" onClick={() => does.back(turn.turn, false)}><RotateCcw size={12} aria-hidden /> Go back to before this</button>}
+          <button type="button" className="tm-btn-text tm-code-back" onClick={(e) => does.back(turn.turn, e.currentTarget)} data-testid="code-back"><RotateCcw size={12} aria-hidden /> Go back to before this</button>
+          <button type="button" className="tm-btn-text tm-code-back" data-tip="Go on from here in a second thread. This one stays as it is." onClick={() => does.split(turn.turn)} data-testid="code-split"><Split size={12} aria-hidden /> Split off</button>
         </footer>
       )}
       {back.map((e, i) => (
         <p key={e.n} className="tm-code-restored">
           {e.undo ? "The changes are there again." : `The files are as they were before message ${e.to}.`}
           {e.kept && e.kept.length > 0 && ` Left alone, because you changed ${e.kept.length === 1 ? "it" : "them"} since: ${e.kept.map(fileName).join(", ")}.`}
-          {last && i === back.length - 1 && !e.undo && <button type="button" className="tm-btn-text" onClick={() => does.back(e.to ?? 0, true)}><X size={12} aria-hidden /> Undo that</button>}
+          {last && i === back.length - 1 && !e.undo && <button type="button" className="tm-btn-text" onClick={() => does.undo(e.to ?? 0)}><X size={12} aria-hidden /> Undo that</button>}
         </p>
       ))}
+      {notes.map((e) => e.kind === "split" ? <SplitFrom key={e.n} entry={e} /> : <p key={e.n} className="tm-code-mark">The conversation is shorter now. The agent keeps a summary of what was said.</p>)}
     </article>
   );
-}, (a, b) => a.turn === b.turn && a.last === b.last && a.does === b.does && a.thread.engine === b.thread.engine && a.thread.id === b.thread.id && (!a.last || a.thread.state === b.thread.state));
+}, (a, b) => a.turn === b.turn && a.last === b.last && a.does === b.does && a.thread.engine === b.thread.engine && a.thread.id === b.thread.id && (!a.last || (a.thread.state === b.thread.state && a.thread.later === b.thread.later)));

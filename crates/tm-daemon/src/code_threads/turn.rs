@@ -1,6 +1,6 @@
 //! One turn: save the files, give the message to the agent, write down what it does, save the files again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -9,17 +9,19 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Context;
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tm_harness::live::Question;
 use tm_harness::{Decision, Harness, HarnessEvent, PermissionGate, PermissionMode, PermissionRequest, RunSummary, Session, ShellScope, ToolKind, WorkerTask, WorktreeGate};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use super::share::{Hold, Marks};
-use super::{Ask, Mode, Open, Resume, Said, State, Threads, find, tools};
-use crate::secret::random_hex;
+use super::{Mode, Open, Resume, Said, State, Threads, find, live, tools};
 use crate::time::rfc3339_now;
 use crate::{checkpoints, reply};
 
 /// A provider that stays running between turns answers at once, but holds memory.
 const REST_AFTER: Duration = Duration::from_secs(8 * 60);
+/// How long a turn that was stopped may take to end by itself.
+const ENDS_IN: Duration = Duration::from_secs(5);
 /// What a new session hears of an old conversation, from the end back.
 const RETOLD: usize = 14_000;
 /// Arguments of a tool call kept for the screen. A whole new file is longer than anyone reads there.
@@ -27,9 +29,28 @@ const ARGS: usize = 12_000;
 
 /// A provider session that is still open, and what it was opened for.
 pub struct Kept {
-    session: Box<dyn Session>,
-    fits: (String, Option<String>, Option<String>, Mode),
-    used: Instant,
+    pub(super) session: Box<dyn Session>,
+    pub(super) fits: Fits,
+    pub(super) used: Instant,
+}
+
+type Fits = (String, Option<String>, Option<String>, Mode);
+
+pub(super) fn fits(thread: &super::Thread) -> Fits {
+    (thread.engine.clone(), thread.model.clone(), thread.effort.clone(), thread.mode)
+}
+
+/// End the engine when nothing was said for a while.
+pub(super) fn rest_later(open: Arc<Open>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(REST_AFTER + Duration::from_secs(1)).await;
+        let mut kept = open.kept.lock().await;
+        if kept.as_ref().is_some_and(|k| k.used.elapsed() >= REST_AFTER)
+            && let Some(kept) = kept.take()
+        {
+            open.let_go(kept.session);
+        }
+    });
 }
 
 struct Over {
@@ -40,22 +61,27 @@ struct Over {
 impl Threads {
     /// Say something in a thread. While a turn is on it waits, or with `now` stops the turn and goes first.
     pub fn say(self: &Arc<Self>, id: &str, said: Said, now: bool) -> anyhow::Result<()> {
+        self.put(id, said, now, now)
+    }
+
+    pub(super) fn put(self: &Arc<Self>, id: &str, said: Said, first: bool, stop: bool) -> anyhow::Result<()> {
         let open = self.get(id).context("there is no such thread")?;
         let mut gear = open.gear.lock().unwrap();
         open.edit(|t| {
-            if now {
+            if first {
                 t.queue.insert(0, said);
             } else {
                 t.queue.push(said);
             }
             t.done = false;
             t.unread = false;
+            t.later = None;
             t.changed = rfc3339_now();
         });
         gear.fresh = true;
         if std::mem::replace(&mut gear.busy, true) {
             drop(gear);
-            if now {
+            if stop {
                 self.stop_turn(&open);
             }
             self.tell(&open);
@@ -193,15 +219,7 @@ impl Threads {
         at_work.fetch_sub(1, Ordering::Relaxed);
         self.tell(&open);
         open.rest();
-        tokio::spawn(async move {
-            tokio::time::sleep(REST_AFTER + Duration::from_secs(1)).await;
-            let mut kept = open.kept.lock().await;
-            if kept.as_ref().is_some_and(|k| k.used.elapsed() >= REST_AFTER)
-                && let Some(kept) = kept.take()
-            {
-                kept.session.detach();
-            }
-        });
+        rest_later(open);
     }
 
     async fn turn(self: &Arc<Self>, open: &Arc<Open>, said: Vec<Said>) {
@@ -209,6 +227,8 @@ impl Threads {
         // A stop that arrived between two turns must not end this one.
         let _ = futures_util::FutureExt::now_or_never(open.stop.notified());
         open.trusted.store(false, Ordering::Release);
+        open.cut.store(false, Ordering::Release);
+        open.mark.lock().unwrap().take();
         let thread = open.edit(|t| {
             t.turns += 1;
             t.state = State::Working;
@@ -230,10 +250,33 @@ impl Threads {
         // Before anything can touch the files. Where there is no git there is no way back, and the app says so.
         let before = checkpoints::capture_async(&thread.cwd, &thread.id, thread.turns).await;
 
-        let over = tokio::select! {
-            over = self.ask_agent(open, &thread, &said) => Some(over),
-            () = open.stop.notified() => None,
+        let over = {
+            let asking = self.ask_agent(open, &thread, &said);
+            tokio::pin!(asking);
+            tokio::select! {
+                over = &mut asking => Some(over),
+                () = open.stop.notified() => {
+                    // An engine that ends the turn by itself keeps all it knows. One that does not is ended.
+                    if let Some(live) = open.line.get() {
+                        open.cut.store(true, Ordering::Release);
+                        let _ = tokio::time::timeout(ENDS_IN, async {
+                            let mut told = live.interrupt();
+                            let mut waits = true;
+                            loop {
+                                tokio::select! {
+                                    done = &mut told, if waits => { if done.is_err() { return } waits = false; }
+                                    _ = &mut asking => return,
+                                }
+                            }
+                        }).await;
+                    }
+                    None
+                }
+            }
         };
+        if open.kept.try_lock().is_ok_and(|k| k.is_none()) {
+            open.line.set(None);
+        }
         open.asks.lock().unwrap().clear();
         crate::phone_notes::feed().clear(open.tag());
         for n in open.unfinished() {
@@ -256,6 +299,9 @@ impl Threads {
         let total = tokio::task::spawn_blocking(move || super::work::total(&cwd2, &id, turns, &theirs)).await.unwrap_or_default();
 
         let mut end = json!({ "kind": "end", "secs": began.elapsed().as_secs(), "files": files, "turn": turn });
+        if let (Some(at), Some(session)) = (open.mark.lock().unwrap().take(), open.view().session) {
+            end["mark"] = json!({ "engine": session.engine, "session": session.id, "at": at });
+        }
         let mut used = 0;
         let state = match over {
             None => {
@@ -317,51 +363,54 @@ impl Threads {
 
     async fn ask_agent(self: &Arc<Self>, open: &Arc<Open>, thread: &super::Thread, said: &[Said]) -> Over {
         let (tx, rx) = mpsc::channel(256);
-        let listening = listen(open, rx);
+        let listening = self.listen(open, rx);
         let running = self.run(open, thread, said, tx);
         let (result, said) = tokio::join!(running, listening);
         Over { result, said }
     }
 
     async fn run(self: &Arc<Self>, open: &Arc<Open>, thread: &super::Thread, said: &[Said], tx: mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
-        let mut harness = (self.harness)(&thread.engine)?;
-        if thread.mode == Mode::Full {
-            harness = harness.unboxed().unwrap_or(harness);
-        }
+        let harness = self.engine(thread)?;
         let mut message = said.iter().map(|s| message(thread, s, s.by.as_deref().and_then(|by| self.get(by)).map(|t| t.view()).as_ref())).collect::<Vec<_>>().join("\n\n");
-        if let Some(old) = thread.session.as_ref().filter(|s| s.engine == thread.engine && s.mode != thread.mode) {
+        // An engine knows its own commands only when nothing stands before them.
+        let command = harness.has_live() && live::is_command(&message);
+        let session = thread.session.as_ref().filter(|s| s.engine == thread.engine);
+        if command {
+        } else if session.is_some_and(|s| s.bare) {
+            message = framed(thread, message);
+            open.edit(|t| if let Some(s) = &mut t.session { s.bare = false });
+        } else if let Some(old) = session.filter(|s| s.mode != thread.mode) {
             message = format!("{}{message}", allowed_now(old.mode, thread.mode));
         }
-        let fits = (thread.engine.clone(), thread.model.clone(), thread.effort.clone(), thread.mode);
-        let gate: Arc<dyn PermissionGate> = Arc::new(Gate { inner: gate(thread, harness.as_ref(), self.attached(open)), open: Arc::clone(open), threads: Arc::clone(self), mode: thread.mode });
+        let fits = fits(thread);
+        let gate = self.gate(open, thread, harness.as_ref());
 
         let mut kept = open.kept.lock().await;
         if let Some(mut warm) = kept.take() {
             if warm.fits == fits {
                 warm.session.rebind_gate(Arc::clone(&gate));
                 let result = warm.session.follow_up(message.clone(), tx.clone(), crate::settings::NO_LIMIT).await;
-                if result.as_ref().is_ok_and(|r| r.ok) {
+                if result.as_ref().is_ok_and(|r| r.ok) || (open.cut.load(Ordering::Acquire) && open.line.get().is_some()) {
                     warm.used = Instant::now();
                     *kept = Some(warm);
                     return result;
                 }
-                warm.session.detach();
+                open.let_go(warm.session);
                 // It died between two messages, as after a night with the lid closed. Nobody heard this one, so start it again.
                 if result.is_ok() || !open.silent(thread.turns) || result.as_ref().err().and_then(reply::limit_from_error).is_some() {
                     return result;
                 }
             } else {
-                warm.session.detach();
+                open.let_go(warm.session);
             }
         }
 
         let (root, find) = (thread.cwd.clone(), said.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n"));
-        let tools = self.access(open);
-        let task = |message| WorkerTask { dictionary: tools.clone(), ..task(thread, harness.as_ref(), message) };
+        let task = |message| self.task(open, thread, harness.as_ref(), message);
         let me = Arc::clone(self);
         let resume = thread.session.clone().filter(|s| s.engine == thread.engine);
         let first = thread.turns == 1;
-        let places = match first && self.hints {
+        let places = match first && self.hints && !command {
             true => tokio::task::spawn_blocking(move || me.finder.locate(&root, &find, 6)).await.unwrap_or_default(),
             false => Vec::new(),
         };
@@ -380,10 +429,22 @@ impl Threads {
                     (result, session)
                 }
             }
+            None if command => {
+                // The rules would stand before it, so they go with the next message.
+                let (began, session) = harness.run_kept(task(String::new()), gate, tx.clone()).await;
+                match (began, session) {
+                    (Ok(_), Some(mut session)) => {
+                        // Its name may come over the channel a moment later, and then keeps this.
+                        open.edit(|t| t.session = session.session_id().map(|id| Resume { engine: t.engine.clone(), id: id.into(), mode: t.mode, bare: true }));
+                        (session.follow_up(message, tx, crate::settings::NO_LIMIT).await, Some(session))
+                    }
+                    other => other,
+                }
+            }
             None => harness.run_kept(task(fresh), gate, tx).await,
         };
         if let Some(session) = session {
-            if harness.can_ask() {
+            if harness.can_ask() || open.line.get().is_some() {
                 *kept = Some(Kept { session, fits, used: Instant::now() });
             } else {
                 // Claude Code and Codex start again for each turn, and would delete their record of it when dropped.
@@ -392,47 +453,73 @@ impl Threads {
         }
         result
     }
-}
 
-/// Write down what the agent says and does, and return its words.
-async fn listen(open: &Arc<Open>, mut rx: mpsc::Receiver<HarnessEvent>) -> String {
-    let mut said = String::new();
-    let mut at: Option<(usize, &'static str)> = None;
-    while let Some(event) = rx.recv().await {
+    pub(super) fn gate(self: &Arc<Self>, open: &Arc<Open>, thread: &super::Thread, harness: &dyn Harness) -> Arc<dyn PermissionGate> {
+        Arc::new(Gate { inner: gate(thread, harness, self.attached(open)), open: Arc::clone(open), threads: Arc::clone(self), mode: thread.mode })
+    }
+
+    /// `brief` is empty to open the engine only.
+    pub(super) fn task(&self, open: &Open, thread: &super::Thread, harness: &dyn Harness, brief: String) -> WorkerTask {
+        WorkerTask { dictionary: self.access(open), live: harness.has_live().then(|| open.line.clone()), ..task(thread, harness, brief) }
+    }
+
+
+    /// Write down what the agent says and does, and return its words.
+    async fn listen(self: &Arc<Self>, open: &Arc<Open>, mut rx: mpsc::Receiver<HarnessEvent>) -> String {
+        let mut ear = Ear::default();
+        while let Some(event) = rx.recv().await {
+            self.take_in(open, &mut ear, None, event);
+        }
+        for (n, _) in ear.at.into_values() {
+            open.close_entry(n);
+        }
+        ear.said
+    }
+
+    /// One event. `under` is the tool call whose subagent it comes from.
+    fn take_in(&self, open: &Arc<Open>, ear: &mut Ear, under: Option<&str>, event: HarnessEvent) {
+        let who = under.unwrap_or_default();
         let words = match &event {
             HarnessEvent::Text { text } => Some(("text", text)),
             HarnessEvent::Thought { text } => Some(("thought", text)),
             _ => None,
         };
-        if let Some((kind, words)) = words {
-            if kind == "text" {
-                said.push_str(words);
+        let put = |mut entry: Value| {
+            if let Some(under) = under {
+                entry["under"] = json!(under);
             }
-            match at {
-                Some((n, same)) if same == kind => open.append(n, words),
-                _ => {
+            open.write(entry)
+        };
+        if let Some((kind, words)) = words {
+            if kind == "text" && under.is_none() {
+                ear.said.push_str(words);
+            }
+            match ear.at.get(who) {
+                Some((n, same)) if *same == kind => open.append(*n, words),
+                was => {
                     if words.trim().is_empty() {
-                        continue;
+                        return;
                     }
-                    if let Some((n, _)) = at {
-                        open.close_entry(n);
+                    if let Some((n, _)) = was {
+                        open.close_entry(*n);
                     }
-                    at = Some((open.write(json!({ "kind": kind, "text": words.trim_start() })), kind));
+                    let n = put(json!({ "kind": kind, "text": words.trim_start() }));
+                    ear.at.insert(who.to_string(), (n, kind));
                 }
             }
-            continue;
+            return;
         }
         match event {
             HarnessEvent::ToolCall { id, name, input } => {
                 open.marks.lock().unwrap().call(&id, &name, &input);
-                if let Some((n, _)) = at.take() {
+                if let Some((n, _)) = ear.at.remove(who) {
                     open.close_entry(n);
                 }
                 match open.tool(&id) {
                     // Some engines name a call first and send its arguments after it.
                     Some(n) => open.rewrite(n, |e| e["input"] = clip(input)),
                     None => {
-                        open.write(json!({ "kind": "tool", "id": id, "name": name, "input": clip(input) }));
+                        put(json!({ "kind": "tool", "id": id, "name": name, "input": clip(input) }));
                     }
                 }
             }
@@ -458,15 +545,52 @@ async fn listen(open: &Arc<Open>, mut rx: mpsc::Receiver<HarnessEvent>) -> Strin
                 }
             }
             HarnessEvent::PermissionDecided { tool, allowed: false } => open.refused(&tool),
-            HarnessEvent::SessionStarted { session_id } => open.edit(|t| t.session = Some(Resume { engine: t.engine.clone(), id: session_id, mode: t.mode })),
+            HarnessEvent::Inside { under, event } => self.take_in(open, ear, Some(&under), *event),
+            // The rest is about the conversation as a whole, which a subagent does not speak for.
+            _ if under.is_some() => {}
+            HarnessEvent::SessionStarted { session_id } => {
+                open.edit(|t| {
+                    let bare = t.session.as_ref().is_some_and(|s| s.bare && s.id == session_id);
+                    t.session = Some(Resume { engine: t.engine.clone(), id: session_id, mode: t.mode, bare });
+                });
+                // The screen learns here what this engine can do.
+                self.tell(open);
+            }
             HarnessEvent::ModelSelected { used, .. } => open.used_model(&used),
+            // One entry for each turn, written anew: steps of a list × changes to it, a few dozen in a long turn.
+            HarnessEvent::Steps(steps) => match ear.steps {
+                Some(n) => open.rewrite(n, |e| e["steps"] = json!(steps)),
+                None => ear.steps = Some(open.write(json!({ "kind": "steps", "steps": steps }))),
+            },
+            // Once for each answer of the model, not for each word.
+            HarnessEvent::Context(now) => {
+                if open.view().context.as_ref() != Some(&now) {
+                    open.edit(|t| t.context = Some(now));
+                    self.tell(open);
+                }
+            }
+            HarnessEvent::Compacted => {
+                open.write(json!({ "kind": "compacted" }));
+            }
+            HarnessEvent::Mark(at) => *open.mark.lock().unwrap() = Some(at),
+            HarnessEvent::RateLimit(report) if !report.is_empty() => {
+                if let Some(door) = self.door.get() {
+                    (door.limits)(&open.view().engine, &report);
+                }
+                *open.limits.lock().unwrap() = Some(report);
+                self.tell(open);
+            }
             _ => {}
         }
     }
-    if let Some((n, _)) = at {
-        open.close_entry(n);
-    }
-    said
+}
+
+/// What is being written while the agent talks. A subagent may talk at the same time, so each has its own place.
+#[derive(Default)]
+struct Ear {
+    said: String,
+    at: HashMap<String, (usize, &'static str)>,
+    steps: Option<usize>,
 }
 
 impl Open {
@@ -528,14 +652,14 @@ impl Open {
     pub(super) fn call_over(&self, thread: &super::Thread, kind: &str, wants: Option<&str>) {
         let last = |k: &str, field: &str| {
             let turn = json!(thread.turns);
-            self.log().entries.iter().rev().take_while(|e| e["turn"] == turn).find(|e| e["kind"] == k).and_then(|e| e[field].as_str().map(str::to_string))
+            self.log().entries.iter().rev().take_while(|e| e["turn"] == turn).find(|e| e["kind"] == k && e["under"].is_null()).and_then(|e| e[field].as_str().map(str::to_string))
         };
         let limit = || {
             let log = self.log();
             log.entries.last().and_then(|e| e["limit"]["text"].as_str().map(str::to_string))
         };
         let words = match kind {
-            "needs" => format!("May I run this? {}", wants.unwrap_or("Open the thread to see it.")),
+            "needs" => wants.unwrap_or("Open the thread to see it.").to_string(),
             "failed" => limit().or_else(|| last("end", "text")).unwrap_or_else(|| "It stopped before it was done.".into()),
             _ => last("text", "text").unwrap_or_else(|| "It is done.".into()),
         };
@@ -559,14 +683,14 @@ impl Open {
 
     fn used_model(&self, used: &str) {
         let turn = json!(self.view().turns);
-        let at = self.log().entries.iter().rev().take_while(|e| e["turn"] == turn).find(|e| e["kind"] == "person").and_then(|e| e["n"].as_u64());
+        let at = self.log().entries.iter().rev().take_while(|e| e["turn"] == turn).find(|e| e["kind"] == "person" && e["mid"] != true).and_then(|e| e["n"].as_u64());
         if let Some(n) = at {
             self.rewrite(n as usize, |e| e["used"] = json!(used));
         }
     }
 
     /// Nothing has come from the agent in this turn yet.
-    fn silent(&self, turn: usize) -> bool {
+    pub(super) fn silent(&self, turn: usize) -> bool {
         let turn = json!(turn);
         !self.log().entries.iter().rev().take_while(|e| e["turn"] == turn).any(|e| matches!(e["kind"].as_str(), Some("text" | "tool" | "thought")))
     }
@@ -574,8 +698,9 @@ impl Open {
     /// The conversation before this turn, for a session that was not there.
     pub(super) fn retold(&self, turn: usize) -> String {
         let mut parts: Vec<String> = Vec::new();
+        let thread = self.view();
         let mut room = RETOLD;
-        for entry in self.log().entries.iter().rev().filter(|e| e["turn"].as_u64().is_some_and(|t| (t as usize) < turn)) {
+        for entry in self.log().entries.iter().rev().filter(|e| e["turn"].as_u64().is_some_and(|t| (t as usize) < turn && !thread.was_cut(t as usize)) && e["under"].is_null()) {
             let part = match entry["kind"].as_str() {
                 Some("person") => format!("{}: {}\n", entry["from"].as_str().unwrap_or("Person"), entry["text"].as_str().unwrap_or_default()),
                 Some("text") => format!("You: {}\n", entry["text"].as_str().unwrap_or_default()),
@@ -608,7 +733,14 @@ fn allowed_now(was: Mode, is: Mode) -> &'static str {
     }
 }
 
-fn message(thread: &super::Thread, said: &Said, from: Option<&super::Thread>) -> String {
+/// The message with the rules of a coding thread in front.
+fn framed(thread: &super::Thread, message: String) -> String {
+    let mut task = WorkerTask { brief: message, read_only: thread.mode == Mode::Plan, ..WorkerTask::default() };
+    task.act_as_partner();
+    task.framed_brief()
+}
+
+pub(super) fn message(thread: &super::Thread, said: &Said, from: Option<&super::Thread>) -> String {
     let text = tools::framed(thread, said, from);
     if said.files.is_empty() {
         return text;
@@ -637,7 +769,9 @@ fn clip(mut input: Value) -> Value {
 }
 
 fn limit(engine: &str, hit: reply::ProviderLimit) -> Value {
-    json!({ "engine": engine, "kind": hit.kind, "reset": hit.reset, "after": hit.retry_after_secs, "text": hit.raw })
+    let now = live::now_unix();
+    let when = hit.retry_after_secs.map(|s| now + s).or_else(|| live::reset_time(hit.reset.as_deref()?, now, crate::scheduler::local_clock_now().offset_secs));
+    json!({ "engine": engine, "kind": hit.kind, "reset": hit.reset, "after": hit.retry_after_secs, "when": when, "text": hit.raw })
 }
 
 fn task(thread: &super::Thread, harness: &dyn Harness, brief: String) -> WorkerTask {
@@ -659,7 +793,9 @@ fn task(thread: &super::Thread, harness: &dyn Harness, brief: String) -> WorkerT
         native_search: harness.has_native_search(),
         ..WorkerTask::default()
     };
-    task.act_as_partner();
+    if !task.brief.is_empty() {
+        task.act_as_partner();
+    }
     task
 }
 
@@ -733,11 +869,23 @@ struct Gate {
 #[async_trait]
 impl PermissionGate for Gate {
     fn decide(&self, request: &PermissionRequest) -> Decision {
-        self.inner.decide(request)
+        let base = self.inner.decide(request);
+        // A file that came along while the agent was at work.
+        if base == Decision::Deny && request.kind == ToolKind::Read && !request.paths.is_empty() {
+            let given = self.threads.attached(&self.open);
+            if request.paths.iter().all(|p| p.canonicalize().is_ok_and(|p| given.iter().any(|dir| p.starts_with(dir)))) {
+                return Decision::Allow;
+            }
+        }
+        base
     }
 
     async fn decide_async(&self, request: &PermissionRequest) -> Decision {
-        let base = self.inner.decide(request);
+        self.answer(request).await.0
+    }
+
+    async fn answer(&self, request: &PermissionRequest) -> (Decision, Option<String>) {
+        let base = self.decide(request);
         let risky = matches!(request.kind, ToolKind::Execute | ToolKind::Fetch);
         // Without a sandbox a command is refused by the rules, and only a person can allow it.
         let ask = match self.mode {
@@ -746,29 +894,21 @@ impl PermissionGate for Gate {
             Mode::Free => base == Decision::Deny && request.kind == ToolKind::Execute && !self.inner.allows_shell(),
             Mode::Plan | Mode::Full => false,
         };
-        if !ask || self.open.trusted.load(Ordering::Acquire) {
-            return if ask { Decision::Allow } else { base };
+        if !ask {
+            return (base, None);
         }
-        let Ok(id) = random_hex(6) else { return Decision::Deny };
-        let (tx, rx) = oneshot::channel();
-        let view = json!({ "id": id, "tool": request.tool, "command": request.command, "url": request.url, "paths": request.paths, "at": rfc3339_now() });
-        self.open.asks.lock().unwrap().insert(id, Ask { view, answer: tx });
-        self.open.edit(|t| t.state = State::Asking);
-        self.threads.tell(&self.open);
-        if self.open.frames.receiver_count() == 0 {
-            self.open.call_over(&self.open.view(), "needs", request.command.as_deref().or(request.url.as_deref()));
+        if self.open.trusted.load(Ordering::Acquire) || self.threads.allowed(&self.open.view().project, request.command.as_deref()) {
+            return (Decision::Allow, None);
         }
-        // It waits as long as the person needs. Stopping the turn drops the question.
-        let yes = rx.await.unwrap_or(false);
-        if self.open.asks.lock().unwrap().is_empty() {
-            crate::phone_notes::feed().clear(self.open.tag());
-            self.open.edit(|t| {
-                if t.state == State::Asking {
-                    t.state = State::Working;
-                }
-            });
+        let about = format!("May I run this? {}", request.command.as_deref().or(request.url.as_deref()).unwrap_or(&request.tool));
+        let view = json!({ "tool": request.tool, "command": request.command, "url": request.url, "paths": request.paths });
+        match self.threads.ask(&self.open, view, &about).await {
+            Some(answer) if answer.yes => (Decision::Allow, None),
+            answer => (Decision::Deny, answer.and_then(|a| a.why).map(|w| w.trim().to_string()).filter(|w| !w.is_empty())),
         }
-        self.threads.tell(&self.open);
-        if yes { Decision::Allow } else { Decision::Deny }
+    }
+
+    async fn question(&self, questions: &[Question]) -> Option<Vec<live::Word>> {
+        self.threads.ask_all(&self.open, questions).await
     }
 }

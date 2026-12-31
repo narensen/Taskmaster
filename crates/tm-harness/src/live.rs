@@ -118,8 +118,8 @@ pub trait Live: Send + Sync {
 
     async fn models(&self) -> anyhow::Result<Vec<Model>>;
 
-    /// A new session that remembers only the first `turns` messages of the person. Returns its id, to resume by.
-    async fn fork(&self, turns: usize) -> anyhow::Result<String>;
+    /// A new session that remembers everything up to `mark`, an earlier [`crate::HarnessEvent::Mark`]. Returns its id, to resume by.
+    async fn fork(&self, mark: &str) -> anyhow::Result<String>;
 
     /// Limits of the account as the engine reports them, untranslated. `Null` when it does not.
     async fn limits(&self) -> anyhow::Result<Value>;

@@ -11430,7 +11430,7 @@ fn collect_events_full(
                         }
                     }
                     // Only a live line sends these, and a run never asks for one.
-                    HarnessEvent::Steps(_) | HarnessEvent::Context(_) | HarnessEvent::Compacted | HarnessEvent::Inside { .. } => {}
+                    HarnessEvent::Steps(_) | HarnessEvent::Context(_) | HarnessEvent::Compacted | HarnessEvent::Mark(_) | HarnessEvent::Inside { .. } => {}
                 }
             }
             if let HarnessEvent::Text { text: chunk } = event

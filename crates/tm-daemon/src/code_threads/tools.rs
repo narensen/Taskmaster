@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tm_harness::DictionaryAccess;
+use tm_harness::{DictionaryAccess, RateLimitReport};
 use tm_harness::providers::ProviderReport;
 use tokio::sync::oneshot;
 
@@ -39,6 +39,8 @@ pub fn owner(id: &str) -> String {
 pub struct Door {
     pub url: String,
     pub engines: Box<dyn Fn() -> BoxFuture<'static, Vec<ProviderReport>> + Send + Sync>,
+    /// Hears what an engine says is left of the account, for the page about usage.
+    pub limits: Box<dyn Fn(&str, &RateLimitReport) + Send + Sync>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
@@ -476,7 +478,7 @@ impl Open {
         let it = self.view();
         let log = self.log();
         let turn = json!(it.turns);
-        let entries: Vec<&Value> = log.entries.iter().rev().take_while(|e| e["turn"] == turn).collect();
+        let entries: Vec<&Value> = log.entries.iter().rev().take_while(|e| e["turn"] == turn).filter(|e| e["under"].is_null()).collect();
         // The words after the last step are its answer. Those before it were said along the way.
         let mut words: Vec<&str> = entries.iter().filter(|e| e["kind"] != "end").take_while(|e| e["kind"] != "tool").filter(|e| e["kind"] == "text").filter_map(|e| e["text"].as_str()).collect();
         if words.is_empty() {

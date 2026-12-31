@@ -13,7 +13,12 @@
 //! GET    /api/code/threads/{id}/log?before= older entries; /entries/{n} one of them, whole
 //! POST   /api/code/threads/{id}/say        {text, files, now}
 //! POST   /api/code/threads/{id}/stop
-//! POST   /api/code/threads/{id}/asks/{ask} {yes, all}
+//! POST   /api/code/threads/{id}/asks/{ask} {yes, all, always, why, said}
+//! POST   /api/code/threads/{id}/compact    make the engine's memory of it shorter
+//! POST   /api/code/threads/{id}/rewind     {turn, files}, or {undo}: take back a message and what came after it
+//! POST   /api/code/threads/{id}/split      {turn} go on from there in a second thread
+//! POST   /api/code/threads/{id}/later      {on} go on by itself when the limit is over
+//! GET    /api/code/engine?engine=&root=    what an engine can do there: commands, skills, models, limits
 //! DELETE /api/code/threads/{id}/queue/{at}
 //! GET    /api/code/threads/{id}/diff?turn=&path=
 //! POST   /api/code/threads/{id}/restore    {turn, undo}
@@ -37,7 +42,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use super::{ApiError, App, Reply, fail, ok};
-use crate::code_threads::{Change, Commit, New, Open, Said, Threads, files};
+use crate::code_threads::{Answer, Change, Commit, New, Open, Said, Threads, files};
 
 /// A picture or a log; a whole video is not for a coding agent.
 const ATTACH: usize = 12 * 1024 * 1024;
@@ -144,6 +149,26 @@ pub async fn drop_project(State(app): State<Arc<App>>, Query(body): Query<Folder
     ok(json!({ "ok": true }))
 }
 
+/// Only folders the person put here; asking about one is not a way to read the rest of the disk.
+fn known(app: &App, threads: &Threads, root: &PathBuf) -> Result<(), ApiError> {
+    if threads.projects().contains(root) || *root == app.project() || threads.all().iter().any(|t| t["cwd"] == json!(root)) {
+        return Ok(());
+    }
+    Err(fail(StatusCode::NOT_FOUND, "That folder is not one of your projects."))
+}
+
+#[derive(Deserialize)]
+pub struct Engine {
+    engine: String,
+    root: PathBuf,
+}
+
+pub async fn engine(State(app): State<Arc<App>>, Query(query): Query<Engine>) -> Reply {
+    let threads = threads(&app)?;
+    known(&app, &threads, &query.root)?;
+    ok(threads.catalog(&query.engine, &query.root).await.map_err(no)?)
+}
+
 #[derive(Deserialize)]
 pub struct Find {
     root: PathBuf,
@@ -155,11 +180,7 @@ pub struct Find {
 
 pub async fn find(State(app): State<Arc<App>>, Query(query): Query<Find>) -> Reply {
     let threads = threads(&app)?;
-    // Only folders the person put here; the search is not a way to read the rest of the disk.
-    let known = threads.projects().contains(&query.root) || query.root == app.project() || threads.all().iter().any(|t| t["cwd"] == json!(query.root));
-    if !known {
-        return Err(fail(StatusCode::NOT_FOUND, "That folder is not one of your projects."));
-    }
+    known(&app, &threads, &query.root)?;
     aside(move || {
         let began = std::time::Instant::now();
         let places = if query.about == Some(1) { threads.finder.locate(&query.root, &query.q, 10) } else { threads.finder.mention(&query.root, query.q.trim(), 14) };
@@ -240,7 +261,8 @@ pub async fn say(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json
         return Err(fail(StatusCode::BAD_REQUEST, "There is nothing to send."));
     }
     let open = one(&app, &id)?;
-    threads(&app)?.say(&id, Said { text: body.text, files: body.files, ..Default::default() }, body.now).map_err(no)?;
+    let (threads, said) = (threads(&app)?, Said { text: body.text, files: body.files, ..Default::default() });
+    if body.now { threads.say_now(&id, said).await } else { threads.say(&id, said, false) }.map_err(no)?;
     ok(json!({ "thread": open.shown() }))
 }
 
@@ -249,15 +271,49 @@ pub async fn stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> 
     ok(json!({ "ok": true }))
 }
 
+pub async fn compact(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    threads(&app)?.compact(&id).await.map_err(no)?;
+    ok(json!({ "ok": true }))
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub struct Answer {
-    yes: bool,
-    all: bool,
+pub struct Rewind {
+    turn: usize,
+    files: bool,
+    undo: bool,
+}
+
+pub async fn rewind(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Rewind>) -> Reply {
+    let threads = threads(&app)?;
+    if body.undo {
+        return ok(json!({ "kept": threads.unwind(&id).await.map_err(no)? }));
+    }
+    let (said, kept) = threads.rewind(&id, body.turn, body.files).await.map_err(no)?;
+    ok(json!({ "said": said, "kept": kept }))
+}
+
+#[derive(Deserialize)]
+pub struct Split {
+    turn: usize,
+}
+
+pub async fn split(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Split>) -> Reply {
+    ok(json!({ "thread": threads(&app)?.split(&id, body.turn).await.map_err(no)?.shown() }))
+}
+
+#[derive(Deserialize)]
+pub struct Later {
+    on: bool,
+}
+
+pub async fn later(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Later>) -> Reply {
+    threads(&app)?.later(&id, body.on).map_err(no)?;
+    ok(json!({ "ok": true }))
 }
 
 pub async fn answer(State(app): State<Arc<App>>, UrlPath((id, ask)): UrlPath<(String, String)>, Json(body): Json<Answer>) -> Reply {
-    if !one(&app, &id)?.answer(&ask, body.yes, body.all) {
+    if !threads(&app)?.reply(&id, &ask, body).map_err(no)? {
         return Err(fail(StatusCode::GONE, "That question is no longer open."));
     }
     ok(json!({ "ok": true }))

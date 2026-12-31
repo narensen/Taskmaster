@@ -8,8 +8,20 @@ use async_trait::async_trait;
 use tm_harness::{Decision, Freed, Harness, HarnessEvent, PermissionGate, PermissionRequest, RunSummary, Session, ToolKind, WorkerTask};
 use tokio::sync::mpsc;
 
+use std::sync::atomic::Ordering;
+
+use tm_harness::live::{Offers, Question, Step, StepState};
+
 use super::*;
 use crate::git;
+
+impl Open {
+    fn answer(&self, id: &str, yes: bool, all: bool) -> bool {
+        let Some(ask) = self.asks.lock().unwrap().remove(id) else { return false };
+        self.trusted.store(yes && all, std::sync::atomic::Ordering::Release);
+        ask.answer.send(Answer { yes, all, ..Default::default() }).is_ok()
+    }
+}
 
 #[derive(Clone, Default)]
 struct Script {
@@ -17,10 +29,74 @@ struct Script {
     sessions: Arc<AtomicUsize>,
     /// Sessions the provider has forgotten.
     lost: Arc<AtomicBool>,
+    /// Has a live line, and what came over it.
+    live: Arc<AtomicBool>,
+    line: Arc<Wire>,
+}
+
+/// The live line of the scripted engine.
+#[derive(Default)]
+struct Wire {
+    /// What was said in the middle of a turn, while one listens.
+    mid: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    halt: tokio::sync::Notify,
+    did: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl tm_harness::live::Live for Wire {
+    fn offers(&self) -> Offers {
+        Offers { steer: true, questions: true, approvals: true, compact: true, fork: true }
+    }
+    async fn steer(&self, text: String) -> anyhow::Result<()> {
+        self.mid.lock().unwrap().as_ref().context("no turn")?.send(text)?;
+        Ok(())
+    }
+    async fn interrupt(&self) -> anyhow::Result<()> {
+        self.halt.notify_one();
+        Ok(())
+    }
+    async fn compact(&self) -> anyhow::Result<()> {
+        self.did.lock().unwrap().push("compact".into());
+        Ok(())
+    }
+    async fn context(&self) -> anyhow::Result<ContextUse> {
+        Ok(ContextUse { used: 10, window: Some(100) })
+    }
+    async fn commands(&self) -> anyhow::Result<Vec<tm_harness::live::Command>> {
+        self.did.lock().unwrap().push("commands".into());
+        Ok(vec![tm_harness::live::Command { name: "review".into(), ..Default::default() }])
+    }
+    async fn models(&self) -> anyhow::Result<Vec<tm_harness::live::Model>> {
+        Ok(Vec::new())
+    }
+    async fn fork(&self, mark: &str) -> anyhow::Result<String> {
+        self.did.lock().unwrap().push(format!("fork {mark}"));
+        Ok(format!("fork-of-{mark}"))
+    }
+    async fn limits(&self) -> anyhow::Result<Value> {
+        Ok(Value::Null)
+    }
 }
 
 impl Script {
     async fn act(&self, brief: &str, cwd: &Path, gate: &Arc<dyn PermissionGate>, tx: &mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
+        if !self.live.load(Ordering::SeqCst) {
+            return self.steps(brief, cwd, gate, tx).await;
+        }
+        if brief.is_empty() {
+            return Ok(RunSummary { ok: true, ..Default::default() });
+        }
+        let _ = futures_util::FutureExt::now_or_never(self.line.halt.notified());
+        let done = tokio::select! {
+            done = self.steps(brief, cwd, gate, tx) => done?,
+            () = self.line.halt.notified() => return Ok(RunSummary { ok: false, ..Default::default() }),
+        };
+        tx.send(HarnessEvent::Mark(format!("m{}", self.heard.lock().unwrap().len()))).await?;
+        Ok(done)
+    }
+
+    async fn steps(&self, brief: &str, cwd: &Path, gate: &Arc<dyn PermissionGate>, tx: &mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
         self.heard.lock().unwrap().push(brief.to_string());
         for (i, line) in brief.lines().enumerate() {
             let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -55,6 +131,40 @@ impl Script {
                 "wait" => while !cwd.join(rest).exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 },
+                "listen" => {
+                    let (say, mut hear) = mpsc::unbounded_channel();
+                    *self.line.mid.lock().unwrap() = Some(say);
+                    let word = hear.recv().await.unwrap();
+                    self.line.mid.lock().unwrap().take();
+                    tx.send(HarnessEvent::Text { text: format!("heard {word}") }).await?;
+                }
+                "ask" => {
+                    let question = |id: &str, secret| Question { id: id.into(), text: rest.into(), secret, ..Default::default() };
+                    let said = gate.question(&[question("q", false), question("s", true)]).await;
+                    tx.send(HarnessEvent::Text { text: format!("{:?}", said.map(|all| all.into_iter().map(|s| s.words.join("+")).collect::<Vec<_>>())) }).await?;
+                }
+                "why" => {
+                    let ask = PermissionRequest { tool: "shell".into(), kind: ToolKind::Execute, paths: vec![], command: Some(rest.into()), url: None };
+                    let (yes, why) = gate.answer(&ask).await;
+                    tx.send(HarnessEvent::Text { text: format!("{yes:?} {why:?}\n") }).await?;
+                }
+                "read" => {
+                    let ask = PermissionRequest { tool: "read".into(), kind: ToolKind::Read, paths: vec![rest.into()], command: None, url: None };
+                    tx.send(HarnessEvent::Text { text: format!("{:?}\n", gate.decide(&ask)) }).await?;
+                }
+                "list" => {
+                    let steps = |done| vec![Step { text: rest.into(), state: if done { StepState::Done } else { StepState::Doing } }];
+                    tx.send(HarnessEvent::Steps(steps(false))).await?;
+                    tx.send(HarnessEvent::Steps(steps(true))).await?;
+                    tx.send(HarnessEvent::Context(ContextUse { used: 40, window: Some(100) })).await?;
+                }
+                "inside" => {
+                    tx.send(HarnessEvent::ToolCall { id: "sub".into(), name: "Task".into(), input: json!({}) }).await?;
+                    for event in [HarnessEvent::Text { text: "a sub".into() }, HarnessEvent::ToolCall { id: "sub1".into(), name: "Read".into(), input: json!({}) }, HarnessEvent::Steps(vec![])] {
+                        tx.send(HarnessEvent::Inside { under: "sub".into(), event: Box::new(event) }).await?;
+                        tx.send(HarnessEvent::Text { text: "main ".into() }).await?;
+                    }
+                }
                 "hang" => std::future::pending::<()>().await,
                 "limit" => anyhow::bail!("You've hit your usage limit. Your limit resets at 5pm."),
                 _ => {}
@@ -90,13 +200,20 @@ impl Harness for Script {
     fn sandboxed_shell(&self) -> bool {
         true
     }
+    fn has_live(&self) -> bool {
+        self.live.load(Ordering::SeqCst)
+    }
     async fn run(&self, task: WorkerTask, gate: Arc<dyn PermissionGate>, tx: mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
         self.run_kept(task, gate, tx).await.0
     }
     async fn run_kept(&self, task: WorkerTask, gate: Arc<dyn PermissionGate>, tx: mpsc::Sender<HarnessEvent>) -> (anyhow::Result<RunSummary>, Option<Box<dyn Session>>) {
         let id = format!("s{}", self.sessions.fetch_add(1, Ordering::SeqCst));
+        if let Some(line) = &task.live {
+            line.set(Some(self.line.clone()));
+        }
         let _ = tx.send(HarnessEvent::SessionStarted { session_id: id.clone() }).await;
-        let result = self.act(&task.framed_brief(), &task.cwd, &gate, &tx).await;
+        let brief = if task.live.is_some() && task.brief.is_empty() { String::new() } else { task.framed_brief() };
+        let result = self.act(&brief, &task.cwd, &gate, &tx).await;
         let kept = result.is_ok().then(|| Box::new(Warm(self.clone(), id, task.cwd, gate)) as Box<dyn Session>);
         (result, kept)
     }
@@ -104,7 +221,11 @@ impl Harness for Script {
         if self.lost.load(Ordering::SeqCst) {
             return (Err(anyhow::anyhow!("no conversation found with session id {id}")), None);
         }
-        let result = self.act(&format!("[resumed {id}] {prompt}"), &task.cwd, &gate, &tx).await;
+        if let Some(line) = &task.live {
+            line.set(Some(self.line.clone()));
+        }
+        let prompt = if task.live.is_some() && prompt.is_empty() { prompt } else { format!("[resumed {id}] {prompt}") };
+        let result = self.act(&prompt, &task.cwd, &gate, &tx).await;
         let kept = result.is_ok().then(|| Box::new(Warm(self.clone(), id.into(), task.cwd, gate)) as Box<dyn Session>);
         (result, kept)
     }
@@ -775,4 +896,244 @@ async fn a_late_password_comes_back_as_a_message_and_a_restart_says_so() {
     assert!(there.view().waits.is_empty());
     let log = std::fs::read_to_string(desk.dir.join("admin.log")).unwrap();
     assert!(!log.contains("good"), "{log}");
+}
+
+fn live_desk() -> Desk {
+    let desk = desk();
+    desk.script.live.store(true, Ordering::SeqCst);
+    desk
+}
+
+fn said(text: &str) -> Said {
+    Said { text: text.into(), ..Default::default() }
+}
+
+fn texts(open: &Open) -> Vec<String> {
+    open.log().entries.iter().filter(|e| e["kind"] == "text" && e["under"].is_null()).map(|e| e["text"].as_str().unwrap().trim().to_string()).collect()
+}
+
+#[tokio::test]
+async fn what_is_said_now_reaches_the_agent_while_it_works_or_comes_next() {
+    let desk = live_desk();
+    let open = desk.start(desk.about("say one\nlisten\nwait go")).await;
+    let id = open.view().id;
+    until("the agent to listen", || desk.script.line.mid.lock().unwrap().is_some()).await;
+    desk.threads.say_now(&id, said("use tabs")).await.unwrap();
+    until("the word", || texts(&open).iter().any(|t| t.contains("heard use tabs"))).await;
+    assert_eq!(open.view().turns, 1, "in the same turn");
+    let mid = open.log().entries.iter().find(|e| e["mid"] == true).cloned().unwrap();
+    assert_eq!((&mid["kind"], &mid["text"], mid["sent"].is_null()), (&json!("person"), &json!("use tabs"), true));
+
+    // Nobody listens now. It is not lost, not said twice, and the turn is not stopped for it.
+    desk.threads.say_now(&id, said("say next")).await.unwrap();
+    assert_eq!((open.view().queue.len(), open.view().turns), (1, 1));
+    std::fs::write(desk.dir.join("shop/go"), "").unwrap();
+    rest(&open).await;
+    assert_eq!((open.view().turns, open.view().state), (2, State::Idle));
+    assert_eq!(texts(&open).last().unwrap(), "next");
+    assert_eq!(open.said_in(1).text, "say one\nlisten\nwait go", "what came in between did not begin the turn");
+}
+
+#[tokio::test]
+async fn stop_keeps_a_live_session_and_the_next_message_goes_to_it() {
+    let desk = live_desk();
+    let open = desk.start(desk.about("say one\nhang")).await;
+    until("a word", || !texts(&open).is_empty()).await;
+    desk.threads.stop(&open.view().id).unwrap();
+    rest(&open).await;
+    assert_eq!(open.view().state, State::Stopped);
+    desk.say(&open, "say on", false);
+    rest(&open).await;
+    assert_eq!(desk.script.heard.lock().unwrap().last().unwrap(), "say on", "not resumed: it never went away");
+}
+
+#[tokio::test]
+async fn questions_are_answered_and_a_no_carries_its_reason() {
+    let desk = live_desk();
+    let open = desk.start(New { mode: Mode::Ask, ..desk.about("ask Which one?\nwhy rm x\nwhy ls\nwhy ls") }).await;
+    let id = open.view().id;
+    let ask = || open.shown()["asks"].as_array().unwrap().first().cloned();
+    let next = |command: &'static str| { let ask = &ask; async move { until(command, || ask().is_some_and(|a| a["command"] == command)).await; ask().unwrap()["id"].as_str().unwrap().to_string() } };
+    until("a question", || ask().is_some()).await;
+    assert_eq!(ask().unwrap()["questions"][0]["text"], "Which one?");
+    let word = |id: &str, words: &[&str]| tm_harness::live::Said { id: id.into(), words: words.iter().map(|w| w.to_string()).collect() };
+    let answer = Answer { said: Some(vec![word("q", &["red", "blue"]), word("s", &["hunter2"])]), ..Default::default() };
+    assert!(desk.threads.reply(&id, ask().unwrap()["id"].as_str().unwrap(), answer).unwrap());
+    let it = next("rm x").await;
+    desk.threads.reply(&id, &it, Answer { why: Some(" it is still used ".into()), ..Default::default() }).unwrap();
+    let it = next("ls").await;
+    desk.threads.reply(&id, &it, Answer { yes: true, always: true, ..Default::default() }).unwrap();
+    rest(&open).await;
+    let all = texts(&open).concat();
+    assert!(all.contains("red+blue") && all.contains("hunter2"), "the agent has both: {all}");
+    assert!(all.contains(r#"Deny Some("it is still used")"#) && all.matches("Allow None").count() == 2, "{all}");
+    let asked = open.log().entries.iter().find(|e| e["kind"] == "asked").cloned().unwrap();
+    assert_eq!(asked["questions"][0]["said"], json!(["red", "blue"]));
+    assert!(!asked.to_string().contains("hunter2"), "a secret is not kept");
+
+    // For good means in this project, after a restart too, and only this command.
+    let again = threads_of(&desk.dir, &desk.script);
+    let shop = desk.dir.join("shop");
+    assert!(again.allowed(&shop, Some("ls")) && !again.allowed(&shop, Some("ls; rm x")) && !again.allowed(&desk.dir, Some("ls")));
+}
+
+#[tokio::test]
+async fn a_stopped_question_is_not_answered_and_the_list_the_context_and_subagents_are_kept() {
+    let desk = live_desk();
+    let open = desk.start(desk.about("list Fix it\ninside x\nask Which?")).await;
+    until("a question", || !open.shown()["asks"].as_array().unwrap().is_empty()).await;
+    assert_eq!(open.view().context, Some(ContextUse { used: 40, window: Some(100) }));
+    assert_eq!(open.shown()["offers"]["steer"], true);
+    let entries = open.log().entries.clone();
+    let steps: Vec<&Value> = entries.iter().filter(|e| e["kind"] == "steps").collect();
+    assert_eq!((steps.len(), &steps[0]["steps"][0]["state"]), (1, &json!("done")), "one list, written anew");
+    assert_eq!(texts(&open), ["main main main"], "a subagent does not cut the agent's words");
+    let under: Vec<&str> = entries.iter().filter(|e| e["under"] == "sub").map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(under, ["text", "tool"]);
+    desk.threads.stop(&open.view().id).unwrap();
+    rest(&open).await;
+    assert!(!kinds(&open).contains(&"asked".to_string()));
+}
+
+#[tokio::test]
+async fn a_message_is_taken_back_with_what_the_agent_remembers_and_that_is_undone() {
+    let desk = live_desk();
+    let open = desk.start(desk.about("say one\nwrite a.txt two")).await;
+    rest(&open).await;
+    let id = open.view().id;
+    for text in ["say second\nwrite a.txt three", "say third"] {
+        desk.say(&open, text, false);
+        rest(&open).await;
+    }
+    let before = open.view().session.clone();
+    let (words, kept) = desk.threads.rewind(&id, 2, true).await.unwrap();
+    assert_eq!((words.text.as_str(), kept.len(), desk.file("a.txt").as_str()), ("say second\nwrite a.txt three", 0, "two"));
+    assert_eq!(open.view().session.unwrap().id, "fork-of-m1");
+    assert_eq!(open.view().cuts, [(2, 3)]);
+    assert!(desk.threads.rewind(&id, 3, false).await.is_err(), "it is gone already");
+
+    desk.threads.unwind(&id).await.unwrap();
+    assert_eq!((open.view().session, open.view().cuts.len(), desk.file("a.txt").as_str()), (before, 0, "three"));
+    desk.threads.rewind(&id, 2, true).await.unwrap();
+    desk.say(&open, "say other", false);
+    rest(&open).await;
+    assert_eq!(desk.script.heard.lock().unwrap().last().unwrap(), "[resumed fork-of-m1] say other");
+    assert!(desk.threads.unwind(&id).await.is_err(), "something was said since");
+    assert_eq!(open.view().turns, 4);
+
+    // An engine that cannot go back hears what still counts.
+    desk.script.live.store(false, Ordering::SeqCst);
+    open.kept.lock().await.take();
+    open.line.set(None);
+    desk.threads.rewind(&id, 4, false).await.unwrap();
+    desk.say(&open, "say last", false);
+    rest(&open).await;
+    let heard = desk.script.heard.lock().unwrap().last().unwrap().clone();
+    assert!(heard.contains("You: one") && !heard.contains("third") && !heard.contains("other"), "{heard}");
+}
+
+#[tokio::test]
+async fn a_thread_goes_on_in_a_second_one_and_each_can_be_deleted() {
+    let desk = live_desk();
+    let open = desk.start(New { own_branch: true, ..desk.about("say one\nwrite a.txt two") }).await;
+    rest(&open).await;
+    desk.say(&open, "say second", false);
+    rest(&open).await;
+    let new = desk.threads.split(&open.view().id, 1).await.unwrap();
+    let it = new.view();
+    assert_eq!((it.turns, it.session.unwrap().id.as_str(), &it.cwd), (1, "fork-of-m1", &open.view().cwd));
+    assert_eq!(kinds(&new), ["person", "text", "tool", "end", "split"]);
+    assert_eq!(super::diff(&new.view(), Some(1), None).files.len(), 1, "it knows what the first message changed");
+    desk.threads.say(&it.id, said("say apart"), false).unwrap();
+    rest(&new).await;
+    assert_eq!((new.view().turns, open.view().turns), (2, 2));
+    desk.threads.delete(&open.view().id, false).unwrap();
+    assert!(it.cwd.is_dir(), "the other one still works there");
+}
+
+#[tokio::test]
+async fn an_engine_that_rests_is_woken_to_compact_and_tells_what_it_offers_once() {
+    let desk = live_desk();
+    let open = desk.start(desk.about("say one")).await;
+    rest(&open).await;
+    open.kept.lock().await.take();
+    open.line.set(None);
+    desk.threads.compact(&open.view().id).await.unwrap();
+    assert_eq!((open.view().context.unwrap().used, open.view().state), (10, State::Idle));
+    assert_eq!(kinds(&open).last().unwrap(), "compacted");
+    assert_eq!(desk.script.heard.lock().unwrap().len(), 1, "nothing was said to the model for it");
+    let shop = desk.dir.join("shop");
+    for _ in 0..2 {
+        assert_eq!(desk.threads.catalog("script", &shop).await.unwrap()["commands"][0]["name"], "review");
+    }
+    assert_eq!(desk.script.line.did.lock().unwrap().iter().filter(|d| *d == "commands").count(), 1);
+    desk.say(&open, "/review the basket", false);
+    rest(&open).await;
+    assert_eq!(desk.script.heard.lock().unwrap().last().unwrap(), "/review the basket");
+}
+
+#[tokio::test]
+async fn a_command_can_come_first_and_the_rules_follow() {
+    let desk = live_desk();
+    let open = desk.start(desk.about("/review it")).await;
+    rest(&open).await;
+    desk.say(&open, "say more", false);
+    rest(&open).await;
+    let heard = desk.script.heard.lock().unwrap().clone();
+    assert_eq!(heard[0], "/review it");
+    assert!(heard[1].contains("together with a person") && heard[1].ends_with("say more"), "{}", heard[1]);
+    assert!(live::is_command("/plugin:do x") && !live::is_command("/home/me is full") && !live::is_command("/ 2") && !live::is_command("a /b"));
+}
+
+#[tokio::test]
+async fn a_file_given_while_it_works_may_be_read_and_no_other() {
+    let desk = live_desk();
+    let given = desk.threads.attach("note.txt", b"hi").unwrap();
+    let other = desk.threads.attach("other.txt", b"no").unwrap();
+    let open = desk.start(desk.about(&format!("listen\nread {}\nread {}", given.display(), other.display()))).await;
+    until("the agent to listen", || desk.script.line.mid.lock().unwrap().is_some()).await;
+    desk.threads.say_now(&open.view().id, Said { text: "look".into(), files: vec![given.display().to_string()], by: None }).await.unwrap();
+    rest(&open).await;
+    assert!(texts(&open).concat().contains("Allow\nDeny"), "{:?}", texts(&open));
+}
+
+#[tokio::test]
+async fn after_a_limit_it_goes_on_by_itself_when_the_person_wants_that() {
+    let desk = desk();
+    let open = desk.start(desk.about("limit")).await;
+    rest(&open).await;
+    let id = open.view().id;
+    let when = open.log().entries.last().unwrap()["limit"]["when"].as_u64().unwrap();
+    assert!(when > live::now_unix());
+    desk.threads.later(&id, true).unwrap();
+    assert_eq!(open.view().later, Some(when));
+    desk.threads.later(&id, false).unwrap();
+    assert_eq!(open.view().later, None);
+
+    // The time has come. The message never reached the engine, so it is the message that goes again.
+    open.edit(|t| t.later = Some(live::now_unix()));
+    desk.threads.wait_for(Arc::clone(&open));
+    until("a second try", || open.view().turns == 2).await;
+    rest(&open).await;
+    assert_eq!((open.said_in(2).text.as_str(), open.view().later), ("limit", None));
+}
+
+#[test]
+fn the_end_of_a_limit_is_read_only_when_it_is_clear() {
+    let at = |t: &str| crate::time::parse_rfc3339(t).unwrap();
+    let now = at("2026-12-31T15:00:00Z");
+    // An hour east of Greenwich it is 16:00.
+    let read = |words: &str| live::reset_time(words, now, 3600);
+    assert_eq!(read("6:30 PM"), Some(at("2026-12-31T17:30:00Z")));
+    assert_eq!(read("5pm (Europe/Berlin)"), Some(at("2026-12-31T16:00:00Z")));
+    assert_eq!(read("3 pm"), Some(at("2027-01-01T14:00:00Z")), "tomorrow");
+    assert_eq!(read("12am"), Some(at("2026-12-31T23:00:00Z")));
+    assert_eq!(read("18:30"), Some(at("2026-12-31T17:30:00Z")));
+    assert_eq!(read("Jan 4 at 5pm"), Some(at("2027-01-04T16:00:00Z")));
+    assert_eq!(read("Jan 4, 5:15pm"), Some(at("2027-01-04T16:15:00Z")));
+    assert_eq!(read("2027-01-01T00:00:00Z"), Some(at("2027-01-01T00:00:00Z")));
+    assert_eq!(read(&(now + 60).to_string()), Some(now + 60));
+    for unclear in ["", "soon", "Monday", "Jan 4", "25:00", "13pm", "2020-01-01T00:00:00Z", "in a while at 5"] {
+        assert_eq!(read(unclear), None, "{unclear}");
+    }
 }

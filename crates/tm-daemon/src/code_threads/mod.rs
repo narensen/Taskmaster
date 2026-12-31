@@ -16,6 +16,7 @@
 pub mod files;
 pub mod tools;
 pub mod find;
+mod live;
 mod share;
 mod turn;
 mod work;
@@ -27,12 +28,14 @@ mod work_tests;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tm_harness::RateLimitReport;
+use tm_harness::live::{ContextUse, Line};
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::api::HarnessFactory;
@@ -40,6 +43,7 @@ use crate::admin::Admin;
 use crate::secret::random_hex;
 use crate::time::rfc3339_now;
 
+pub use live::Answer;
 pub use work::{Commit, Diffed, commit, diff, merge, status, update};
 
 /// What a viewer gets when it opens a thread. Older entries are fetched when it scrolls up.
@@ -142,6 +146,15 @@ pub struct Thread {
     /// What an agent asked the person for and is not back yet. After a restart it is told that nobody answered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits: Vec<String>,
+    /// How full the engine's memory of this conversation is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUse>,
+    /// Turns the person took back, from the first to the last of each time. The agent does not know of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<(usize, usize)>,
+    /// When it goes on by itself after a limit, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<u64>,
     /// Counts every change, so that a late answer never replaces what is newer.
     #[serde(default)]
     pub rev: u64,
@@ -158,6 +171,9 @@ pub struct Resume {
     /// What it was allowed when it last heard from us.
     #[serde(default)]
     pub mode: Mode,
+    /// It has not heard the rules yet, because its first message was a command of the engine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
 }
 
 /// What a new thread needs to know.
@@ -211,7 +227,7 @@ pub fn home() -> Option<PathBuf> {
 
 struct Ask {
     view: Value,
-    answer: oneshot::Sender<bool>,
+    answer: oneshot::Sender<Answer>,
 }
 
 #[derive(Default)]
@@ -248,6 +264,16 @@ pub struct Open {
     behind: Mutex<Option<String>>,
     /// A provider session that is still running between two turns.
     kept: tokio::sync::Mutex<Option<turn::Kept>>,
+    /// The handle to that session, for engines that have one.
+    line: Line,
+    /// The person pressed Stop, and the engine was asked to end the turn by itself.
+    cut: AtomicBool,
+    /// The engine's name for the end of the last turn.
+    mark: Mutex<Option<String>>,
+    /// What the account has left, as the engine said last.
+    limits: Mutex<Option<RateLimitReport>>,
+    /// Something that is not a turn is going on.
+    doing: Mutex<Option<&'static str>>,
     /// What the thread's own agent shows to use Taskmaster's tools.
     pass: String,
     admin: Arc<Admin>,
@@ -270,6 +296,9 @@ pub struct Threads {
     projects: Mutex<Vec<PathBuf>>,
     pub finder: find::Finder,
     folders: share::Folders,
+    allowed: Mutex<live::Allowed>,
+    /// What engines offer in a project, and when they were asked.
+    catalogs: tokio::sync::Mutex<HashMap<(String, PathBuf), (std::time::Instant, Value)>>,
     door: std::sync::OnceLock<tools::Door>,
     pub admin: Arc<Admin>,
     /// Tell the agent where to look first. Off only to measure what it is worth.
@@ -382,17 +411,17 @@ impl Open {
         if !admin.is_empty() {
             view["admin"] = json!(admin);
         }
+        if let Some(live) = self.line.get() {
+            view["offers"] = json!(live.offers());
+        }
+        if let Some(limits) = &*self.limits.lock().unwrap() {
+            view["limits"] = json!(limits);
+        }
+        if let Some(doing) = &*self.doing.lock().unwrap() {
+            view["doing"] = json!(doing);
+        }
         view["asks"] = self.asks.lock().unwrap().values().map(|a| a.view.clone()).collect();
         view
-    }
-
-    /// Answer a question. `all` also says yes to the commands that follow in this turn.
-    pub fn answer(&self, id: &str, yes: bool, all: bool) -> bool {
-        let Some(ask) = self.asks.lock().unwrap().remove(id) else { return false };
-        if yes && all {
-            self.trusted.store(true, Ordering::Release);
-        }
-        ask.answer.send(yes).is_ok()
     }
 }
 
@@ -506,9 +535,12 @@ impl Threads {
             open.insert(one.view().id, one);
         }
         let projects = std::fs::read(root.join("projects.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let me = Arc::new(Self { root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), door: Default::default(), admin, hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
+        let allowed = Mutex::new(live::Allowed::read(&root));
+        let me = Arc::new(Self { allowed, catalogs: Default::default(), root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), door: Default::default(), admin, hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
         me.follow_admin();
         let waiting: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| !t.view().waits.is_empty()).cloned().collect();
+        let later: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| t.view().later.is_some()).cloned().collect();
+        later.into_iter().for_each(|open| me.wait_for(open));
         // One after the other: each reads a repository.
         if !torn.is_empty() || !waiting.is_empty() {
             let me = Arc::clone(&me);
@@ -601,7 +633,7 @@ impl Threads {
             id: id.clone(), title, project, cwd, branch, base,
             engine: tm_harness::canonical_name(&new.engine).to_string(), model: new.model, effort: new.effort, mode: new.mode,
             state: State::Idle, turns: 0, queue: Vec::new(), session: None, pinned: false, done: false, unread: false,
-            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now, theirs: Vec::new(), parent: new.parent, taken: 0, waits: Vec::new(), rev: 0,
+            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now, theirs: Vec::new(), parent: new.parent, taken: 0, waits: Vec::new(), context: None, cuts: Vec::new(), later: None, rev: 0,
         };
         let open = Arc::new(Open::new(dir, thread, Arc::clone(&self.admin)));
         open.edit(|_| ());
@@ -614,6 +646,9 @@ impl Threads {
         if let Some(engine) = &change.engine {
             (self.harness)(engine)?;
         }
+        if change.engine.as_deref().is_some_and(|e| tm_harness::canonical_name(e) != open.view().engine) {
+            open.limits.lock().unwrap().take();
+        }
         open.edit(|t| {
             if let Some(title) = change.title.filter(|t| !t.trim().is_empty()) {
                 t.title = title.trim().chars().take(120).collect();
@@ -621,6 +656,8 @@ impl Threads {
             if let Some(engine) = change.engine {
                 let engine = tm_harness::canonical_name(&engine).to_string();
                 if engine != t.engine {
+                    t.context = None;
+                    t.later = None;
                     t.engine = engine;
                     t.model = None;
                     t.effort = None;
@@ -648,7 +685,9 @@ impl Threads {
         if std::mem::replace(&mut open.gear.lock().unwrap().busy, true) {
             bail!("stop it first");
         }
-        if let Err(err) = work::clear(&thread, sure) {
+        // A thread that was split off works in the same folder, which stays for it.
+        let shared = thread.branch.is_some() && self.open.lock().unwrap().values().any(|t| { let t = t.view(); t.id != thread.id && t.cwd == thread.cwd });
+        if let Err(err) = work::clear(&if shared { Thread { branch: None, ..thread.clone() } } else { thread }, sure) {
             open.gear.lock().unwrap().busy = false;
             return Err(err);
         }
@@ -794,6 +833,11 @@ impl Open {
             marks: Mutex::default(),
             behind: Mutex::default(),
             kept: tokio::sync::Mutex::new(None),
+            line: Line::default(),
+            cut: AtomicBool::new(false),
+            mark: Mutex::default(),
+            limits: Mutex::default(),
+            doing: Mutex::default(),
             pass: random_hex(24).unwrap_or_default(),
             admin,
             waiting: Mutex::default(),

@@ -5,7 +5,16 @@ export type Mode = "plan" | "ask" | "free" | "full";
 export type ThreadState = "idle" | "working" | "asking" | "failed" | "stopped";
 /** `by` is the thread whose agent said it; nobody when it was the person. */
 export interface Said { text: string; files?: string[]; by?: string }
-export interface Ask { id: string; tool: string; command?: string | null; url?: string | null; paths?: string[]; at: string }
+/** A question with choices. `free` lets one write something else, `secret` hides and forgets the answer. */
+export interface Question { id: string; title: string; text: string; choices: { label: string; about: string }[]; several: boolean; free: boolean; secret: boolean }
+export interface Answered { id: string; words: string[] }
+/** What an engine can do beside answering messages. A screen offers only what is true here. */
+export interface Offers { steer: boolean; questions: boolean; approvals: boolean; compact: boolean; fork: boolean }
+export interface Limits { window_5h_pct?: number; reset_5h?: string; window_7d_pct?: number; reset_7d?: string }
+export interface Command { name: string; about: string; hint: string; skill: boolean }
+export interface EngineModel { id: string; name: string; about: string; efforts: string[]; default_effort: string | null; standard: boolean }
+export interface Catalog { offers: Offers | null; commands: Command[]; models: EngineModel[] }
+export interface Ask { questions?: Question[]; id: string; tool: string; command?: string | null; url?: string | null; paths?: string[]; at: string }
 
 export interface CodeThread {
   id: string;
@@ -41,6 +50,17 @@ export interface CodeThread {
   theirs?: string[];
   /** The thread whose agent asked for this one. */
   parent?: string;
+  /** How full the engine's memory of the conversation is. */
+  context?: { used: number; window: number | null };
+  /** Turns the person took back, from the first to the last of each time. */
+  cuts?: [number, number][];
+  /** When it goes on by itself after a limit, in seconds since 1970. */
+  later?: number;
+  /** While the engine is there. */
+  offers?: Offers;
+  limits?: Limits;
+  /** Something that is not a message is going on. */
+  doing?: string;
   /** Counts every change of the thread. */
   rev: number;
 }
@@ -54,14 +74,22 @@ export interface Entry {
   n: number;
   at: string;
   turn: number;
-  kind: "person" | "text" | "thought" | "tool" | "places" | "end" | "restored" | "helper";
+  kind: "person" | "text" | "thought" | "tool" | "places" | "end" | "restored" | "helper" | "steps" | "asked" | "compacted" | "rewound" | "split" | "nothing";
+  /** The step whose subagent this comes from. */
+  under?: string;
+  /** Said while the agent worked. `sent` is false until it has it. */
+  mid?: boolean;
+  sent?: boolean;
+  steps?: { text: string; state: "waiting" | "doing" | "done" }[];
+  questions?: { title: string; text: string; said: string[] }[];
+  until?: number;
   text?: string;
   engine?: string;
   model?: string | null;
   used?: string;
   mode?: Mode;
   /** Names of attached files for a person's message, changed files for the end of a turn. */
-  files?: string[] | Touched[];
+  files?: string[] | Touched[] | boolean;
   id?: string;
   /** Of a person's message that another agent wrote: its thread, and what that was called. */
   by?: string;
@@ -80,7 +108,7 @@ export interface Entry {
   places?: Place[];
   secs?: number;
   tokens?: { input: number; output: number; cached: number };
-  limit?: { engine: string; kind: "quota" | "rate_limit" | "auth" | "balance"; reset: string | null; after: number | null; text: string };
+  limit?: { engine: string; kind: "quota" | "rate_limit" | "auth" | "balance"; reset: string | null; after: number | null; when?: number | null; text: string };
   state?: ThreadState;
   to?: number;
   undo?: boolean;
@@ -127,7 +155,13 @@ export const code = {
   entry: (id: string, n: number) => call<{ entry: Entry }>("GET", at(id, `/entries/${n}`)).then((r) => r.entry),
   say: (id: string, said: Said, now = false) => call<{ thread: CodeThread }>("POST", at(id, "/say"), { ...said, now }).then((r) => r.thread),
   stop: (id: string) => call<unknown>("POST", at(id, "/stop"), {}),
-  answer: (id: string, ask: string, yes: boolean, all: boolean) => call<unknown>("POST", at(id, `/asks/${enc(ask)}`), { yes, all }),
+  answer: (id: string, ask: string, answer: { yes?: boolean; all?: boolean; always?: boolean; why?: string; said?: Answered[] }) => call<unknown>("POST", at(id, `/asks/${enc(ask)}`), answer),
+  compact: (id: string) => call<unknown>("POST", at(id, "/compact"), {}, SLOW),
+  rewind: (id: string, turn: number, files: boolean) => call<{ said: Said; kept: string[] }>("POST", at(id, "/rewind"), { turn, files }, SLOW).then((r) => r.said),
+  unwind: (id: string) => call<unknown>("POST", at(id, "/rewind"), { undo: true }, SLOW),
+  split: (id: string, turn: number) => call<{ thread: CodeThread }>("POST", at(id, "/split"), { turn }, SLOW).then((r) => r.thread),
+  later: (id: string, on: boolean) => call<unknown>("POST", at(id, "/later"), { on }),
+  engine: (engine: string, root: string) => call<Catalog>("GET", `/api/code/engine?engine=${enc(engine)}&root=${enc(root)}`, undefined, 60_000),
   unqueue: (id: string, i: number) => call<{ said: Said }>("DELETE", at(id, `/queue/${i}`)).then((r) => r.said),
   diff: (id: string, turn: number | null, path?: string) => call<Diffed>("GET", at(id, `/diff?${new URLSearchParams({ ...(turn ? { turn: String(turn) } : {}), ...(path ? { path } : {}) })}`), undefined, SLOW),
   restore: (id: string, turn: number, undo: boolean) => call<{ kept: string[] }>("POST", at(id, "/restore"), { turn, undo }, SLOW).then((r) => r.kept),
@@ -151,8 +185,5 @@ export function streamUrl(id: string | null): string {
   return `${server()}${id ? at(id, "/stream") : "/api/code/events"}?${params}`;
 }
 
-/** Engines that start again for every turn and cannot stop to ask. */
-const NEVER_ASK = new Set(["claude", "codex"]);
 const TAKES_EFFORT = new Set(["claude", "codex", "grok", "openrouter"]);
-export const canAsk = (engine: string) => !NEVER_ASK.has(engine);
 export const takesEffort = (engine: string) => TAKES_EFFORT.has(engine);

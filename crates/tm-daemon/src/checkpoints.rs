@@ -658,6 +658,18 @@ pub fn prune_from(repo: &Path, run: &str, from_turn: usize) {
     }
 }
 
+/// Give `to` the checkpoints `from` has up to `turns`. Refs only; the commits are shared.
+pub fn copy_run(repo: &Path, from: &str, to: &str, turns: usize) -> anyhow::Result<()> {
+    for turn in 1..=turns {
+        for name in [turn_ref, after_ref] {
+            if let Ok(commit) = git::git_readonly(repo, &["rev-parse", "--verify", "--quiet", &name(from, turn)]) {
+                git::git(repo, &["update-ref", &name(to, turn), commit.trim()])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Delete all hidden checkpoint refs belonging to `run` (called when a run is removed).
 pub fn prune_run(repo: &Path, run: &str) {
     if !git::in_repo(repo) {

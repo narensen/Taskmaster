@@ -76,7 +76,7 @@ fn make_thread(id: &str, project: &Path, cwd: &Path, branch: Option<&str>, base:
         theirs: Vec::new(),
         parent: None,
         taken: 0,
-        waits: Vec::new(),
+        waits: Vec::new(), context: None, cuts: Vec::new(), later: None,
         rev: 0,
     }
 }

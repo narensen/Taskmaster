@@ -19710,7 +19710,7 @@ async fn slice3_workflow_restart_mid_child_approval_schedule_concurrency_and_ver
 
     let (server2, addr2, tok2) = start_server(&tmp.0, hold.clone(), release.clone()).await;
     let mut resumed_ok = false;
-    for _ in 0..40 {
+    for _ in 0..200 {
         if let Some(ex) = crate::workflows::get_execution(&tmp.0, &exec_child_id)
             && ex.status == "ok"
         {

@@ -138,9 +138,38 @@ pub struct ParsedFile {
     pub calls: Vec<RawCall>,
 }
 
+thread_local! {
+    static DEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Room for a syntax tree as deep as a whole file. Only what is used costs memory.
+const DEEP_STACK: usize = 512 << 20;
+
+/// Run `work` where walking a very deep syntax tree cannot end the process. The walks call themselves for each level,
+/// and one generated file with a long chain of `+` is thousands of levels deep, more than a server's threads can hold.
+/// Wrap a loop over many files in it, so that they share one thread.
+pub fn with_deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    if DEEP.get() {
+        return work();
+    }
+    let run = || {
+        DEEP.set(true);
+        work()
+    };
+    std::thread::scope(|scope| match std::thread::Builder::new().name("flow-parse".into()).stack_size(DEEP_STACK).spawn_scoped(scope, run) {
+        Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(err) => panic!("no thread to read source files with: {err}"),
+    })
+}
+
 /// Parse one source file into its `ParsedFile` representation.
 /// Returns `None` if the extension is not a recognized source language.
 pub fn parse_file(rel_path: &str, source: &str) -> Option<ParsedFile> {
+    detect_language(rel_path)?;
+    with_deep_stack(|| parse_here(rel_path, source))
+}
+
+fn parse_here(rel_path: &str, source: &str) -> Option<ParsedFile> {
     let lang = detect_language(rel_path)?;
     let path = normalize_rel_path(rel_path);
     let blob = git_blob_sha(source.as_bytes());
@@ -410,4 +439,26 @@ pub(crate) fn strip_python_string(raw: &str) -> Option<String> {
         s.strip_prefix('\'').and_then(|x| x.strip_suffix('\''))?
     };
     clean_doc_line(inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_very_deep_file_does_not_end_the_process() {
+        let sum = vec!["1"; 40_000].join(" + ");
+        let files = [("a.py", format!("def f():\n    return {sum}\n")), ("a.ts", format!("export function f() {{ return {sum}; }}\n")), ("a.rs", format!("pub fn f() -> u64 {{ {sum} }}\n"))];
+        // As little room as a server's worker has.
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                for (path, source) in files {
+                    assert!(parse_file(path, &source).unwrap().nodes.iter().any(|n| n.name == "f"), "{path}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

@@ -54,16 +54,20 @@ impl Finder {
         let mut index = index.lock().unwrap();
         let mut changed = index.nodes.is_empty();
         let mut seen = HashSet::new();
-        for rel in tm_flow::discover_source_files(root) {
-            let Ok(meta) = std::fs::metadata(root.join(&rel)) else { continue };
-            let stamp = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
-            if index.files.get(&rel).is_none_or(|(old, _)| *old != stamp) {
-                let nodes = std::fs::read_to_string(root.join(&rel)).ok().and_then(|text| tm_flow::parse::parse_file(&rel, &text)).map(|f| f.nodes).unwrap_or_default();
-                index.files.insert(rel.clone(), (stamp, nodes));
-                changed = true;
+        // One thread with room for deep syntax trees, for all files that changed.
+        let index_ref = &mut *index;
+        tm_flow::parse::with_deep_stack(|| {
+            for rel in tm_flow::discover_source_files(root) {
+                let Ok(meta) = std::fs::metadata(root.join(&rel)) else { continue };
+                let stamp = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
+                if index_ref.files.get(&rel).is_none_or(|(old, _)| *old != stamp) {
+                    let nodes = std::fs::read_to_string(root.join(&rel)).ok().and_then(|text| tm_flow::parse::parse_file(&rel, &text)).map(|f| f.nodes).unwrap_or_default();
+                    index_ref.files.insert(rel.clone(), (stamp, nodes));
+                    changed = true;
+                }
+                seen.insert(rel);
             }
-            seen.insert(rel);
-        }
+        });
         if index.files.len() != seen.len() {
             index.files.retain(|path, _| seen.contains(path));
             changed = true;

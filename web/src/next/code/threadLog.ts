@@ -119,6 +119,7 @@ export type StepKind = "run" | "edit" | "read" | "find" | "web" | "other";
 
 const first = (input: Entry["input"], keys: string[]): string => {
   if (typeof input === "string") return input;
+  if (Array.isArray(input)) return first(input[0] as Entry["input"], keys);
   for (const key of keys) {
     const value = input?.[key];
     if (typeof value === "string" && value.trim()) return value;
@@ -132,8 +133,9 @@ export function step(entry: Pick<Entry, "name" | "input" | "diff">, cwd: string)
   const name = (entry.name ?? "").toLowerCase();
   const input = entry.input;
   const near = (path: string) => (path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path);
-  const path = near(first(input, ["file_path", "path", "filePath", "absolute_path", "AbsolutePath", "TargetFile", "file", "notebook_path"]));
-  const command = first(input, ["command", "cmd", "CommandLine", "script"]);
+  const path = near(first(input, ["file_path", "path", "Path", "filePath", "absolute_path", "AbsolutePath", "TargetFile", "target_file", "file", "notebook_path"]));
+  // An engine that sends one bare string sends a command only to its shell.
+  const command = typeof input === "string" && !/shell|bash|exec|command|run|terminal/.test(name) ? "" : first(input, ["command", "cmd", "CommandLine", "script"]);
   const query = first(input, ["pattern", "query", "Query", "regex", "q"]);
   const url = first(input, ["url", "Url", "uri"]);
   if (command) return { kind: "run", verb: "Ran", what: command.replace(/^(?:\/bin\/)?(?:ba|z)?sh -l?c (['"]?)([\s\S]*)\1$/, "$2") };

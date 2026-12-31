@@ -42,6 +42,9 @@ test("steps of different engines read alike", () => {
   assert.equal(of("Bash", { command: "npm test" }), "Ran npm test");
   assert.equal(of("shell", { command: ["ls", "-l"] }), "Ran ls -l");
   assert.equal(of("shell", { command: "/bin/bash -lc 'npm test'" }), "Ran npm test");
+  assert.equal(of("shell", "/bin/bash -lc 'python3 t.py'"), "Ran python3 t.py");
+  assert.equal(of("edit", [{ kind: "update", path: "/p/a.ts" }]), "Edited a.ts");
+  assert.equal(of("read_file", { target_file: "/p/a.ts" }), "Read a.ts");
   assert.equal(of("Read", { file_path: "/p/src/a.ts" }), "Read src/a.ts");
   assert.equal(of("str_replace", { path: "/p/a.ts" }), "Edited a.ts");
   assert.equal(of("Grep", { pattern: "foo", path: "/p" }), "Looked for foo");

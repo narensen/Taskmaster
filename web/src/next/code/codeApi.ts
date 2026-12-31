@@ -49,7 +49,7 @@ export interface Entry {
   files?: string[] | Touched[];
   id?: string;
   name?: string;
-  input?: Record<string, unknown> | string | null;
+  input?: Record<string, unknown> | unknown[] | string | null;
   /** Unset while it runs. */
   ok?: boolean;
   refused?: boolean;

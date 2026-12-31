@@ -94,6 +94,14 @@ function Steps({ thread, entries, live }: { thread: CodeThread; entries: Entry[]
   );
 }
 
+/** All of them, and how many cost next to nothing because the provider had read them before. */
+function tokenWords(t: Entry["tokens"]): string | null {
+  const all = t ? t.input + t.output + t.cached : 0;
+  if (!t || !all) return null;
+  const known = Math.round((t.cached / all) * 100);
+  return `${shortCount(all)} tokens${known >= 10 ? `, ${known}% from cache` : ""}`;
+}
+
 /** One clock, only while this thread works. */
 function LiveFoot({ since }: { since: string }) {
   const [now, setNow] = useState(Date.now);
@@ -189,12 +197,12 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
       )}
       {end?.text && !end.limit && (
         <p className="tm-code-stopped" data-bad={end.state === "failed" || undefined}>
-          {end.text} {last && person && <button type="button" className="tm-btn-text" onClick={() => does.again(turn)}><RotateCcw size={12} aria-hidden /> Try again</button>}
+          {/closed its output/.test(end.text) ? `${providerName(person?.engine ?? thread.engine)} stopped before it could answer. Start it once in a terminal to see why.` : end.text} {last && person && <button type="button" className="tm-btn-text" onClick={() => does.again(turn)}><RotateCcw size={12} aria-hidden /> Try again</button>}
         </p>
       )}
       {end && (
         <footer className="tm-code-foot tm-tabular">
-          <span>{[formatElapsed(secs), end.tokens && end.tokens.input + end.tokens.output > 0 ? `${shortCount(end.tokens.input + end.tokens.output)} tokens` : null, used ?? (person?.engine && person.engine !== thread.engine ? providerName(person.engine) : null)].filter(Boolean).join(" · ")}</span>
+          <span>{[formatElapsed(secs), tokenWords(end.tokens), used ?? (person?.engine && person.engine !== thread.engine ? providerName(person.engine) : null)].filter(Boolean).join(" · ")}</span>
           {last && person?.mode === "plan" && !went && answer.length > 0 && <button type="button" className="tm-btn-accent" onClick={does.build} data-testid="code-build"><Sparkle size={13} aria-hidden /> Build it</button>}
           {files.length > 0 && <button type="button" className="tm-btn-text tm-code-back" onClick={() => does.back(turn.turn, false)}><RotateCcw size={12} aria-hidden /> Go back to before this</button>}
         </footer>

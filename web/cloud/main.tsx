@@ -16,7 +16,9 @@ import { embeddedClient, host, native, type Gift } from "./embedded";
 import { Face, lookOf, type Portrait } from "./Face";
 import { morph, touch } from "./feel";
 import { Home, NewBot, latestOf } from "./Home";
-import { HistoryPic, InboxPic, RoutinesPic } from "./Icons";
+import { CodeHome, CodeRoom, NewThread } from "./Code";
+import { codeOf, hasCode, needs, useCodeList } from "./code";
+import { CodePic, HistoryPic, InboxPic, RoutinesPic } from "./Icons";
 import { useBack } from "./layers";
 import { History, Inbox, Routines } from "./Lists";
 import { keep, keepChats, lastChats, recall, useEnded, useQueue, useUnread } from "./kept";
@@ -33,8 +35,8 @@ import "../src/next/styles/tokens.css";
 import "../src/next/ui/ui.css";
 import "./style.css";
 
-const tabs = ["Bots", "Inbox", "History", "Routines"] as const;
-type Tab = (typeof tabs)[number];
+type Tab = "Bots" | "Code" | "Inbox" | "History" | "Routines";
+const tabs: readonly Tab[] = hasCode ? ["Bots", "Code", "Inbox", "History", "Routines"] : ["Bots", "Inbox", "History", "Routines"];
 type Snapshot = Awaited<ReturnType<TaskmasterClient["cloudWorkspace"]>> & { route?: "direct" | "cloud"; way?: "straight" | "relay"; /** From the last visit. The computer has not answered yet. */ old?: boolean };
 const message = (e: unknown) => (e instanceof Error ? e.message : "Connection failed.");
 
@@ -160,7 +162,12 @@ function knownBots(id: string): Portrait[] {
 function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }) {
   const [client] = useState(() => host ? embeddedClient() : clientFor(profile));
   const bootOpen = host?.open && typeof host.open.bot === "string" && host.open.bot ? host.open : fromNotice;
-  const [tab, setTab] = useState<Tab>(() => bootOpen ? "Bots" : callback ? "Inbox" : "Bots");
+  const bootCode = hasCode ? host?.open?.code : undefined;
+  const [tab, setTab] = useState<Tab>(() => bootCode ? "Code" : bootOpen ? "Bots" : callback ? "Inbox" : "Bots");
+  const codeCalls = useMemo(() => codeOf(client), [client]);
+  /** The coding thread that is open. */
+  const [codeId, setCodeId] = useState(bootCode);
+  const [codeNew, setCodeNew] = useState(false);
 
   const [loginMessage, setLoginMessage] = useState(callback?.error || "");
   const [signingIn, setSigningIn] = useState(Boolean(callback?.reply));
@@ -392,6 +399,8 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
     else if (snap?.bots) keep(KNOWN + profile.id, snap.bots.map(({ id, name, tagline, avatar, model_3d, colors }) => ({ id, name, tagline, avatar, model_3d, colors })));
   }, [snap?.bots, profile.id, revoked]);
   useFacesOnPhone(bots);
+  const code = useCodeList(codeCalls, !revoked, tab === "Code");
+  const codeWaits = code.list?.threads.filter(needs).length ?? 0;
   // The last chats, to read while the computer is away. Written when they change, at most every 5 s.
   const latestSnap = useRef(snap);
   latestSnap.current = snap;
@@ -443,6 +452,9 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
   const closeChat = () => { if (chat) morph(chat.bot, () => setChat(undefined)); };
   useBack(Boolean(chat) && tab === "Bots", closeChat);
   useBack(tab !== "Bots", () => setTab("Bots"));
+  const openCode = useCallback((id: string) => { touch("tick"); setTab("Code"); setCodeId(id); }, []);
+  const closeCode = useCallback(() => setCodeId(undefined), []);
+  const say = useCallback((words: string, bad = false) => { setNoticeError(bad); setNotice(words); }, []);
 
   // A screen comes from the side its place on the dock is on, and its rows a moment after each other.
   const tabWas = useRef(tab);
@@ -471,7 +483,13 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
   // Native screens (Computer, notifications) can open the owning bot at an
   // exact session without falling back to whichever task is newest.
   useEffect(() => {
-    const open = (request: { bot?: unknown; session?: unknown } | null | undefined) => {
+    const open = (request: { bot?: unknown; session?: unknown; code?: unknown } | null | undefined) => {
+      if (hasCode && typeof request?.code === "string" && request.code) {
+        setTab("Code");
+        setCodeId(request.code);
+        setNotice("");
+        return;
+      }
       if (!request || typeof request.bot !== "string" || !request.bot.trim()) return;
       setTab("Bots");
       setChat({ bot: request.bot, focus: (typeof request.session === "string" && request.session) || LATEST });
@@ -536,7 +554,8 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
         ". On the computer, open Devices → Cloud relay and choose Sync now.";
   }
 
-  const inChat = Boolean(chat) && tab === "Bots";
+  const inCode = Boolean(codeId) && tab === "Code" && !revoked;
+  const inChat = (Boolean(chat) && tab === "Bots") || inCode;
   const state = revoked || error ? "error" : shaky ? "stale" : snap?.online ? (snap.current ? "live" : "stale") : "off";
   const signIn = signingIn ? "Verifying access on your computer…"
     : verified ? "T3 Code connected and tools verified."
@@ -595,10 +614,12 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
           <Home bots={bots} latest={latest} unread={unread} queued={queuedBots} front={front} dark={dark} loading={!snap} pick={pick} open={openBot} talk={talk} create={() => setCreating(true)} />
         ))}
 
-        {tab !== "Bots" && (
+        {inCode && <CodeRoom key={codeId} id={codeId!} client={client} calls={codeCalls} list={code.list} back={closeCode} open={openCode} put={code.put} say={say} />}
+        {tab !== "Bots" && !inCode && (
           <section className="ph-paper ph-page" key={tab}>
-            <h1>{tab === "Inbox" ? <InboxPic size={36} /> : tab === "History" ? <HistoryPic size={36} /> : <RoutinesPic size={36} />}{tab}</h1>
-            {!snap && !error && <p className="cloud-empty">Connecting to {name}…</p>}
+            <h1>{tab === "Code" ? <CodePic size={36} /> : tab === "Inbox" ? <InboxPic size={36} /> : tab === "History" ? <HistoryPic size={36} /> : <RoutinesPic size={36} />}{tab}</h1>
+            {!snap && !error && tab !== "Code" && <p className="cloud-empty">Connecting to {name}…</p>}
+            {tab === "Code" && <CodeHome list={code.list} problem={code.problem} open={openCode} create={() => setCodeNew(true)} again={code.again} />}
             {snap && tab === "Inbox" && <Inbox needs={needsYou} approvals={approvals} face={portrait} open={openBot} act={act} client={client} online={online} busy={busy} t3={{ verified, words: signIn, connect: verified || t3 === "checking" || t3 === "unknown" || signingIn ? undefined : () => void connectT3() }} />}
             {snap && tab === "History" && (
               <History
@@ -611,12 +632,13 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
         )}
 
         {!inChat && (
-          <Dock tabs={tabs} tab={tab} go={(t) => { setTab(t); setChat(undefined); setNotice(""); }}>
+          <Dock tabs={tabs} tab={tab} go={(t) => { setTab(t); setChat(undefined); setCodeId(undefined); setNotice(""); }}>
             {(t) => (
               <>
                 <span className="cloud-nav-icon">
-                  {t === "Bots" ? <Face bot={portrait(front)} size={34} /> : t === "Inbox" ? <InboxPic /> : t === "History" ? <HistoryPic /> : <RoutinesPic />}
+                  {t === "Bots" ? <Face bot={portrait(front)} size={34} /> : t === "Code" ? <CodePic /> : t === "Inbox" ? <InboxPic /> : t === "History" ? <HistoryPic /> : <RoutinesPic />}
                   {t === "Inbox" && inboxCount > 0 && <b key={inboxCount} aria-label={inboxCount + " waiting"}>{inboxCount}</b>}
+                  {t === "Code" && codeWaits > 0 && <b key={codeWaits} aria-label={codeWaits + " waiting"}>{codeWaits}</b>}
                 </span>
                 {t}
               </>
@@ -636,6 +658,7 @@ function Workspace({ profile, dark }: { profile: MachineProfile; dark: boolean }
             ))}
           </Sheet>
         )}
+        {codeNew && code.list && <NewThread client={client} calls={codeCalls} list={code.list} close={() => setCodeNew(false)} started={(t) => { setCodeNew(false); code.put(t); openCode(t.id); }} say={say} />}
         {setup.state && !revoked && <Setup state={setup.state} bot={portrait(front)} close={setup.close} />}
         {creating && <NewBot client={client} online={online} close={() => setCreating(false)} created={(id) => { setCreating(false); refresh((n) => n + 1); openBot(id, ""); }} />}
       </main>

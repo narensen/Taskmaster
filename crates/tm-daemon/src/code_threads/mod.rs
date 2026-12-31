@@ -456,6 +456,13 @@ impl Open {
         json!({ "from": start, "entries": log.entries[start..end].iter().map(wire).collect::<Vec<_>>() })
     }
 
+    /// What there is from one entry on, for somebody who has the ones before. A phone asks again every two seconds.
+    pub fn page_from(&self, first: usize) -> Value {
+        let log = self.log();
+        let start = first.min(log.entries.len()).max(log.entries.len().saturating_sub(PAGE));
+        json!({ "from": start, "entries": log.entries[start..].iter().map(wire).collect::<Vec<_>>() })
+    }
+
     /// Everything there is now, and whatever comes after it, with nothing between the two.
     pub fn watch(&self) -> (String, broadcast::Receiver<Arc<str>>) {
         let thread = self.shown();

@@ -336,6 +336,7 @@ export function plainPreview(raw: string, maxLen = 96): string {
 
 export function waitKindLabel(kind?: string | null): string {
   if (kind === "t3_thread") return "T3 Code";
+  if (kind === "code_thread") return "Code";
   if (kind === "coding_run") return "Coding run";
   if (kind === "bot_job") return "Bot job";
   return kind?.trim() || "Task";

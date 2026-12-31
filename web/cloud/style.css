@@ -134,7 +134,7 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 .cloud-app:has(> .cloud-nav)::after { content: ""; position: absolute; z-index: 4; inset: auto 0 0; height: calc(var(--nav-h) + 24px); background: linear-gradient(transparent, var(--paper) 62%); pointer-events: none; transition: opacity 260ms linear; }
 .cloud-app:has(.ph-front[data-map])::after { opacity: 0; }
 .cloud-app:has(.ph-front[data-map]) .cloud-switch { background: color-mix(in srgb, var(--paper) 80%, transparent); }
-.cloud-drop { position: absolute; left: 5px; top: 5px; bottom: 5px; width: calc((100% - 10px) / 4); border-radius: 29px; background: var(--paper); box-shadow: 0 3px 10px -4px rgba(30, 14, 6, 0.35); will-change: transform; }
+.cloud-drop { position: absolute; left: 5px; top: 5px; bottom: 5px; width: calc((100% - 10px) / var(--tabs, 4)); border-radius: 29px; background: var(--paper); box-shadow: 0 3px 10px -4px rgba(30, 14, 6, 0.35); will-change: transform; }
 [data-theme="dark"] .cloud-nav { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 14px 28px -12px rgba(0, 0, 0, 0.7); }
 [data-theme="dark"] .cloud-drop { background: color-mix(in srgb, var(--bot-accent) 44%, var(--paper)); }
 [data-theme="dark"] .ph-road-line { stroke-opacity: 0.16; }
@@ -489,3 +489,70 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Code: the threads, and one of them. It has the look of a chat, with the work folded under each answer. */
+.cloud .pc-new { display: flex; margin: 2px var(--edge) 10px; }
+.cloud-section > small { margin-left: 8px; font-size: 13px; font-weight: 450; letter-spacing: 0; color: var(--muted); }
+.pc-row[data-mood="failed"] [data-status] { color: var(--ink-secondary); }
+.pc-row small > b { font-weight: 600; }
+.pc-logo { position: relative; display: grid; place-items: center; flex: none; width: 40px; height: 40px; border-radius: 14px; background: var(--softer); }
+.pc-logo > .ph-busy { position: absolute; right: -4px; bottom: -4px; width: 16px; height: 16px; background: var(--paper); }
+.pc-end { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex: none; font-size: 13px; color: var(--muted); }
+.pc-end time { display: flex; align-items: center; gap: 4px; }
+.pc-count { display: inline-flex; gap: 5px; flex: none; font-family: var(--font-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.pc-count > b { font-weight: 600; color: var(--diff-add-ink, #1c7a45); }
+.pc-count > i { font-style: normal; font-weight: 600; color: var(--diff-del-ink, #b3322a); }
+[data-theme="dark"] .pc-count > b { color: #7fd8a0; }
+[data-theme="dark"] .pc-count > i { color: #ff9d92; }
+.cloud .pc-changed { display: flex; align-items: center; gap: 6px; flex: none; min-height: 40px; padding: 0 12px; border-radius: 20px; background: var(--paper); }
+.pc-chat .cloud-msg-user > small { display: block; margin-top: 4px; font-size: 13px; color: var(--ink-secondary); }
+.pc-turn .cloud-msg-bot { gap: 12px; }
+.cloud :is(.pc-worked, .pc-report) { display: flex; align-items: center; gap: 6px; align-self: flex-start; min-height: 44px; margin: -8px 0 -8px -6px; padding: 0 10px 0 4px; border-radius: 14px; font-size: 14.5px; color: var(--muted); }
+.pc-worked > svg, .pc-file > svg { flex: none; transition: transform 200ms var(--ease-out); }
+.pc-worked[aria-expanded="true"] > svg, .pc-file[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.pc-steps { display: flex; flex-direction: column; gap: 2px; padding-left: 10px; border-left: 2px solid var(--rule); }
+.cloud .pc-step > button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 44px; padding: 4px; border-radius: 12px; text-align: left; font-size: 14.5px; color: var(--ink-secondary); opacity: 1; }
+.pc-step > button > svg { flex: none; color: var(--muted); }
+.pc-step > button > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-step b { font-weight: 550; color: var(--ink); }
+.pc-step em { flex: none; font-size: 13px; font-style: normal; color: var(--muted); }
+.pc-step[data-running] > button > svg { color: var(--bot-accent-ink); animation: ph-breathe 1.2s ease-in-out infinite; }
+:is(.pc-step, .pc-ask) > pre { max-height: 40vh; margin: 2px 0 8px; padding: 10px 12px; overflow: auto; overscroll-behavior: contain; border-radius: 14px; background: var(--softer); font-family: var(--font-mono); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pc-ask > pre { max-height: 26vh; background: var(--paper); }
+.pc-between .tm-md { font-size: 15px; }
+.pc-between { padding: 6px 4px; }
+.pc-thought { padding: 6px 4px; font-size: 14px; color: var(--muted); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.pc-now { font-size: 14.5px; font-weight: 550; }
+.pc-now small { margin-left: 8px; font-weight: 400; color: var(--muted); }
+.cloud .pc-helper { justify-content: flex-start; text-align: left; }
+.pc-helper small { margin-left: auto; padding-left: 10px; color: var(--muted); }
+.pc-files { display: flex; flex-direction: column; overflow: hidden; border-radius: 18px; background: var(--softer); }
+.cloud .pc-files > button { display: flex; align-items: center; gap: 10px; min-height: 46px; padding: 6px 14px; text-align: left; font-size: 14.5px; font-weight: 550; }
+.pc-files > button + button { border-top: 1px solid var(--rule); }
+.pc-files > button > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-stopped { font-size: 14.5px; color: var(--ink-secondary); }
+.pc-note { font-size: 14px; }
+.pc-from { align-self: flex-end; margin-bottom: -12px; font-size: 13px; color: var(--muted); }
+.pc-when { font-size: 12.5px; color: var(--muted); }
+.pc-queue { display: flex; flex-direction: column; gap: 10px; }
+.pc-queue li { display: flex; flex-direction: column; align-items: flex-end; opacity: 0.8; }
+.pc-queue small { display: flex; align-items: center; font-size: 13px; color: var(--muted); }
+.cloud .pc-choices .cloud-chip { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-basis: 100%; text-align: left; }
+.pc-choices .cloud-chip small { display: block; margin-top: 2px; font-size: 13px; font-weight: 400; color: var(--muted); }
+.pc-choices .cloud-chip[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--bot-accent-ink) !important; }
+.pc-ask-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.cloud .pc-file { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 54px; padding: 6px var(--edge); background: var(--paper); text-align: left; }
+.pc-file > span:first-of-type { flex: 1; min-width: 0; }
+.pc-file :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-file strong { font-weight: 600; }
+.pc-file small { font-size: 13px; color: var(--muted); direction: rtl; text-align: left; }
+.pc-patch { margin: 0 0 10px; overflow-x: auto; overscroll-behavior-x: contain; background: var(--softer); font-family: var(--font-mono); font-size: 12px; line-height: 1.6; }
+.pc-step .pc-patch { border-radius: 14px; }
+.pc-patch > div { width: max-content; min-width: 100%; padding-block: 6px; }
+.pc-patch > div > div { display: flex; }
+.pc-patch i { flex: none; width: 44px; padding-right: 10px; text-align: right; font-style: normal; color: var(--muted); user-select: none; }
+.pc-patch code { padding-right: 16px; font: inherit; white-space: pre; tab-size: 2; }
+.pc-patch [data-kind="add"] { background: color-mix(in srgb, #2fae78 17%, transparent); }
+.pc-patch [data-kind="del"] { background: color-mix(in srgb, #e5534b 16%, transparent); }
+.pc-patch [data-kind="gap"] { color: var(--muted); }
+@media (prefers-reduced-motion: reduce) { .pc-step[data-running] > button > svg { animation: none; } }

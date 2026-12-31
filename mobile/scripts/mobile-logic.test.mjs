@@ -1873,9 +1873,23 @@ test("a running turn's words arrive over the direct road, with resets, split fra
   sub.close();
 });
 
+test("code goes over the direct road only, and only to where code is", async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => { seen.push([init.method, url, init.headers.Authorization, init.body]); return new Response(JSON.stringify({ ok: 1 }), { status: 200 }); };
+  const direct = new TaskmasterClient({ id: "m", name: "PC", role: "laptop", tier: "direct", online: true, token: "t", activeEndpoint: "http://192.168.1.9:7077", directUrl: "http://192.168.1.9:7077" }, fetchImpl);
+  assert.deepEqual(await direct.code("PATCH", "/api/code/threads/a", { done: true }), { ok: 1 });
+  assert.deepEqual(seen, [["PATCH", "http://192.168.1.9:7077/api/code/threads/a", "Bearer t", '{"done":true}']]);
+  for (const path of ["/api/settings", "/api/codex", "/api/code/../settings", "/api/code/%2e%2e/settings", "http://x/api/code"]) await assert.rejects(direct.code("GET", path), /Unsupported/);
+  const cloud = new TaskmasterClient({ id: "m", name: "PC", role: "laptop", tier: "relay", online: true, supabaseUrl: "https://x.supabase.co", supabaseAnonKey: "k", supabaseMachineId: "m" }, fetchImpl);
+  await assert.rejects(cloud.code("GET", "/api/code"), /direct connection/);
+  assert.equal(seen.length, 1);
+});
+
 test("a notification's address names its chat", () => {
   assert.deepEqual(chatOf("/?bot=scout&turn=comp-1"), { bot: "scout", session: "comp-1" });
   assert.deepEqual(chatOf("/?bot=scout"), { bot: "scout", session: undefined });
+  assert.deepEqual(chatOf("/code/20270101-ab12"), { bot: "", code: "20270101-ab12" });
+  assert.equal(chatOf("/code/a/../b"), null);
   assert.equal(chatOf("/runs/r1"), null);
   assert.equal(chatOf(undefined), null);
 });

@@ -9,9 +9,10 @@ import { complain } from "./codeStore";
 import { Copy } from "./Copy";
 import { DiffLines } from "./DiffLines";
 import { HelperCard, Report, threadPath } from "./Helpers";
-import { Later, Plan, clockOf } from "./Live";
+import { LIMITS, resetWords } from "./limits";
+import { Later, Plan } from "./Live";
 import { isPicture, Pictures } from "./pictures";
-import { parts, shortCount, step, stretches, type StepKind, type Turn } from "./threadLog";
+import { byBot, parts, shortCount, step, stretches, type StepKind, type Turn } from "./threadLog";
 
 const ICONS: Record<StepKind, typeof FileText> = { run: SquareTerminal, edit: PencilLine, read: FileText, find: Search, web: Globe, other: Wrench };
 /** While it works, only this many of the newest steps stand there. A long turn may have hundreds. */
@@ -202,21 +203,6 @@ function Between({ entry }: { entry: Entry }) {
   );
 }
 
-const LIMITS = {
-  quota: (who: string) => `${who} has used up what your plan allows for now.`,
-  rate_limit: (who: string) => `${who} asked to slow down.`,
-  auth: (who: string) => `${who} needs you to sign in again.`,
-  balance: (who: string) => `${who} has no balance left.`,
-};
-
-function resetWords(limit: NonNullable<Entry["limit"]>, at: string): string {
-  if (limit.when) return `It is back ${clockOf(limit.when)}.`;
-  if (limit.reset) return `It is back ${/^\d/.test(limit.reset) ? "at " : ""}${limit.reset}.`;
-  if (!limit.after) return "";
-  const when = new Date(new Date(at).getTime() + limit.after * 1000);
-  return `It is back at ${when.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`;
-}
-
 const Files = memo(function Files({ files, onOpen }: { files: Touched[]; onOpen: (path?: string) => void }) {
   const added = files.reduce((n, f) => n + f.added, 0);
   const removed = files.reduce((n, f) => n + f.removed, 0);
@@ -289,10 +275,11 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does, fresh
     <article className="tm-code-turn" data-live={live || undefined} data-went={went ? end.state : undefined} data-turn={turn.turn} data-testid="code-turn">
       {freshAt === "top" && line}
       <i className="tm-code-knot" aria-hidden />
-      {told.filter((e) => e.by && e.by !== thread.parent).map((e) => <Report key={e.n} entry={e} />)}
-      {person && (!person.by || person.by === thread.parent) && (
+      {told.filter((e) => e.by && e.by !== thread.parent && !byBot(e.by)).map((e) => <Report key={e.n} entry={e} />)}
+      {person && (!person.by || person.by === thread.parent || byBot(person.by)) && (
         <div className="tm-code-said" data-by={person.by ? "" : undefined}>
-          {person.by && <button type="button" className="tm-btn-text" onClick={() => go(threadPath(person.by!))}>From “{person.from ?? "another thread"}”</button>}
+          {byBot(person.by) && <small>From {person.from ?? "a bot"}</small>}
+          {person.by && !byBot(person.by) && <button type="button" className="tm-btn-text" onClick={() => go(threadPath(person.by!))}>From “{person.from ?? "another thread"}”</button>}
           {person.text && <p>{person.text}</p>}
           {shots.length > 0 && <div className="tm-code-said-files"><Pictures shots={shots} /></div>}
           {others.length > 0 && <div className="tm-code-said-files">{others.map((f) => <span key={f} title={f}>{fileName(f)}</span>)}</div>}

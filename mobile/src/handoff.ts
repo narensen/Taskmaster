@@ -248,11 +248,15 @@ export interface SessionOpenRequest {
   bot: string;
   /** Left out for the bot's latest conversation. */
   session?: string;
+  /** A coding thread instead of a bot's chat. `bot` is empty then. */
+  code?: string;
   nonce: number;
 }
 
-/** The chat a notification is about, from the address it carries: `/?bot=scout&turn=comp-1`. */
-export function chatOf(path: unknown): { bot: string; session?: string } | null {
+/** The chat a notification is about, from the address it carries: `/?bot=scout&turn=comp-1`, or `/code/<thread>`. */
+export function chatOf(path: unknown): { bot: string; session?: string; code?: string } | null {
+  const thread = typeof path === "string" ? /^\/code\/([\w-]+)$/.exec(path)?.[1] : undefined;
+  if (thread) return { bot: "", code: thread };
   if (typeof path !== "string" || !path.startsWith("/?")) return null;
   const query = new Map(path.slice(2).split("&").map((part) => {
     const [key = "", value = ""] = part.split("=");

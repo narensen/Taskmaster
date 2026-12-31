@@ -387,7 +387,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   useEffect(() => onTint(pageShown ? pageTint.current : null), [pageShown, onTint]);
   useEffect(() => () => onTint(null), [onTint]);
   const clearPendingOpen = useCallback(() => setPendingOpen(null), []);
-  function openChat(chat: { bot: string; session?: string }) {
+  function openChat(chat: { bot: string; session?: string; code?: string }) {
     setMenu(false);
     setRunId(null);
     setAdvanced(undefined);

@@ -4,6 +4,7 @@ import { providerName } from "../../providers/logos";
 import { code, type CodeThread, type Entry } from "./codeApi";
 import { complain } from "./codeStore";
 import { shortCount } from "./threadLog";
+import { clock, clockOf } from "./limits";
 
 /** The agent's own list of what is to do. Folded, it says what it does now and how far it is. */
 export function Plan({ entry, live }: { entry: Entry; live: boolean }) {
@@ -41,9 +42,6 @@ export function Memory({ thread, can, onCompact }: { thread: CodeThread; can: bo
 }
 
 /** "at 6:30 PM", or "Friday at 6:30 PM" when that is not today. */
-const clock = (at: Date) => (at.toDateString() === new Date().toDateString() ? "" : `${at.toLocaleDateString([], { weekday: "long" })} `) + "at " + at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-export const clockOf = (secs: number) => clock(new Date(secs * 1000));
-
 /** Said once there is little left, before it runs out in the middle of something. */
 export function Left({ thread }: { thread: CodeThread }) {
   const [gone, setGone] = useState(false);

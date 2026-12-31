@@ -44,6 +44,7 @@ const methods = new Set([
   "toggleRoutine",
   "sendFile",
   "setAfk",
+  "code",
 ]);
 /** Settings of the phone itself, which the page shows. */
 const phoneItself: Record<string, (arg: unknown) => Promise<unknown>> = {
@@ -185,6 +186,7 @@ export const PhoneShell = React.memo(function PhoneShell({
   // Keep credentials in the native client. A token refresh must not remount chat.
   const hosts = JSON.stringify({
     nativeVoice: true,
+    code: true,
     forgets: true,
     updates: Boolean(getLocalVoiceNative()?.fetchedApp),
     faces: Boolean(getLocalVoiceNative()?.keepFace),

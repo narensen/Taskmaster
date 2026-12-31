@@ -91,3 +91,10 @@ export function ComputerPic({ size = 40, hue = 24, awake = true }: P & { hue?: n
     </Pic>
   );
 }
+export const CodePic = ({ size }: P) => (
+  <Pic size={size}>
+    <rect x="3.500" y="6" width="25" height="22" rx="6" fill="#25304f" /><rect x="3.500" y="5" width="25" height="21" rx="6" fill="#3f5189" />
+    <path d="M3.500 11a6 6 0 0 1 6-6h13a6 6 0 0 1 6 6H3.500Z" fill="#6c83c9" /><circle cx="8.500" cy="8.200" r="1.200" fill="#ff8a6b" /><circle cx="12.300" cy="8.200" r="1.200" fill="#ffd166" />
+    <path d="m9 15 3.300 3L9 21" stroke="#fff" strokeWidth="2.200" strokeLinecap="round" strokeLinejoin="round" /><path d="M15.500 21.200h6" stroke="#8ff0c0" strokeWidth="2.200" strokeLinecap="round" />
+  </Pic>
+);

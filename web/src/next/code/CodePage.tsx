@@ -31,7 +31,7 @@ import { PathMenu, placeIn } from "./PathMenu";
 import { Quote } from "./Quote";
 import { keepRead, readUpTo } from "./readUpTo";
 import { snooze, snoozeItems } from "./snooze";
-import { shortCount, type Turn } from "./threadLog";
+import { byBot, shortCount, type Turn } from "./threadLog";
 import { inOrder, putAway, ThreadList } from "./ThreadList";
 import { Count, Cut, fileName, TurnView, type TurnDoes } from "./TurnView";
 import "./code.css";
@@ -415,7 +415,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     again: (turn) => {
       const person = turn.entries.findLast((e) => e.kind === "person");
       // What a helper reported is in the engine's memory already.
-      if (person?.by) void send({ text: "Go on." }, false);
+      if (person?.by && !byBot(person.by)) void send({ text: "Go on." }, false);
       else if (person) void send({ text: person.text ?? "", files: (person.files as string[] | undefined) ?? [] }, false);
     },
     switchEngine: () => writer.current?.pickEngine(),
@@ -528,7 +528,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
               </div>
             )}{thread.queue.length > 0 && (
               <ol className="tm-code-queue" aria-label="Waiting messages">
-                {thread.queue.map((q, i) => q.by && q.by !== thread.parent ? <li key={`${i}${q.by}`}><span>{q.by === "taskmaster" ? "Taskmaster has the outcome" : `${all.find((t) => t.id === q.by)?.title ?? "A helper"} has reported`}</span><button type="button" className="tm-btn-text" onClick={() => void code.unqueue(id, i).catch((e) => complain(e, "It was already read."))}>Leave it out</button></li> : <li key={`${i}${q.text}`}><span>{q.text || (q.files ?? []).map(fileName).join(", ")}</span>{busy && steers && <button type="button" className="tm-btn-text" onClick={() => void code.unqueue(id, i).then((q) => send(q, true), (e) => complain(e, "It was already sent."))}>Tell it now</button>}{i > 0 && !thread.queue[i - 1]!.by && <button type="button" className="tm-icon-btn" aria-label={`Move up: ${q.text}`} data-tip="Before the one above" onClick={() => void code.arrange(id, i, i - 1, q.text).catch((e) => complain(e, "It was already sent."))}><ArrowUp size={13} aria-hidden /></button>}<button type="button" className="tm-btn-text" onClick={() => unqueue(i)}>Take back</button></li>)}
+                {thread.queue.map((q, i) => q.by && q.by !== thread.parent && !byBot(q.by) ? <li key={`${i}${q.by}`}><span>{q.by === "taskmaster" ? "Taskmaster has the outcome" : `${all.find((t) => t.id === q.by)?.title ?? "A helper"} has reported`}</span><button type="button" className="tm-btn-text" onClick={() => void code.unqueue(id, i).catch((e) => complain(e, "It was already read."))}>Leave it out</button></li> : <li key={`${i}${q.text}`}><span>{q.text || (q.files ?? []).map(fileName).join(", ")}</span>{busy && steers && <button type="button" className="tm-btn-text" onClick={() => void code.unqueue(id, i).then((q) => send(q, true), (e) => complain(e, "It was already sent."))}>Tell it now</button>}{i > 0 && !thread.queue[i - 1]!.by && <button type="button" className="tm-icon-btn" aria-label={`Move up: ${q.text}`} data-tip="Before the one above" onClick={() => void code.arrange(id, i, i - 1, q.text).catch((e) => complain(e, "It was already sent."))}><ArrowUp size={13} aria-hidden /></button>}<button type="button" className="tm-btn-text" onClick={() => unqueue(i)}>Take back</button></li>)}
                 {!busy && thread.queue[0]!.by ? <li className="is-do"><button type="button" className="tm-btn-text" onClick={() => void send({ text: "Go on." }, false)}>Go on with it</button></li> : !busy && <li className="is-do"><button type="button" className="tm-btn-text" onClick={() => void code.unqueue(id, 0).then((q) => send(q, false), (e) => complain(e, "It was already sent."))}>Send the first one</button></li>}
               </ol>
             )}</>} />

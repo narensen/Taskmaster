@@ -259,10 +259,16 @@ pub async fn delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Q
 #[serde(default)]
 pub struct Before {
     before: Option<usize>,
+    /// Only what is there from this entry on, with the thread as it is now.
+    after: Option<usize>,
 }
 
 pub async fn log(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(query): Query<Before>) -> Reply {
-    ok(one(&app, &id)?.page(query.before))
+    let open = one(&app, &id)?;
+    let Some(first) = query.after else { return ok(open.page(query.before)) };
+    let mut page = open.page_from(first);
+    page["thread"] = open.shown();
+    ok(page)
 }
 
 pub async fn entry(State(app): State<Arc<App>>, UrlPath((id, n)): UrlPath<(String, usize)>) -> Reply {

@@ -1,9 +1,9 @@
-import { useLayoutEffect, useRef, type PointerEvent, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type CSSProperties, type PointerEvent, type ReactNode } from "react";
 import { LIVELY, project, rubber, Speed, Spring } from "../src/next/motion/spring";
 import { calm, touch } from "./feel";
 
 /**
- * The four screens. The drop under the chosen one is a real thing: it can be held and slid along the dock, ticks in the
+ * The screens. The drop under the chosen one is a real thing: it can be held and slid along the dock, ticks in the
  * hand at every screen, stretches with its speed, and lands where a throw would take it.
  */
 export function Dock<T extends string>({ tabs, tab, go, children }: { tabs: readonly T[]; tab: T; go: (tab: T) => void; children: (tab: T) => ReactNode }) {
@@ -81,7 +81,7 @@ export function Dock<T extends string>({ tabs, tab, go, children }: { tabs: read
     if (to !== at) go(tabs[to]!);
   };
   return (
-    <nav ref={nav} className="cloud-nav" aria-label="Screens" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
+    <nav ref={nav} className="cloud-nav" aria-label="Screens" style={{ "--tabs": tabs.length } as CSSProperties} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
       <i ref={drop} className="cloud-drop" aria-hidden />
       {tabs.map((t) => (
         <button type="button" key={t} aria-current={t === tab ? "page" : undefined} onClick={() => { if (t !== tab) touch("tick"); go(t); }}>

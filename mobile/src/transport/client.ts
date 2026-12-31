@@ -146,7 +146,7 @@ export class TaskmasterClient {
       // Streams and host probes already own their abort signals.
       if (init?.signal) return fetchImpl(url, init);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), init?.method === "POST" ? 60000 : 15000);
+      const timer = setTimeout(() => controller.abort(), init?.method && init.method !== "GET" ? 60000 : 15000);
       try {
         return await fetchImpl(url, { ...init, signal: controller.signal });
       } catch (err) {
@@ -322,7 +322,7 @@ export class TaskmasterClient {
 
   private async directJson<T>(
     path: string,
-    init?: { method?: "GET" | "POST"; body?: unknown }
+    init?: { method?: "GET" | "POST" | "PATCH" | "DELETE"; body?: unknown }
   ): Promise<T> {
     const base = this.directBase();
     if (!base) throw new Error("Direct daemon endpoint is unavailable.");
@@ -343,6 +343,22 @@ export class TaskmasterClient {
       throw Object.assign(new DaemonError(String(parsed.error || `Request failed (${res.status})`)), { status: res.status });
     }
     return parsed as T;
+  }
+
+  /** Coding threads. What is in a person's code goes only over the direct road, never through the cloud. */
+  async code<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
+    if (!/^\/api\/code(?:[/?]|$)/.test(path) || /(?:^|\/|%2f)(?:\.|%2e){1,2}(?:\/|%2f|\?|$)/i.test(path) || !["GET", "POST", "PATCH", "DELETE"].includes(method)) throw new Error("Unsupported action");
+    if (!this.canDirect()) {
+      await this.reachRoad();
+      if (!this.canDirect()) this.findDirect();
+    }
+    if (!this.canDirect()) throw new Error("Code needs the direct connection to your computer. Open Devices on the computer and pair this phone again.");
+    try {
+      return await this.directJson<T>(path, { method, body });
+    } catch (err) {
+      if (!(err instanceof DaemonError) && this.canSupabase()) this.leaveDirect();
+      throw err;
+    }
   }
 
   startT3Login(origin: string) {

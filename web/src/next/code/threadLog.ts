@@ -138,6 +138,9 @@ export function parts(turn: Turn): { person?: Entry; told: Entry[]; helpers: Ent
   return { person, told, helpers, places, plan, steps: work.slice(0, cut), under, answer: work.slice(cut), end, back, notes };
 }
 
+/** A bot of Taskmaster wrote it, and not a thread. */
+export const byBot = (by?: string | null) => Boolean(by?.startsWith("bot:"));
+
 export type StepKind = "run" | "edit" | "read" | "find" | "web" | "other";
 
 const first = (input: Entry["input"], keys: string[]): string => {

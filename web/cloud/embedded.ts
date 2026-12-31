@@ -11,6 +11,8 @@ export interface OpenSessionRequest {
   bot: string;
   /** Left out for the bot's latest conversation. */
   session?: string;
+  /** A coding thread instead of a chat. */
+  code?: string;
   nonce?: number;
 }
 /** Words and files on their way to a bot. The files are on the computer already. */
@@ -30,6 +32,8 @@ declare global {
       reports?: boolean;
       /** The app came from Google Play, which has no calendar in it. */
       play?: boolean;
+      /** The app can carry Code. */
+      code?: boolean;
       active: string;
       hosts: Host[];
       /** Optional conversation to open at boot, exact session id preserved. */

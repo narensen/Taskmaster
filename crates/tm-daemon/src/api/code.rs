@@ -18,6 +18,7 @@
 //! GET    /api/code/threads/{id}/diff?turn=&path=
 //! POST   /api/code/threads/{id}/restore    {turn, undo}
 //! GET    /api/code/threads/{id}/git        POST /commit, /merge, /update, /pull-request
+//! GET    /api/code/threads/{id}/tree?path= one folder; /file?path= a text, POST {path, text, was}; /picture?path=
 //! POST   /api/code/attach                  {name, data} a file for the next message, base64
 //! ```
 
@@ -35,7 +36,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use super::{ApiError, App, Reply, fail, ok};
-use crate::code_threads::{Change, Commit, New, Open, Said, Threads};
+use crate::code_threads::{Change, Commit, New, Open, Said, Threads, files};
 
 /// A picture or a log; a whole video is not for a coding agent.
 const ATTACH: usize = 12 * 1024 * 1024;
@@ -308,18 +309,59 @@ pub struct Attached {
     path: PathBuf,
 }
 
-/// A picture somebody attached to a message, and nothing else of this computer.
-pub async fn attached(State(app): State<Arc<App>>, Query(ask): Query<Attached>) -> axum::response::Response {
+type Shown = anyhow::Result<(&'static str, Vec<u8>)>;
+
+async fn shown(f: impl FnOnce() -> Shown + Send + 'static) -> axum::response::Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
     use axum::response::IntoResponse;
-    let threads = match threads(&app) {
-        Ok(threads) => threads,
-        Err(err) => return err.into_response(),
-    };
-    match aside(move || threads.picture(&ask.path)).await {
-        // It never changes: every attached file has a folder with a name of its own.
-        Ok((kind, bytes)) => ([(axum::http::header::CONTENT_TYPE, kind), (axum::http::header::CACHE_CONTROL, "private, max-age=86400")], bytes).into_response(),
+    match aside(f).await {
+        Ok((kind, bytes)) => ([(CONTENT_TYPE, kind), (CACHE_CONTROL, "no-store")], bytes).into_response(),
         Err(err) => err.into_response(),
     }
+}
+
+/// A picture somebody attached to a message, and nothing else of this computer.
+pub async fn attached(State(app): State<Arc<App>>, Query(ask): Query<Attached>) -> axum::response::Response {
+    match threads(&app) {
+        Ok(threads) => shown(move || threads.picture(&ask.path)).await,
+        Err(err) => axum::response::IntoResponse::into_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Within {
+    #[serde(default)]
+    path: String,
+}
+
+pub async fn tree(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(at): Query<Within>) -> Reply {
+    let thread = one(&app, &id)?.view();
+    ok(json!(aside(move || files::list(&thread.cwd, &at.path)).await?))
+}
+
+pub async fn file(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(at): Query<Within>) -> Reply {
+    let thread = one(&app, &id)?.view();
+    ok(json!(aside(move || files::read(&thread.cwd, &at.path)).await?))
+}
+
+pub async fn picture(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(at): Query<Within>) -> axum::response::Response {
+    match one(&app, &id) {
+        Ok(open) => shown(move || files::picture(&open.view().cwd, &at.path)).await,
+        Err(err) => axum::response::IntoResponse::into_response(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Written {
+    path: String,
+    text: String,
+    /// What `file` said about it when it was read.
+    was: String,
+}
+
+pub async fn save_file(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Written>) -> Reply {
+    let (threads, thread) = (threads(&app)?, one(&app, &id)?.view());
+    ok(json!({ "mark": aside(move || threads.save_file(&thread, &body.path, &body.text, &body.was)).await? }))
 }
 
 type Many = std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>>;

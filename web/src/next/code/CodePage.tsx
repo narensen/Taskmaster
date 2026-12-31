@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { ArrowDown, ArrowLeft, FileDiff, Folder, GitBranch, MoreHorizontal, SquareTerminal, Target, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, FileDiff, Files as FilesIcon, Folder, GitBranch, MoreHorizontal, SquareTerminal, Target, X } from "lucide-react";
 import { MOD } from "../../desktop";
 import { openLinkedFile } from "../../fileLinks";
 import { typing } from "../../keys";
@@ -13,6 +13,7 @@ import { Changes } from "./Changes";
 import { code, type CodeThread, type Place, type Said } from "./codeApi";
 import { codeStore, complain, keepChoice, readChoice, useCode, type Choice } from "./codeStore";
 import { Compose, type Setting, type Writer } from "./Compose";
+import { Files } from "./Files";
 import { FindBar } from "./FindBar";
 import { Menu } from "./Menu";
 import { notesOf, placeOf, setNotes, useNotes, withNotes } from "./notes";
@@ -31,7 +32,7 @@ const places = new Map<string, { turn: string; off: number }>();
 /** Something lies over the page and takes the keys. */
 const covered = (at: EventTarget | null) => Boolean(document.querySelector("dialog[open], .tm-palette, .tm-menu-at, [role=listbox]")) || (at instanceof Element && Boolean(at.closest("[role=menu], [role=dialog]")));
 
-type Side = { show: "changes" | "terminal"; turn: number | null; path: string | null } | null;
+type Side = { show: "changes" | "terminal" | "files"; turn: number | null; path: string | null; line?: { n: number; at: number } | null } | null;
 interface Props { threadId: string | null; fresh: boolean; composerRef: React.RefObject<HTMLTextAreaElement | null>; onMobileBack: () => void }
 
 /** Coding with one agent at a time, in one project at a time. */
@@ -286,7 +287,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     if (title && title !== thread.title) void code.change(id, { title }).then((t) => codeStore.put(t), (e) => complain(e, "The name could not be saved."));
   };
   const leaveEnd = useCallback(() => follow.current?.release(), []);
-  const show = useCallback((what: "changes" | "terminal") => setSide((was) => (was?.show === what ? null : { show: what, turn: null, path: null })), []);
+  const show = useCallback((what: "changes" | "terminal" | "files") => setSide((was) => (was?.show === what ? null : { show: what, turn: null, path: null })), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "F2" && !covered(e.target)) { e.preventDefault(); return setNaming(name.current); }
@@ -296,7 +297,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
         const bar = document.querySelector<HTMLInputElement>(".tm-code-seekbar input");
         return bar ? bar.select() : setFinding(true);
       }
-      const what = { j: "terminal", e: "changes" }[e.key.toLowerCase()] as "terminal" | "changes" | undefined;
+      const what = { j: "terminal", e: "changes", p: "files" }[e.key.toLowerCase()] as "terminal" | "changes" | "files" | undefined;
       if (what) { e.preventDefault(); show(what); }
     };
     window.addEventListener("keydown", onKey);
@@ -337,13 +338,17 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     build: () => void change({ mode: "free" }).then(() => send({ text: "Build it as planned." }, false)),
   }), [id, send, change]);
 
+  const openHere = useCallback((path: string | null, line?: number) => setSide({ show: "files", turn: null, path, line: line ? { n: line, at: Date.now() } : null }), []);
   // The agent names files the way they are called inside the project.
   const openFile = (e: MouseEvent) => {
     const href = (e.target as Element).closest?.("a.tm-md-link")?.getAttribute("href");
     if (!href || /^(https?:|www\.|file:|[/~])/i.test(href)) return;
     e.preventDefault();
     e.stopPropagation();
-    openLinkedFile(`${thread.cwd}/${href.replace(/^\.\//, "")}`);
+    const [, path, line] = /^(.*?)(?:(?::|#L)(\d+).*)?$/.exec(decodeURIComponent(href.replace(/^\.\//, "")))!;
+    // Ctrl opens it in its own program.
+    if (e.ctrlKey || e.metaKey) return openLinkedFile(`${thread.cwd}/${path}`);
+    openHere(path!, line ? Number(line) : undefined);
   };
   const asks = thread.asks ?? [];
   const unqueue = (i: number) => void code.unqueue(id, i).then((said) => writer.current?.add(said.text, said.files), (e) => complain(e, "It was already sent."));
@@ -360,6 +365,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
           </div>
           <div className="tm-code-head-do">
             <button type="button" className="tm-code-tab" aria-pressed={side?.show === "changes"} onClick={() => show("changes")} data-tip="Changes" data-keys={`${MOD} E`} data-testid="code-show-changes"><FileDiff size={15} strokeWidth={1.8} aria-hidden /><span>Changes</span><Count added={thread.added} removed={thread.removed} /></button>
+            <button type="button" className="tm-code-tab" aria-pressed={side?.show === "files"} onClick={() => show("files")} data-tip="Files" data-keys={`${MOD} P`} data-testid="code-show-files"><FilesIcon size={15} strokeWidth={1.8} aria-hidden /><span>Files</span></button>
             <button type="button" className="tm-code-tab" aria-pressed={side?.show === "terminal"} onClick={() => show("terminal")} data-tip="Terminal" data-keys={`${MOD} J`} data-testid="code-show-terminal"><SquareTerminal size={15} strokeWidth={1.8} aria-hidden /><span>Terminal</span></button>
             <button type="button" className="tm-icon-btn" aria-label="More" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.right - 260, y: r.bottom + 6 }); }}><MoreHorizontal size={16} aria-hidden /></button>
           </div>
@@ -403,15 +409,17 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
         </div>
       </div>
       {side && (
-        <aside className="tm-code-side" ref={panel} style={width ? { width: `${width}px` } : undefined} aria-label={side.show === "changes" ? "Changes" : "Terminal"} data-testid="code-side">
+        <aside className="tm-code-side" ref={panel} style={width ? { width: `${width}px` } : undefined} aria-label={side.show === "changes" ? "Changes" : side.show === "files" ? "Files" : "Terminal"} data-testid="code-side">
           <Edge of={panel} width={width} onWidth={setWidth} />
+          {side.show === "files" ? <Files thread={thread} open={side.path === null ? null : { path: side.path, line: side.line ?? null }} onOpen={openHere} onClose={() => setSide(null)} /> : <>
           <header className="tm-page-head tm-code-side-head">
             <h3>{side.show === "changes" ? "Changes" : "Terminal"}</h3>
             <button type="button" className="tm-icon-btn" aria-label="Close" onClick={() => setSide(null)}><X size={16} aria-hidden /></button>
           </header>
           {side.show === "changes"
-            ? <Changes thread={thread} turn={side.turn} path={side.path} onTurn={(turn) => setSide({ show: "changes", turn, path: null })} onAsk={(text) => void send({ text }, false)} />
+            ? <Changes thread={thread} turn={side.turn} path={side.path} onTurn={(turn) => setSide({ show: "changes", turn, path: null })} onOpen={openHere} onAsk={(text) => void send({ text }, false)} />
             : <Suspense fallback={null}><Term threadId={id} /></Suspense>}
+          </>}
         </aside>
       )}
       {menu && <Menu at={menu} title={thread.title} onClose={() => setMenu(null)} items={[

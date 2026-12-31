@@ -3,7 +3,6 @@ import { ArrowDownToLine, Check, ChevronRight, Columns2, ExternalLink, GitCommit
 import { Select } from "../ui/Select";
 import { code, type CodeThread, type Diffed, type GitState } from "./codeApi";
 import { says } from "./codeStore";
-import { openLinkedFile } from "../../fileLinks";
 import { Copy } from "./Copy";
 import { DiffLines, type Look, type Noting } from "./DiffLines";
 import { setNotes, notesOf, useNotes, type Note } from "./notes";
@@ -19,12 +18,13 @@ const readLook = (): Look => {
 };
 const NO_NOTES: Note[] = [];
 
-export function Changes({ thread, turn, path, onTurn, onAsk }: {
+export function Changes({ thread, turn, path, onTurn, onOpen, onAsk }: {
   thread: CodeThread;
   /** One message's change, or `null` for all of them. */
   turn: number | null;
   path: string | null;
   onTurn: (turn: number | null) => void;
+  onOpen: (path: string) => void;
   onAsk: (text: string) => void;
 }) {
   const [diff, setDiff] = useState<Diffed | null>(null);
@@ -86,7 +86,7 @@ export function Changes({ thread, turn, path, onTurn, onAsk }: {
                 <span className="tm-mono" title={f.path}><b>{fileName(f.path)}</b> <small>{f.path.split("/").slice(0, -1).join("/")}</small></span>
                 <Count added={f.added} removed={f.removed} />
               </button>
-              <span className="tm-code-change-do"><Copy text={f.path} what="the path" /><button type="button" className="tm-icon-btn tm-code-copy" aria-label={`Open ${fileName(f.path)}`} data-tip="Open the file" onClick={() => openLinkedFile(`${thread.cwd}/${f.path}`)}><ExternalLink size={13} aria-hidden /></button></span>
+              <span className="tm-code-change-do"><Copy text={f.path} what="the path" /><button type="button" className="tm-icon-btn tm-code-copy" aria-label={`Open ${fileName(f.path)}`} data-tip="Open the file" onClick={() => onOpen(f.path)}><ExternalLink size={13} aria-hidden /></button></span>
               </div>
               {open && (patch ? <DiffLines path={f.path} patch={patch} noting={noting(f.path)} look={look} /> : <Rest id={thread.id} turn={turn} path={f.path} noting={noting(f.path)} look={look} />)}
             </section>

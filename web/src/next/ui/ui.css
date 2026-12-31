@@ -256,11 +256,11 @@ button.tm-select:focus-visible { outline: 2px solid var(--bot-accent-ink); outli
   overflow-wrap: anywhere;
 }
 /* Colours of code: in a chat, in a change and in a file. */
-.tm-md-code, .tm-code-diff {
+.tm-md-code, .tm-code-diff, .tm-src {
   --syn-foreground: var(--ink); --syn-token-keyword: #a3328f; --syn-token-constant: #1d5fa8; --syn-token-string: #28713e; --syn-token-string-expression: #28713e; --syn-token-comment: #746f66;
   --syn-token-function: #7a4a08; --syn-token-parameter: var(--ink); --syn-token-punctuation: var(--ink-secondary); --syn-token-link: #1d5fa8;
 }
-:root[data-theme="dark"] .tm-md-code, :root[data-theme="dark"] .tm-code-diff { --syn-token-keyword: #e79ad6; --syn-token-constant: #8dc0f5; --syn-token-string: #97d6a7; --syn-token-string-expression: #97d6a7; --syn-token-comment: #9e9a92; --syn-token-function: #efc27d; --syn-token-link: #8dc0f5; }
+:root[data-theme="dark"] .tm-md-code, :root[data-theme="dark"] .tm-code-diff, :root[data-theme="dark"] .tm-src { --syn-token-keyword: #e79ad6; --syn-token-constant: #8dc0f5; --syn-token-string: #97d6a7; --syn-token-string-expression: #97d6a7; --syn-token-comment: #9e9a92; --syn-token-function: #efc27d; --syn-token-link: #8dc0f5; }
 .tm-md-code {
   margin: 10px 0;
   border: 1px solid var(--rule);

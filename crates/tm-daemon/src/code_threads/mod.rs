@@ -13,6 +13,7 @@
 //! Costs: a word from the model is appended to one string and sent to the open viewers of that thread (usually
 //! one). The list of threads is sent only when a thread changes state, never per word.
 
+pub mod files;
 pub mod find;
 mod share;
 mod turn;
@@ -409,9 +410,29 @@ fn save(path: &Path, what: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A line without its Markdown: `[the basket](src/basket.ts)` is "the basket".
+fn plain(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find('[') {
+        let link = rest[at + 1..].split_once("](").and_then(|(name, after)| Some((name, after.split_once(')')?.1))).filter(|(name, _)| !name.is_empty() && !name.contains(['[', ']']));
+        let Some((name, after)) = link else {
+            out.push_str(&rest[..=at]);
+            rest = &rest[at + 1..];
+            continue;
+        };
+        out.push_str(&rest[..at]);
+        out.push_str(name);
+        rest = after;
+    }
+    out.push_str(rest);
+    out.replace(['`'], "").replace("**", "")
+}
+
 /// The first line of a request, short enough for a list.
 fn title_of(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("New thread").trim_start_matches(['#', '-', '*', ' ']);
+    let line = &plain(line);
     if line.chars().count() <= 64 {
         return line.to_string();
     }
@@ -631,22 +652,20 @@ impl Threads {
         Ok(url)
     }
 
+    /// Write a file the person changed by hand, and look at the project anew.
+    pub fn save_file(&self, thread: &Thread, path: &str, text: &str, was: &str) -> anyhow::Result<String> {
+        let mark = files::save(&thread.cwd, path, text, was)?;
+        self.finder.look_again(&thread.cwd);
+        Ok(mark)
+    }
+
     /// An attached picture, to look at again. Only pictures, and only from where attached files are kept.
     pub fn picture(&self, path: &Path) -> anyhow::Result<(&'static str, Vec<u8>)> {
         let path = path.canonicalize().context("the picture is gone")?;
         if !path.starts_with(self.root.join("attached").canonicalize()?) {
             bail!("that file was not attached here");
         }
-        let kind = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "avif" => "image/avif",
-            "bmp" => "image/bmp",
-            _ => bail!("that is not a picture"),
-        };
-        Ok((kind, std::fs::read(path)?))
+        files::shown(&path)
     }
 
     /// Keep a file the person attached, where the agent may read it.

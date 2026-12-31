@@ -74,6 +74,9 @@ export interface Entry {
   kept?: string[];
 }
 
+export interface TreeItem { name: string; dir: boolean; ignored: boolean }
+/** `text` is null when there is nothing to read, and `why` says it. `mark` is what a change is written over. */
+export interface FileRead { text: string | null; why: string | null; mark: string; size: number }
 export interface Project { path: string; name: string; git: boolean; branch: string | null }
 export interface Overview { projects: Project[]; threads: CodeThread[] }
 export interface Diffed { files: Touched[]; patch: string; cut: boolean; why: string | null }
@@ -115,6 +118,9 @@ export const code = {
   unqueue: (id: string, i: number) => call<{ said: Said }>("DELETE", at(id, `/queue/${i}`)).then((r) => r.said),
   diff: (id: string, turn: number | null, path?: string) => call<Diffed>("GET", at(id, `/diff?${new URLSearchParams({ ...(turn ? { turn: String(turn) } : {}), ...(path ? { path } : {}) })}`), undefined, SLOW),
   restore: (id: string, turn: number, undo: boolean) => call<{ kept: string[] }>("POST", at(id, "/restore"), { turn, undo }, SLOW).then((r) => r.kept),
+  tree: (id: string, path: string) => call<{ items: TreeItem[]; cut: boolean }>("GET", at(id, `/tree?path=${enc(path)}`)),
+  file: (id: string, path: string) => call<FileRead>("GET", at(id, `/file?path=${enc(path)}`)),
+  saveFile: (id: string, path: string, text: string, was: string) => call<{ mark: string }>("POST", at(id, "/file"), { path, text, was }).then((r) => r.mark),
   git: (id: string) => call<GitState>("GET", at(id, "/git")),
   commit: (id: string, message: string) => call<{ commit: string }>("POST", at(id, "/commit"), { message }, SLOW),
   merge: (id: string) => call<unknown>("POST", at(id, "/merge"), {}, SLOW),

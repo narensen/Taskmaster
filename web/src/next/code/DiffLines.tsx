@@ -89,7 +89,7 @@ export const DiffLines = memo(function DiffLines({ path, patch, noting, look = P
   );
 });
 
-function Writing({ lines, was = "", onDone }: { lines: number; was?: string; onDone: (text: string) => void }) {
+export function Writing({ lines, was = "", onDone }: { lines: number; was?: string; onDone: (text: string) => void }) {
   const [text, setText] = useState(was);
   return (
     <form className="tm-code-noting" onSubmit={(e) => { e.preventDefault(); onDone(text); }}>

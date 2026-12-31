@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { ArrowDown, ArrowLeft, FileDiff, Files as FilesIcon, Folder, GitBranch, MoreHorizontal, SquareTerminal, Target, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, CornerLeftUp, FileDiff, Files as FilesIcon, Folder, GitBranch, MoreHorizontal, SquareTerminal, Target, X } from "lucide-react";
 import { MOD } from "../../desktop";
 import { openLinkedFile } from "../../fileLinks";
 import { typing } from "../../keys";
@@ -8,6 +8,7 @@ import { still, travel } from "../motion/move";
 import { followEnd, type Follower } from "../room/follow";
 import { go } from "../store/router";
 import { store } from "../store/clientStore";
+import { AdminCard } from "../ui/AdminCard";
 import { Select } from "../ui/Select";
 import { Changes } from "./Changes";
 import { code, type CodeThread, type Place, type Said } from "./codeApi";
@@ -15,6 +16,7 @@ import { codeStore, complain, keepChoice, readChoice, useCode, type Choice } fro
 import { Compose, type Setting, type Writer } from "./Compose";
 import { Files } from "./Files";
 import { FindBar } from "./FindBar";
+import { AskCard, atWork } from "./Helpers";
 import { Menu } from "./Menu";
 import { notesOf, placeOf, setNotes, useNotes, withNotes } from "./notes";
 import { shortCount, type Turn } from "./threadLog";
@@ -203,7 +205,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
   total.current = (turns.at(-1)?.entries.at(-1)?.n ?? -1) + 1;
   const missed = from === null ? 0 : Math.max(0, total.current - from);
   const said = useMemo(() => {
-    const all = turns.flatMap((t) => t.entries.flatMap((e) => (e.kind === "person" && e.text ? [e.text] : []))).reverse();
+    const all = turns.flatMap((t) => t.entries.flatMap((e) => (e.kind === "person" && e.text && !e.by ? [e.text] : []))).reverse();
     return all.filter((s, i) => s !== all[i - 1]);
   }, [turns.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const id = thread.id;
@@ -331,8 +333,10 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     changes: (turn, path) => setSide({ show: "changes", turn, path: path ?? null }),
     back: (turn, undo) => void code.restore(id, turn, undo).catch((e) => complain(e, "The files could not be brought back.")),
     again: (turn) => {
-      const person = turn.entries.find((e) => e.kind === "person");
-      if (person) void send({ text: person.text ?? "", files: (person.files as string[] | undefined) ?? [] }, false);
+      const person = turn.entries.findLast((e) => e.kind === "person");
+      // What a helper reported is in the engine's memory already.
+      if (person?.by) void send({ text: "Go on." }, false);
+      else if (person) void send({ text: person.text ?? "", files: (person.files as string[] | undefined) ?? [] }, false);
     },
     switchEngine: () => writer.current?.pickEngine(),
     build: () => void change({ mode: "free" }).then(() => send({ text: "Build it as planned." }, false)),
@@ -351,6 +355,10 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     openHere(path!, line ? Number(line) : undefined);
   };
   const asks = thread.asks ?? [];
+  const all = useCode((s) => s.threads);
+  const helpers = useMemo(() => all.filter((t) => t.parent === id), [all, id]);
+  const working = helpers.filter(atWork).length;
+  const parent = thread.parent ? all.find((t) => t.id === thread.parent) : undefined;
   const unqueue = (i: number) => void code.unqueue(id, i).then((said) => writer.current?.add(said.text, said.files), (e) => complain(e, "It was already sent."));
   return (
     <>
@@ -361,7 +369,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
             {naming === null ? <h2 title={thread.title} onDoubleClick={() => setNaming(thread.title)}>{thread.title}</h2>
               : <input className="tm-code-name" aria-label="Name of this thread" value={naming} autoFocus onFocus={(e) => e.target.select()} onChange={(e) => setNaming(e.target.value)} onBlur={rename}
                 onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { e.stopPropagation(); setNaming(null); } }} />}
-            <p className="tm-tabular">{thread.branch ? <GitBranch size={12} aria-hidden /> : <Folder size={12} aria-hidden />}<span className="tm-mono">{thread.branch ?? fileName(thread.project)}</span>{thread.tokens > 0 && <span>{shortCount(thread.tokens)} tokens</span>}</p>
+            <p className="tm-tabular">{parent && <button type="button" className="tm-btn-text" onClick={() => go(pathOf(parent.id))}><CornerLeftUp size={12} aria-hidden /> {parent.title}</button>}{thread.branch ? <GitBranch size={12} aria-hidden /> : <Folder size={12} aria-hidden />}<span className="tm-mono">{thread.branch ?? fileName(thread.project)}</span>{thread.tokens > 0 && <span>{shortCount(thread.tokens)} tokens</span>}</p>
           </div>
           <div className="tm-code-head-do">
             <button type="button" className="tm-code-tab" aria-pressed={side?.show === "changes"} onClick={() => show("changes")} data-tip="Changes" data-keys={`${MOD} E`} data-testid="code-show-changes"><FileDiff size={15} strokeWidth={1.8} aria-hidden /><span>Changes</span><Count added={thread.added} removed={thread.removed} /></button>
@@ -379,20 +387,13 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
         </div>
         <div className="tm-code-dock">
           {from !== null && turns.length > 0 && <button type="button" className="tm-code-toend" data-new={missed > 0 || undefined} onClick={() => follow.current?.toEnd()} data-testid="code-toend"><ArrowDown size={14} strokeWidth={2} aria-hidden />{missed > 0 ? `${missed} new ${missed === 1 ? "step" : "steps"}` : "To the end"}</button>}
-          {asks.map((ask) => (
-            <div key={ask.id} className="tm-code-ask" role="alertdialog" aria-label="The agent asks" data-testid="code-ask">
-              <p>{providerName(thread.engine)} wants to {ask.command ? "run" : ask.url ? "open" : `use ${ask.tool}`}</p>
-              <pre className="tm-mono">{ask.command ?? ask.url ?? (ask.paths ?? []).join("\n")}</pre>
-              <div>
-                <button type="button" className="tm-btn-accent" onClick={() => void code.answer(id, ask.id, true, false).catch((e) => complain(e, "The answer did not arrive."))}>Yes</button>
-                <button type="button" className="tm-btn-subtle" onClick={() => void code.answer(id, ask.id, true, true).catch((e) => complain(e, "The answer did not arrive."))}>Yes to all for this message</button>
-                <button type="button" className="tm-btn-subtle" onClick={() => void code.answer(id, ask.id, false, false).catch((e) => complain(e, "The answer did not arrive."))}>No</button>
-              </div>
-            </div>
-          ))}
+          {asks.map((ask) => <AskCard key={ask.id} thread={id} ask={ask} who={providerName(thread.engine)} />)}
+          {helpers.flatMap((h) => (h.asks ?? []).map((ask) => <AskCard key={ask.id} thread={h.id} ask={ask} who={`The helper “${h.title}”`} />))}
+          {!busy && thread.state === "idle" && working > 0 && <p className="tm-code-behind" role="status">{working === 1 ? "A helper is" : `${working} helpers are`} still at work. It goes on when they report.</p>}
+          {[thread, ...helpers].flatMap((t) => (t.admin ?? []).map((ask) => <AdminCard key={`${ask.id}/${ask.tries_left}`} ask={ask} />))}
           {thread.behind && <p className="tm-code-behind" role="status" data-testid="code-behind">Waits until “{thread.behind}” is done, because both work in {fileName(thread.cwd)}. A thread on a branch of its own does not have to wait.</p>}
-          <Compose ref={writer} draftKey={id} root={thread.cwd} engines={engines} setting={thread} onSetting={(next) => void change(next)} busy={busy} asking={asks.length > 0}
-            placeholder={busy ? "Say what comes next. It waits its turn." : thread.mode === "plan" ? "Ask, or plan the next step" : "What next?"} onSend={sendAll} notes={notes.length} inputRef={composerRef} said={said} onEdit={thread.queue.length ? () => unqueue(thread.queue.length - 1) : undefined}
+          <Compose ref={writer} draftKey={id} root={thread.cwd} engines={engines} setting={thread} onSetting={(next) => void change(next)} busy={busy} asking={asks.length + (thread.admin?.length ?? 0) > 0}
+            placeholder={busy ? "Say what comes next. It waits its turn." : thread.mode === "plan" ? "Ask, or plan the next step" : "What next?"} onSend={sendAll} notes={notes.length} inputRef={composerRef} said={said} onEdit={thread.queue.length && !thread.queue.at(-1)!.by ? () => unqueue(thread.queue.length - 1) : undefined}
             onStop={() => void code.stop(id).catch((e) => complain(e, "It could not be stopped."))}
             above={<>{notes.length > 0 && (
               <div className="tm-code-notes" data-testid="code-notes">
@@ -402,8 +403,8 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
               </div>
             )}{thread.queue.length > 0 && (
               <ol className="tm-code-queue" aria-label="Waiting messages">
-                {thread.queue.map((q, i) => <li key={`${i}${q.text}`}><span>{q.text || (q.files ?? []).map(fileName).join(", ")}</span><button type="button" className="tm-btn-text" onClick={() => unqueue(i)}>Take back</button></li>)}
-                {!busy && <li className="is-do"><button type="button" className="tm-btn-text" onClick={() => void code.unqueue(id, 0).then((q) => send(q, false), (e) => complain(e, "It was already sent."))}>Send the first one</button></li>}
+                {thread.queue.map((q, i) => q.by && q.by !== thread.parent ? <li key={`${i}${q.by}`}><span>{q.by === "taskmaster" ? "Taskmaster has the outcome" : `${all.find((t) => t.id === q.by)?.title ?? "A helper"} has reported`}</span><button type="button" className="tm-btn-text" onClick={() => void code.unqueue(id, i).catch((e) => complain(e, "It was already read."))}>Leave it out</button></li> : <li key={`${i}${q.text}`}><span>{q.text || (q.files ?? []).map(fileName).join(", ")}</span><button type="button" className="tm-btn-text" onClick={() => unqueue(i)}>Take back</button></li>)}
+                {!busy && thread.queue[0]!.by ? <li className="is-do"><button type="button" className="tm-btn-text" onClick={() => void send({ text: "Go on." }, false)}>Go on with it</button></li> : !busy && <li className="is-do"><button type="button" className="tm-btn-text" onClick={() => void code.unqueue(id, 0).then((q) => send(q, false), (e) => complain(e, "It was already sent."))}>Send the first one</button></li>}
               </ol>
             )}</>} />
         </div>

@@ -630,6 +630,18 @@ impl Server {
             code,
             supabase: Arc::new(crate::supabase::SupabaseBridge::new(options.supabase)),
         });
+        if let Some(code) = &app.code {
+            let _ = app.computer_team.admin.set(Arc::clone(&code.admin));
+            let host = if addr.ip().is_unspecified() { std::net::IpAddr::from([127, 0, 0, 1]) } else { addr.ip() };
+            let cache = app.providers.clone();
+            code.open_door(crate::code_threads::tools::Door {
+                url: format!("http://{}/mcp/code", SocketAddr::new(host, addr.port())),
+                engines: Box::new(move || {
+                    let cache = cache.clone();
+                    Box::pin(async move { cache.reports(false).await })
+                }),
+            });
+        }
         {
             let app_weak = Arc::downgrade(&app);
             app.jobs.set_on_provider_done(Arc::new(move |id| {
@@ -1188,6 +1200,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/auth/sessions", get(auth_api::list_sessions))
         .route("/api/auth/sessions/{id}/revoke", post(auth_api::revoke_session))
         .route("/api/auth/public-url", post(auth_api::set_public_url))
+        .route("/api/admin", get(code::admin_asks))
+        .route("/api/admin/{id}", post(code::admin_answer))
         .route("/mcp", post(connect::mcp).get(connect::mcp_no_stream))
         .route("/mcp/up/{name}", post(ops::mcp_gateway_up))
         .route("/api/runs/{id}/web", get(ops::run_web_activity))
@@ -1207,6 +1221,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/server/proxy/{*path}", get(desk::server_proxy_path))
         .route("/api/setup/jobs/{id}/stream", get(setup::stream_job))
         .route("/api/terminals/{id}/stream", get(terms::stream))
+        .route("/mcp/code", post(code::mcp).get(connect::mcp_no_stream))
         .route("/api/code/events", get(code::events))
         .route("/api/code/threads/{id}/stream", get(code::stream))
         .route("/api/computer/docs/{id}/pages/{page}", get(ops::computer_doc_page))
@@ -1249,6 +1264,9 @@ fn required_scope(method: &Method, path: &str) -> &'static str {
         "/api/connect/network" | "/api/connect/anywhere" | "/api/t3-code/connect" | "/api/t3-code/sync"
         // The person's own folders are for their own app, not for a device that may only read runs.
         | "/api/computer/browse" | "/api/computer/browse/thumb" | "/api/computer/browse/json" | "/api/computer/files/pick" | "/api/code/projects") {
+        return "admin";
+    }
+    if path.starts_with("/api/admin/") {
         return "admin";
     }
     if *method == Method::GET || *method == Method::HEAD || path == "/api/auth/logout" {

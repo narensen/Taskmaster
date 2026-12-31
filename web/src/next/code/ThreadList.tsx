@@ -7,6 +7,7 @@ import { store } from "../store/clientStore";
 import { go } from "../store/router";
 import { code, type CodeThread, type Project } from "./codeApi";
 import { codeStore, complain, useCode } from "./codeStore";
+import { atWork } from "./Helpers";
 import { Menu } from "./Menu";
 import { Count } from "./TurnView";
 
@@ -20,8 +21,21 @@ export function sorted(threads: CodeThread[]): CodeThread[] {
   return [...threads].sort((a, b) => Number(b.pinned) - Number(a.pinned) || (a.changed < b.changed ? 1 : a.changed > b.changed ? -1 : 0));
 }
 
+/** Threads that agents asked for stand under the thread that asked. Without it they stand for themselves. */
+export function family(threads: CodeThread[]): { top: CodeThread[]; under: Map<string, CodeThread[]> } {
+  const ids = new Set(threads.map((t) => t.id));
+  const under = new Map<string, CodeThread[]>();
+  const top: CodeThread[] = [];
+  for (const t of threads) {
+    if (t.parent && ids.has(t.parent)) under.set(t.parent, [...(under.get(t.parent) ?? []), t]);
+    else top.push(t);
+  }
+  for (const all of under.values()) all.sort((a, b) => (a.made < b.made ? -1 : 1));
+  return { top, under };
+}
+
 /** Every open thread, from the top of the list to its end. */
-export const inOrder = (projects: Project[], threads: CodeThread[]) => projects.flatMap((p) => sorted(threads.filter((t) => t.project === p.path && !t.done)));
+export const inOrder = (projects: Project[], threads: CodeThread[]) => projects.flatMap((p) => sorted(family(threads).top.filter((t) => t.project === p.path && !t.done)));
 
 /** Put a thread away, or bring it back. A slip is one press away from being undone. */
 export function putAway(thread: CodeThread, done = !thread.done): Promise<void> {
@@ -31,10 +45,10 @@ export function putAway(thread: CodeThread, done = !thread.done): Promise<void> 
   }, (e) => complain(e, "That could not be saved."));
 }
 
-const Row = memo(function Row({ thread, current, nr, onMenu }: { thread: CodeThread; current: boolean; nr?: number; onMenu: (thread: CodeThread, x: number, y: number) => void }) {
-  const word = thread.behind ? "Waits its turn" : STATE[thread.state];
+const Row = memo(function Row({ thread, current, nr, helpers = 0, onMenu }: { thread: CodeThread; current: boolean; nr?: number; /** How many work for it now. */ helpers?: number; onMenu: (thread: CodeThread, x: number, y: number) => void }) {
+  const word = thread.behind ? "Waits its turn" : thread.admin?.length ? "Waits for you" : STATE[thread.state] ?? (helpers ? `${helpers} ${helpers === 1 ? "helper" : "helpers"} at work` : undefined);
   return (
-    <div className="tm-code-row" data-state={thread.state} data-unread={thread.unread && !current ? "" : undefined}>
+    <div className="tm-code-row" data-state={thread.admin?.length ? "asking" : thread.state} data-under={thread.parent ? "" : undefined} data-unread={thread.unread && !current ? "" : undefined}>
       <button type="button" aria-current={current ? "page" : undefined} onClick={() => go(pathOf(thread.id))} onContextMenu={(e) => { e.preventDefault(); onMenu(thread, e.clientX, e.clientY); }} data-testid={`code-thread-${thread.id}`}>
         <i className="tm-code-dot" aria-hidden />
         <span className="tm-code-row-title">{thread.title}</span>
@@ -53,8 +67,13 @@ const Row = memo(function Row({ thread, current, nr, onMenu }: { thread: CodeThr
 function Group({ project, threads, current, nrs, onMenu, onNew }: { project: Project; threads: CodeThread[]; current: string | null; nrs: Map<string, number> | null; onMenu: (t: CodeThread, x: number, y: number) => void; onNew: () => void }) {
   const rows = useRef<HTMLDivElement>(null);
   const [away, setAway] = useState(false);
-  const { open, done } = useMemo(() => ({ open: sorted(threads.filter((t) => !t.done)), done: sorted(threads.filter((t) => t.done)) }), [threads]);
-  const shown = away ? [...open, ...done] : [...open, ...done.filter((t) => t.id === current)];
+  const { open, done, under } = useMemo(() => {
+    const { top, under } = family(threads);
+    return { open: sorted(top.filter((t) => !t.done)), done: sorted(top.filter((t) => t.done)), under };
+  }, [threads]);
+  const here = (t: CodeThread) => t.id === current || Boolean(under.get(t.id)?.some((h) => h.id === current));
+  // Helpers are shown while they work, and all of them where the person is.
+  const shown = (away ? [...open, ...done] : [...open, ...done.filter(here)]).flatMap((t) => [t, ...(under.get(t.id)?.filter((h) => here(t) || atWork(h)) ?? [])]);
   useShuffle(rows, shown.map((t) => t.id).join(), { from: [0, 0], out: { transform: "translateX(-30px) scale(0.95)", opacity: 0 } });
   return (
     <section className="tm-code-group" aria-label={project.name}>
@@ -63,7 +82,7 @@ function Group({ project, threads, current, nrs, onMenu, onNew }: { project: Pro
         {project.branch && <small className="tm-mono">{project.branch}</small>}
         <button type="button" className="tm-icon-btn" aria-label={`New thread in ${project.name}`} data-tip="New thread" onClick={onNew}><Plus size={14} aria-hidden /></button>
       </header>
-      <div ref={rows} className="tm-code-rows">{shown.map((t) => <Row key={t.id} thread={t} current={t.id === current} nr={nrs?.get(t.id)} onMenu={onMenu} />)}</div>
+      <div ref={rows} className="tm-code-rows">{shown.map((t) => <Row key={t.id} thread={t} current={t.id === current} nr={nrs?.get(t.id)} helpers={under.get(t.id)?.filter(atWork).length} onMenu={onMenu} />)}</div>
       {done.length > 0 && <button type="button" className="tm-code-away" aria-expanded={away} onClick={() => setAway(!away)}><ChevronRight size={12} className="tm-code-turnable" aria-hidden /> {done.length} put away</button>}
     </section>
   );

@@ -1,8 +1,10 @@
+import type { AdminAsk } from "../ui/AdminCard";
 import { call, server, token, type Provider } from "../../api";
 
 export type Mode = "plan" | "ask" | "free" | "full";
 export type ThreadState = "idle" | "working" | "asking" | "failed" | "stopped";
-export interface Said { text: string; files?: string[] }
+/** `by` is the thread whose agent said it; nobody when it was the person. */
+export interface Said { text: string; files?: string[]; by?: string }
 export interface Ask { id: string; tool: string; command?: string | null; url?: string | null; paths?: string[]; at: string }
 
 export interface CodeThread {
@@ -29,10 +31,16 @@ export interface CodeThread {
   made: string;
   changed: string;
   asks?: Ask[];
+  /** Commands as administrator and secrets that wait for the person. */
+  admin?: AdminAsk[];
+  /** What the agent asked the person for and has not back yet. */
+  waits?: string[];
   /** The thread that changes files in the same folder now. This one starts when it is done. */
   behind?: string;
   /** Files somebody else changed while the agent worked. */
   theirs?: string[];
+  /** The thread whose agent asked for this one. */
+  parent?: string;
   /** Counts every change of the thread. */
   rev: number;
 }
@@ -46,7 +54,7 @@ export interface Entry {
   n: number;
   at: string;
   turn: number;
-  kind: "person" | "text" | "thought" | "tool" | "places" | "end" | "restored";
+  kind: "person" | "text" | "thought" | "tool" | "places" | "end" | "restored" | "helper";
   text?: string;
   engine?: string;
   model?: string | null;
@@ -55,6 +63,11 @@ export interface Entry {
   /** Names of attached files for a person's message, changed files for the end of a turn. */
   files?: string[] | Touched[];
   id?: string;
+  /** Of a person's message that another agent wrote: its thread, and what that was called. */
+  by?: string;
+  from?: string;
+  title?: string;
+  branch?: string | null;
   name?: string;
   input?: Record<string, unknown> | unknown[] | string | null;
   /** Unset while it runs. */

@@ -104,15 +104,18 @@ export class ThreadLog {
 }
 
 /** A finished turn: what led to the answer, and the answer. */
-export function parts(turn: Turn): { person?: Entry; places?: Entry; steps: Entry[]; answer: Entry[]; end?: Entry; back: Entry[] } {
-  const person = turn.entries.find((e) => e.kind === "person");
+export function parts(turn: Turn): { person?: Entry; told: Entry[]; helpers: Entry[]; places?: Entry; steps: Entry[]; answer: Entry[]; end?: Entry; back: Entry[] } {
+  // What helpers reported may come together with a message of the person, which is the last one then.
+  const told = turn.entries.filter((e) => e.kind === "person");
+  const person = told.at(-1);
+  const helpers = turn.entries.filter((e) => e.kind === "helper");
   const places = turn.entries.find((e) => e.kind === "places");
   const end = turn.entries.findLast((e) => e.kind === "end");
   const back = turn.entries.filter((e) => e.kind === "restored");
   const work = turn.entries.filter((e) => e.kind === "text" || e.kind === "thought" || e.kind === "tool");
   let cut = work.length;
   while (cut > 0 && work[cut - 1]!.kind === "text") cut--;
-  return { person, places, steps: work.slice(0, cut), answer: work.slice(cut), end, back };
+  return { person, told, helpers, places, steps: work.slice(0, cut), answer: work.slice(cut), end, back };
 }
 
 export type StepKind = "run" | "edit" | "read" | "find" | "web" | "other";
@@ -128,6 +131,17 @@ const first = (input: Entry["input"], keys: string[]): string => {
   return "";
 };
 
+/** Taskmaster's own tools. */
+const OWN: Record<string, string> = {
+  engines: "Looked which engines are here",
+  delegate: "Called a helper",
+  helper_result: "Asked a helper how it goes",
+  helper_say: "Told a helper",
+  helper_take: "Brought a helper’s changes over",
+  helper_stop: "Stopped a helper",
+  ask_for_secret: "Asked you for",
+};
+
 /** What a tool call did, in a word and the thing it did it to. The names are each engine's own. */
 export function step(entry: Pick<Entry, "name" | "input" | "diff">, cwd: string): { kind: StepKind; verb: string; what: string } {
   const name = (entry.name ?? "").toLowerCase();
@@ -135,6 +149,9 @@ export function step(entry: Pick<Entry, "name" | "input" | "diff">, cwd: string)
   const near = (path: string) => (path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path);
   const path = near(first(input, ["file_path", "path", "Path", "filePath", "absolute_path", "AbsolutePath", "TargetFile", "target_file", "file", "notebook_path"]));
   // An engine that sends one bare string sends a command only to its shell.
+  const own = /taskmaster[_./:]+(engines|delegate|helper_\w+|run_as_admin|ask_for_secret|run_with_secret)$/.exec(name)?.[1];
+  if (own === "run_as_admin" || own === "run_with_secret") return { kind: "run", verb: own === "run_as_admin" ? "Ran as administrator" : "Ran with a secret", what: first(input, ["command"]) };
+  if (own) return { kind: "other", verb: OWN[own] ?? "Used Taskmaster", what: own === "delegate" ? first(input, ["title", "task"]) : first(input, ["label", "text"]) };
   const command = typeof input === "string" && !/shell|bash|exec|command|run|terminal/.test(name) ? "" : first(input, ["command", "cmd", "CommandLine", "script"]);
   const query = first(input, ["pattern", "query", "Query", "regex", "q"]);
   const url = first(input, ["url", "Url", "uri"]);

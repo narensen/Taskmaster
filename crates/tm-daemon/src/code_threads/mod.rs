@@ -14,6 +14,7 @@
 //! one). The list of threads is sent only when a thread changes state, never per word.
 
 pub mod files;
+pub mod tools;
 pub mod find;
 mod share;
 mod turn;
@@ -33,6 +34,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::api::HarnessFactory;
+use crate::admin::Admin;
 use crate::secret::random_hex;
 use crate::time::rfc3339_now;
 
@@ -70,11 +72,14 @@ pub enum State {
 }
 
 /// A message that waits for the turn in progress.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Said {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// The thread whose agent said it. Nobody when it was the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,9 +131,22 @@ pub struct Thread {
     /// Files somebody else changed while the agent worked. They are not the thread's to put back or to commit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub theirs: Vec<String>,
+    /// The thread whose agent asked for this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The last turn whose changes went over to the parent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub taken: usize,
+    /// What an agent asked the person for and is not back yet. After a restart it is told that nobody answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<String>,
     /// Counts every change, so that a late answer never replaces what is newer.
     #[serde(default)]
     pub rev: u64,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -155,6 +173,9 @@ pub struct New {
     pub own_branch: bool,
     /// The branch or commit to start from; the current one when empty.
     pub from: Option<String>,
+    /// Only the agent of another thread has one, so it cannot be asked for from outside.
+    #[serde(skip)]
+    pub parent: Option<String>,
 }
 
 /// What can be changed about a thread between two turns.
@@ -225,6 +246,18 @@ pub struct Open {
     behind: Mutex<Option<String>>,
     /// A provider session that is still running between two turns.
     kept: tokio::sync::Mutex<Option<turn::Kept>>,
+    /// What the thread's own agent shows to use Taskmaster's tools.
+    pass: String,
+    admin: Arc<Admin>,
+    waiting: Mutex<Waiting>,
+}
+
+/// The agent that asked for this thread, while it waits for the end of a turn.
+#[derive(Default)]
+struct Waiting {
+    on: Vec<oneshot::Sender<String>>,
+    /// The turn it has heard about.
+    told: usize,
 }
 
 pub struct Threads {
@@ -235,6 +268,8 @@ pub struct Threads {
     projects: Mutex<Vec<PathBuf>>,
     pub finder: find::Finder,
     folders: share::Folders,
+    door: std::sync::OnceLock<tools::Door>,
+    pub admin: Arc<Admin>,
     /// Tell the agent where to look first. Off only to measure what it is worth.
     hints: bool,
 }
@@ -341,6 +376,10 @@ impl Open {
         if let Some(title) = &*self.behind.lock().unwrap() {
             view["behind"] = json!(title);
         }
+        let admin = self.admin.pending_for(&tools::owner(view["id"].as_str().unwrap_or_default()));
+        if !admin.is_empty() {
+            view["admin"] = json!(admin);
+        }
         view["asks"] = self.asks.lock().unwrap().values().map(|a| a.view.clone()).collect();
         view
     }
@@ -442,6 +481,11 @@ fn title_of(text: &str) -> String {
 
 impl Threads {
     pub fn at(root: PathBuf, harness: HarnessFactory) -> Arc<Self> {
+        let admin = Admin::new(root.parent().unwrap_or(&root).to_path_buf());
+        Self::with_admin(root, harness, admin)
+    }
+
+    fn with_admin(root: PathBuf, harness: HarnessFactory, admin: Arc<Admin>) -> Arc<Self> {
         let mut open = HashMap::new();
         let mut torn = Vec::new();
         for dir in std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()) {
@@ -451,7 +495,7 @@ impl Threads {
             if cut {
                 thread.state = State::Stopped;
             }
-            let one = Open::new(dir, thread);
+            let one = Open::new(dir, thread, Arc::clone(&admin));
             one.gear.lock().unwrap().busy = cut;
             let one = Arc::new(one);
             if cut {
@@ -460,14 +504,17 @@ impl Threads {
             open.insert(one.view().id, one);
         }
         let projects = std::fs::read(root.join("projects.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let me = Arc::new(Self { root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
+        let me = Arc::new(Self { root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), door: Default::default(), admin, hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
+        me.follow_admin();
+        let waiting: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| !t.view().waits.is_empty()).cloned().collect();
         // One after the other: each reads a repository.
-        if !torn.is_empty() {
+        if !torn.is_empty() || !waiting.is_empty() {
             let me = Arc::clone(&me);
             let hand = tokio::runtime::Handle::try_current().ok();
             std::thread::spawn(move || {
                 let _inside = hand.as_ref().map(|h| h.enter());
                 torn.iter().for_each(|open| me.mend(open));
+                waiting.iter().for_each(|open| me.never_answered(open));
             });
         }
         me
@@ -478,9 +525,9 @@ impl Threads {
     }
 
     pub fn all(&self) -> Vec<Value> {
-        let mut all: Vec<Thread> = self.open.lock().unwrap().values().map(|t| t.view()).collect();
-        all.sort_by(|a, b| b.changed.cmp(&a.changed));
-        all.iter().map(|t| json!(t)).collect()
+        let mut all: Vec<(String, Value)> = self.open.lock().unwrap().values().map(|t| (t.view().changed, t.shown())).collect();
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+        all.into_iter().map(|(_, t)| t).collect()
     }
 
     pub fn watch(&self) -> broadcast::Receiver<Arc<str>> {
@@ -552,9 +599,9 @@ impl Threads {
             id: id.clone(), title, project, cwd, branch, base,
             engine: tm_harness::canonical_name(&new.engine).to_string(), model: new.model, effort: new.effort, mode: new.mode,
             state: State::Idle, turns: 0, queue: Vec::new(), session: None, pinned: false, done: false, unread: false,
-            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now, theirs: Vec::new(), rev: 0,
+            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now, theirs: Vec::new(), parent: new.parent, taken: 0, waits: Vec::new(), rev: 0,
         };
-        let open = Arc::new(Open::new(dir, thread));
+        let open = Arc::new(Open::new(dir, thread, Arc::clone(&self.admin)));
         open.edit(|_| ());
         self.open.lock().unwrap().insert(id, Arc::clone(&open));
         Ok(open)
@@ -607,6 +654,7 @@ impl Threads {
         if let Ok(mut kept) = open.kept.try_lock() {
             kept.take();
         }
+        self.admin.cancel(&tools::owner(id));
         self.open.lock().unwrap().remove(id);
         std::fs::remove_dir_all(&open.dir)?;
         let _ = self.list.send(json!({ "gone": id }).to_string().into());
@@ -731,7 +779,7 @@ impl Threads {
 }
 
 impl Open {
-    fn new(dir: PathBuf, thread: Thread) -> Self {
+    fn new(dir: PathBuf, thread: Thread, admin: Arc<Admin>) -> Self {
         Self {
             dir,
             meta: Mutex::new(thread),
@@ -744,6 +792,9 @@ impl Open {
             marks: Mutex::default(),
             behind: Mutex::default(),
             kept: tokio::sync::Mutex::new(None),
+            pass: random_hex(24).unwrap_or_default(),
+            admin,
+            waiting: Mutex::default(),
         }
     }
 

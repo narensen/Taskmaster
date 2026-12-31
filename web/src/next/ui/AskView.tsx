@@ -4,6 +4,7 @@ import type { BotCard, ComputerSession, ComputerSessionSummary } from "../../api
 import { store, useStore } from "../store/clientStore";
 import { formatLimitReset } from "../store/humanize";
 import { go } from "../store/router";
+import { AdminAskById } from "./AdminCard";
 
 function handoffChoices(handoff: NonNullable<ComputerSession["handoff"]>): string[] {
   if (handoff.category === "secret") return [];
@@ -25,6 +26,7 @@ export function HandoffAsk({
   const [reply, setReply] = useState("");
   const choices = handoffChoices(handoff);
   const isSecret = handoff.category === "secret";
+  const card = /^ADMIN_CARD_(.+)$/.exec(handoff.options?.[0] ?? "")?.[1];
   const isBlocked = handoff.category === "blocked";
 
   const submit = async (note?: string) => {
@@ -43,6 +45,7 @@ export function HandoffAsk({
     void submit();
   };
 
+  if (card) return <AdminAskById id={card} busy={busy} onEnded={() => void submit("Go on")} />;
   return (
     <form className="tm-ask" onSubmit={onSubmit} data-testid={`handoff-ask-${sessionId}`}>
       <div className="tm-ask-title">{handoff.reason || "Waiting for your input"}</div>

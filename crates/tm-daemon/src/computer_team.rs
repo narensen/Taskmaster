@@ -913,6 +913,16 @@ pub struct HumanHandoff {
 }
 
 impl HumanHandoff {
+    /// Answered on the administrator card and nowhere else.
+    pub fn on_card(&self) -> bool {
+        self.card().is_some()
+    }
+
+    /// The number of that card.
+    pub fn card(&self) -> Option<&str> {
+        self.options.first()?.strip_prefix(ADMIN_CARD)
+    }
+
     /// Whether a word from a phone settles it. A payment, a sign-in or a secret never is, on a lock screen or in a call.
     pub fn by_phone(&self) -> bool {
         !matches!(self.category.as_str(), "secret" | "payment" | "login" | "captcha" | "blocked")
@@ -1156,6 +1166,9 @@ pub struct Notice {
 /// How long a waiting question keeps its engine running.
 const MAX_WARM_WAIT: Duration = Duration::from_secs(15 * 60);
 
+/// The only option of a question that the administrator card answers, before the number of that card. No other way
+/// takes a password for it.
+const ADMIN_CARD: &str = "ADMIN_CARD_";
 const TERMINAL_PASSWORD_KEY: &str = "TERM_PWD_";
 
 /// Who started a turn, and what to call it when that was not a person.
@@ -1447,6 +1460,8 @@ pub struct ComputerTeamManager {
     order: Arc<Mutex<Vec<String>>>,
     handles: Mutex<HashMap<String, AbortHandle>>,
     handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
+    /// Set by the service. Without it nothing runs as administrator.
+    pub(crate) admin: std::sync::OnceLock<Arc<crate::admin::Admin>>,
     /// Keeps the bot's computer up while its turn works. One per running turn that has its own.
     leases: Mutex<HashMap<String, crate::virtual_desktop::ComputerLease>>,
     /// When the engine's own time limit ends each running turn.
@@ -1603,6 +1618,7 @@ impl ComputerTeamManager {
             order: Arc::new(Mutex::new(order)),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
+            admin: Default::default(),
             leases: Mutex::default(),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
@@ -1677,6 +1693,7 @@ impl ComputerTeamManager {
             order: Arc::new(Mutex::new(order)),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
+            admin: Default::default(),
             leases: Mutex::default(),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
@@ -3698,6 +3715,10 @@ impl ComputerTeamManager {
     /// False when nothing here could continue it: then the turn goes on waiting.
     fn park(&self, session_id: &str, category: &str) -> bool {
         if self.recovery.launch_ctx().is_none() {
+            return false;
+        }
+        // The command that wants the password is held here, and nothing else could take the answer.
+        if self.get(session_id).and_then(|s| s.handoff).is_some_and(|h| h.on_card()) {
             return false;
         }
         {
@@ -5979,6 +6000,62 @@ struct TeamTools {
 }
 
 impl TeamTools {
+    /// One command as administrator. The question stands like any other of the bot, and its card takes the password.
+    async fn run_as_admin(&self, args: &Value) -> Value {
+        use crate::admin::{AdminEvent, Request};
+        let Some(admin) = self.manager.admin.get().cloned() else { return mcp_err("Administrator commands are not available here.") };
+        let text = |key: &str| args[key].as_str().unwrap_or_default().trim().to_string();
+        let command = text("command");
+        let command = command.strip_prefix("sudo ").map(str::trim).filter(|c| !c.starts_with('-')).unwrap_or(&command).to_string();
+        let who = crate::bots::BotStore::global().list().into_iter().find(|b| b.id == self.current_bot_id).map_or_else(|| "Taskmaster".into(), |b| b.name);
+        let cwd = crate::settings::home_dir().unwrap_or_else(|| self.cwd.clone());
+        let owner = format!("bot:{}", self.session_id);
+        let mut events = admin.subscribe();
+        let ask = match admin.ask(Request { owner: owner.clone(), command: command.clone(), cwd, reason: text("reason"), asked_by: who.clone() }).await {
+            Ok(ask) => ask,
+            Err(err) => return mcp_err(&err.to_string()),
+        };
+        let id = ask.id().to_string();
+        let mut run = std::pin::pin!(ask.wait());
+        let done = loop {
+            let prompt = HumanHandoffPrompt { agent_name: who.clone(), category: "secret".into(), reason: "administrator rights".into(), instructions: format!("Run as administrator: {command}"), options: vec![format!("{ADMIN_CARD}{id}")] };
+            let mut asked = std::pin::pin!(self.manager.ask_person(&self.session_id, "main", prompt));
+            // Until the person answers.
+            let answered = loop {
+                tokio::select! {
+                    done = &mut run => break Some(done),
+                    decision = &mut asked => {
+                        admin.cancel(&owner);
+                        return mcp_err(&decision.note.unwrap_or_else(|| "The question was withdrawn.".into()));
+                    }
+                    event = events.recv() => match event {
+                        Ok(AdminEvent::Taken { id: it, .. }) if it == id => break None,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break None,
+                        _ => {}
+                    },
+                }
+            };
+            self.manager.resume_handoff(&self.session_id, None);
+            if let Some(done) = answered {
+                break done;
+            }
+            // While it runs. A wrong password asks again.
+            let again = loop {
+                tokio::select! {
+                    done = &mut run => break Some(done),
+                    event = events.recv() => if matches!(&event, Ok(AdminEvent::Waiting { view }) if view.id == id) { break None },
+                }
+            };
+            if let Some(done) = again {
+                break done;
+            }
+        };
+        match done {
+            Ok(out) => mcp_ok(&json!({ "exit_code": out.exit_code, "output": out.output }).to_string()),
+            Err(err) => mcp_err(&err.to_string()),
+        }
+    }
+
     async fn connector(&self, grant: &Grant, action: &str, input: &Value) -> Value {
         let project = self.project.clone();
         let bot = self.current_bot_id.clone();
@@ -6810,6 +6887,18 @@ impl Extension for TeamTools {
                 }
             }),
             json!({
+                "name": "run_as_admin",
+                "description": "Run ONE command as administrator (root) of this computer. Leave out `sudo`. The person sees the exact command with your reason, says yes, and types the password when one is needed; you never see it. Use it for anything that needs root (system packages, services, files in /etc) instead of `sudo` in a terminal, and never ask for a password in chat.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["command", "reason"],
+                    "properties": {
+                        "command": { "type": "string" },
+                        "reason": { "type": "string", "description": "Why, in one plain sentence for the person" }
+                    }
+                }
+            }),
+            json!({
                 "name": "request_secret",
                 "description": "Prompt user for an API key/password saved straight to OS Keychain.",
                 "inputSchema": {
@@ -7168,6 +7257,7 @@ impl Extension for TeamTools {
                         .to_string(),
                 ))
             }
+            "run_as_admin" => Some(self.run_as_admin(args).await),
             "request_secret" => {
                 let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
                     return Some(mcp_err("`name` is required (e.g. STRIPE_API_KEY)"));
@@ -10984,6 +11074,57 @@ for line in sys.stdin:
         assert!(t3_only("ask T3 what is running"));
         assert!(!t3_only("open my browser"));
         assert!(!t3_only(&format!("Build the game with T3 Code {}", "and check it in the browser ".repeat(6))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bot_runs_a_command_as_administrator_only_after_the_card() {
+        use crate::admin::{Admin, Answer, Secret};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tm-bot-admin-{}", crate::secret::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Takes the password "good" and runs the rest as whoever runs this test.
+        let sudo = dir.join("sudo");
+        std::fs::write(&sudo, "#!/bin/sh\ncase \"$*\" in *-n*) exit 1;; esac\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let admin = Admin::with_sudo(dir.clone(), sudo);
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        assert!(mgr.admin.set(Arc::clone(&admin)).is_ok());
+        let worker = running_job(&mgr, "comp-test");
+        let live = Arc::new(Live::new(Arc::new(crate::store::FileStore::in_project(&dir))));
+        let team = test_team(&dir, mgr.clone(), live);
+        let args = json!({ "command": "sudo echo installed", "reason": "It needs a library." });
+        let card = |tries: u32| {
+            let (mgr, admin) = (mgr.clone(), admin.clone());
+            async move {
+                for _ in 0..500 {
+                    let asked = mgr.get("comp-test").and_then(|s| s.handoff).and_then(|h| h.card().map(str::to_string));
+                    if let Some(id) = asked && admin.pending().iter().any(|p| p.id == id && serde_json::to_value(p).unwrap()["tries_left"] == tries) {
+                        return id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("no card with {tries} tries left");
+            }
+        };
+        let say = |text: &str| Answer { yes: true, password: Some(Secret::new(text)), keep_minutes: 0 };
+        let (out, ()) = tokio::join!(team.run_as_admin(&args), async {
+            let id = card(3).await;
+            assert_eq!(mgr.steer("comp-test", "good".into()), SteerOutcome::Rejected, "the chat never answers it");
+            admin.answer(&id, say("bad")).unwrap();
+            let id = card(2).await;
+            admin.answer(&id, say("good")).unwrap();
+        });
+        assert!(out["content"][0]["text"].as_str().unwrap().contains("installed"), "{out}");
+        assert_eq!(mgr.get("comp-test").unwrap().status, "running");
+        let (out, ()) = tokio::join!(team.run_as_admin(&args), async {
+            let id = card(3).await;
+            admin.answer(&id, Answer { yes: false, password: None, keep_minutes: 0 }).unwrap();
+        });
+        assert_eq!(out["isError"], true, "{out}");
+        assert!(admin.pending().is_empty());
+        worker.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

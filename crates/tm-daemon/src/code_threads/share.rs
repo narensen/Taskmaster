@@ -69,7 +69,7 @@ impl Marks {
         let is = |words: &[&str]| words.iter().any(|w| name.contains(w));
         if is(&["edit", "write", "patch", "replace", "create_file", "notebook", "file_change"]) {
             paths_in(input, &mut self.named);
-        } else if !is(&["read", "grep", "glob", "search", "list", "fetch", "todo", "view", "plan"]) && !self.ran.iter().any(|r| r.0 == id) {
+        } else if !is(&["read", "grep", "glob", "search", "list", "fetch", "todo", "view", "plan", "delegate", "helper_result", "helper_say", "engines", "ask_for_secret"]) && !self.ran.iter().any(|r| r.0 == id) {
             self.ran.push((id.to_string(), SystemTime::now(), None));
         }
     }

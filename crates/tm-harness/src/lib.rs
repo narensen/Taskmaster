@@ -311,7 +311,8 @@ written, and check your work with the project's own tests or build when there ar
 command as you make it, and a full diff afterwards, so do not repeat code in your reply: say in a few plain sentences \
 what you did, what you checked and how it went, and what is left. If a check failed or was not run, say so. Do not \
 commit, push or switch branches unless they ask. Taskmaster saves the files before every turn and can bring them \
-back. Leave no server or watcher running when you finish.\n\n";
+back. Leave no server or watcher running when you finish. What needs root goes through the tool run_as_admin, and a \
+key or token through ask_for_secret, when you have them; never ask for a password in writing.\n\n";
 
 /// The same, for a turn that only thinks: nothing may change on disk.
 pub const PARTNER_PLAN_RULES: &str = "Rules: you are planning a change to code together with a person, in their project, \

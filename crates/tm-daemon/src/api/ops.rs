@@ -1580,9 +1580,18 @@ pub(crate) async fn resume_computer_session(
         (!t.is_empty()).then_some(t)
     });
     let mut forwarded_note = raw_note.clone();
+    let card = app.computer_team.get(&id).and_then(|s| s.handoff).and_then(|h| h.card().map(str::to_string));
+    if let Some(card) = &card {
+        if app.computer_team.admin.get().is_some_and(|a| a.pending().iter().any(|p| p.id == *card)) {
+            return Err(fail(StatusCode::CONFLICT, "Answer this on its own card, in Taskmaster on your computer."));
+        }
+        // Taskmaster was closed while the card stood. The bot goes on and is told the truth about it.
+        forwarded_note = Some("Taskmaster was closed before this was answered. The command did not run. Ask again if it is still needed.".into());
+    }
     if let Some(current) = app.computer_team.get(&id)
         && let Some(ref ho) = current.handoff
         && ho.category == "secret"
+        && card.is_none()
         && let Some(ref secret_val) = raw_note
     {
         use crate::secrets::SecretVault as _;

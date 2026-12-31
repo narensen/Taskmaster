@@ -183,6 +183,8 @@ pub struct PendingView {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AdminEvent {
     Waiting { view: Box<PendingView> },
+    /// The person answered. What they allowed runs now, and a wrong password asks again under the same id.
+    Taken { id: String, owner: String },
     Resolved { id: String, owner: String, outcome: String },
 }
 
@@ -379,7 +381,8 @@ impl Admin {
                 None => return Err(AdminError::NotFound),
             }
         };
-        if let Some(PendingSlot::Admin { tx, .. }) = slot {
+        if let Some(PendingSlot::Admin { tx, view }) = slot {
+            let _ = self.events.send(AdminEvent::Taken { id: view.id, owner: view.owner });
             tx.send(answer).map_err(|_| AdminError::NotFound)
         } else {
             Err(AdminError::NotFound)
@@ -1581,6 +1584,20 @@ where
     Err(AdminError::Unavailable("not available here"))
 }
 
+/// The text so far. A letter cut in two by the end of a read waits for its other half, or a password with such a
+/// letter in it would not be recognised and hidden.
+#[cfg(unix)]
+fn whole_chars(rest: &mut Vec<u8>, new: &[u8]) -> String {
+    rest.extend_from_slice(new);
+    let end = match std::str::from_utf8(rest) {
+        Err(err) if err.error_len().is_none() => err.valid_up_to(),
+        _ => rest.len(),
+    };
+    let out = String::from_utf8_lossy(&rest[..end]).into_owned();
+    rest.drain(..end);
+    out
+}
+
 #[cfg(unix)]
 async fn stream_child<F>(
     child: &mut tokio::process::Child,
@@ -1602,6 +1619,7 @@ where
     let mut redactor = StreamingRedactor::new(secret, strip_marker);
     let mut capped = CappedOutput::new();
     let mut stderr_probe = String::new();
+    let (mut out_rest, mut err_rest) = (Vec::new(), Vec::new());
 
     let mut emit = |chunk: &str, redactor: &mut StreamingRedactor<'_>, capped: &mut CappedOutput| {
         let clean = redactor.push(chunk);
@@ -1635,7 +1653,7 @@ where
                 match res {
                     Ok(0) | Err(_) => stdout = None,
                     Ok(n) => {
-                        let s = String::from_utf8_lossy(&out_buf[..n]);
+                        let s = whole_chars(&mut out_rest, &out_buf[..n]);
                         emit(&s, &mut redactor, &mut capped);
                     }
                 }
@@ -1649,7 +1667,7 @@ where
                 match res {
                     Ok(0) | Err(_) => stderr = None,
                     Ok(n) => {
-                        let s = String::from_utf8_lossy(&err_buf[..n]);
+                        let s = whole_chars(&mut err_rest, &err_buf[..n]);
                         if stderr_probe.len() < 4096 {
                             stderr_probe.push_str(&s);
                         }

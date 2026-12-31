@@ -59,10 +59,10 @@ const PLAN: &str = r##"{"contracts":[{"path":"contracts/types.ts","content":"exp
 "dictionary":[{"key":"shop-theme","kind":"hint","summary":"black and white theme","content":"export const theme = { ink: \"#000\", paper: \"#fff\" };\n","stack":"next"}]}"##;
 
 /// A coding thread's agent does what the message says, line by line: `think <text>`, `read <file>`, `write <file> <text>`
-/// (`\\n` is a new line), `run <command>`, `slow <n>` for n words with a pause between them, `limit`. Other lines are said.
-async fn partner(brief: &str, cwd: &std::path::Path, gate: &Arc<dyn PermissionGate>, events: &mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
+/// (`\\n` is a new line), `run <command>`, `tool <name> <json>` one of Taskmaster's own tools, `slow <n>` for n words with a pause between them, `limit`. Other lines are said.
+async fn partner(brief: &str, tools: Option<&tm_harness::DictionaryAccess>, cwd: &std::path::Path, gate: &Arc<dyn PermissionGate>, events: &mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
     let brief = brief.strip_prefix("Files whose words match").and_then(|b| b.split_once("\n\n")).map_or(brief, |(_, b)| b);
-    for (i, line) in brief.rsplit("The person says now:\n").next().unwrap_or(brief).lines().enumerate() {
+    for (i, line) in brief.rsplit("The person says now:\n").next().unwrap_or(brief).rsplit("The task:\n").next().unwrap_or(brief).lines().enumerate() {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         let id = format!("part-{i}");
         match word {
@@ -94,6 +94,15 @@ async fn partner(brief: &str, cwd: &std::path::Path, gate: &Arc<dyn PermissionGa
                     say(events, HarnessEvent::ToolResult { id, text: format!("$ {rest}\n12 passed"), diff: None }).await;
                 }
             }
+            "tool" => {
+                let (name, args) = rest.split_once(' ').unwrap_or((rest, "{}"));
+                let args: serde_json::Value = serde_json::from_str(args)?;
+                say(events, HarnessEvent::ToolCall { id: id.clone(), name: format!("mcp__taskmaster__{name}"), input: args.clone() }).await;
+                let door = tools.expect("the thread has tools").clone();
+                let ask = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+                let answer: serde_json::Value = tokio::task::spawn_blocking(move || anyhow::Ok(ureq::post(&door.url).set("Authorization", &format!("Bearer {}", door.bearer_token)).send_json(ask)?.into_json()?)).await??;
+                say(events, HarnessEvent::ToolResult { id, text: answer["result"]["content"][0]["text"].as_str().unwrap_or_default().into(), diff: None }).await;
+            }
             "slow" => {
                 for n in 0..rest.parse::<usize>().unwrap_or(10) {
                     say(events, text(&format!("word {n}, "))).await;
@@ -119,7 +128,7 @@ impl Harness for Scripted {
         events: mpsc::Sender<HarnessEvent>,
     ) -> anyhow::Result<RunSummary> {
         if task.brief.starts_with("[[taskmaster-code-thread]]") {
-            return partner(&task.brief["[[taskmaster-code-thread]]\n".len()..], &task.cwd, &gate, &events).await;
+            return partner(&task.brief["[[taskmaster-code-thread]]\n".len()..], task.dictionary.as_ref(), &task.cwd, &gate, &events).await;
         }
         let brief = task.brief.clone();
         // A prompt that says so stops before any plan, so the UI can show a typed limit.
@@ -222,8 +231,28 @@ impl Harness for Scripted {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// A `sudo` that takes the password "good" and gives no rights, so the administrator card can be tried without any.
+#[cfg(unix)]
+fn harmless_sudo() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = PathBuf::from(std::env::args().nth(1).expect("a project directory")).join(".taskmaster/bin");
+    std::fs::create_dir_all(&dir)?;
+    let sudo = dir.join("sudo");
+    std::fs::write(&sudo, "#!/bin/sh\ncase \"$*\" in *-n*) exit 1;; esac\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n")?;
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755))?;
+    let path = std::env::var("PATH").unwrap_or_default();
+    // SAFETY: nothing else runs yet.
+    unsafe { std::env::set_var("PATH", format!("{}:{path}", dir.display())) };
+    Ok(())
+}
+
+fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    harmless_sudo()?;
+    tokio::runtime::Runtime::new()?.block_on(serve())
+}
+
+async fn serve() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let project = PathBuf::from(args.next().expect("a project directory"));
     let port: u16 = args.next().and_then(|p| p.parse().ok()).unwrap_or(8737);

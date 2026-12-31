@@ -2,11 +2,13 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { Brain, ChevronRight, CircleSlash, FileText, Globe, PencilLine, RotateCcw, Search, Sparkle, SquareTerminal, Target, Wrench, X } from "lucide-react";
 import { providerName } from "../../providers/logos";
 import { formatElapsed, formatPosted } from "../store/humanize";
+import { go } from "../store/router";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { code, type CodeThread, type Entry, type Touched } from "./codeApi";
 import { complain } from "./codeStore";
 import { Copy } from "./Copy";
 import { DiffLines } from "./DiffLines";
+import { HelperCard, Report, threadPath } from "./Helpers";
 import { isPicture, Pictures } from "./pictures";
 import { parts, shortCount, step, type StepKind, type Turn } from "./threadLog";
 
@@ -158,7 +160,7 @@ export interface TurnDoes {
 }
 
 export const TurnView = memo(function TurnView({ thread, turn, last, does }: { thread: CodeThread; turn: Turn; last: boolean; does: TurnDoes }) {
-  const { person, places, steps, answer, end, back } = parts(turn);
+  const { person, told, helpers, places, steps, answer, end, back } = parts(turn);
   const live = last && !end && (thread.state === "working" || thread.state === "asking");
   // With one or two steps there is nothing to put away.
   const [open, setOpen] = useState(false);
@@ -175,8 +177,10 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
   return (
     <article className="tm-code-turn" data-live={live || undefined} data-went={went ? end.state : undefined} data-turn={turn.turn} data-testid="code-turn">
       <i className="tm-code-knot" aria-hidden />
-      {person && (
-        <div className="tm-code-said">
+      {told.filter((e) => e.by && e.by !== thread.parent).map((e) => <Report key={e.n} entry={e} />)}
+      {person && (!person.by || person.by === thread.parent) && (
+        <div className="tm-code-said" data-by={person.by ? "" : undefined}>
+          {person.by && <button type="button" className="tm-btn-text" onClick={() => go(threadPath(person.by!))}>From “{person.from ?? "another thread"}”</button>}
           {person.text && <p>{person.text}</p>}
           {shots.length > 0 && <div className="tm-code-said-files"><Pictures shots={shots} /></div>}
           {others.length > 0 && <div className="tm-code-said-files">{others.map((f) => <span key={f} title={f}>{fileName(f)}</span>)}</div>}
@@ -197,6 +201,7 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
           {open && <Steps thread={thread} entries={steps} live={false} />}
         </div>
       ) : steps.length > 0 && <Steps thread={thread} entries={steps} live={live} />}
+      {helpers.length > 0 && <div className="tm-code-helpers">{helpers.map((e) => <HelperCard key={e.n} entry={e} />)}</div>}
       {answer.map((e) => <NextMarkdown key={e.n} text={e.text ?? ""} />)}
       {live && !answer.length && thread.state === "working" && !steps.some((e) => e.kind === "tool" && e.ok === undefined) && <p className="tm-code-wait"><i /><i /><i /><span className="sr-only">Working</span></p>}
       {live && person && thread.state === "working" && <LiveFoot since={person.at} />}

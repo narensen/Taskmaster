@@ -20,6 +20,7 @@
 //! GET    /api/code/threads/{id}/git        POST /commit, /merge, /update, /pull-request
 //! GET    /api/code/threads/{id}/tree?path= one folder; /file?path= a text, POST {path, text, was}; /picture?path=
 //! POST   /api/code/attach                  {name, data} a file for the next message, base64
+//! POST   /mcp/code                         the tools of the agent in a thread, with that thread's own token
 //! ```
 
 use std::convert::Infallible;
@@ -54,6 +55,47 @@ fn no(err: anyhow::Error) -> ApiError {
     let mut chars = text.chars();
     let first = chars.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
     fail(StatusCode::CONFLICT, format!("{first}{}", chars.as_str()))
+}
+
+/// Outside the guard: the token is the thread's own and opens nothing else.
+pub async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, body: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let pass = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
+    let (Some(threads), Ok(message)) = (app.code.clone(), serde_json::from_str::<Value>(&body)) else { return StatusCode::BAD_REQUEST.into_response() };
+    match threads.mcp(pass, &message).await {
+        None => StatusCode::UNAUTHORIZED.into_response(),
+        Some(None) => StatusCode::ACCEPTED.into_response(),
+        Some(Some(answer)) => Json(answer).into_response(),
+    }
+}
+
+/// Everything that waits for a password, a secret or a yes to one. `GET /api/admin`
+pub async fn admin_asks(State(app): State<Arc<App>>) -> Reply {
+    ok(json!({ "asks": threads(&app)?.admin.pending() }))
+}
+
+#[derive(Deserialize)]
+pub struct AdminAnswer {
+    yes: bool,
+    #[serde(default)]
+    password: Option<crate::admin::Secret>,
+    #[serde(default)]
+    value: Option<crate::admin::Secret>,
+    #[serde(default)]
+    keep_minutes: u8,
+}
+
+/// Only the person's own app may answer: `required_scope` asks for `admin`.
+pub async fn admin_answer(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<AdminAnswer>) -> Reply {
+    use crate::admin::{AdminError, Answer, PendingKind, SecretAnswer};
+    let admin = Arc::clone(&threads(&app)?.admin);
+    let secret = admin.pending().iter().any(|p| p.id == id && p.kind == PendingKind::Secret);
+    let done = if secret { admin.answer_secret(&id, SecretAnswer { yes: body.yes, value: body.value }) } else { admin.answer(&id, Answer { yes: body.yes, password: body.password, keep_minutes: body.keep_minutes }) };
+    done.map_err(|err| match err {
+        AdminError::NotFound => fail(StatusCode::GONE, "That question is no longer open."),
+        err => fail(StatusCode::BAD_REQUEST, err.to_string()),
+    })?;
+    ok(json!({ "ok": true }))
 }
 
 /// Git and the disk may be slow; they do not hold up anybody else's request.
@@ -145,7 +187,7 @@ pub async fn start(State(app): State<Arc<App>>, Json(mut body): Json<New>) -> Re
     if folder != app.project() && !threads.projects().contains(&folder) {
         return Err(fail(StatusCode::FORBIDDEN, "Add that folder to your projects first."));
     }
-    let said = Said { text: body.text.clone(), files: std::mem::take(&mut body.files) };
+    let said = Said { text: body.text.clone(), files: std::mem::take(&mut body.files), ..Default::default() };
     let me = Arc::clone(&threads);
     let open = aside(move || me.make(body)).await?;
     let id = open.view().id;
@@ -198,7 +240,7 @@ pub async fn say(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json
         return Err(fail(StatusCode::BAD_REQUEST, "There is nothing to send."));
     }
     let open = one(&app, &id)?;
-    threads(&app)?.say(&id, Said { text: body.text, files: body.files }, body.now).map_err(no)?;
+    threads(&app)?.say(&id, Said { text: body.text, files: body.files, ..Default::default() }, body.now).map_err(no)?;
     ok(json!({ "thread": open.shown() }))
 }
 

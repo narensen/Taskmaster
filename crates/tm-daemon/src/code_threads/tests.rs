@@ -154,7 +154,7 @@ impl Desk {
     }
 
     fn say(&self, open: &Open, text: &str, now: bool) {
-        self.threads.say(&open.view().id, Said { text: text.into(), files: vec![] }, now).unwrap();
+        self.threads.say(&open.view().id, Said { text: text.into(), ..Default::default() }, now).unwrap();
     }
 
     fn file(&self, name: &str) -> String {
@@ -202,7 +202,7 @@ async fn a_thread_answers_shows_its_change_and_goes_on_in_the_same_session() {
     let again = threads_of(&desk.dir, &desk.script);
     let open = again.get(&thread.id).unwrap();
     assert_eq!(kinds(&open), ["person", "text", "tool", "end", "person", "tool", "end"]);
-    again.say(&thread.id, Said { text: "say back".into(), files: vec![] }, false).unwrap();
+    again.say(&thread.id, Said { text: "say back".into(), ..Default::default() }, false).unwrap();
     rest(&open).await;
     assert_eq!(desk.script.heard.lock().unwrap().last().unwrap(), "[resumed s0] say back");
 }
@@ -576,7 +576,7 @@ async fn a_thread_reads_only_the_files_given_to_it() {
     assert!(desk.threads.picture(&shot.parent().unwrap().join("../../own.png")).is_err());
     let other = desk.threads.attach("other.txt", b"x").unwrap();
     let open = desk.threads.make(desk.about("say hello")).unwrap();
-    desk.threads.say(&open.view().id, Said { text: "say hello".into(), files: vec![mine.display().to_string(), "/etc/passwd".into(), format!("{}/../../thread.json", other.display())] }, false).unwrap();
+    desk.threads.say(&open.view().id, Said { text: "say hello".into(), files: vec![mine.display().to_string(), "/etc/passwd".into(), format!("{}/../../thread.json", other.display())], ..Default::default() }, false).unwrap();
     rest(&open).await;
     assert_eq!(desk.threads.attached(&open), [mine.parent().unwrap()]);
 }
@@ -596,4 +596,157 @@ async fn a_log_is_packed_when_nobody_looks_and_reads_the_same() {
     assert_eq!(open.log().entries, before);
     open.write(json!({ "kind": "text", "text": "after" }));
     assert_eq!(read_log(&path).0.len(), before.len() + 1);
+}
+
+/// Uses a tool the way an engine does.
+async fn tool(desk: &Desk, open: &Open, name: &str, args: Value) -> (String, bool) {
+    let ask = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+    let answer = desk.threads.mcp(&open.pass, &ask).await.expect("the token is known").expect("an answer");
+    (answer["result"]["content"][0]["text"].as_str().unwrap().to_string(), answer["result"]["isError"] == true)
+}
+
+async fn helper(desk: &Desk, open: &Open, args: Value) -> Arc<Open> {
+    let (text, bad) = tool(desk, open, "delegate", args).await;
+    assert!(!bad, "{text}");
+    desk.threads.helpers(&open.view().id).pop().unwrap()
+}
+
+#[tokio::test]
+async fn a_helper_works_on_the_files_as_they_are_and_its_changes_come_over() {
+    let desk = desk();
+    let open = desk.start(desk.about("write draft.txt mine\nsay Begun")).await;
+    rest(&open).await;
+    let helper = helper(&desk, &open, json!({ "place": "own_branch", "title": "The other file", "task": "write b.txt theirs\nsay Wrote it" })).await;
+    let it = helper.view();
+    assert_eq!(it.title, "The other file");
+    assert!(it.cwd != open.view().cwd && it.cwd.join("draft.txt").exists(), "what is not committed is there too");
+    until("the report to arrive", || open.view().turns == 2).await;
+    rest(&open).await;
+    let heard = desk.script.heard.lock().unwrap().last().unwrap().clone();
+    assert!(heard.contains("your helper “The other file”") && heard.contains("Wrote it") && heard.contains("b.txt (+1 −0)"), "{heard}");
+    assert!(!heard.contains("draft.txt"), "what was there before is not its change: {heard}");
+    assert!(!helper.view().unread, "the person has nothing to read there");
+    assert_eq!(desk.file("b.txt"), "", "it stays in its own copy until it is taken");
+
+    let id = json!({ "id": it.id });
+    assert_eq!(tool(&desk, &open, "helper_take", id.clone()).await.0, "Here now, not committed: b.txt (+1 −0). Check that it works together with yours.");
+    assert_eq!(desk.file("b.txt"), "theirs");
+    assert_eq!(tool(&desk, &open, "helper_take", id.clone()).await.0, "There is nothing to bring over.");
+
+    // It remembers, and what does not fit touches nothing.
+    std::fs::write(desk.dir.join("shop/b.txt"), "changed here").unwrap();
+    assert!(!tool(&desk, &open, "helper_say", json!({ "id": it.id, "text": "write b.txt again" })).await.1);
+    until("the second report", || open.view().turns == 3).await;
+    rest(&open).await;
+    let (text, bad) = tool(&desk, &open, "helper_take", id).await;
+    assert!(bad && text.contains("nothing was touched") && text.contains("+again"), "{text}");
+    assert_eq!(desk.file("b.txt"), "changed here");
+}
+
+#[tokio::test]
+async fn a_report_that_was_waited_for_does_not_come_twice_and_stop_ends_the_helpers() {
+    let desk = desk();
+    let open = desk.start(desk.about("say Begun")).await;
+    rest(&open).await;
+    let one = helper(&desk, &open, json!({ "place": "read_only", "task": "wait go.txt\nsay Seen" })).await;
+    assert_eq!(one.view().mode, Mode::Plan);
+    let id = json!({ "id": one.view().id });
+    assert!(tool(&desk, &open, "helper_result", id.clone()).await.0.contains("at work"), "it gives up waiting before the engine does");
+    let go = desk.dir.join("shop/go.txt");
+    let (text, ()) = tokio::join!(tool(&desk, &open, "helper_result", id), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(&go, "").unwrap();
+    });
+    assert_eq!(text.0, "Seen");
+    rest(&one).await;
+    assert_eq!((open.view().turns, open.view().queue.len()), (1, 0));
+
+    let two = helper(&desk, &open, json!({ "place": "read_only", "task": "hang" })).await;
+    until("the helper to begin", || two.view().turns == 1).await;
+    desk.threads.stop(&open.view().id).unwrap();
+    rest(&two).await;
+    assert_eq!((two.view().state, open.view().state, open.view().turns), (State::Stopped, State::Stopped, 1), "the stopped agent is not woken");
+}
+
+#[tokio::test]
+async fn a_helper_may_not_do_more_than_its_agent_and_has_no_helpers() {
+    let desk = desk();
+    let open = desk.start(New { mode: Mode::Plan, ..desk.about("say Reading") }).await;
+    rest(&open).await;
+    let (text, bad) = tool(&desk, &open, "delegate", json!({ "place": "this_folder", "task": "write a.txt x" })).await;
+    assert!(bad && text.contains("only read"), "{text}");
+    let one = helper(&desk, &open, json!({ "place": "read_only", "task": "say Hi" })).await;
+    let (text, bad) = tool(&desk, &one, "delegate", json!({ "place": "read_only", "task": "say Hi" })).await;
+    assert!(bad, "{text}");
+    assert!(desk.threads.mcp("somebody", &json!({ "id": 1, "method": "ping" })).await.is_none());
+    assert!(desk.threads.mcp("", &json!({ "id": 1, "method": "ping" })).await.is_none());
+    let other = desk.start(desk.about("say Other")).await;
+    assert!(tool(&desk, &other, "helper_result", json!({ "id": one.view().id })).await.1, "the helpers of others are not its own");
+}
+
+/// A desk whose `sudo` is a script that takes the password "good".
+#[cfg(unix)]
+fn desk_with_sudo() -> Desk {
+    use std::os::unix::fs::PermissionsExt;
+    let mut desk = desk();
+    let sudo = desk.dir.join("sudo");
+    std::fs::write(&sudo, "#!/bin/sh\ncase \"$*\" in *-n*) exit 1;; esac\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n").unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = desk.script.clone();
+    desk.threads = Threads::with_admin(desk.dir.join("code"), Arc::new(move |_| Ok(Arc::new(script.clone()) as Arc<dyn Harness>)), Admin::with_sudo(desk.dir.clone(), sudo));
+    desk
+}
+
+#[cfg(unix)]
+fn password(text: &str) -> crate::admin::Answer {
+    crate::admin::Answer { yes: true, password: Some(crate::admin::Secret::new(text)), keep_minutes: 0 }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_runs_a_command_as_administrator_only_after_the_password() {
+    let desk = desk_with_sudo();
+    let open = desk.start(desk.about("say Begun")).await;
+    rest(&open).await;
+    let admin = Arc::clone(&desk.threads.admin);
+    let (done, ()) = tokio::join!(tool(&desk, &open, "run_as_admin", json!({ "command": "sudo echo installed", "reason": "It needs a library." })), async {
+        until("the question", || open.shown()["admin"][0]["command"] == "echo installed").await;
+        let shown = open.shown();
+        assert_eq!((shown["admin"][0]["reason"].as_str(), shown["admin"][0]["needs_password"].as_bool()), (Some("It needs a library."), Some(true)));
+        admin.answer(shown["admin"][0]["id"].as_str().unwrap(), password("bad")).unwrap();
+        until("it to ask again", || open.shown()["admin"][0]["tries_left"] == 2).await;
+        admin.answer(shown["admin"][0]["id"].as_str().unwrap(), password("good")).unwrap();
+    });
+    assert_eq!(done, ("installed\n".into(), false));
+    assert!(open.shown()["admin"].is_null() && open.view().waits.is_empty());
+
+    let reader = desk.start(New { mode: Mode::Plan, ..desk.about("say Hi") }).await;
+    assert!(tool(&desk, &reader, "run_as_admin", json!({ "command": "echo no", "reason": "" })).await.1, "one that only reads has no such tool");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_late_password_comes_back_as_a_message_and_a_restart_says_so() {
+    let desk = desk_with_sudo();
+    let open = desk.start(desk.about("say Begun")).await;
+    rest(&open).await;
+    let ask = json!({ "command": "echo late", "reason": "Because." });
+    let (text, bad) = tool(&desk, &open, "run_as_admin", ask.clone()).await;
+    assert!(!bad && text.starts_with("Nothing yet"), "{text}");
+    let id = desk.threads.admin.pending()[0].id.clone();
+    desk.threads.admin.answer(&id, password("good")).unwrap();
+    until("the outcome", || open.view().turns == 2).await;
+    rest(&open).await;
+    let heard = desk.script.heard.lock().unwrap().last().unwrap().clone();
+    assert!(heard.starts_with("(From Taskmaster, not from the person.)") && heard.contains("It is done:\nlate"), "{heard}");
+
+    tool(&desk, &open, "run_as_admin", ask).await;
+    let again = threads_of(&desk.dir, &desk.script);
+    let there = again.get(&open.view().id).unwrap();
+    until("the agent to hear of it", || there.view().turns == 3).await;
+    rest(&there).await;
+    assert!(desk.script.heard.lock().unwrap().last().unwrap().contains("Taskmaster was closed before `echo late` as administrator"));
+    assert!(there.view().waits.is_empty());
+    let log = std::fs::read_to_string(desk.dir.join("admin.log")).unwrap();
+    assert!(!log.contains("good"), "{log}");
 }

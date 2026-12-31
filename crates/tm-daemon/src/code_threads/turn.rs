@@ -12,7 +12,7 @@ use tm_harness::{Decision, Harness, HarnessEvent, PermissionGate, PermissionMode
 use tokio::sync::{mpsc, oneshot};
 
 use super::share::{Hold, Marks};
-use super::{Ask, Mode, Open, Resume, Said, State, Threads, find};
+use super::{Ask, Mode, Open, Resume, Said, State, Threads, find, tools};
 use crate::secret::random_hex;
 use crate::time::rfc3339_now;
 use crate::{checkpoints, reply};
@@ -96,8 +96,12 @@ impl Threads {
             end["files"] = open.sort_out(&marks, super::work::files_between(&thread.cwd, &before, &after));
         }
         open.write(end);
+        let asked = thread.parent.is_some() && open.log().entries.iter().rev().find(|e| e["kind"] == "person").is_some_and(|e| !e["by"].is_null());
         self.release(open);
         self.tell(open);
+        if asked {
+            self.hand_back(open);
+        }
         open.rest();
     }
 
@@ -140,6 +144,16 @@ impl Threads {
         if busy {
             self.stop_turn(&open);
         }
+        self.admin.cancel(&tools::owner(id));
+        // Whoever stops the agent stops what it started.
+        let helpers: Vec<_> = self.helpers(id).into_iter().filter(|h| tools::busy(&h.view())).collect();
+        if !busy && !helpers.is_empty() {
+            open.edit(|t| t.state = State::Stopped);
+            self.tell(&open);
+        }
+        for helper in helpers {
+            self.stop(&helper.view().id)?;
+        }
         Ok(())
     }
 
@@ -148,7 +162,7 @@ impl Threads {
         open.stop.notify_one();
     }
 
-    async fn drive(self: Arc<Self>, open: Arc<Open>) {
+    pub(super) async fn drive(self: Arc<Self>, open: Arc<Open>) {
         let at_work = &crate::phone_notes::feed().threads;
         at_work.fetch_add(1, Ordering::Relaxed);
         loop {
@@ -163,7 +177,13 @@ impl Threads {
             }
             let Some(_folder) = self.my_turn(&open).await else { continue };
             // It may have been taken back while it waited.
-            if let Some(said) = open.edit(|t| (!t.queue.is_empty()).then(|| t.queue.remove(0))) {
+            let said = open.edit(|t| {
+                // What helpers reported goes together, with the person's next message after it.
+                let reports = t.queue.iter().take_while(|s| s.by.is_some()).count();
+                let end = (reports + 1).min(t.queue.len());
+                t.queue.drain(..end).collect::<Vec<_>>()
+            });
+            if !said.is_empty() {
                 self.turn(&open, said).await;
             } else {
                 open.edit(|t| t.state = State::Idle);
@@ -183,7 +203,7 @@ impl Threads {
         });
     }
 
-    async fn turn(self: &Arc<Self>, open: &Arc<Open>, said: Said) {
+    async fn turn(self: &Arc<Self>, open: &Arc<Open>, said: Vec<Said>) {
         let began = Instant::now();
         // A stop that arrived between two turns must not end this one.
         let _ = futures_util::FutureExt::now_or_never(open.stop.notified());
@@ -194,7 +214,16 @@ impl Threads {
             t.changed = rfc3339_now();
             t.clone()
         });
-        open.write(json!({ "kind": "person", "text": said.text, "files": said.files, "engine": thread.engine, "model": thread.model, "mode": thread.mode }));
+        for said in &said {
+            let mut entry = json!({ "kind": "person", "text": said.text, "files": said.files, "engine": thread.engine, "model": thread.model, "mode": thread.mode });
+            if let Some(by) = &said.by {
+                entry["by"] = json!(by);
+                entry["from"] = json!(self.get(by).map(|t| t.view().title));
+            }
+            open.write(entry);
+        }
+        // A turn another agent asked for is that agent's to read, not the person's.
+        let asked = thread.parent.is_some() && said.iter().all(|s| s.by == thread.parent);
         self.tell(open);
 
         // Before anything can touch the files. Where there is no git there is no way back, and the app says so.
@@ -265,18 +294,25 @@ impl Threads {
             t.state = state;
             t.tokens += used;
             (t.added, t.removed) = total;
-            t.unread = open.frames.receiver_count() == 0;
+            t.unread = !asked && open.frames.receiver_count() == 0;
             t.changed = rfc3339_now();
         });
         self.tell(open);
+        if asked {
+            return self.hand_back(open);
+        }
         let after = open.view();
+        // With helpers still at work it only pauses, and goes on when they report.
+        if state == State::Idle && self.helpers(&after.id).iter().any(|h| tools::busy(&h.view())) {
+            return;
+        }
         // With more in the queue it is not over yet, and the one who pressed Stop knows.
         if after.unread && state != State::Stopped && (after.queue.is_empty() || state == State::Failed) {
             open.call_over(&after, if state == State::Failed { "failed" } else { "done" }, None);
         }
     }
 
-    async fn ask_agent(self: &Arc<Self>, open: &Arc<Open>, thread: &super::Thread, said: &Said) -> Over {
+    async fn ask_agent(self: &Arc<Self>, open: &Arc<Open>, thread: &super::Thread, said: &[Said]) -> Over {
         let (tx, rx) = mpsc::channel(256);
         let listening = listen(open, rx);
         let running = self.run(open, thread, said, tx);
@@ -284,12 +320,12 @@ impl Threads {
         Over { result, said }
     }
 
-    async fn run(self: &Arc<Self>, open: &Arc<Open>, thread: &super::Thread, said: &Said, tx: mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
+    async fn run(self: &Arc<Self>, open: &Arc<Open>, thread: &super::Thread, said: &[Said], tx: mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
         let mut harness = (self.harness)(&thread.engine)?;
         if thread.mode == Mode::Full {
             harness = harness.unboxed().unwrap_or(harness);
         }
-        let mut message = message(said);
+        let mut message = said.iter().map(|s| message(thread, s, s.by.as_deref().and_then(|by| self.get(by)).map(|t| t.view()).as_ref())).collect::<Vec<_>>().join("\n\n");
         if let Some(old) = thread.session.as_ref().filter(|s| s.engine == thread.engine && s.mode != thread.mode) {
             message = format!("{}{message}", allowed_now(old.mode, thread.mode));
         }
@@ -316,7 +352,9 @@ impl Threads {
             }
         }
 
-        let (root, find) = (thread.cwd.clone(), said.text.clone());
+        let (root, find) = (thread.cwd.clone(), said.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n"));
+        let tools = self.access(open);
+        let task = |message| WorkerTask { dictionary: tools.clone(), ..task(thread, harness.as_ref(), message) };
         let me = Arc::clone(self);
         let resume = thread.session.clone().filter(|s| s.engine == thread.engine);
         let first = thread.turns == 1;
@@ -330,16 +368,16 @@ impl Threads {
         let fresh = format!("{}{}{message}", find::hint(&places), open.retold(thread.turns));
         let (result, session) = match resume {
             Some(old) => {
-                let (result, session) = harness.resume_kept(&old.id, message.clone(), task(thread, harness.as_ref(), message), Arc::clone(&gate), tx.clone()).await;
+                let (result, session) = harness.resume_kept(&old.id, message.clone(), task(message), Arc::clone(&gate), tx.clone()).await;
                 // A session the provider no longer has fails before a word is said. Then the conversation is told again.
                 if result.is_err() && open.silent(thread.turns) && result.as_ref().err().and_then(reply::limit_from_error).is_none() {
                     open.edit(|t| t.session = None);
-                    harness.run_kept(task(thread, harness.as_ref(), fresh), gate, tx).await
+                    harness.run_kept(task(fresh), gate, tx).await
                 } else {
                     (result, session)
                 }
             }
-            None => harness.run_kept(task(thread, harness.as_ref(), fresh), gate, tx).await,
+            None => harness.run_kept(task(fresh), gate, tx).await,
         };
         if let Some(session) = session {
             if harness.can_ask() {
@@ -471,13 +509,13 @@ impl Open {
         }
     }
 
-    fn tag(&self) -> String {
+    pub(super) fn tag(&self) -> String {
         format!("code-{}", self.view().id)
     }
 
     /// Nobody has this thread on a screen: say it on the desktop and on the phone, in the agent's own words.
     /// Once per message or question, so its cost does not grow with the length of a turn.
-    fn call_over(&self, thread: &super::Thread, kind: &str, wants: Option<&str>) {
+    pub(super) fn call_over(&self, thread: &super::Thread, kind: &str, wants: Option<&str>) {
         let last = |k: &str, field: &str| {
             let turn = json!(thread.turns);
             self.log().entries.iter().rev().take_while(|e| e["turn"] == turn).find(|e| e["kind"] == k).and_then(|e| e[field].as_str().map(str::to_string))
@@ -529,7 +567,7 @@ impl Open {
         let mut room = RETOLD;
         for entry in self.log().entries.iter().rev().filter(|e| e["turn"].as_u64().is_some_and(|t| (t as usize) < turn)) {
             let part = match entry["kind"].as_str() {
-                Some("person") => format!("Person: {}\n", entry["text"].as_str().unwrap_or_default()),
+                Some("person") => format!("{}: {}\n", entry["from"].as_str().unwrap_or("Person"), entry["text"].as_str().unwrap_or_default()),
                 Some("text") => format!("You: {}\n", entry["text"].as_str().unwrap_or_default()),
                 Some("end") => {
                     let files: Vec<&str> = entry["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str()).take(20).collect();
@@ -560,11 +598,12 @@ fn allowed_now(was: Mode, is: Mode) -> &'static str {
     }
 }
 
-fn message(said: &Said) -> String {
+fn message(thread: &super::Thread, said: &Said, from: Option<&super::Thread>) -> String {
+    let text = tools::framed(thread, said, from);
     if said.files.is_empty() {
-        return said.text.clone();
+        return text;
     }
-    format!("{}\n\nAttached, to be opened from disk:\n{}", said.text, said.files.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"))
+    format!("{text}\n\nAttached, to be opened from disk:\n{}", said.files.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"))
 }
 
 fn clip(mut input: Value) -> Value {

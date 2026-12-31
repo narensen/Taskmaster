@@ -1215,6 +1215,7 @@ fn is_disallowed_token(tok: &str) -> bool {
         "web_fetch",
         "request_human_intervention",
         "request_secret",
+        "run_as_admin",
         "spawn_agent",
         "spawn_agents",
         "handoff_to_bot",

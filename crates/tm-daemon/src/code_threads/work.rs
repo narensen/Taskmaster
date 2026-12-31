@@ -310,9 +310,18 @@ pub fn update(thread: &Thread) -> anyhow::Result<bool> {
 }
 
 fn gh(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new("gh").args(args).current_dir(cwd).env("GH_PROMPT_DISABLED", "1").output().context("GitHub's program `gh` is not installed")?;
+    let mut cmd = Command::new("gh");
+    cmd.args(args).current_dir(cwd).env("GH_PROMPT_DISABLED", "1");
+    let out = git::run_cmd_with_timeout(&mut cmd, None, git::TIMEOUT_NETWORK, "gh")
+        .map_err(|err| {
+            if err.to_string().contains("timed out") {
+                err
+            } else {
+                anyhow::anyhow!("GitHub's program `gh` is not installed")
+            }
+        })?;
     if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("{}", git::tail_output(&out.stdout, &out.stderr, 2048));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }

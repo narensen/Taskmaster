@@ -8,7 +8,6 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, bail};
 use serde::Serialize;
@@ -57,34 +56,24 @@ fn ref_prefix(run: &str) -> String {
 }
 
 fn git_with_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> anyhow::Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().context("failed to run git")?;
+    let out = git::run_git_timeout(repo, args, envs, git::TIMEOUT_DEFAULT)?;
     if !out.status.success() {
         bail!(
             "git {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            git::tail_output(&out.stdout, &out.stderr, 2048)
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn git_bytes_with_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> anyhow::Result<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().context("failed to run git")?;
+    let out = git::run_git_timeout(repo, args, envs, git::TIMEOUT_DEFAULT)?;
     if !out.status.success() {
         bail!(
             "git {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            git::tail_output(&out.stdout, &out.stderr, 2048)
         );
     }
     Ok(out.stdout)
@@ -268,12 +257,13 @@ fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
     if ancestor == descendant {
         return true;
     }
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .status()
-        .is_ok_and(|s| s.success())
+    git::run_git_timeout(
+        repo,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        git::TIMEOUT_DEFAULT,
+    )
+    .is_ok_and(|o| o.status.success())
 }
 
 /// Resolve the exact before/after commit pair for a turn-scoped diff.

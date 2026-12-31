@@ -20,11 +20,208 @@ pub fn project_numstat(repo: &Path, options: &[&str]) -> anyhow::Result<Vec<(Str
     Ok(crate::review_tour::parse_numstat(&git_readonly(repo, &args)?))
 }
 
+/// Network commands (fetch/push/pull/clone) time out after 2 minutes.
+pub const TIMEOUT_NETWORK: Duration = Duration::from_secs(120);
+/// Commits may run test hooks, so allow up to 10 minutes.
+pub const TIMEOUT_COMMIT: Duration = Duration::from_secs(600);
+/// Default timeout for local git commands.
+pub const TIMEOUT_DEFAULT: Duration = Duration::from_secs(120);
+
+/// Configure a `git` subprocess so it never blocks on terminal prompts, askpass dialogs,
+/// or interactive SSH prompts, while preserving a `GIT_SSH_COMMAND` the user already set.
+pub(crate) fn apply_noninteractive_git_env(cmd: &mut Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GCM_INTERACTIVE", "never");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none_or(|v| v.is_empty()) {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+}
+
+/// Keep the last `max_bytes` of combined command output, aligned on a UTF-8 boundary.
+pub(crate) fn tail_output(stdout: &[u8], stderr: &[u8], max_bytes: usize) -> String {
+    let out = String::from_utf8_lossy(stdout);
+    let err = String::from_utf8_lossy(stderr);
+    let (out, err) = (out.trim(), err.trim());
+    let combined = match (out.is_empty(), err.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => err.to_string(),
+        (false, true) => out.to_string(),
+        (false, false) => format!("{out}\n{err}"),
+    };
+    if combined.len() <= max_bytes {
+        return combined;
+    }
+    let mut start = combined.len() - max_bytes;
+    while start < combined.len() && !combined.is_char_boundary(start) {
+        start += 1;
+    }
+    combined[start..].to_string()
+}
+
+fn timeout_for_args(args: &[&str]) -> Duration {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if matches!(a, "-c" | "-C" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match a {
+            "commit" => TIMEOUT_COMMIT,
+            "fetch" | "push" | "pull" | "clone" | "ls-remote" => TIMEOUT_NETWORK,
+            _ => TIMEOUT_DEFAULT,
+        };
+    }
+    TIMEOUT_DEFAULT
+}
+
+/// Run `cmd` in its own process group with a wall-clock timeout, killing the entire
+/// process group if the limit is reached.
+pub(crate) fn run_cmd_with_timeout(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> anyhow::Result<std::process::Output> {
+    use std::io::{Read, Write};
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().with_context(|| format!("failed to run {label}"))?;
+    let stdin_thread = if let Some(bytes) = stdin_bytes {
+        let owned = bytes.to_vec();
+        child.stdin.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&owned);
+            })
+        })
+    } else {
+        None
+    };
+    let stdout_thread = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().with_context(|| format!("waiting for {label}"))? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        let elapsed = started.elapsed();
+        let step = if elapsed < Duration::from_millis(100) {
+            Duration::from_millis(10)
+        } else if elapsed < Duration::from_secs(1) {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(50)
+        };
+        std::thread::sleep(step.min(deadline.saturating_duration_since(Instant::now())));
+    };
+
+    if let Some(status) = status {
+        if let Some(t) = stdin_thread {
+            let _ = t.join();
+        }
+        let stdout = stdout_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+        let stderr = stderr_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+        return Ok(std::process::Output { status, stdout, stderr });
+    }
+
+    // Kill the entire process group so hooks or SSH helpers do not linger.
+    #[cfg(unix)]
+    {
+        let pgid = -(child.id() as libc::pid_t);
+        unsafe {
+            libc::kill(pgid, libc::SIGTERM);
+        }
+        let grace = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < grace {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Some(t) = stdin_thread {
+        let _ = t.join();
+    }
+    let stdout = stdout_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = stderr_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let tail = tail_output(&stdout, &stderr, 2048);
+    if tail.is_empty() {
+        bail!("{label} timed out after {}s and was killed", timeout.as_secs());
+    }
+    bail!("{label} timed out after {}s and was killed: {tail}", timeout.as_secs());
+}
+
+pub(crate) fn run_git_with_stdin(
+    repo: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(["-c", "core.askPass="]).args(args);
+    apply_noninteractive_git_env(&mut cmd);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    run_cmd_with_timeout(&mut cmd, stdin_bytes, timeout, "git")
+}
+
+pub(crate) fn run_git_timeout(
+    repo: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
+    run_git_with_stdin(repo, args, envs, None, timeout)
+}
+
 /// [`git`], with the output as bytes: a file's content, which need not be text.
 pub fn git_bytes(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let out = Command::new("git").arg("-C").arg(repo).args(args).output().context("failed to run git")?;
+    let out = run_git_timeout(repo, args, &[], timeout_for_args(args))?;
     if !out.status.success() {
-        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("git {} failed: {}", args.join(" "), tail_output(&out.stdout, &out.stderr, 2048));
     }
     Ok(out.stdout)
 }
@@ -32,47 +229,32 @@ pub fn git_bytes(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
 /// Passive read-only `git` invocation with `GIT_OPTIONAL_LOCKS=0` and `core.fsmonitor=false`
 /// so status polls never contend for `index.lock` with active agent/user git operations.
 pub fn git_readonly(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .context("failed to run git")?;
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.extend(["-c", "core.fsmonitor=false"]);
+    full.extend_from_slice(args);
+    let out = run_git_timeout(repo, &full, &[("GIT_OPTIONAL_LOCKS", "0")], timeout_for_args(args))?;
     if !out.status.success() {
-        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("git {} failed: {}", args.join(" "), tail_output(&out.stdout, &out.stderr, 2048));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Byte variant of [`git_readonly`].
 pub fn git_bytes_readonly(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .context("failed to run git")?;
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.extend(["-c", "core.fsmonitor=false"]);
+    full.extend_from_slice(args);
+    let out = run_git_timeout(repo, &full, &[("GIT_OPTIONAL_LOCKS", "0")], timeout_for_args(args))?;
     if !out.status.success() {
-        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("git {} failed: {}", args.join(" "), tail_output(&out.stdout, &out.stderr, 2048));
     }
     Ok(out.stdout)
 }
 
 pub fn git(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .context("failed to run git")?;
+    let out = run_git_timeout(repo, args, &[], timeout_for_args(args))?;
     if !out.status.success() {
-        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("git {} failed: {}", args.join(" "), tail_output(&out.stdout, &out.stderr, 2048));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -1407,17 +1589,18 @@ pub fn ensure_remote(repo: &Path, name: &str, url: &str) -> anyhow::Result<()> {
 /// and is not written into the repository.
 pub fn push(repo: &Path, remote: &str, branch: &str, basic: Option<&str>) -> anyhow::Result<()> {
     let mut command = Command::new("git");
-    command.arg("-C").arg(repo);
+    command.arg("-C").arg(repo).args(["-c", "core.askPass="]);
     if let Some(header) = basic {
         command.arg("-c").arg(format!("http.extraHeader=Authorization: Basic {header}"));
     }
-    command.args(["push", "-u", remote, branch]).stdin(std::process::Stdio::null());
-    let out = command.output().context("failed to run git")?;
+    command.args(["push", "-u", remote, branch]);
+    apply_noninteractive_git_env(&mut command);
+    let out = run_cmd_with_timeout(&mut command, None, TIMEOUT_NETWORK, "git push")?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = tail_output(&out.stdout, &out.stderr, 2048);
         let err = match basic {
             Some(secret) => err.replace(secret, "***"),
-            None => err.into_owned(),
+            None => err,
         };
         bail!("git push failed: {}", err.trim());
     }
@@ -1427,16 +1610,18 @@ pub fn push(repo: &Path, remote: &str, branch: &str, basic: Option<&str>) -> any
 /// Clone `url` into `dest`. `basic` is a one-shot request header, not stored.
 pub fn clone_repo(url: &str, dest: &Path, basic: Option<&str>) -> anyhow::Result<()> {
     let mut command = Command::new("git");
+    command.args(["-c", "core.askPass="]);
     if let Some(header) = basic {
         command.arg("-c").arg(format!("http.extraHeader=Authorization: Basic {header}"));
     }
-    command.args(["clone", "--quiet", url]).arg(dest).stdin(std::process::Stdio::null());
-    let out = command.output().context("failed to run git")?;
+    command.args(["clone", "--quiet", url]).arg(dest);
+    apply_noninteractive_git_env(&mut command);
+    let out = run_cmd_with_timeout(&mut command, None, TIMEOUT_NETWORK, "git clone")?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = tail_output(&out.stdout, &out.stderr, 2048);
         let err = match basic {
             Some(secret) => err.replace(secret, "***"),
-            None => err.into_owned(),
+            None => err,
         };
         bail!("git clone failed: {}", err.trim());
     }

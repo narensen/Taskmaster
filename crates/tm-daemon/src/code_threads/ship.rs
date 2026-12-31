@@ -1056,7 +1056,16 @@ impl Threads {
     pub async fn name_it(self: &Arc<Self>, id: &str) {
         let Some(open) = self.get(id) else { return };
         let thread = open.view();
-        let Some(first) = open.log().entries.iter().find(|e| e["kind"] == "person").and_then(|e| e["text"].as_str().map(str::to_string)).or_else(|| thread.queue.first().map(|s| s.text.clone())) else { return };
+        let Some(first) = open
+            .log()
+            .entries
+            .iter()
+            .find(|e| e["kind"] == "person" && e["by"].is_null())
+            .and_then(|e| e["text"].as_str().map(str::to_string))
+            .or_else(|| thread.queue.iter().find(|s| s.by.is_none()).map(|s| s.text.clone()))
+        else {
+            return;
+        };
         if thread.named || !self.names || first.split_whitespace().count() <= 8 || first.starts_with('/') {
             return;
         }

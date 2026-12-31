@@ -124,7 +124,8 @@ impl Threads {
             end["files"] = open.sort_out(&marks, super::work::files_between(&thread.cwd, &before, &after));
         }
         open.write(end);
-        let asked = thread.parent.is_some() && open.log().entries.iter().rev().find(|e| e["kind"] == "person").is_some_and(|e| !e["by"].is_null());
+        let asked = thread.parent.is_some()
+            && open.log().entries.iter().rev().find(|e| e["kind"] == "person").is_some_and(|e| e["by"].as_str() == thread.parent.as_deref());
         self.release(open);
         self.tell(open);
         if asked {
@@ -206,8 +207,8 @@ impl Threads {
             let Some(_folder) = self.my_turn(&open).await else { continue };
             // It may have been taken back while it waited.
             let said = open.edit(|t| {
-                // What helpers reported goes together, with the person's next message after it.
-                let reports = t.queue.iter().take_while(|s| s.by.is_some()).count();
+                // What helpers reported goes together, with the person's next message after it. Bot messages are not helper reports.
+                let reports = t.queue.iter().take_while(|s| s.by.is_some() && !super::bot_tools::is_bot_by(s.by.as_deref())).count();
                 let end = (reports + 1).min(t.queue.len());
                 t.queue.drain(..end).collect::<Vec<_>>()
             });
@@ -724,7 +725,17 @@ impl Open {
         let mut room = RETOLD;
         for entry in self.log().entries.iter().rev().filter(|e| e["turn"].as_u64().is_some_and(|t| (t as usize) < turn && !thread.was_cut(t as usize)) && e["under"].is_null()) {
             let part = match entry["kind"].as_str() {
-                Some("person") => format!("{}: {}\n", entry["from"].as_str().unwrap_or(if entry["by"] == json!(super::tools::TASKMASTER) { "Taskmaster" } else { "Person" }), entry["text"].as_str().unwrap_or_default()),
+                Some("person") => format!(
+                    "{}: {}\n",
+                    entry["from"].as_str().unwrap_or(
+                        if entry["by"] == json!(super::tools::TASKMASTER) || super::bot_tools::is_bot_by(entry["by"].as_str()) {
+                            "Taskmaster"
+                        } else {
+                            "Person"
+                        }
+                    ),
+                    entry["text"].as_str().unwrap_or_default()
+                ),
                 Some("text") => format!("You: {}\n", entry["text"].as_str().unwrap_or_default()),
                 Some("end") => {
                     let files: Vec<&str> = entry["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str()).take(20).collect();

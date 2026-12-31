@@ -98,7 +98,11 @@ impl Threads {
             && let Some(live) = open.line.get().filter(|l| l.offers().steer)
         {
             // Written down first, so that it stands before what the agent does about it.
-            let n = open.write(json!({ "kind": "person", "text": said.text, "files": said.files, "mid": true, "sent": false }));
+            let mut entry = json!({ "kind": "person", "text": said.text, "files": said.files, "mid": true, "sent": false });
+            if let Some(by) = &said.by {
+                entry["by"] = json!(by);
+            }
+            let n = open.write(entry);
             let (me, id) = (Arc::clone(self), id.to_string());
             // An engine says that it has it when the agent reads it, which may be after a long command.
             tokio::spawn(async move {

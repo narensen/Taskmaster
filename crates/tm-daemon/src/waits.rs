@@ -47,7 +47,7 @@ static WAITS_REV: AtomicU64 = AtomicU64::new(1);
 static WAITS_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
 static WAITS_CACHE: OnceLock<Mutex<WaitsCacheMap>> = OnceLock::new();
 
-fn waits_wake() -> &'static tokio::sync::Notify {
+pub(crate) fn waits_wake() -> &'static tokio::sync::Notify {
     WAITS_WAKE.get_or_init(tokio::sync::Notify::new)
 }
 
@@ -309,9 +309,10 @@ pub struct WaitReport {
 pub fn normalize_kind(raw: &str) -> Result<String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "t3_thread" | "t3" | "t3_code" | "t3code" | "thread" => Ok("t3_thread".into()),
+        "code_thread" | "code" => Ok("code_thread".into()),
         "coding_run" | "coding" | "run" => Ok("coding_run".into()),
         "bot_job" | "job" | "bot" | "session" => Ok("bot_job".into()),
-        other => bail!("wait kind must be `t3_thread`, `coding_run`, or `bot_job` (got `{other}`)"),
+        other => bail!("wait kind must be `t3_thread`, `code_thread`, `coding_run`, or `bot_job` (got `{other}`)"),
     }
 }
 
@@ -335,6 +336,8 @@ fn summarize_waits(items: &[WaitEntry]) -> (bool, Option<u64>) {
         has_open = true;
         let due = if w.kind == "coding_run" || w.kind == "bot_job" {
             0
+        } else if w.kind == "code_thread" {
+            w.deadline
         } else {
             w.next_check_at.min(w.deadline)
         };
@@ -831,6 +834,10 @@ fn collect_due_waits_at(path: &Path, now_unix: u64) -> Result<(Vec<TargetKey>, V
             changed = true;
             continue;
         }
+        if w.kind == "code_thread" {
+            // Event-driven via a single Threads::watch() subscription in code_threads::bot_tools.
+            continue;
+        }
         let is_local_state = w.kind == "coding_run" || w.kind == "bot_job";
         if is_local_state || now_unix >= w.next_check_at {
             keys.insert(
@@ -850,7 +857,7 @@ fn collect_due_waits_at(path: &Path, now_unix: u64) -> Result<(Vec<TargetKey>, V
 }
 
 /// Phase 3: Apply probe results under lock and persist BEFORE returning reports.
-fn apply_probe_results_at(
+pub(crate) fn apply_probe_results_at(
     path: &Path,
     now_unix: u64,
     probe_results: &HashMap<TargetKey, ProbeResult>,
@@ -1223,6 +1230,8 @@ fn for_the_bot(report: &WaitReport) -> String {
     match (report.kind.as_str(), report.status.as_str()) {
         ("t3_thread", "needs_you") => format!("{said}\n\nThis is T3 Code thread `{id}`. `t3_code_read` shows its questions and choices; answer with `t3_code_answer`."),
         ("t3_thread", "finished" | "failed") => format!("{said}\n\nThis is T3 Code thread `{id}`. `t3_code_read` shows the whole answer; `t3_code_send` goes on in it."),
+        ("code_thread", "needs_you") => format!("{said}\n\nThis is Code thread `{id}`. `code_read` shows its questions and choices; answer with `code_answer`."),
+        ("code_thread", "finished" | "failed") => format!("{said}\n\nThis is Code thread `{id}`. `code_read` shows the whole answer; `code_send` goes on in it."),
         _ => said.clone(),
     }
 }
@@ -1246,7 +1255,7 @@ fn next_step(report: &WaitReport, whole: Option<&str>, open_goal: bool) -> Strin
     task
 }
 
-fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
+pub(crate) fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
     if report.notify_kind == PROGRESS {
         // A quiet line in the chat. No sound for it, and no word into a job that is still going.
         if app.computer_team.get(&report.session_id).is_none_or(|s| s.status != "running") {
@@ -1321,6 +1330,7 @@ fn deliver_report(app: &crate::api::App, report: &WaitReport, now_unix: u64) {
 /// 12 ticks/min (5 s) × at most MAX_WAITS (64) waits when open waits exist, deduplicated to at most
 /// 1 probe per unique due target.
 pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
+    crate::code_threads::bot_tools::spawn_watcher(app.clone());
     tokio::spawn(async move {
         let in_flight: Arc<Mutex<HashSet<TargetKey>>> = Arc::new(Mutex::new(HashSet::new()));
         let remote_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REMOTE_PROBES));

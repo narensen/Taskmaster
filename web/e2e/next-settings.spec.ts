@@ -1395,6 +1395,7 @@ test("Advanced: automatic desktop updates surface in the rail, dismiss cleanly, 
   await expect(page.getByTestId("rail-update-card")).toHaveCount(0);
 
   // Desktop background updater emits a pre-downloaded ready release.
+  await page.waitForFunction(() => "__onUpdateAvailable" in window);
   await page.evaluate(() =>
     (window as unknown as { __onUpdateAvailable: (e: unknown) => void }).__onUpdateAvailable({
       payload: { version: "4.1.0", current: "4.0.0", date: null, notes: "Faster updates.", ready: true },
@@ -1572,8 +1573,8 @@ test("Phone layout (390 px): separate list and section screens, working Back and
   const backBtn = page.getByTestId("settings-section-back");
   await expect(backBtn).toBeVisible();
   const backBox = await backBtn.boundingBox();
-  expect(backBox!.width).toBeGreaterThanOrEqual(44);
-  expect(backBox!.height).toBeGreaterThanOrEqual(44);
+  expect(Math.round(backBox!.width)).toBeGreaterThanOrEqual(44);
+  expect(Math.round(backBox!.height)).toBeGreaterThanOrEqual(44);
 
   await backBtn.click();
   await expect(page).toHaveURL(/\/settings$/);

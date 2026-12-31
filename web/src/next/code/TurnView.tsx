@@ -42,7 +42,7 @@ const ToolRow = memo(function ToolRow({ threadId, cwd, entry, live }: { threadId
     <div className="tm-code-step" data-kind={kind} data-running={running || undefined} data-failed={failed || undefined}>
       <button type="button" className="tm-code-step-head" onClick={toggle} disabled={!holds} aria-expanded={holds ? open : undefined}>
         <Icon size={14} strokeWidth={1.8} aria-hidden />
-        <span className="tm-code-step-verb">{entry.refused ? "Not allowed" : running && kind === "run" ? "Running" : verb}</span>
+        <span className="tm-code-step-verb">{entry.refused ? "Not allowed" : running && kind === "run" ? "Running" : running ? verb.replace(/^Used /, "Using ") : verb}</span>
         <span className="tm-code-step-what tm-mono">{what.split("\n")[0]}</span>
         {stats && <Count {...stats} />}
         {failed && !entry.refused && <span className="tm-code-step-bad">Did not work</span>}

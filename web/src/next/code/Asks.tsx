@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import { ArrowLeft, Check } from "lucide-react";
 import { code, type Answered, type Ask, type Question } from "./codeApi";
 import { complain } from "./codeStore";
+import { theirTool } from "./threadLog";
 
 const send = (thread: string, ask: Ask, answer: Parameters<typeof code.answer>[2]) => void code.answer(thread, ask.id, answer).catch((e) => complain(e, "The answer did not arrive."));
 
@@ -20,18 +21,23 @@ export function AskCard({ thread, ask, who }: { thread: string; ask: Ask; who: s
   return ask.questions ? <Questions thread={thread} ask={ask} questions={ask.questions} who={who} /> : <Permission thread={thread} ask={ask} who={who} />;
 }
 
+/** What a tool gets, a line for each thing. */
+const given = (input: unknown) => (input && typeof input === "object" ? Object.entries(input).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n") : "");
+
 function Permission({ thread, ask, who }: { thread: string; ask: Ask; who: string }) {
   const box = useRef<HTMLFormElement>(null);
   const [why, setWhy] = useState("");
   useKeys(box, ask.id);
+  const theirs = theirTool(ask.tool);
+  const shown = ask.command ?? ask.url ?? (theirs ? given(ask.with) : (ask.paths ?? []).join("\n"));
   return (
     <form ref={box} className="tm-code-ask" role="alertdialog" aria-label={`${who} asks`} data-testid="code-ask" onSubmit={(e: FormEvent) => { e.preventDefault(); if (why.trim()) send(thread, ask, { yes: false, why: why.trim() }); }}>
-      <p>{who} wants to {ask.command ? "run" : ask.url ? "open" : `use ${ask.tool}`}</p>
-      <pre className="tm-mono" tabIndex={0}>{ask.command ?? ask.url ?? (ask.paths ?? []).join("\n")}</pre>
+      <p>{who} wants to {ask.command ? "run" : ask.url ? "open" : theirs ? <>use <b>{theirs.tool}</b> of {theirs.server}</> : `use ${ask.tool}`}</p>
+      {shown && <pre className="tm-mono" tabIndex={0}>{shown}</pre>}
       <div>
         <button type="button" className="tm-btn-accent" data-first onClick={() => send(thread, ask, { yes: true })}>Yes</button>
         <button type="button" className="tm-btn-subtle" onClick={() => send(thread, ask, { yes: true, all: true })}>Yes to all for this message</button>
-        {ask.command && <button type="button" className="tm-btn-subtle" data-tip="This exact command, in this project, from now on" onClick={() => send(thread, ask, { yes: true, always: true })}>Always here</button>}
+        {(ask.command || theirs) && <button type="button" className="tm-btn-subtle" data-tip={theirs ? "This tool, in this project, from now on" : "This exact command, in this project, from now on"} onClick={() => send(thread, ask, { yes: true, always: true })}>Always here</button>}
         <button type="button" className="tm-btn-subtle" onClick={() => send(thread, ask, { yes: false })}>No</button>
         <input className="tm-code-instead" value={why} onChange={(e) => setWhy(e.target.value)} placeholder="Or say what to do instead" aria-label="Or say what to do instead" />
         {why.trim() && <button type="submit" className="tm-btn-subtle">Tell it</button>}

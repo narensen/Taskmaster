@@ -11109,7 +11109,7 @@ for line in sys.stdin:
                 panic!("no card with {tries} tries left");
             }
         };
-        let say = |text: &str| Answer { yes: true, password: Some(Secret::new(text)), keep_minutes: 0 };
+        let say = |text: &str| Answer { yes: true, password: Some(Secret::new(text)), keep_minutes: 0, always: false };
         let (out, ()) = tokio::join!(team.run_as_admin(&args), async {
             let id = card(3).await;
             assert_eq!(mgr.steer("comp-test", "good".into()), SteerOutcome::Rejected, "the chat never answers it");
@@ -11121,7 +11121,7 @@ for line in sys.stdin:
         assert_eq!(mgr.get("comp-test").unwrap().status, "running");
         let (out, ()) = tokio::join!(team.run_as_admin(&args), async {
             let id = card(3).await;
-            admin.answer(&id, Answer { yes: false, password: None, keep_minutes: 0 }).unwrap();
+            admin.answer(&id, Answer { yes: false, password: None, keep_minutes: 0, always: false }).unwrap();
         });
         assert_eq!(out["isError"], true, "{out}");
         assert!(admin.pending().is_empty());

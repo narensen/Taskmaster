@@ -10,7 +10,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tm_harness::live::Question;
-use tm_harness::{Decision, Harness, HarnessEvent, PermissionGate, PermissionMode, PermissionRequest, RunSummary, Session, ShellScope, ToolKind, WorkerTask, WorktreeGate};
+use tm_harness::{Decision, Harness, HarnessEvent, PermissionGate, PermissionMode, PermissionRequest, RunSummary, Session, ToolKind, WorkerTask, WorktreeGate};
 use tokio::sync::mpsc;
 
 use super::share::{Hold, Marks};
@@ -455,7 +455,7 @@ impl Threads {
     }
 
     pub(super) fn gate(self: &Arc<Self>, open: &Arc<Open>, thread: &super::Thread, harness: &dyn Harness) -> Arc<dyn PermissionGate> {
-        Arc::new(Gate { inner: gate(thread, harness, self.attached(open)), open: Arc::clone(open), threads: Arc::clone(self), mode: thread.mode })
+        Arc::new(Gate { inner: gate(thread, harness, self.attached(open)), open: Arc::clone(open), threads: Arc::clone(self), mode: thread.mode, boxed: harness.sandboxed_shell() })
     }
 
     /// `brief` is empty to open the engine only.
@@ -746,7 +746,7 @@ impl Open {
 /// The rules came with the first message. When they change, the agent is told.
 fn allowed_now(was: Mode, is: Mode) -> &'static str {
     match (was, is) {
-        (_, Mode::Plan) => "(From now on only read and plan. Do not edit files or run commands until told.)\n\n",
+        (_, Mode::Plan) => "(From now on only read and plan. Change nothing until told.)\n\n",
         (Mode::Plan, _) => "(You may edit files and run commands now.)\n\n",
         _ => "",
     }
@@ -803,7 +803,8 @@ fn task(thread: &super::Thread, harness: &dyn Harness, brief: String) -> WorkerT
         // The work takes the time it takes. The person's Stop ends it.
         timeout: crate::settings::NO_LIMIT,
         read_only,
-        shell: (!read_only && harness.sandboxed_shell()).then(|| shell(thread)),
+        // With full access the terminal is the person's own.
+        shell: (thread.mode != Mode::Full && harness.sandboxed_shell()).then(|| super::setup::shell(thread)),
         permission_mode: Some(match thread.mode {
             Mode::Full => PermissionMode::FullAccess,
             Mode::Ask => PermissionMode::AutoEdits,
@@ -816,43 +817,6 @@ fn task(thread: &super::Thread, harness: &dyn Harness, brief: String) -> WorkerT
         task.act_as_partner();
     }
     task
-}
-
-/// What a command may touch besides the folder the agent works in. The rest of the home folder is not there for it.
-fn shell(thread: &super::Thread) -> ShellScope {
-    let home = crate::settings::home_dir().unwrap_or_default();
-    let cache = home.join(".taskmaster/code/cache");
-    let text = |p: PathBuf| p.display().to_string();
-    let mut scope = ShellScope {
-        writable: vec![cache.clone()],
-        readable: Vec::new(),
-        env: vec![
-            ("npm_config_cache".into(), text(cache.join("npm"))),
-            ("PIP_CACHE_DIR".into(), text(cache.join("pip"))),
-            ("UV_CACHE_DIR".into(), text(cache.join("uv"))),
-        ],
-    };
-    for dir in [".cargo/registry", ".cargo/git"].map(|d| home.join(d)) {
-        if dir.is_dir() {
-            scope.writable.push(dir);
-        }
-    }
-    if thread.cwd != thread.project {
-        // A branch in its own folder shares what is slow to make again: git's objects, installed packages, built crates.
-        scope.readable.push(thread.project.join(".git"));
-        for name in ["node_modules", ".venv", "venv", "web/node_modules"] {
-            let dir = thread.project.join(name);
-            if dir.is_dir() {
-                scope.readable.push(dir);
-            }
-        }
-        if thread.project.join("Cargo.toml").is_file() {
-            let target = thread.project.join("target");
-            scope.env.push(("CARGO_TARGET_DIR".into(), text(target.clone())));
-            scope.writable.push(target);
-        }
-    }
-    scope
 }
 
 fn gate(thread: &super::Thread, harness: &dyn Harness, attached: Vec<PathBuf>) -> WorktreeGate {
@@ -883,6 +847,8 @@ struct Gate {
     open: Arc<Open>,
     threads: Arc<Threads>,
     mode: Mode,
+    /// Its commands run in the sandbox.
+    boxed: bool,
 }
 
 #[async_trait]
@@ -906,21 +872,46 @@ impl PermissionGate for Gate {
     async fn answer(&self, request: &PermissionRequest) -> (Decision, Option<String>) {
         let base = self.decide(request);
         let risky = matches!(request.kind, ToolKind::Execute | ToolKind::Fetch);
+        // A server of the person's own acts with their accounts, outside of any sandbox and of what a plan holds back.
+        let theirs = request.kind == ToolKind::Other && request.tool.starts_with("mcp__");
+        if base == Decision::Deny && request.kind == ToolKind::Other && request.tool == "Skill" {
+            // It only reads how something is done here. What it then does is asked for by itself.
+            return (Decision::Allow, None);
+        }
+        // The folder is mounted so that nothing can be written, so a command can look at the history and no more.
+        if self.mode == Mode::Plan && self.boxed && request.kind == ToolKind::Execute {
+            return (Decision::Allow, None);
+        }
         // Without a sandbox a command is refused by the rules, and only a person can allow it.
         let ask = match self.mode {
+            Mode::Full => false,
+            _ if theirs => true,
             // An address on this computer or in the house is refused, and no yes changes that.
             Mode::Ask => risky && !(request.kind == ToolKind::Fetch && base == Decision::Deny),
             Mode::Free => base == Decision::Deny && request.kind == ToolKind::Execute && !self.inner.allows_shell(),
-            Mode::Plan | Mode::Full => false,
+            Mode::Plan => false,
         };
         if !ask {
-            return (base, None);
+            return (base, (base == Decision::Deny).then(|| tm_harness::NO_BY_RULE.to_string()));
         }
-        if self.open.trusted.load(Ordering::Acquire) || self.threads.allowed(&self.open.view().project, request.command.as_deref()) {
+        if self.open.trusted.load(Ordering::Acquire) || self.threads.allowed(&self.open.view().project, theirs.then_some(request.tool.as_str()).or(request.command.as_deref())) {
             return (Decision::Allow, None);
         }
         let about = format!("May I run this? {}", request.command.as_deref().or(request.url.as_deref()).unwrap_or(&request.tool));
-        let view = json!({ "tool": request.tool, "command": request.command, "url": request.url, "paths": request.paths });
+        let view = if theirs {
+            // The call and the question about it come by different ways, and the question may be first.
+            let mut with = self.open.last_input(&request.tool);
+            for _ in 0..20 {
+                if with.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                with = self.open.last_input(&request.tool);
+            }
+            json!({ "tool": request.tool, "with": with.unwrap_or_else(|| json!({})) })
+        } else {
+            json!({ "tool": request.tool, "command": request.command, "url": request.url, "paths": request.paths })
+        };
         match self.threads.ask(&self.open, view, &about).await {
             Some(answer) if answer.yes => (Decision::Allow, None),
             answer => (Decision::Deny, answer.and_then(|a| a.why).map(|w| w.trim().to_string()).filter(|w| !w.is_empty())),

@@ -129,6 +129,9 @@ pub struct Answer {
     pub password: Option<Secret>,
     #[serde(default)]
     pub keep_minutes: u8,
+    /// Also this command later on. Only for one outside the sandbox; whoever asked keeps it in mind.
+    #[serde(default)]
+    pub always: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +156,8 @@ pub enum PendingKind {
     Admin,
     Secret,
     SecretUse,
+    /// As the person themselves, outside the sandbox, with their sign-ins.
+    Outside,
 }
 
 /// What a screen shows while waiting for the person's decision. Never holds a password.
@@ -464,7 +469,7 @@ impl Admin {
         command: impl Into<String>,
         cwd: PathBuf,
         env_name: impl Into<String>,
-    ) -> Result<PendingSecretUse, AdminError> {
+    ) -> Result<PendingUse, AdminError> {
         ensure_unix()?;
         let owner = owner.into();
         let command = command.into();
@@ -506,14 +511,48 @@ impl Admin {
         };
 
         let rx = self.register_admin_slot(view.clone());
-        Ok(PendingSecretUse {
+        Ok(PendingUse {
             admin: Arc::clone(self),
             view,
-            env_name,
-            secret: Some(Arc::clone(&stored.secret)),
+            secret: Some((env_name, Arc::clone(&stored.secret))),
             rx: Some(rx),
             finished: false,
         })
+    }
+
+    /// Prepare to run one command as the person themselves, outside the sandbox of the agent that wants it.
+    /// With `known` they said yes to it before, so it is only written down and run.
+    pub fn ask_outside(self: &Arc<Self>, req: Request, known: bool) -> Result<PendingUse, AdminError> {
+        ensure_unix()?;
+        if req.owner.trim().is_empty() {
+            return Err(AdminError::Invalid("Owner is required.".into()));
+        }
+        validate_command(&req.command)?;
+        let view = PendingView {
+            id: new_id("out")?,
+            kind: PendingKind::Outside,
+            owner: req.owner,
+            warning: command_warning(&req.command),
+            command: req.command,
+            cwd: req.cwd,
+            reason: req.reason,
+            asked_by: req.asked_by,
+            needs_password: false,
+            tries_left: 1,
+            secret_name: None,
+            secret_label: None,
+            secret_url: None,
+            env_name: None,
+            at: rfc3339_now(),
+        };
+        let rx = if known {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Answer { yes: true, password: None, keep_minutes: 0, always: false });
+            rx
+        } else {
+            self.register_admin_slot(view.clone())
+        };
+        Ok(PendingUse { admin: Arc::clone(self), view, secret: None, rx: Some(rx), finished: false })
     }
 
     /// Forget any kept admin password for `owner` immediately.
@@ -903,17 +942,16 @@ impl Drop for PendingSecret {
     }
 }
 
-/// A waiting confirmation to run one command with a one-use secret in one environment variable.
-pub struct PendingSecretUse {
+/// A waiting confirmation to run one command as the person, with a one-use secret in one environment variable or without.
+pub struct PendingUse {
     admin: Arc<Admin>,
     view: PendingView,
-    env_name: String,
-    secret: Option<Arc<Secret>>,
+    secret: Option<(String, Arc<Secret>)>,
     rx: Option<oneshot::Receiver<Answer>>,
     finished: bool,
 }
 
-impl PendingSecretUse {
+impl PendingUse {
     pub fn id(&self) -> &str {
         &self.view.id
     }
@@ -923,38 +961,41 @@ impl PendingSecretUse {
     }
 
     pub async fn wait(self) -> Result<RunOutput, AdminError> {
-        self.run(|_| {}).await
+        self.run(|_| {}, |_| {}).await
     }
 
-    pub async fn run<F>(mut self, mut on_chunk: F) -> Result<RunOutput, AdminError>
+    /// `on_yes` hears the yes before the command begins.
+    pub async fn run<F>(mut self, mut on_chunk: F, on_yes: impl FnOnce(&Answer) + Send) -> Result<RunOutput, AdminError>
     where
         F: FnMut(&str) + Send,
     {
+        let what = if self.view.kind == PendingKind::Outside { "outside" } else { "secret_use" };
         let rx = self.rx.take().ok_or(AdminError::NotFound)?;
-        let secret = self.secret.take().ok_or(AdminError::InvalidHandle)?;
+        let secret = self.secret.take();
 
         let answer = match rx.await {
             Ok(ans) => ans,
             Err(_) => {
                 self.finished = true;
-                self.admin.append_audit("secret_use", &self.view.owner, &self.view.command, "cancelled", None);
+                self.admin.append_audit(what, &self.view.owner, &self.view.command, "cancelled", None);
                 return Err(AdminError::Cancelled);
             }
         };
 
         if !answer.yes {
             self.finished = true;
-            self.admin.append_audit("secret_use", &self.view.owner, &self.view.command, "no", None);
+            self.admin.append_audit(what, &self.view.owner, &self.view.command, "no", None);
             self.admin.emit_resolved(&self.view.id, &self.view.owner, "denied");
             return Err(AdminError::Denied);
         }
 
+        on_yes(&answer);
+
         let cancel_rx = self.admin.register_running(&self.view.owner, &self.view.id);
-        let res = run_secret_command(
+        let res = run_as_person(
             &self.view.command,
             &self.view.cwd,
-            &self.env_name,
-            &secret,
+            secret.as_ref().map(|(name, value)| (name.as_str(), &**value)),
             cancel_rx,
             &mut on_chunk,
         )
@@ -966,7 +1007,7 @@ impl PendingSecretUse {
         match res {
             Ok(out) => {
                 self.admin.append_audit(
-                    "secret_use",
+                    what,
                     &self.view.owner,
                     &self.view.command,
                     "yes",
@@ -976,12 +1017,12 @@ impl PendingSecretUse {
                 Ok(out)
             }
             Err(AdminError::Cancelled) => {
-                self.admin.append_audit("secret_use", &self.view.owner, &self.view.command, "cancelled", None);
+                self.admin.append_audit(what, &self.view.owner, &self.view.command, "cancelled", None);
                 self.admin.emit_resolved(&self.view.id, &self.view.owner, "cancelled");
                 Err(AdminError::Cancelled)
             }
             Err(err) => {
-                self.admin.append_audit("secret_use", &self.view.owner, &self.view.command, "error", None);
+                self.admin.append_audit(what, &self.view.owner, &self.view.command, "error", None);
                 self.admin.emit_resolved(&self.view.id, &self.view.owner, "error");
                 Err(err)
             }
@@ -989,7 +1030,7 @@ impl PendingSecretUse {
     }
 }
 
-impl Drop for PendingSecretUse {
+impl Drop for PendingUse {
     fn drop(&mut self) {
         if !self.finished {
             self.admin.remove_pending_on_drop(&self.view.id, &self.view.owner);
@@ -1531,11 +1572,10 @@ where
 }
 
 #[cfg(unix)]
-async fn run_secret_command<F>(
+async fn run_as_person<F>(
     command: &str,
     cwd: &Path,
-    env_name: &str,
-    secret: &Secret,
+    secret: Option<(&str, &Secret)>,
     cancel_rx: watch::Receiver<bool>,
     on_chunk: &mut F,
 ) -> Result<RunOutput, AdminError>
@@ -1548,7 +1588,7 @@ where
     let mut cmd = tokio::process::Command::new(shell);
     cmd.args(["-c", command])
         .current_dir(cwd)
-        .env(env_name, secret.expose())
+        .envs(secret.map(|(name, value)| (name, value.expose())))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1559,7 +1599,7 @@ where
 
     let (exit_code, output, _) = stream_child(
         &mut child,
-        Some(secret.expose()),
+        secret.map(|(_, value)| value.expose()),
         None,
         cancel_rx,
         on_chunk,
@@ -1570,11 +1610,10 @@ where
 }
 
 #[cfg(not(unix))]
-async fn run_secret_command<F>(
+async fn run_as_person<F>(
     _command: &str,
     _cwd: &Path,
-    _env_name: &str,
-    _secret: &Secret,
+    _secret: Option<(&str, &Secret)>,
     _cancel_rx: watch::Receiver<bool>,
     _on_chunk: &mut F,
 ) -> Result<RunOutput, AdminError>

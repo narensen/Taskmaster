@@ -59,3 +59,46 @@ test("a key is handed over without the agent seeing it, and No is an answer", as
   await page.getByRole("button", { name: /^Ran as administrator/ }).click();
   await expect(page.getByText("The person said no.")).toBeVisible();
 });
+
+for (const theme of ["dark", "light"] as const) {
+  test(`a command with the person's own sign-ins, in ${theme}`, async ({ openFixture }) => {
+    const page = await openFixture("/code/new");
+    await page.evaluate((t) => localStorage.setItem("taskmaster.next.theme", t), theme);
+    await page.reload();
+    const push = `tool run_as_me ${JSON.stringify({ command: `echo pushed-${theme}`, reason: "To push the branch for review." })}\nIt is pushed.`;
+    await say(page, push);
+    const card = page.getByTestId("admin-card");
+    await expect(card).toContainText("Run this as you?");
+    await expect(page.getByTestId("admin-password")).toHaveCount(0);
+    await page.waitForTimeout(500);
+    await shot(page, `outside-${theme}`);
+    expect(await lowContrast(page)).toEqual([]);
+    await card.getByRole("button", { name: "Always here" }).click();
+    await expect(page.getByText("It is pushed.").last()).toBeVisible();
+    await page.getByRole("button", { name: /^Ran as you/ }).click();
+    await expect(page.getByText(`pushed-${theme}`, { exact: true })).toBeVisible();
+    // The same one again needs no card.
+    await page.getByTestId("code-input").fill(push);
+    await page.getByTestId("code-input").press("Enter");
+    await expect(page.getByRole("button", { name: /^Ran as you/ })).toHaveCount(2);
+    await expect(page.getByText("It is pushed.", { exact: true })).toHaveCount(2);
+    await expect(card).toHaveCount(0);
+  });
+
+  test(`a tool of the person's own server, in ${theme}`, async ({ openFixture }) => {
+    const page = await openFixture("/code/new");
+    await page.evaluate((t) => localStorage.setItem("taskmaster.next.theme", t), theme);
+    await page.reload();
+    await say(page, `theirs mcp__claude_ai_Linear__create_issue ${JSON.stringify({ title: "Voucher takes too much", labels: ["bug"] })}\nFiled.`);
+    const card = page.getByTestId("code-ask");
+    await expect(card).toContainText("wants to use create issue of Linear");
+    await expect(card).toContainText("title: Voucher takes too much");
+    await expect(page.getByText("Using Linear:")).toBeVisible();
+    await page.waitForTimeout(500);
+    await shot(page, `theirs-${theme}`);
+    expect(await lowContrast(page)).toEqual([]);
+    await card.getByRole("button", { name: "Yes", exact: true }).click();
+    await expect(page.getByText("Filed.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Used Linear: create issue/ })).toBeVisible();
+  });
+}

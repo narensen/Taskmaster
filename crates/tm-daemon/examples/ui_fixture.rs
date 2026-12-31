@@ -199,6 +199,16 @@ async fn partner(brief: &str, tools: Option<&tm_harness::DictionaryAccess>, cwd:
                 let answer: serde_json::Value = tokio::task::spawn_blocking(move || anyhow::Ok(ureq::post(&door.url).set("Authorization", &format!("Bearer {}", door.bearer_token)).send_json(ask)?.into_json()?)).await??;
                 say(events, HarnessEvent::ToolResult { id, text: answer["result"]["content"][0]["text"].as_str().unwrap_or_default().into(), diff: None }).await;
             }
+            "theirs" => {
+                let (name, args) = rest.split_once(' ').unwrap_or((rest, "{}"));
+                say(events, HarnessEvent::ToolCall { id: id.clone(), name: name.into(), input: serde_json::from_str(args)? }).await;
+                let ask = PermissionRequest { tool: name.into(), kind: ToolKind::Other, paths: vec![], command: None, url: None };
+                let allowed = gate.decide_async(&ask).await == Decision::Allow;
+                say(events, HarnessEvent::PermissionDecided { tool: name.into(), allowed }).await;
+                if allowed {
+                    say(events, HarnessEvent::ToolResult { id, text: "Found 2 issues.".into(), diff: None }).await;
+                }
+            }
             "slow" => {
                 for n in 0..rest.parse::<usize>().unwrap_or(10) {
                     say(events, text(&format!("word {n}, "))).await;

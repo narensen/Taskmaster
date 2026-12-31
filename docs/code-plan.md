@@ -50,6 +50,18 @@ Today Claude Code and Codex are started once per message and cannot ask anything
 
 Each engine offers what it can; the screen shows only that. The way of today stays as the fallback until the new one passes the same tests.
 
+## In a real setup
+
+An agent has to work where the person works, not in a tidy test project. What holds:
+
+- Its commands run in a sandbox that hides the home folder. They have the person's git settings and registry without the keys, the usual toolchains, and one cache for npm, Yarn, Bun, pip, uv, Go, Gradle, Maven, Deno, pre-commit and Composer that lasts (`code_threads/setup.rs`).
+- What needs a key goes through `run_as_me`: the exact command on a card, answered in the person's own app, written down in `admin.log`. "Always here" keeps that one command for that project. A command with a warning asks each time.
+- The person's own MCP servers and the project's `.mcp.json` are there for Claude, Codex has those of its `config.toml`. Each tool asks, in every mode but full access.
+- Claude hears `AGENTS.md` when `CLAUDE.md` does not already bring it in.
+- While planning, a command may look but nothing can be written.
+
+Known limits: a command that reaches Docker reaches past the sandbox. Codex keeps `.git` read-only, so its commits ask once. An http server set up in Taskmaster's own settings is not yet offered to Code.
+
 ## Stage 3. Review and ship without leaving
 
 - Changes: this message, the thread, uncommitted, against a branch, one commit. Side by side or unified, words, whitespace, wrap, file tree, more lines around a change, and large diffs that stay smooth.

@@ -14,7 +14,7 @@ export interface Limits { window_5h_pct?: number; reset_5h?: string; window_7d_p
 export interface Command { name: string; about: string; hint: string; skill: boolean }
 export interface EngineModel { id: string; name: string; about: string; efforts: string[]; default_effort: string | null; standard: boolean }
 export interface Catalog { offers: Offers | null; commands: Command[]; models: EngineModel[] }
-export interface Ask { questions?: Question[]; id: string; tool: string; command?: string | null; url?: string | null; paths?: string[]; at: string }
+export interface Ask { questions?: Question[]; id: string; tool: string; command?: string | null; url?: string | null; paths?: string[]; /** What a tool of the person's own server gets. */ with?: unknown; at: string }
 
 export interface CodeThread {
   id: string;

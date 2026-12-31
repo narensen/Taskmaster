@@ -14,8 +14,8 @@ use tm_harness::{DictionaryAccess, RateLimitReport};
 use tm_harness::providers::ProviderReport;
 use tokio::sync::oneshot;
 
-use super::{Mode, New, Open, Said, State, Thread, Threads, work};
-use crate::admin::{AdminError, AdminEvent, Request, RunOutput, SecretRequest};
+use super::{Mode, New, Open, Said, State, Thread, Threads, live, work};
+use crate::admin::{command_warning, AdminError, AdminEvent, PendingKind, Request, RunOutput, SecretRequest};
 use crate::{checkpoints, git};
 
 /// The name the engines know the server by.
@@ -74,6 +74,17 @@ fn tools(thread: &Thread) -> Vec<Value> {
     if thread.mode != Mode::Plan && cfg!(unix) {
         let command = json!({ "type": "string", "description": "The exact command. The person reads it." });
         let why = json!({ "type": "string", "description": "Why it is needed, in one plain sentence for the person." });
+        if thread.mode != Mode::Full {
+            all.push(tool(
+                "run_as_me",
+                "Run one command outside the sandbox, as the person, with their sign-ins and keys. Your own commands have none of these: \
+                 use this for git push and private remotes, a commit that is signed, gh, cloud and deploy tools, private packages, or anything \
+                 that fails in the sandbox because something of the home folder is missing. The person reads the command and your reason and \
+                 says yes. Try a command by yourself first when it needs none of that.",
+                json!({ "command": command, "reason": why }),
+                &["command", "reason"],
+            ));
+        }
         all.extend([
             tool(
                 "run_as_admin",
@@ -207,6 +218,17 @@ impl Threads {
                 let ask = self.admin.ask(Request { owner: owner(&me.id), command: command.clone(), cwd: me.cwd.clone(), reason: text("reason"), asked_by: me.title.clone() }).await?;
                 self.soon(open, format!("`{command}` as administrator"), async move { ran(ask.wait().await) }).await
             }
+            "run_as_me" => {
+                let text = |key: &str| args[key].as_str().unwrap_or_default().trim().to_string();
+                let command = text("command");
+                // What warns is asked each time.
+                let known = self.outside.lock().unwrap().has(&me.project, &command) && command_warning(&command).is_none();
+                let ask = self.admin.ask_outside(Request { owner: owner(&me.id), command: command.clone(), cwd: me.cwd.clone(), reason: text("reason"), asked_by: me.title.clone() }, known)?;
+                let (keep, file, project, what) = (Arc::clone(&self.outside), self.root.join(live::OUTSIDE), me.project.clone(), command.clone());
+                self.soon(open, format!("`{command}` outside the sandbox"), async move {
+                    ran(ask.run(|_| {}, |yes| if yes.always && let Err(err) = keep.lock().unwrap().add(&file, project, &what) { eprintln!("taskmaster: an allowed command was not kept: {err:#}") }).await)
+                }).await
+            }
             "ask_for_secret" => {
                 let text = |key: &str| args[key].as_str().unwrap_or_default().trim().to_string();
                 let label = text("label");
@@ -309,7 +331,7 @@ impl Threads {
                 me.tell(&open);
                 match event {
                     AdminEvent::Waiting { view } if open.frames.receiver_count() == 0 => {
-                        let what = view.secret_label.filter(|_| view.command.is_empty()).map_or_else(|| format!("{} (as administrator, or with a secret)", view.command), |label| format!("It needs {label}"));
+                        let what = view.secret_label.filter(|_| view.command.is_empty()).map_or_else(|| if view.kind == PendingKind::Outside { format!("May I run this? {}", view.command) } else { format!("{} (as administrator, or with a secret)", view.command) }, |label| format!("It needs {label}"));
                         open.call_over(&open.view(), "needs", Some(&what));
                     }
                     AdminEvent::Waiting { .. } => {}

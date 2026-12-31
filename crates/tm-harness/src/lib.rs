@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-pub use gate::{Decision, PermissionGate, PermissionRequest, ToolKind, WorktreeGate, host_of};
+pub use gate::{Decision, NO_BY_RULE, PermissionGate, PermissionRequest, ToolKind, WorktreeGate, host_of};
 pub use providers::{ModelChoice, ProviderReport, provider_report, provider_reports, require_model, slow_report};
 
 /// Kills a spawned agent's whole process group and any Linux descendants (including
@@ -480,17 +480,20 @@ const PARTNER_MARK: &str = "[[taskmaster-code-thread]]\n";
 /// Opening rules for a coding thread: a person and one agent in one project, turn after turn.
 pub const PARTNER_RULES: &str = "Rules: you are working on code together with a person, in their project, which is the \
 current directory. Do what they ask and no more. Look at the code before you change it, follow the way it is already \
-written, and check your work with the project's own tests or build when there are any. The person sees every edit and \
+written, and check your work with the project's own tests or build when there are any: the part you touched first, and \
+all of it before you call the work done when that takes no more than a few minutes. Look for the cause of a fault, not \
+for a way around it, and never weaken or skip a test to make it pass. The person sees every edit and \
 command as you make it, and a full diff afterwards, so do not repeat code in your reply: say in a few plain sentences \
 what you did, what you checked and how it went, and what is left. If a check failed or was not run, say so. Do not \
 commit, push or switch branches unless they ask. Taskmaster saves the files before every turn and can bring them \
-back. Leave no server or watcher running when you finish. What needs root goes through the tool run_as_admin, and a \
+back. Leave no server or watcher running when you finish. What needs the person's own sign-ins or keys, such as a push, \
+gh or a deploy, goes through the tool run_as_me when you have it; what needs root goes through the tool run_as_admin, and a \
 key or token through ask_for_secret, when you have them; never ask for a password in writing.\n\n";
 
 /// The same, for a turn that only thinks: nothing may change on disk.
 pub const PARTNER_PLAN_RULES: &str = "Rules: you are planning a change to code together with a person, in their project, \
-which is the current directory. In this turn you can only read; do not try to edit files or run commands. Read what \
-matters, then answer with a short plan: what changes in which files, what could go wrong, and how to check it. Ask \
+which is the current directory. In this turn you can only read: do not try to change files; a command that only looks, such as git \
+log, is fine. Read what matters, then answer with a short plan: what changes in which files, what could go wrong, and how to check it. Ask \
 when something important is open. They will tell you to start.\n\n";
 
 /// The Dictionary MCP server a worker may read from, with its run-scoped token.

@@ -117,6 +117,11 @@ impl Script {
                         tx.send(HarnessEvent::ToolResult { id, text: format!("ran {rest}"), diff: None }).await?;
                     }
                 }
+                "theirs" => {
+                    tx.send(HarnessEvent::ToolCall { id: id.clone(), name: rest.into(), input: json!({ "title": "Broken" }) }).await?;
+                    let ask = PermissionRequest { tool: rest.into(), kind: ToolKind::Other, paths: vec![], command: None, url: None };
+                    tx.send(HarnessEvent::Text { text: format!("{:?}\n", gate.decide_async(&ask).await) }).await?;
+                }
                 "say" => tx.send(HarnessEvent::Text { text: rest.into() }).await?,
                 "flood" => {
                     for n in 0..rest.parse::<usize>().unwrap() {
@@ -846,7 +851,7 @@ fn desk_with_sudo() -> Desk {
 
 #[cfg(unix)]
 fn password(text: &str) -> crate::admin::Answer {
-    crate::admin::Answer { yes: true, password: Some(crate::admin::Secret::new(text)), keep_minutes: 0 }
+    crate::admin::Answer { yes: true, password: Some(crate::admin::Secret::new(text)), keep_minutes: 0, always: false }
 }
 
 #[cfg(unix)]
@@ -869,6 +874,38 @@ async fn an_agent_runs_a_command_as_administrator_only_after_the_password() {
 
     let reader = desk.start(New { mode: Mode::Plan, ..desk.about("say Hi") }).await;
     assert!(tool(&desk, &reader, "run_as_admin", json!({ "command": "echo no", "reason": "" })).await.1, "one that only reads has no such tool");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_runs_as_the_person_after_a_yes_and_again_without_one() {
+    let desk = desk_with_sudo();
+    let open = desk.start(desk.about("say Begun")).await;
+    rest(&open).await;
+    let admin = Arc::clone(&desk.threads.admin);
+    let yes = |always| crate::admin::Answer { yes: true, password: None, keep_minutes: 0, always };
+    let ask = json!({ "command": "echo $HOME; exit 3", "reason": "To push." });
+    let (done, ()) = tokio::join!(tool(&desk, &open, "run_as_me", ask.clone()), async {
+        until("the question", || open.shown()["admin"][0]["kind"] == "outside").await;
+        admin.answer(open.shown()["admin"][0]["id"].as_str().unwrap(), yes(true)).unwrap();
+    });
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(done, (format!("It ended with code 3.\n{home}\n"), false));
+
+    // The same one runs by itself from now on, also after a restart. Another one is asked about.
+    assert_eq!(tool(&desk, &open, "run_as_me", ask.clone()).await, done);
+    let again = threads_of(&desk.dir, &desk.script);
+    assert!(again.outside.lock().unwrap().has(&open.view().project, "echo $HOME; exit 3"));
+    assert!(!desk.threads.allowed(&open.view().project, Some("echo $HOME; exit 3")), "it says nothing about the sandbox");
+    let (done, ()) = tokio::join!(tool(&desk, &open, "run_as_me", json!({ "command": "echo other", "reason": "" })), async {
+        until("the question", || open.shown()["admin"][0]["command"] == "echo other").await;
+        admin.answer(open.shown()["admin"][0]["id"].as_str().unwrap(), crate::admin::Answer { yes: false, ..yes(false) }).unwrap();
+    });
+    assert!(done.1 && done.0.contains("said no"), "{done:?}");
+
+    // With full access its own terminal is that already.
+    let full = desk.start(New { mode: Mode::Full, ..desk.about("say Hi") }).await;
+    assert!(tool(&desk, &full, "run_as_me", ask).await.1);
 }
 
 #[cfg(unix)]
@@ -896,6 +933,26 @@ async fn a_late_password_comes_back_as_a_message_and_a_restart_says_so() {
     assert!(there.view().waits.is_empty());
     let log = std::fs::read_to_string(desk.dir.join("admin.log")).unwrap();
     assert!(!log.contains("good"), "{log}");
+}
+
+#[tokio::test]
+async fn a_tool_of_the_persons_own_server_asks_in_every_mode_but_full() {
+    let desk = desk();
+    for (mode, always) in [(Mode::Free, false), (Mode::Plan, true)] {
+        let open = desk.start(New { mode, ..desk.about("theirs mcp__linear__create_issue") }).await;
+        until("the question", || open.shown()["asks"][0]["tool"] == "mcp__linear__create_issue").await;
+        let ask = open.shown()["asks"][0].clone();
+        assert_eq!(ask["with"]["title"], "Broken", "{ask}");
+        desk.threads.reply(&open.view().id, ask["id"].as_str().unwrap(), Answer { yes: true, always, ..Answer::default() }).unwrap();
+        rest(&open).await;
+        assert!(texts(&open).contains(&"Allow".to_string()));
+    }
+    // From now on without a question. One that nobody set up is refused as before.
+    for (mode, tool, is) in [(Mode::Free, "mcp__linear__create_issue", "Allow"), (Mode::Full, "mcp__linear__delete", "Allow"), (Mode::Free, "Skill", "Allow"), (Mode::Free, "Strange", "Deny")] {
+        let open = desk.start(New { mode, ..desk.about(&format!("theirs {tool}")) }).await;
+        rest(&open).await;
+        assert_eq!(texts(&open), [is], "{tool}");
+    }
 }
 
 fn live_desk() -> Desk {

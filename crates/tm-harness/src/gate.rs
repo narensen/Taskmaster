@@ -36,6 +36,9 @@ pub enum Decision {
     Deny,
 }
 
+/// The reason of [`PermissionGate::answer`] when a rule said no and no person was asked.
+pub const NO_BY_RULE: &str = "\u{0}rule";
+
 #[async_trait::async_trait]
 pub trait PermissionGate: Send + Sync {
     fn decide(&self, request: &PermissionRequest) -> Decision;

@@ -2302,7 +2302,11 @@ mod tests {
         assert!(check_remote_url("http://github.com/ada/shop.git").is_err());
         let local = root.real_path().unwrap();
         assert!(check_remote_url(&local.display().to_string()).is_ok());
-        assert!(check_remote_url("/tmp").is_err());
+        // Not the shared temp folder itself: an agent's sandbox may have left a `.git` there.
+        let plain = root.with_extension("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(check_remote_url(&plain.display().to_string()).is_err());
+        let _ = std::fs::remove_dir_all(&plain);
         assert!(check_branch_name("-main").is_err());
         assert!(check_remote_name(".origin").is_err());
         let _ = std::fs::remove_dir_all(&root);

@@ -41,17 +41,26 @@ pub struct Answer {
     pub said: Option<Vec<Word>>,
 }
 
-/// Commands the person allowed for good, word for word, for each project.
+pub(super) const ALLOWED: &str = "allowed.json";
+/// Apart from the others: a yes to a command in the sandbox is no yes to the same one with the person's sign-ins.
+pub(super) const OUTSIDE: &str = "allowed-outside.json";
+
+/// Commands and tools the person allowed for good, word for word, for each project.
 #[derive(Default)]
 pub struct Allowed(BTreeMap<PathBuf, BTreeSet<String>>);
 
 impl Allowed {
-    pub fn read(root: &Path) -> Self {
-        Self(std::fs::read(root.join("allowed.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
+    pub fn read(file: &Path) -> Self {
+        Self(std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
     }
 
-    fn has(&self, project: &Path, command: &str) -> bool {
+    pub(super) fn has(&self, project: &Path, command: &str) -> bool {
         self.0.get(project).is_some_and(|all| all.contains(command))
+    }
+
+    pub(super) fn add(&mut self, file: &Path, project: PathBuf, what: &str) -> anyhow::Result<()> {
+        self.0.entry(project).or_default().insert(what.to_string());
+        save(file, &self.0)
     }
 }
 
@@ -114,11 +123,9 @@ impl Threads {
             open.trusted.store(true, Ordering::Release);
         }
         if answer.yes && answer.always
-            && let Some(command) = asked.view["command"].as_str()
+            && let Some(what) = asked.view["command"].as_str().or(asked.view["with"].is_object().then(|| asked.view["tool"].as_str()).flatten())
         {
-            let mut allowed = self.allowed.lock().unwrap();
-            allowed.0.entry(open.view().project).or_default().insert(command.to_string());
-            save(&self.root.join("allowed.json"), &allowed.0)?;
+            self.allowed.lock().unwrap().add(&self.root.join(ALLOWED), open.view().project, what)?;
         }
         Ok(asked.answer.send(answer).is_ok())
     }

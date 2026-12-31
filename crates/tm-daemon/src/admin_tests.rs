@@ -207,7 +207,7 @@ async fn passwordless_sudo_skips_password_and_passes_k_flag() {
 
     let id = pending.id().to_string();
     let handle = tokio::spawn(async move { pending.wait().await });
-    admin.answer(&id, Answer { yes: true, password: None, keep_minutes: 0 }).unwrap();
+    admin.answer(&id, Answer { yes: true, password: None, keep_minutes: 0, always: false }).unwrap();
 
     let out = handle.await.unwrap().unwrap();
     assert_eq!(out.exit_code, 0);
@@ -260,7 +260,7 @@ async fn password_never_leaks_in_views_events_logs_errors_proc_or_split_output()
             Answer {
                 yes: true,
                 password: Some(Secret::new(secret_pw)),
-                keep_minutes: 0,
+                keep_minutes: 0, always: false,
             },
         )
         .unwrap();
@@ -308,7 +308,7 @@ async fn output_is_capped_to_first_4kb_and_last_60kb() {
     let pending = admin.ask(req("o-cap", cmd, tmp.path())).await.unwrap();
     let id = pending.id().to_string();
     let task = tokio::spawn(async move { pending.wait().await });
-    admin.answer(&id, Answer { yes: true, password: None, keep_minutes: 0 }).unwrap();
+    admin.answer(&id, Answer { yes: true, password: None, keep_minutes: 0, always: false }).unwrap();
 
     let out = task.await.unwrap().unwrap();
     assert_eq!(out.exit_code, 0);
@@ -332,7 +332,7 @@ async fn wrong_password_retries_up_to_three_times_for_both_sudo_versions() {
         let task = tokio::spawn(async move { pending.wait().await });
 
         // Try 1: wrong
-        admin.answer(&id, Answer { yes: true, password: Some(Secret::new("bad1")), keep_minutes: 0 }).unwrap();
+        admin.answer(&id, Answer { yes: true, password: Some(Secret::new("bad1")), keep_minutes: 0, always: false }).unwrap();
         // Wait for re-ask event with tries_left == 2.
         let mut saw_two = false;
         while let Ok(ev) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
@@ -347,7 +347,7 @@ async fn wrong_password_retries_up_to_three_times_for_both_sudo_versions() {
         assert!(saw_two, "{style}: expected tries_left=2");
 
         // Try 2: wrong
-        admin.answer(&id, Answer { yes: true, password: Some(Secret::new("bad2")), keep_minutes: 0 }).unwrap();
+        admin.answer(&id, Answer { yes: true, password: Some(Secret::new("bad2")), keep_minutes: 0, always: false }).unwrap();
         let mut saw_one = false;
         while let Ok(ev) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
             if let Ok(AdminEvent::Waiting { view }) = ev
@@ -361,7 +361,7 @@ async fn wrong_password_retries_up_to_three_times_for_both_sudo_versions() {
         assert!(saw_one, "{style}: expected tries_left=1");
 
         // Try 3: right
-        admin.answer(&id, Answer { yes: true, password: Some(Secret::new("good-pw")), keep_minutes: 0 }).unwrap();
+        admin.answer(&id, Answer { yes: true, password: Some(Secret::new("good-pw")), keep_minutes: 0, always: false }).unwrap();
         let out = task.await.unwrap().unwrap();
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.output.trim(), "ok-after-retry");
@@ -371,7 +371,7 @@ async fn wrong_password_retries_up_to_three_times_for_both_sudo_versions() {
         let id2 = pending2.id().to_string();
         let task2 = tokio::spawn(async move { pending2.wait().await });
         for expected_next in [Some(2u8), Some(1u8), None] {
-            admin.answer(&id2, Answer { yes: true, password: Some(Secret::new("nope")), keep_minutes: 0 }).unwrap();
+            admin.answer(&id2, Answer { yes: true, password: Some(Secret::new("nope")), keep_minutes: 0, always: false }).unwrap();
             if let Some(left) = expected_next {
                 loop {
                     if let Ok(AdminEvent::Waiting { view }) = events.recv().await
@@ -391,7 +391,7 @@ async fn wrong_password_retries_up_to_three_times_for_both_sudo_versions() {
         let pending3 = admin.ask(req("u1", "echo failing; exit 7", tmp.path())).await.unwrap();
         let id3 = pending3.id().to_string();
         let task3 = tokio::spawn(async move { pending3.wait().await });
-        admin.answer(&id3, Answer { yes: true, password: Some(Secret::new("good-pw")), keep_minutes: 0 }).unwrap();
+        admin.answer(&id3, Answer { yes: true, password: Some(Secret::new("good-pw")), keep_minutes: 0, always: false }).unwrap();
         let out3 = task3.await.unwrap().unwrap();
         assert_eq!(out3.exit_code, 7);
         assert_eq!(out3.output.trim(), "failing");
@@ -413,12 +413,12 @@ async fn keep_minutes_is_owner_scoped_requires_yes_and_expires_by_timer() {
     let p1 = admin.ask(req("owner-a", "echo one", tmp.path())).await.unwrap();
     let id1 = p1.id().to_string();
     assert!(matches!(
-        admin.answer(&id1, Answer { yes: true, password: Some(Secret::new("my-pw")), keep_minutes: 5 }),
+        admin.answer(&id1, Answer { yes: true, password: Some(Secret::new("my-pw")), keep_minutes: 5, always: false }),
         Err(AdminError::Invalid(_))
     ));
 
     let t1 = tokio::spawn(async move { p1.wait().await });
-    admin.answer(&id1, Answer { yes: true, password: Some(Secret::new("my-pw")), keep_minutes: 10 }).unwrap();
+    admin.answer(&id1, Answer { yes: true, password: Some(Secret::new("my-pw")), keep_minutes: 10, always: false }).unwrap();
     assert_eq!(t1.await.unwrap().unwrap().output.trim(), "one");
     assert!(admin.has_kept_password("owner-a"));
     assert!(!admin.has_kept_password("owner-b"));
@@ -433,7 +433,7 @@ async fn keep_minutes_is_owner_scoped_requires_yes_and_expires_by_timer() {
     assert!(!p2.view().needs_password);
     let id2 = p2.id().to_string();
     let t2 = tokio::spawn(async move { p2.wait().await });
-    admin.answer(&id2, Answer { yes: true, password: None, keep_minutes: 0 }).unwrap();
+    admin.answer(&id2, Answer { yes: true, password: None, keep_minutes: 0, always: false }).unwrap();
     assert_eq!(t2.await.unwrap().unwrap().output.trim(), "two");
 
     // Active timer forgets it automatically without lazy eviction.
@@ -444,7 +444,7 @@ async fn keep_minutes_is_owner_scoped_requires_yes_and_expires_by_timer() {
     let p3 = admin.ask(req("owner-a", "echo three", tmp.path())).await.unwrap();
     let id3 = p3.id().to_string();
     let t3 = tokio::spawn(async move { p3.wait().await });
-    admin.answer(&id3, Answer { yes: true, password: Some(Secret::new("my-pw")), keep_minutes: 10 }).unwrap();
+    admin.answer(&id3, Answer { yes: true, password: Some(Secret::new("my-pw")), keep_minutes: 10, always: false }).unwrap();
     t3.await.unwrap().unwrap();
     assert!(admin.has_kept_password("owner-a"));
     admin.forget("owner-a");
@@ -461,7 +461,7 @@ async fn kept_password_is_forgotten_on_wrong_try_and_on_cancel() {
     let p1 = admin.ask(req("o1", "echo first", tmp.path())).await.unwrap();
     let id1 = p1.id().to_string();
     let t1 = tokio::spawn(async move { p1.wait().await });
-    admin.answer(&id1, Answer { yes: true, password: Some(Secret::new("pw-v1")), keep_minutes: 10 }).unwrap();
+    admin.answer(&id1, Answer { yes: true, password: Some(Secret::new("pw-v1")), keep_minutes: 10, always: false }).unwrap();
     t1.await.unwrap().unwrap();
     assert!(admin.has_kept_password("o1"));
 
@@ -472,7 +472,7 @@ async fn kept_password_is_forgotten_on_wrong_try_and_on_cancel() {
     assert!(!p2.view().needs_password);
     let id2 = p2.id().to_string();
     let t2 = tokio::spawn(async move { p2.wait().await });
-    admin.answer(&id2, Answer { yes: true, password: None, keep_minutes: 0 }).unwrap();
+    admin.answer(&id2, Answer { yes: true, password: None, keep_minutes: 0, always: false }).unwrap();
 
     // After wrong try, kept password must be forgotten and view re-asks with needs_password=true.
     loop {
@@ -485,7 +485,7 @@ async fn kept_password_is_forgotten_on_wrong_try_and_on_cancel() {
         }
     }
     assert!(!admin.has_kept_password("o1"));
-    admin.answer(&id2, Answer { yes: true, password: Some(Secret::new("pw-v2")), keep_minutes: 10 }).unwrap();
+    admin.answer(&id2, Answer { yes: true, password: Some(Secret::new("pw-v2")), keep_minutes: 10, always: false }).unwrap();
     assert_eq!(t2.await.unwrap().unwrap().output.trim(), "second");
     assert!(admin.has_kept_password("o1"));
 
@@ -509,8 +509,8 @@ async fn concurrent_double_answer_accepts_only_one() {
     let id1 = id.clone();
     let id2 = id.clone();
     let (r1, r2) = tokio::join!(
-        tokio::task::spawn_blocking(move || a1.answer(&id1, Answer { yes: true, password: None, keep_minutes: 0 })),
-        tokio::task::spawn_blocking(move || a2.answer(&id2, Answer { yes: false, password: None, keep_minutes: 0 })),
+        tokio::task::spawn_blocking(move || a1.answer(&id1, Answer { yes: true, password: None, keep_minutes: 0, always: false })),
+        tokio::task::spawn_blocking(move || a2.answer(&id2, Answer { yes: false, password: None, keep_minutes: 0, always: false })),
     );
     let r1 = r1.unwrap();
     let r2 = r2.unwrap();
@@ -541,7 +541,7 @@ async fn cancel_stops_while_waiting_and_while_running_including_relayed_child() 
     let running = admin.ask(req("o-run", &cmd, tmp.path())).await.unwrap();
     let id = running.id().to_string();
     let t_run = tokio::spawn(async move { running.wait().await });
-    admin.answer(&id, Answer { yes: true, password: Some(Secret::new("pw")), keep_minutes: 0 }).unwrap();
+    admin.answer(&id, Answer { yes: true, password: Some(Secret::new("pw")), keep_minutes: 0, always: false }).unwrap();
 
     // Wait until the grandchild writes its PID.
     let mut child_pid: Option<i32> = None;
@@ -633,7 +633,7 @@ async fn ask_secret_and_use_secret_enforces_one_use_owner_isolation_redaction_an
 
     let use_id = pending_use.id().to_string();
     let use_task = tokio::spawn(async move { pending_use.wait().await });
-    admin.answer(&use_id, Answer { yes: true, password: None, keep_minutes: 0 }).unwrap();
+    admin.answer(&use_id, Answer { yes: true, password: None, keep_minutes: 0, always: false }).unwrap();
     let out = use_task.await.unwrap().unwrap();
     assert_eq!(out.exit_code, 0);
     assert!(!out.output.contains(sec_val), "use_secret leaked secret in output: {}", out.output);

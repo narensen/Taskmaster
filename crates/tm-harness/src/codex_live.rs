@@ -195,7 +195,7 @@ impl LiveState {
 
     /// The answer to a request has no room for words, so the reason follows as a message in the same turn.
     async fn say_why(&self, what: &str, reason: Option<String>) {
-        let Some(reason) = reason else { return };
+        let Some(reason) = reason.filter(|r| r != crate::NO_BY_RULE) else { return };
         let turn = self.active_turn.lock().unwrap().as_ref().and_then(|t| t.turn_id.clone());
         let thread = self.thread_id.lock().unwrap().clone();
         let text = format!("I said no to {what}: {reason}");
@@ -263,6 +263,8 @@ fn build_app_server_cmd(codex: &Codex, task: &WorkerTask) -> Command {
         args.extend(["-c".into(), format!("mcp_servers.{}.url={:?}", dict.name, dict.url)]);
         args.extend(["-c".into(), format!("mcp_servers.{}.bearer_token_env_var={TOKEN_ENV:?}", dict.name)]);
         args.extend(["-c".into(), format!("mcp_servers.{}.tool_timeout_sec=86400", dict.name)]);
+        // Ours ask the person by themselves where it is needed. Codex would refuse them without a word.
+        args.extend(["-c".into(), format!("mcp_servers.{}.default_tools_approval_mode=\"approve\"", dict.name)]);
     }
     for srv in &task.user_mcp_servers {
         args.extend(["-c".into(), format!("mcp_servers.{}.command={:?}", srv.name, srv.command)]);
@@ -274,8 +276,17 @@ fn build_app_server_cmd(codex: &Codex, task: &WorkerTask) -> Command {
             args.extend(["-c".into(), format!("mcp_servers.{}.env.{k}={v:?}", srv.name)]);
         }
     }
+    if let Some(shell) = &task.shell {
+        // Its own sandbox has no network and nowhere to keep packages, so that `npm install` or `cargo build` would fail.
+        args.extend(["-c".into(), "sandbox_workspace_write.network_access=true".into()]);
+        let roots: Vec<String> = shell.writable.iter().map(|d| { let _ = std::fs::create_dir_all(d); d.display().to_string() }).collect();
+        args.extend(["-c".into(), format!("sandbox_workspace_write.writable_roots={}", serde_json::to_string(&roots).unwrap_or_else(|_| "[]".into()))]);
+    }
     let mut cmd = Command::new(&codex.binary);
     cmd.args(args).current_dir(&task.cwd);
+    if let Some(shell) = &task.shell {
+        cmd.envs(shell.env.iter().map(|(k, v)| (k, v)));
+    }
     if let Some(dict) = &task.dictionary {
         cmd.env(TOKEN_ENV, &dict.bearer_token);
     }
@@ -293,11 +304,13 @@ fn sandbox_mode_for(task: &WorkerTask) -> &'static str {
     }
 }
 
-fn approval_policy_for(task: &WorkerTask) -> (&'static str, Option<&'static str>) {
+fn approval_policy_for(task: &WorkerTask) -> (Value, Option<&'static str>) {
     match task.permission_mode {
         // `on-request` runs a command in the sandbox without a word. Everything comes to the gate, which lets edits pass.
-        Some(PermissionMode::Supervised | PermissionMode::AutoEdits) => ("untrusted", Some("user")),
-        Some(PermissionMode::Auto) | Some(PermissionMode::FullAccess) | None => ("never", None),
+        Some(PermissionMode::Supervised | PermissionMode::AutoEdits) => (json!("untrusted"), Some("user")),
+        Some(PermissionMode::FullAccess) => (json!("never"), None),
+        // With `never` it also refuses the tools of the person's own servers. Those come to the gate, and nothing else does.
+        Some(PermissionMode::Auto) | None => (json!({ "granular": { "mcp_elicitations": true, "rules": false, "sandbox_approval": false } }), Some("user")),
     }
 }
 
@@ -466,6 +479,19 @@ async fn handle_server_request(state: Arc<LiveState>, id: Value, method: String,
             state.send_response(id, resp).await;
             state.say_why("that", reason).await;
         }
+        "mcpServer/elicitation/request" => {
+            let server = params["serverName"].as_str().unwrap_or_default();
+            // Only the question whether a tool may run is a yes or no. A form of the server's own has nowhere to be filled in.
+            let Some(tool) = elicited_tool(&params) else {
+                return state.send_response(id, json!({ "action": "decline", "content": null })).await;
+            };
+            let req = PermissionRequest { tool: format!("mcp__{server}__{tool}"), kind: ToolKind::Other, paths: Vec::new(), command: None, url: None };
+            let (decision, reason) = gate.answer(&req).await;
+            let allowed = decision == Decision::Allow;
+            record_permission_decision(&state, &req.tool, allowed).await;
+            state.send_response(id, if allowed { json!({ "action": "accept", "content": {} }) } else { json!({ "action": "decline", "content": null }) }).await;
+            state.say_why(&tool, reason).await;
+        }
         "item/tool/requestUserInput" => {
             let questions: Vec<Question> = params["questions"]
                 .as_array()
@@ -506,6 +532,16 @@ async fn handle_server_request(state: Arc<LiveState>, id: Value, method: String,
             state.send_error(id, -32601, &format!("unsupported server request: {method}")).await;
         }
     }
+}
+
+/// The tool Codex asks about, from its own words when it does not name it apart.
+fn elicited_tool(params: &Value) -> Option<String> {
+    let meta = &params["_meta"];
+    if meta["codex_approval_kind"] != "mcp_tool_call" {
+        return None;
+    }
+    let named = meta["tool_name"].as_str().or_else(|| params["message"].as_str()?.split('"').nth(1));
+    Some(named.or(meta["tool_title"].as_str()).unwrap_or("a tool").to_string())
 }
 
 async fn record_permission_decision(state: &Arc<LiveState>, tool: &str, allowed: bool) {

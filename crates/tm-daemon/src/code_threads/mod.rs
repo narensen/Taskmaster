@@ -17,6 +17,7 @@ pub mod files;
 pub mod tools;
 pub mod find;
 mod live;
+mod setup;
 mod share;
 mod turn;
 mod work;
@@ -297,6 +298,7 @@ pub struct Threads {
     pub finder: find::Finder,
     folders: share::Folders,
     allowed: Mutex<live::Allowed>,
+    outside: Arc<Mutex<live::Allowed>>,
     /// What engines offer in a project, and when they were asked.
     catalogs: tokio::sync::Mutex<HashMap<(String, PathBuf), (std::time::Instant, Value)>>,
     door: std::sync::OnceLock<tools::Door>,
@@ -360,6 +362,12 @@ impl Open {
     }
 
     /// Words as they arrive: to the screens now, to the disk when the paragraph is over.
+    /// What a tool was called with last. The call is written down before the engine asks whether it may.
+    fn last_input(&self, tool: &str) -> Option<Value> {
+        // Looked for from the end, where it is, and not further than one turn's worth.
+        self.log().entries.iter().rev().take(200).find(|e| e["kind"] == "tool" && e["name"].as_str().is_some_and(|n| n == tool || tool.strip_prefix("mcp__") == Some(n))).map(|e| e["input"].clone())
+    }
+
     fn append(&self, n: usize, words: &str) {
         let mut log = self.log();
         let Some(Value::String(text)) = log.entries.get_mut(n).and_then(|e| e.get_mut("text")) else { return };
@@ -542,8 +550,9 @@ impl Threads {
             open.insert(one.view().id, one);
         }
         let projects = std::fs::read(root.join("projects.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let allowed = Mutex::new(live::Allowed::read(&root));
-        let me = Arc::new(Self { allowed, catalogs: Default::default(), root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), door: Default::default(), admin, hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
+        let allowed = Mutex::new(live::Allowed::read(&root.join(live::ALLOWED)));
+        let outside = Arc::new(Mutex::new(live::Allowed::read(&root.join(live::OUTSIDE))));
+        let me = Arc::new(Self { allowed, outside, catalogs: Default::default(), root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), door: Default::default(), admin, hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
         me.follow_admin();
         let waiting: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| !t.view().waits.is_empty()).cloned().collect();
         let later: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| t.view().later.is_some()).cloned().collect();

@@ -162,6 +162,14 @@ const OWN: Record<string, string> = {
   ask_for_secret: "Asked you for",
 };
 
+const RAN: Record<string, string> = { run_as_admin: "Ran as administrator", run_as_me: "Ran as you", run_with_secret: "Ran with a secret" };
+
+/** A tool of a server the person or the project set up: whose it is, and which. */
+export function theirTool(name: string): { server: string; tool: string } | null {
+  const at = /^(?:mcp__)?([^\s/]+?)__(.+)$/.exec(name);
+  return at ? { server: at[1]!.replace(/^claude_ai_/, "").replace(/_/g, " "), tool: at[2]!.replace(/[_-]+/g, " ") } : null;
+}
+
 /** What a tool call did, in a word and the thing it did it to. The names are each engine's own. */
 export function step(entry: Pick<Entry, "name" | "input" | "diff">, cwd: string): { kind: StepKind; verb: string; what: string } {
   const name = (entry.name ?? "").toLowerCase();
@@ -169,9 +177,11 @@ export function step(entry: Pick<Entry, "name" | "input" | "diff">, cwd: string)
   const near = (path: string) => (path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path);
   const path = near(first(input, ["file_path", "path", "Path", "filePath", "absolute_path", "AbsolutePath", "TargetFile", "target_file", "file", "notebook_path"]));
   // An engine that sends one bare string sends a command only to its shell.
-  const own = /taskmaster[_./:]+(engines|delegate|helper_\w+|run_as_admin|ask_for_secret|run_with_secret)$/.exec(name)?.[1];
-  if (own === "run_as_admin" || own === "run_with_secret") return { kind: "run", verb: own === "run_as_admin" ? "Ran as administrator" : "Ran with a secret", what: first(input, ["command"]) };
+  const own = /taskmaster[_./:]+(engines|delegate|helper_\w+|run_as_admin|run_as_me|ask_for_secret|run_with_secret)$/.exec(name)?.[1];
+  if (own && own in RAN) return { kind: "run", verb: RAN[own]!, what: first(input, ["command"]) };
   if (own) return { kind: "other", verb: OWN[own] ?? "Used Taskmaster", what: own === "delegate" ? first(input, ["title", "task"]) : first(input, ["label", "text"]) };
+  const theirs = theirTool(entry.name ?? "");
+  if (theirs) return { kind: "other", verb: `Used ${theirs.server}:`, what: theirs.tool };
   if (/^(task|agent|spawn_?agent|collab\w*|delegate_task)$/.test(name)) return { kind: "other", verb: "Subagent", what: first(input, ["description", "title", "prompt", "message", "task"]) };
   const command = typeof input === "string" && !/shell|bash|exec|command|run|terminal/.test(name) ? "" : first(input, ["command", "cmd", "CommandLine", "script"]);
   const query = first(input, ["pattern", "query", "Query", "regex", "q"]);

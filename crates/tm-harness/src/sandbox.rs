@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 fn mount_target(dir: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(dir).ok().filter(|p| p.is_dir())
+    std::fs::canonicalize(dir).ok()
 }
 
 use anyhow::{Context, bail};
@@ -86,11 +86,11 @@ impl Sandbox {
         push(&[&"--tmpfs", &"/tmp", &"--tmpfs", &self.home]);
         // Mounts below must come after the scratch mounts they sit inside.
         push(&[&"--ro-bind", &binary, &binary]);
-        if let Some(shell) = shell.filter(|_| !read_only) {
+        if let Some(shell) = shell {
             for dir in TOOL_DIRS.iter().map(|d| self.home.join(d)).filter(|d| d.exists()) {
                 push(&[&"--ro-bind", &dir, &dir]);
             }
-            for dir in &shell.writable {
+            for dir in shell.writable.iter().filter(|_| !read_only) {
                 let _ = std::fs::create_dir_all(dir);
                 push(&[&"--bind", dir, dir]);
             }
@@ -226,7 +226,7 @@ fn escape_sbpl(path: &Path) -> String {
 
 /// Toolchain directories under the home directory a shell may run programs from. They are
 /// mounted read-only; nothing in them holds a credential.
-pub const TOOL_DIRS: [&str; 12] = [
+pub const TOOL_DIRS: [&str; 24] = [
     ".local/bin",
     ".local/pipx",
     ".local/share/pipx",
@@ -239,6 +239,18 @@ pub const TOOL_DIRS: [&str; 12] = [
     ".pyenv",
     ".volta",
     ".local/share/pnpm",
+    ".local/share/fnm",
+    ".local/share/mise/installs",
+    ".local/share/mise/shims",
+    ".asdf",
+    ".rbenv",
+    ".nodenv",
+    ".goenv",
+    ".sdkman/candidates",
+    ".jdks",
+    ".npm-global",
+    "go/bin",
+    ".cache/ms-playwright",
 ];
 
 /// Variables that tie a process to someone else's Python environment.

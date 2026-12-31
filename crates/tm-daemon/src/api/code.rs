@@ -88,6 +88,8 @@ pub struct AdminAnswer {
     value: Option<crate::admin::Secret>,
     #[serde(default)]
     keep_minutes: u8,
+    #[serde(default)]
+    always: bool,
 }
 
 /// Only the person's own app may answer: `required_scope` asks for `admin`.
@@ -95,7 +97,7 @@ pub async fn admin_answer(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Stri
     use crate::admin::{AdminError, Answer, PendingKind, SecretAnswer};
     let admin = Arc::clone(&threads(&app)?.admin);
     let secret = admin.pending().iter().any(|p| p.id == id && p.kind == PendingKind::Secret);
-    let done = if secret { admin.answer_secret(&id, SecretAnswer { yes: body.yes, value: body.value }) } else { admin.answer(&id, Answer { yes: body.yes, password: body.password, keep_minutes: body.keep_minutes }) };
+    let done = if secret { admin.answer_secret(&id, SecretAnswer { yes: body.yes, value: body.value }) } else { admin.answer(&id, Answer { yes: body.yes, password: body.password, keep_minutes: body.keep_minutes, always: body.always }) };
     done.map_err(|err| match err {
         AdminError::NotFound => fail(StatusCode::GONE, "That question is no longer open."),
         err => fail(StatusCode::BAD_REQUEST, err.to_string()),

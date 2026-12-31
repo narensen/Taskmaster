@@ -1,7 +1,7 @@
 //! Two-way live line to Claude Code over `stream-json` stdio.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,6 +48,23 @@ fn split_fork_ref(raw: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Rules longer than this are read by the agent itself. One argument of a program has a limit.
+const RULES: usize = 48 * 1024;
+
+/// Claude Code reads `CLAUDE.md` and not `AGENTS.md`, where many projects keep the same rules for every agent.
+fn agents_md(cwd: &Path) -> Option<String> {
+    let rules = std::fs::read_to_string(cwd.join("AGENTS.md")).ok().filter(|t| !t.trim().is_empty())?;
+    for own in ["CLAUDE.md", ".claude/CLAUDE.md"] {
+        if let Ok(said) = std::fs::read_to_string(cwd.join(own))
+            && (said.contains("AGENTS.md") || said == rules)
+        {
+            return None;
+        }
+    }
+    let head = "The project's rules for agents, from AGENTS.md. A folder below may have its own AGENTS.md; read it before you work there.";
+    Some(if rules.len() > RULES { format!("{head} It is long: read the file AGENTS.md before you begin.") } else { format!("{head}\n\n{rules}") })
+}
+
 /// CLI arguments for a live two-way Claude Code session.
 pub(super) fn live_args(
     harness: &ClaudeCode,
@@ -69,7 +86,7 @@ pub(super) fn live_args(
         "--forward-subagent-text".into(),
         "--permission-prompt-tool".into(),
         "stdio".into(),
-        "--strict-mcp-config".into(),
+        // No `--strict-mcp-config`: a person's thread has their own servers and the project's, and each call of one is asked about.
     ];
     if let Some(id) = resume {
         args.extend(["--resume".into(), id.to_string()]);
@@ -91,7 +108,10 @@ pub(super) fn live_args(
     // In live mode the gate can answer prompts, so Supervised and AutoEdits keep Bash available.
     let shell = ((harness.sandbox.is_some() && task.shell.is_some()) || full_access) && !task.read_only;
 
-    let mut denied: Vec<&str> = if task.read_only {
+    let mut denied: Vec<&str> = if task.read_only && harness.sandbox.is_some() && task.shell.is_some() {
+        // To plan one looks at the history. The files cannot be changed there, and what Claude does not know as harmless goes to the gate.
+        vec!["Edit", "Write", "MultiEdit", "NotebookEdit"]
+    } else if task.read_only {
         vec!["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"]
     } else if task.code_mode {
         WRITING_TOOLS.to_vec()
@@ -133,6 +153,9 @@ pub(super) fn live_args(
     }
     if let Some(effort) = &task.effort {
         args.extend(["--effort".into(), effort.clone()]);
+    }
+    if let Some(rules) = agents_md(&task.cwd) {
+        args.extend(["--append-system-prompt".into(), rules]);
     }
     if let Some(schema) = &task.output_schema {
         args.extend(["--json-schema".into(), schema.to_string()]);
@@ -1662,7 +1685,10 @@ impl IoContext {
                             .map(|r| r.trim().to_string())
                             .filter(|r| !r.is_empty())
                             // Said as what it is, or the model takes it for an error of the program.
-                            .map_or_else(|| "The user said no to this.".to_string(), |r| format!("The user said no to this and wrote to you: {r}"));
+                            .map_or_else(|| "The user said no to this.".to_string(), |r| match r.as_str() {
+                                crate::NO_BY_RULE => "This is outside what this conversation may touch by itself. The user was not asked. If you need it, use the tool run_as_me when you have it, or say so.".to_string(),
+                                r => format!("The user said no to this and wrote to you: {r}"),
+                            });
                         (false, json!({ "behavior": "deny", "message": message }))
                     }
                 };
@@ -2437,7 +2463,29 @@ while True:
         ro.read_only = true;
         ro.shell = Some(crate::ShellScope::default());
         let args = live_args(&harness, &ro, None, None, false, None);
-        assert!(after(&args, "--disallowedTools").contains(&"Bash".to_string()));
+        // To plan it may look at the history: no rule gives it the shell, so what is not harmless asks the gate.
+        assert!(!after(&args, "--disallowedTools").contains(&"Bash".to_string()) && after(&args, "--disallowedTools").contains(&"Write".to_string()));
+        assert!(!after(&args, "--allowedTools").contains(&"Bash".to_string()));
+        assert!(!args.contains(&"--strict-mcp-config".to_string()), "the person's own servers are there");
+        ro.shell = None;
+        assert!(after(&live_args(&harness, &ro, None, None, false, None), "--disallowedTools").contains(&"Bash".to_string()));
+    }
+
+    #[test]
+    fn claude_hears_the_rules_of_agents_md_once() {
+        let dir = std::env::temp_dir().join(format!("tm-agents-md-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(agents_md(&dir), None);
+        std::fs::write(dir.join("AGENTS.md"), "Use tabs.").unwrap();
+        assert!(agents_md(&dir).unwrap().ends_with("\n\nUse tabs."));
+        std::fs::write(dir.join("CLAUDE.md"), "Be kind.").unwrap();
+        assert!(agents_md(&dir).is_some());
+        std::fs::write(dir.join("CLAUDE.md"), "@AGENTS.md").unwrap();
+        assert_eq!(agents_md(&dir), None, "it is read from there");
+        std::fs::remove_file(dir.join("CLAUDE.md")).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "x".repeat(RULES + 1)).unwrap();
+        assert!(agents_md(&dir).unwrap().len() < 300);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

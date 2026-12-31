@@ -112,7 +112,7 @@ esac
       // stderr is discarded, not piped. The engine logs every run on stderr, and an
       // unread pipe fills up and blocks the process mid-plan. Startup lines are on stdout.
       stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, FIXTURE_DELAY_MS: "5", TASKMASTER_SKILLS: skills, HOME: join(base, "home"), PATH: fixturePath },
+      env: { ...process.env, FIXTURE_DELAY_MS: "5", TM_CODE_NO_NAMES: "1", TASKMASTER_SKILLS: skills, HOME: join(base, "home"), PATH: fixturePath },
     });
     const said = await new Promise<string>((ok, fail) => {
       let text = "";

@@ -6779,10 +6779,7 @@ impl SteerAware {
                 .get(&self.session_id)
                 .map(|s| s.bot_id)
                 .unwrap_or_else(|| crate::bots::DEFAULT_BOT_ID.to_string());
-            let title = ct::text(args, "message")
-                .and_then(|t| t.lines().next().map(|l| l.chars().take(72).collect::<String>()))
-                .or_else(|| self.manager.code.get().and_then(|threads| ct::thread_title(threads, tid)))
-                .unwrap_or_else(|| tid.to_string());
+            let title = self.manager.code.get().and_then(|threads| ct::thread_title(threads, tid)).unwrap_or_else(|| tid.to_string());
             let link = parsed
                 .get("link")
                 .and_then(Value::as_str)

@@ -1302,6 +1302,11 @@ pub(crate) fn deliver_report(app: &crate::api::App, report: &WaitReport, now_uni
             Err(err) => crate::log::note(&format!("waits: could not go on with {}: {err:#}", report.session_id)),
         }
     }
+    // Of a coding thread the person reads the whole answer, under the name the thread has now.
+    let told = (report.kind == "code_thread" && report.status == "finished")
+        .then(|| app.code.as_ref().and_then(|code| crate::code_threads::bot_tools::whole_answer(code, &report.target_id)))
+        .flatten()
+        .map_or_else(|| report.message.clone(), |(title, answer)| format!("{} is done.\n\n{answer}", format_title_with_link(&title, report.link.as_deref())));
     let posted = (report.kind == "bot_job" && ended)
         .then(|| app.computer_team.post_peer_reply(&report.bot_id, &report.session_id, &report.target_id, now_unix))
         .flatten()
@@ -1309,7 +1314,7 @@ pub(crate) fn deliver_report(app: &crate::api::App, report: &WaitReport, now_uni
             app.computer_team.post_bot_message(
                 Some(&report.bot_id),
                 crate::computer_team::Origin::promise(report.title.clone()),
-                report.message.clone(),
+                told,
                 now_unix,
             )
         });

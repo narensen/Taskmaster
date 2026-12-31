@@ -26,6 +26,8 @@ const MAX_LIST: usize = 30;
 /// Maximum serialized byte size of a `code_read` reply.
 const MAX_READ_BYTES: usize = 12 * 1024;
 const LINE_CHARS: usize = 220;
+/// The most of an answer that is put in a chat. The rest is in the thread.
+const MAX_ANSWER: usize = 4000;
 
 /// A call that changes something in Code. The person allows each one, or AFK Mode does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -939,6 +941,15 @@ pub(crate) fn stop_thread(threads: &Threads, args: &Value) -> anyhow::Result<Val
     }))
 }
 
+/// What a thread is called now and its last answer, whole, for the person's chat with the bot.
+pub(crate) fn whole_answer(threads: &Threads, id: &str) -> Option<(String, String)> {
+    let open = threads.get(id)?;
+    let said = open.log().entries.iter().rev().find(|e| e["kind"] == "text" && e["under"].is_null())?["text"].as_str()?.trim().to_string();
+    let short: String = said.chars().take(MAX_ANSWER).collect();
+    let more = if short.len() < said.len() { " …" } else { "" };
+    (!said.is_empty()).then(|| (open.view().title, crate::secrets::redact_text(&short) + more))
+}
+
 /// Inspect one Code thread for the wait watcher without polling or mutating anything.
 pub(crate) fn probe_thread(threads: &Threads, thread_id: &str) -> ProbeResult {
     let Some(open) = threads.get(thread_id) else {
@@ -960,7 +971,9 @@ pub(crate) fn probe_thread(threads: &Threads, thread_id: &str) -> ProbeResult {
             .map(redact_one_line)
             .filter(|s| !s.is_empty())
     };
-    match thread.state {
+    // Between a message and the start of its work the thread still has the state from before. That is no end.
+    let state = if thread.state != State::Asking && open.gear.lock().unwrap().busy { State::Working } else { thread.state };
+    match state {
         State::Working => ProbeResult::Running {
             state: "working".into(),
             last_message: last_text(),
@@ -1451,6 +1464,8 @@ mod tests {
         .unwrap();
         let id = started["thread_id"].as_str().unwrap().to_string();
         let open = d.threads.get(&id).unwrap();
+        // Nothing has run yet, and nothing has ended either.
+        assert!(matches!(probe_thread(&d.threads, &id), ProbeResult::Running { .. }));
         until("busy on first", || open.view().state == State::Working).await;
 
         send_thread(&d.threads, "pa", &json!({ "thread_id": id, "message": "say second" })).unwrap();
@@ -1459,6 +1474,8 @@ mod tests {
         rest(&open).await;
         assert_eq!(open.view().turns, 3, "bot messages must not batch together as helper reports");
 
+        let (title, answer) = whole_answer(&d.threads, &id).unwrap();
+        assert_eq!((title, answer.as_str()), (open.view().title, "third"));
         // The person finds a bot's thread by what the bot asked for.
         assert_eq!(d.threads.search("unique_bot_prompt_only", 10).len(), 1);
     }

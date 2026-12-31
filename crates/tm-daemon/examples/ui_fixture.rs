@@ -58,6 +58,54 @@ const PLAN: &str = r##"{"contracts":[{"path":"contracts/types.ts","content":"exp
 "estimate":{"tokens":0,"usd":0},
 "dictionary":[{"key":"shop-theme","kind":"hint","summary":"black and white theme","content":"export const theme = { ink: \"#000\", paper: \"#fff\" };\n","stack":"next"}]}"##;
 
+/// A coding thread's agent does what the message says, line by line: `think <text>`, `read <file>`, `write <file> <text>`
+/// (`\\n` is a new line), `run <command>`, `slow <n>` for n words with a pause between them, `limit`. Other lines are said.
+async fn partner(brief: &str, cwd: &std::path::Path, gate: &Arc<dyn PermissionGate>, events: &mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
+    let brief = brief.strip_prefix("Files whose words match").and_then(|b| b.split_once("\n\n")).map_or(brief, |(_, b)| b);
+    for (i, line) in brief.rsplit("The person says now:\n").next().unwrap_or(brief).lines().enumerate() {
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let id = format!("part-{i}");
+        match word {
+            "think" => say(events, thought(rest)).await,
+            "read" => {
+                say(events, HarnessEvent::ToolCall { id: id.clone(), name: "Read".into(), input: json!({ "file_path": cwd.join(rest) }) }).await;
+                let text = std::fs::read_to_string(cwd.join(rest)).unwrap_or_else(|_| "There is no such file.".into());
+                say(events, HarnessEvent::ToolResult { id, text, diff: None }).await;
+            }
+            "write" => {
+                let (file, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                let new = text.replace("\\n", "\n");
+                let old = std::fs::read_to_string(cwd.join(file)).unwrap_or_default();
+                say(events, HarnessEvent::ToolCall { id: id.clone(), name: "Edit".into(), input: json!({ "file_path": cwd.join(file) }) }).await;
+                if let Some(dir) = cwd.join(file).parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(cwd.join(file), format!("{new}\n"))?;
+                let lines = |t: &str, sign: &str| t.lines().map(|l| format!("{sign}{l}\n")).collect::<String>();
+                let diff = format!("--- a/{file}\n+++ b/{file}\n@@ -1,{} +1,{} @@\n{}{}", old.lines().count(), new.lines().count(), lines(&old, "-"), lines(&new, "+"));
+                say(events, HarnessEvent::ToolResult { id, text: "Done".into(), diff: Some(diff) }).await;
+            }
+            "run" => {
+                say(events, HarnessEvent::ToolCall { id: id.clone(), name: "Bash".into(), input: json!({ "command": rest }) }).await;
+                let ask = PermissionRequest { tool: "Bash".into(), kind: ToolKind::Execute, paths: vec![], command: Some(rest.into()), url: None };
+                let allowed = gate.decide_async(&ask).await == Decision::Allow;
+                say(events, HarnessEvent::PermissionDecided { tool: "Bash".into(), allowed }).await;
+                if allowed {
+                    say(events, HarnessEvent::ToolResult { id, text: format!("$ {rest}\n12 passed"), diff: None }).await;
+                }
+            }
+            "slow" => {
+                for n in 0..rest.parse::<usize>().unwrap_or(10) {
+                    say(events, text(&format!("word {n}, "))).await;
+                }
+            }
+            "limit" => anyhow::bail!("You've hit your usage limit. Resets 6:30 PM."),
+            _ => say(events, text(&format!("{line}\n"))).await,
+        }
+    }
+    Ok(RunSummary { ok: true, usage: Usage { input: 5200, output: 340, cache_read: 4100, cache_write: 0 }, ..Default::default() })
+}
+
 #[async_trait]
 impl Harness for Scripted {
     fn id(&self) -> &'static str {
@@ -70,6 +118,9 @@ impl Harness for Scripted {
         gate: Arc<dyn PermissionGate>,
         events: mpsc::Sender<HarnessEvent>,
     ) -> anyhow::Result<RunSummary> {
+        if task.brief.starts_with("[[taskmaster-code-thread]]") {
+            return partner(&task.brief["[[taskmaster-code-thread]]\n".len()..], &task.cwd, &gate, &events).await;
+        }
         let brief = task.brief.clone();
         // A prompt that says so stops before any plan, so the UI can show a typed limit.
         if brief.contains("USAGE LIMIT") {

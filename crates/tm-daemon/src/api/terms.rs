@@ -322,6 +322,8 @@ pub struct OpenBody {
     worker_id: Option<String>,
     repo_id: Option<String>,
     fallback_project_root: bool,
+    /// A coding thread: the shell opens where its agent works.
+    thread_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -556,6 +558,14 @@ pub(crate) fn resolve_terminal_cwd_for_repo(
     )
 }
 
+fn thread_place(app: &App, id: &str) -> Result<Result<ResolvedCwd, WorktreeMissing>, ApiError> {
+    let thread = app.code.as_ref().and_then(|c| c.get(id)).ok_or_else(|| fail(StatusCode::NOT_FOUND, "There is no such thread."))?.view();
+    if !thread.cwd.is_dir() {
+        return Err(fail(StatusCode::CONFLICT, format!("{} is no longer there.", thread.cwd.display())));
+    }
+    Ok(Ok(ResolvedCwd { cwd: thread.cwd, run_id: None, worker_id: Some(format!("thread/{id}")), repo_id: None, source: "thread", fallback_used: false }))
+}
+
 pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> Reply {
     let body = body.map(|Json(b)| b).unwrap_or_default();
     if !pty::AVAILABLE {
@@ -564,13 +574,13 @@ pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> 
     if app.terms.open.lock().unwrap().len() >= MAX_OPEN {
         return Err(fail(StatusCode::CONFLICT, format!("{MAX_OPEN} terminals are open; close one first")));
     }
-    let resolved = match resolve_terminal_cwd_for_repo(
+    let resolved = match body.thread_id.as_deref().map(|id| thread_place(&app, id)).unwrap_or_else(|| resolve_terminal_cwd_for_repo(
         &app,
         body.run_id.as_deref(),
         body.worker_id.as_deref(),
         body.repo_id.as_deref(),
         body.fallback_project_root,
-    )? {
+    ))? {
         Ok(resolved) => resolved,
         Err(missing) => {
             return Ok((

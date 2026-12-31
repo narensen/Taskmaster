@@ -1,0 +1,630 @@
+//! Coding threads: one person and one agent in one project, turn after turn.
+//!
+//! A run (`engine.rs`) plans, splits the work and builds it with many agents. Most coding is not that: somebody
+//! says what is wrong, reads the answer, looks at the diff and says the next thing. A thread is only that, and
+//! is made to be quick. It works in the project itself or on a branch in a folder of its own.
+//!
+//! `~/.taskmaster/code/<id>/thread.json` is what the thread is, `log.jsonl` what was said and done. A line of
+//! the log is one entry with its number `n`; a later line with the same number replaces it. The files are
+//! saved before and after each turn as hidden git refs (`checkpoints.rs`), which gives the diff of a turn
+//! and the way back. The provider keeps its own session; when it cannot be resumed, or the person changes the
+//! engine, the next turn starts with what was said so far.
+//!
+//! Costs: a word from the model is appended to one string and sent to the open viewers of that thread (usually
+//! one). The list of threads is sent only when a thread changes state, never per word.
+
+pub mod find;
+mod turn;
+mod work;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, broadcast, oneshot};
+
+use crate::api::HarnessFactory;
+use crate::secret::random_hex;
+use crate::time::rfc3339_now;
+
+pub use work::{Commit, Diffed, commit, diff, merge, status, update};
+
+/// What a viewer gets when it opens a thread. Older entries are fetched when it scrolls up.
+pub const PAGE: usize = 240;
+/// Longer outputs are cut for the viewer, who can ask for the rest.
+const WIRE_TEXT: usize = 2_400;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Reads and answers with a plan. Nothing on disk changes.
+    Plan,
+    /// Edits freely, and waits for a yes before it runs a command or fetches something.
+    Ask,
+    /// Edits and runs commands inside the sandbox, without questions.
+    #[default]
+    Free,
+    /// No sandbox: whatever the person could do in a terminal.
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    #[default]
+    Idle,
+    Working,
+    /// Waits for a yes or no.
+    Asking,
+    Failed,
+    Stopped,
+}
+
+/// A message that waits for the turn in progress.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Said {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub title: String,
+    /// The project as the person knows it.
+    pub project: PathBuf,
+    /// Where the agent works: the project, or a folder with a branch of its own.
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The branch it left from, and goes back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    pub engine: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub state: State,
+    #[serde(default)]
+    pub turns: usize,
+    #[serde(default)]
+    pub queue: Vec<Said>,
+    /// The provider's session, with the engine it belongs to and what it was started for.
+    #[serde(default)]
+    pub session: Option<Resume>,
+    #[serde(default)]
+    pub pinned: bool,
+    /// Put away by the person. It comes back when they write in it.
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub added: usize,
+    #[serde(default)]
+    pub removed: usize,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
+    pub made: String,
+    pub changed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Resume {
+    pub engine: String,
+    pub id: String,
+    /// What it was allowed when it last heard from us.
+    #[serde(default)]
+    pub mode: Mode,
+}
+
+/// What a new thread needs to know.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct New {
+    pub project: PathBuf,
+    pub text: String,
+    pub files: Vec<String>,
+    pub engine: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Mode,
+    /// Work on a branch in a folder of its own, away from what the person has open.
+    pub own_branch: bool,
+    /// The branch or commit to start from; the current one when empty.
+    pub from: Option<String>,
+}
+
+/// What can be changed about a thread between two turns.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Change {
+    pub title: Option<String>,
+    pub engine: Option<String>,
+    #[serde(deserialize_with = "given")]
+    pub model: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    pub effort: Option<Option<String>>,
+    pub mode: Option<Mode>,
+    pub pinned: Option<bool>,
+    pub done: Option<bool>,
+    pub unread: Option<bool>,
+}
+
+/// Tells `"model": null` (go back to the engine's own choice) from no `model` at all.
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// Where threads are kept. Tests make their own place, so none of them can touch a real one.
+pub fn home() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(crate::settings::home_dir()?.join(".taskmaster/code"))
+}
+
+struct Ask {
+    view: Value,
+    answer: oneshot::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Log {
+    entries: Vec<Value>,
+    file: Option<std::fs::File>,
+    loaded: bool,
+}
+
+pub struct Open {
+    dir: PathBuf,
+    meta: Mutex<Thread>,
+    log: Mutex<Log>,
+    frames: broadcast::Sender<Arc<str>>,
+    asks: Mutex<BTreeMap<String, Ask>>,
+    /// "Yes to everything like this" for the rest of the turn.
+    trusted: AtomicBool,
+    stop: Notify,
+    /// The person pressed Stop, so what waits does not start by itself.
+    halt: AtomicBool,
+    driving: AtomicBool,
+    /// A provider session that is still running between two turns.
+    kept: tokio::sync::Mutex<Option<turn::Kept>>,
+}
+
+pub struct Threads {
+    root: PathBuf,
+    harness: HarnessFactory,
+    open: Mutex<HashMap<String, Arc<Open>>>,
+    list: broadcast::Sender<Arc<str>>,
+    projects: Mutex<Vec<PathBuf>>,
+    pub finder: find::Finder,
+    /// Tell the agent where to look first. Off only to measure what it is worth.
+    hints: bool,
+}
+
+impl Open {
+    pub fn view(&self) -> Thread {
+        self.meta.lock().unwrap().clone()
+    }
+
+    fn edit<T>(&self, change: impl FnOnce(&mut Thread) -> T) -> T {
+        let mut meta = self.meta.lock().unwrap();
+        let out = change(&mut meta);
+        if let Err(err) = save(&self.dir.join("thread.json"), &*meta) {
+            eprintln!("taskmaster: thread {} could not be saved: {err:#}", meta.id);
+        }
+        out
+    }
+
+    fn log(&self) -> std::sync::MutexGuard<'_, Log> {
+        let mut log = self.log.lock().unwrap();
+        if !log.loaded {
+            log.entries = read_log(&self.dir.join("log.jsonl"));
+            log.loaded = true;
+        }
+        log
+    }
+
+    /// Put an entry in the log, on disk and on the screens that show this thread.
+    fn write(&self, mut entry: Value) -> usize {
+        let mut log = self.log();
+        let n = log.entries.len();
+        entry["n"] = json!(n);
+        entry["at"] = json!(rfc3339_now());
+        entry["turn"] = json!(self.meta.lock().unwrap().turns);
+        self.keep(&mut log, &entry);
+        let _ = self.frames.send(json!({ "set": wire(&entry) }).to_string().into());
+        log.entries.push(entry);
+        n
+    }
+
+    /// Change an entry that is already there.
+    fn rewrite(&self, n: usize, change: impl FnOnce(&mut Value)) {
+        let mut log = self.log();
+        let Some(entry) = log.entries.get_mut(n) else { return };
+        change(entry);
+        let entry = entry.clone();
+        self.keep(&mut log, &entry);
+        let _ = self.frames.send(json!({ "set": wire(&entry) }).to_string().into());
+    }
+
+    /// Words as they arrive: to the screens now, to the disk when the paragraph is over.
+    fn append(&self, n: usize, words: &str) {
+        let mut log = self.log();
+        let Some(Value::String(text)) = log.entries.get_mut(n).and_then(|e| e.get_mut("text")) else { return };
+        text.push_str(words);
+        let _ = self.frames.send(json!({ "add": n, "text": words }).to_string().into());
+    }
+
+    fn close_entry(&self, n: usize) {
+        let mut log = self.log();
+        let Some(entry) = log.entries.get(n).cloned() else { return };
+        self.keep(&mut log, &entry);
+    }
+
+    fn keep(&self, log: &mut Log, entry: &Value) {
+        if log.file.is_none() {
+            log.file = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("log.jsonl")).ok();
+        }
+        let mut line = entry.to_string();
+        line.push('\n');
+        if let Some(Err(err)) = log.file.as_mut().map(|f| f.write_all(line.as_bytes())) {
+            eprintln!("taskmaster: a coding thread could not be written down: {err}");
+        }
+    }
+
+    pub fn entry(&self, n: usize) -> Option<Value> {
+        self.log().entries.get(n).cloned()
+    }
+
+    /// The entries before `before`, the last ones when it is `None`, with what is on the way after them.
+    pub fn page(&self, before: Option<usize>) -> Value {
+        let log = self.log();
+        let end = before.unwrap_or(log.entries.len()).min(log.entries.len());
+        let start = end.saturating_sub(PAGE);
+        json!({ "from": start, "entries": log.entries[start..end].iter().map(wire).collect::<Vec<_>>() })
+    }
+
+    /// Everything there is now, and whatever comes after it, with nothing between the two.
+    pub fn watch(&self) -> (String, broadcast::Receiver<Arc<str>>) {
+        let thread = self.shown();
+        // Nothing is sent while the log is held, so no frame falls between the page and the subscription.
+        let log = self.log();
+        let frames = self.frames.subscribe();
+        let start = log.entries.len().saturating_sub(PAGE);
+        let page = json!({ "all": log.entries[start..].iter().map(wire).collect::<Vec<_>>(), "from": start, "thread": thread });
+        (page.to_string(), frames)
+    }
+
+    /// The thread as the app shows it, with the questions that wait.
+    pub fn shown(&self) -> Value {
+        let mut view = json!(self.view());
+        view["asks"] = self.asks.lock().unwrap().values().map(|a| a.view.clone()).collect();
+        view
+    }
+
+    /// Answer a question. `all` also says yes to the commands that follow in this turn.
+    pub fn answer(&self, id: &str, yes: bool, all: bool) -> bool {
+        let Some(ask) = self.asks.lock().unwrap().remove(id) else { return false };
+        if yes && all {
+            self.trusted.store(true, Ordering::Release);
+        }
+        ask.answer.send(yes).is_ok()
+    }
+}
+
+fn read_log(path: &Path) -> Vec<Value> {
+    let mut entries: Vec<Value> = Vec::new();
+    for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
+        match entry["n"].as_u64().map(|n| n as usize) {
+            Some(n) if n < entries.len() => entries[n] = entry,
+            Some(n) if n == entries.len() => entries.push(entry),
+            _ => {}
+        }
+    }
+    entries
+}
+
+/// An entry without the parts nobody reads before they open it.
+fn wire(entry: &Value) -> Value {
+    let long = |v: &Value| v.as_str().is_some_and(|t| t.len() > WIRE_TEXT);
+    if !["out", "diff"].iter().any(|k| long(&entry[*k])) {
+        return entry.clone();
+    }
+    let mut entry = entry.clone();
+    for key in ["out", "diff"] {
+        if long(&entry[key]) {
+            let text = entry[key].as_str().unwrap_or_default();
+            let mut end = WIRE_TEXT;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            entry[key] = json!(text[..end]);
+            entry["more"] = json!(true);
+        }
+    }
+    entry
+}
+
+fn save(path: &Path, what: &impl Serialize) -> anyhow::Result<()> {
+    let new = path.with_extension("new");
+    std::fs::write(&new, serde_json::to_vec_pretty(what)?)?;
+    std::fs::rename(&new, path)?;
+    Ok(())
+}
+
+/// The first line of a request, short enough for a list.
+fn title_of(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("New thread").trim_start_matches(['#', '-', '*', ' ']);
+    if line.chars().count() <= 64 {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(62).collect();
+    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a))
+}
+
+impl Threads {
+    pub fn at(root: PathBuf, harness: HarnessFactory) -> Arc<Self> {
+        let mut open = HashMap::new();
+        for dir in std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()) {
+            let Some(mut thread) = std::fs::read(dir.join("thread.json")).ok().and_then(|b| serde_json::from_slice::<Thread>(&b).ok()) else { continue };
+            // The service went away in the middle of a turn. What the provider heard is still in its session.
+            let cut = matches!(thread.state, State::Working | State::Asking);
+            if cut {
+                thread.state = State::Stopped;
+            }
+            let one = Open::new(dir, thread);
+            if cut {
+                one.write(json!({ "kind": "end", "state": "stopped", "text": "Taskmaster was closed in the middle of this. Send a message to go on." }));
+                one.edit(|_| ());
+            }
+            open.insert(one.view().id, Arc::new(one));
+        }
+        let projects = std::fs::read(root.join("projects.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Arc::new(Self { root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() })
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<Open>> {
+        self.open.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn all(&self) -> Vec<Value> {
+        let mut all: Vec<Thread> = self.open.lock().unwrap().values().map(|t| t.view()).collect();
+        all.sort_by(|a, b| b.changed.cmp(&a.changed));
+        all.iter().map(|t| json!(t)).collect()
+    }
+
+    pub fn watch(&self) -> broadcast::Receiver<Arc<str>> {
+        self.list.subscribe()
+    }
+
+    /// Tell the lists and the open screens what the thread is now.
+    fn tell(&self, thread: &Open) {
+        let view = thread.shown();
+        let _ = self.list.send(json!({ "thread": view }).to_string().into());
+        let _ = thread.frames.send(json!({ "thread": view }).to_string().into());
+    }
+
+    /// Folders the person works in: those they added and those that have threads.
+    pub fn projects(&self) -> Vec<PathBuf> {
+        let mut all = self.projects.lock().unwrap().clone();
+        for thread in self.open.lock().unwrap().values() {
+            let project = thread.view().project;
+            if !all.contains(&project) {
+                all.push(project);
+            }
+        }
+        all
+    }
+
+    pub fn add_project(&self, path: &Path) -> anyhow::Result<PathBuf> {
+        let path = std::fs::canonicalize(path).with_context(|| format!("{} is not there", path.display()))?;
+        if !path.is_dir() {
+            bail!("{} is not a folder", path.display());
+        }
+        let mut all = self.projects.lock().unwrap();
+        if !all.contains(&path) {
+            all.push(path.clone());
+            std::fs::create_dir_all(&self.root)?;
+            save(&self.root.join("projects.json"), &*all)?;
+        }
+        Ok(path)
+    }
+
+    /// Take a project off the list. Its files stay, and so do its threads.
+    pub fn drop_project(&self, path: &Path) -> anyhow::Result<()> {
+        let mut all = self.projects.lock().unwrap();
+        all.retain(|p| p != path);
+        std::fs::create_dir_all(&self.root)?;
+        save(&self.root.join("projects.json"), &*all)
+    }
+
+    /// Blocking: may make a worktree.
+    pub fn make(&self, new: New) -> anyhow::Result<Arc<Open>> {
+        if new.text.trim().is_empty() && new.files.is_empty() {
+            bail!("say what the thread is about");
+        }
+        (self.harness)(&new.engine)?;
+        let project = self.add_project(&new.project)?;
+        let id = format!("{}-{}", crate::time::rfc3339_now().get(..10).unwrap_or("day"), random_hex(4)?);
+        let dir = self.root.join(&id);
+        std::fs::create_dir_all(&dir)?;
+        let title = title_of(&new.text);
+        let place = work::place(&project, &self.root, &id, &title, new.own_branch, new.from.as_deref());
+        let (cwd, branch, base) = match place {
+            Ok(place) => place,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(err);
+            }
+        };
+        let now = rfc3339_now();
+        let thread = Thread {
+            id: id.clone(), title, project, cwd, branch, base,
+            engine: tm_harness::canonical_name(&new.engine).to_string(), model: new.model, effort: new.effort, mode: new.mode,
+            state: State::Idle, turns: 0, queue: Vec::new(), session: None, pinned: false, done: false, unread: false,
+            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now,
+        };
+        let open = Arc::new(Open::new(dir, thread));
+        open.edit(|_| ());
+        self.open.lock().unwrap().insert(id, Arc::clone(&open));
+        Ok(open)
+    }
+
+    pub fn change(&self, id: &str, change: Change) -> anyhow::Result<Arc<Open>> {
+        let open = self.get(id).context("there is no such thread")?;
+        if let Some(engine) = &change.engine {
+            (self.harness)(engine)?;
+        }
+        open.edit(|t| {
+            if let Some(title) = change.title.filter(|t| !t.trim().is_empty()) {
+                t.title = title.trim().chars().take(120).collect();
+            }
+            if let Some(engine) = change.engine {
+                let engine = tm_harness::canonical_name(&engine).to_string();
+                if engine != t.engine {
+                    t.engine = engine;
+                    t.model = None;
+                    t.effort = None;
+                }
+            }
+            if let Some(model) = change.model {
+                t.model = model;
+            }
+            if let Some(effort) = change.effort {
+                t.effort = effort;
+            }
+            t.mode = change.mode.unwrap_or(t.mode);
+            t.pinned = change.pinned.unwrap_or(t.pinned);
+            t.done = change.done.unwrap_or(t.done);
+            t.unread = change.unread.unwrap_or(t.unread);
+        });
+        self.tell(&open);
+        Ok(open)
+    }
+
+    /// Forget a thread. Work on a branch of its own that is not merged stays, unless `sure`.
+    pub fn delete(&self, id: &str, sure: bool) -> anyhow::Result<()> {
+        let open = self.get(id).context("there is no such thread")?;
+        let thread = open.view();
+        if open.driving.load(Ordering::Acquire) {
+            bail!("stop it first");
+        }
+        work::clear(&thread, sure)?;
+        self.open.lock().unwrap().remove(id);
+        std::fs::remove_dir_all(&open.dir)?;
+        let _ = self.list.send(json!({ "gone": id }).to_string().into());
+        Ok(())
+    }
+
+    /// Bring the files back to before a turn, or undo that. Returns the files that stayed as somebody else left them.
+    pub fn restore(&self, id: &str, turn: usize, undo: bool) -> anyhow::Result<Vec<String>> {
+        let open = self.get(id).context("there is no such thread")?;
+        // Held for the whole of it, so no turn begins on files that are being put back.
+        if open.driving.swap(true, Ordering::AcqRel) {
+            bail!("stop the agent first");
+        }
+        let thread = open.view();
+        let kept = if undo { work::unrestore(&thread, turn) } else { work::restore(&thread, turn) };
+        if let Ok(kept) = &kept {
+            open.write(json!({ "kind": "restored", "to": turn, "undo": undo, "kept": kept }));
+        }
+        open.driving.store(false, Ordering::Release);
+        self.tell(&open);
+        kept
+    }
+
+    pub fn pull_request(&self, id: &str, title: &str, body: &str, draft: bool) -> anyhow::Result<String> {
+        let open = self.get(id).context("there is no such thread")?;
+        let url = work::pull_request(&open.view(), title, body, draft)?;
+        open.edit(|t| t.pr = Some(url.clone()));
+        self.tell(&open);
+        Ok(url)
+    }
+
+    /// Keep a file the person attached, where the agent may read it.
+    pub fn attach(&self, name: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+        let dir = self.root.join("attached").join(random_hex(5)?);
+        std::fs::create_dir_all(&dir)?;
+        let name: String = name.rsplit(['/', '\\']).next().unwrap_or("file").chars().filter(|c| !c.is_control()).take(100).collect();
+        let path = dir.join(if name.trim_matches('.').is_empty() { "file" } else { &name });
+        std::fs::write(&path, bytes)?;
+        Ok(path)
+    }
+
+    /// Take a message that waits back out of the queue.
+    pub fn unqueue(&self, id: &str, at: usize) -> anyhow::Result<Said> {
+        let open = self.get(id).context("there is no such thread")?;
+        let said = open.edit(|t| (at < t.queue.len()).then(|| t.queue.remove(at))).context("it was already sent")?;
+        self.tell(&open);
+        Ok(said)
+    }
+
+    /// Search what was said in every thread. Reads the logs from disk, newest thread first, and stops at `limit`.
+    pub fn search(&self, words: &str, limit: usize) -> Vec<Value> {
+        let words = words.trim().to_lowercase();
+        if words.len() < 2 {
+            return Vec::new();
+        }
+        let mut threads: Vec<(Thread, PathBuf)> = self.open.lock().unwrap().values().map(|t| (t.view(), t.dir.clone())).collect();
+        threads.sort_by(|a, b| b.0.changed.cmp(&a.0.changed));
+        let mut out = Vec::new();
+        for (thread, dir) in threads {
+            for entry in read_log(&dir.join("log.jsonl")) {
+                if !matches!(entry["kind"].as_str(), Some("person" | "text")) {
+                    continue;
+                }
+                let text = entry["text"].as_str().unwrap_or_default();
+                let low = text.to_lowercase();
+                let Some(at) = low.find(&words) else { continue };
+                let near: String = low[..at].chars().rev().take(50).collect::<Vec<_>>().into_iter().rev().chain(low[at..].chars().take(110)).collect();
+                out.push(json!({ "id": thread.id, "title": thread.title, "n": entry["n"], "near": near.split_whitespace().collect::<Vec<_>>().join(" ") }));
+                if out.len() == limit {
+                    return out;
+                }
+                break;
+            }
+        }
+        out
+    }
+}
+
+impl Open {
+    fn new(dir: PathBuf, thread: Thread) -> Self {
+        Self {
+            dir,
+            meta: Mutex::new(thread),
+            log: Mutex::default(),
+            frames: broadcast::channel(1024).0,
+            asks: Mutex::default(),
+            trusted: AtomicBool::new(false),
+            stop: Notify::new(),
+            halt: AtomicBool::new(false),
+            driving: AtomicBool::new(false),
+            kept: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Give the memory back when nobody looks and nothing runs. The log is read again when it is opened.
+    pub fn rest(&self) {
+        if self.frames.receiver_count() == 0 && !self.driving.load(Ordering::Acquire) {
+            *self.log.lock().unwrap() = Log::default();
+        }
+    }
+}

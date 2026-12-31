@@ -301,6 +301,24 @@ and then `use_tool`, passing the parameters in `tool_input`. Never say that you 
 missing, before one of these tools has told you so. `~` is the person's home folder; the scratch folder you start \
 in is not where their files are, and reading it does not finish the task.\n\nTask: ";
 
+/// Hidden prefix [`WorkerTask::act_as_partner`] writes, replaced by [`PARTNER_RULES`] or [`PARTNER_PLAN_RULES`].
+const PARTNER_MARK: &str = "[[taskmaster-code-thread]]\n";
+
+/// Opening rules for a coding thread: a person and one agent in one project, turn after turn.
+pub const PARTNER_RULES: &str = "Rules: you are working on code together with a person, in their project, which is the \
+current directory. Do what they ask and no more. Look at the code before you change it, follow the way it is already \
+written, and check your work with the project's own tests or build when there are any. The person sees every edit and \
+command as you make it, and a full diff afterwards, so do not repeat code in your reply: say in a few plain sentences \
+what you did, what you checked and how it went, and what is left. If a check failed or was not run, say so. Do not \
+commit, push or switch branches unless they ask. Taskmaster saves the files before every turn and can bring them \
+back. Leave no server or watcher running when you finish.\n\n";
+
+/// The same, for a turn that only thinks: nothing may change on disk.
+pub const PARTNER_PLAN_RULES: &str = "Rules: you are planning a change to code together with a person, in their project, \
+which is the current directory. In this turn you can only read; do not try to edit files or run commands. Read what \
+matters, then answer with a short plan: what changes in which files, what could go wrong, and how to check it. Ask \
+when something important is open. They will tell you to start.\n\n";
+
 /// The Dictionary MCP server a worker may read from, with its run-scoped token.
 #[derive(Debug, Clone)]
 pub struct DictionaryAccess {
@@ -514,9 +532,19 @@ impl WorkerTask {
         }
     }
 
+    /// This is a coding thread with a person, not one worker of many.
+    pub fn act_as_partner(&mut self) {
+        if !self.brief.starts_with(PARTNER_MARK) {
+            self.brief.insert_str(0, PARTNER_MARK);
+        }
+    }
+
     /// The brief with the standing rules in front of it, naming `run_code_tool` (e.g.
     /// `mcp_dictionary_run_code` for Antigravity) when Code Mode is active.
     pub fn framed_brief_for(&self, run_code_tool: &str) -> String {
+        if let Some(brief) = self.brief.strip_prefix(PARTNER_MARK) {
+            return format!("{}{brief}", if self.read_only { PARTNER_PLAN_RULES } else { PARTNER_RULES });
+        }
         let desktop = self.read_only && self.brief.starts_with(COMPUTER_SESSION_MARK);
         let brief = self.brief.strip_prefix(COMPUTER_SESSION_MARK).unwrap_or(self.brief.as_str());
         let rules = if desktop {
@@ -1191,6 +1219,17 @@ pub trait Harness: Send + Sync {
     /// and [`ShellScope`]. Only then is it given a shell.
     fn sandboxed_shell(&self) -> bool {
         false
+    }
+
+    /// The same agent without the OS sandbox, for a person who chose to give it the whole
+    /// computer. `None` when it has no sandbox of ours to leave.
+    fn unboxed(&self) -> Option<Arc<dyn Harness>> {
+        None
+    }
+
+    /// Whether a call can wait for a person's answer. False when the program only streams.
+    fn can_ask(&self) -> bool {
+        true
     }
 
     /// Whether this harness has a built-in web search tool when `native_search` is enabled.

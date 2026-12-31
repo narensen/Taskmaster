@@ -388,6 +388,10 @@ impl Harness for Codex {
         true
     }
 
+    fn can_ask(&self) -> bool {
+        false
+    }
+
     async fn run_kept(
         &self,
         task: WorkerTask,

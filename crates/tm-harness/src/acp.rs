@@ -31,6 +31,7 @@ pub struct AcpClientCaps {
     pub terminal: bool,
 }
 
+#[derive(Clone)]
 pub struct AcpHarness {
     pub id: &'static str,
     pub binary: String,
@@ -168,6 +169,10 @@ impl Harness for AcpHarness {
 
     fn sandboxed_shell(&self) -> bool {
         self.sandbox.is_some() && crate::sandbox::sandbox_usable()
+    }
+
+    fn unboxed(&self) -> Option<Arc<dyn Harness>> {
+        Some(Arc::new(AcpHarness { sandbox: None, ..self.clone() }))
     }
 
     async fn run(

@@ -103,6 +103,7 @@
 //! GET  /api/memories            list or search personal user memories
 //! POST /api/memories            create or update a personal user memory
 //! POST /api/memories/{id}/delete delete a personal user memory
+//! .../api/code...                coding threads, listed in `api/code.rs`
 //! .../api/memory/long...         the long memory, listed in `api/recall.rs`
 //! GET  /api/bots                list Taskmaster PA, specialist, and custom bots + cute avatar presets
 //! POST /api/bots                create or update a custom bot
@@ -224,6 +225,7 @@ use tokio::sync::{oneshot, watch};
 pub(crate) mod alerts;
 mod call_clock;
 pub(crate) mod calls;
+mod code;
 pub(crate) mod duplex;
 pub(crate) mod auth_api;
 pub(crate) mod connect;
@@ -488,6 +490,8 @@ pub(crate) struct App {
     browser: bool,
     /// Standalone Computer Team sessions (Main Agent + specialist subagents).
     pub(crate) computer_team: Arc<crate::computer_team::ComputerTeamManager>,
+    /// Coding threads. `None` where there is no home folder.
+    pub(crate) code: Option<Arc<crate::code_threads::Threads>>,
     /// Supabase Cloud Relay state & command bridge.
     pub(crate) supabase: Arc<crate::supabase::SupabaseBridge>,
 }
@@ -580,6 +584,7 @@ impl Server {
             crate::owner_auth::OwnerAuth::open(&project.join(".taskmaster"))
                 .context("cannot initialize owner authentication store")?,
         );
+        let code = crate::code_threads::home().map(|root| crate::code_threads::Threads::at(root, options.harness.clone()));
         let app = Arc::new(App {
             workspace,
             projects: Mutex::new(projects),
@@ -622,6 +627,7 @@ impl Server {
             offline: options.offline,
             browser: options.browser,
             computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
+            code,
             supabase: Arc::new(crate::supabase::SupabaseBridge::new(options.supabase)),
         });
         {
@@ -843,6 +849,26 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/file/raw", get(desk::file_raw))
         .route("/api/files", get(desk::files_cached))
         .route("/api/grep", get(desk::grep))
+        .route("/api/code", get(code::overview))
+        .route("/api/code/projects", post(code::add_project).delete(code::drop_project))
+        .route("/api/code/find", get(code::find))
+        .route("/api/code/search", get(code::search))
+        .route("/api/code/attach", post(code::attach).layer(upload))
+        .route("/api/code/threads", post(code::start))
+        .route("/api/code/threads/{id}", axum::routing::patch(code::change).delete(code::delete))
+        .route("/api/code/threads/{id}/log", get(code::log))
+        .route("/api/code/threads/{id}/entries/{n}", get(code::entry))
+        .route("/api/code/threads/{id}/say", post(code::say))
+        .route("/api/code/threads/{id}/stop", post(code::stop))
+        .route("/api/code/threads/{id}/asks/{ask}", post(code::answer))
+        .route("/api/code/threads/{id}/queue/{at}", axum::routing::delete(code::unqueue))
+        .route("/api/code/threads/{id}/diff", get(code::diff))
+        .route("/api/code/threads/{id}/restore", post(code::restore))
+        .route("/api/code/threads/{id}/git", get(code::git))
+        .route("/api/code/threads/{id}/commit", post(code::commit))
+        .route("/api/code/threads/{id}/merge", post(code::merge))
+        .route("/api/code/threads/{id}/update", post(code::update))
+        .route("/api/code/threads/{id}/pull-request", post(code::pull_request))
         .route("/api/terminals", get(terms::list).post(terms::open))
         .route("/api/terminals/{id}/input", post(terms::input))
         .route("/api/terminals/{id}/resize", post(terms::resize))
@@ -1177,6 +1203,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/server/proxy/{*path}", get(desk::server_proxy_path))
         .route("/api/setup/jobs/{id}/stream", get(setup::stream_job))
         .route("/api/terminals/{id}/stream", get(terms::stream))
+        .route("/api/code/events", get(code::events))
+        .route("/api/code/threads/{id}/stream", get(code::stream))
         .route("/api/computer/docs/{id}/pages/{page}", get(ops::computer_doc_page))
         .route("/api/computer/docs/{id}/download", get(ops::download_computer_doc))
         .route("/api/computer/triggers/{token}", post(ops::fire_computer_webhook))
@@ -4745,6 +4773,7 @@ mod tests {
             phone_link_turn: tokio::sync::Mutex::new(()),
             offline: false,
             browser: false,
+            code: None,
             computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
             supabase: Arc::new(crate::supabase::SupabaseBridge::new(None)),
         });

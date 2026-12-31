@@ -1,0 +1,357 @@
+//! Coding threads over HTTP. What a thread is and does is in `code_threads`.
+//!
+//! ```text
+//! GET    /api/code                         projects, threads and engines that can take part
+//! GET    /api/code/events                  every thread as it changes state, as server-sent events
+//! POST   /api/code/projects                {path}; DELETE ?path= takes it off the list
+//! GET    /api/code/find?root=&q=           files and names for `@`; with `about=1` the files a request is about
+//! GET    /api/code/search?q=               what was said in any thread
+//! POST   /api/code/threads                 start one, with its first message
+//! PATCH  /api/code/threads/{id}            title, engine, model, effort, mode, pinned, done, unread
+//! DELETE /api/code/threads/{id}?sure=1
+//! GET    /api/code/threads/{id}/stream     the last entries, then each change; with `list=1` also /events
+//! GET    /api/code/threads/{id}/log?before= older entries; /entries/{n} one of them, whole
+//! POST   /api/code/threads/{id}/say        {text, files, now}
+//! POST   /api/code/threads/{id}/stop
+//! POST   /api/code/threads/{id}/asks/{ask} {yes, all}
+//! DELETE /api/code/threads/{id}/queue/{at}
+//! GET    /api/code/threads/{id}/diff?turn=&path=
+//! POST   /api/code/threads/{id}/restore    {turn, undo}
+//! GET    /api/code/threads/{id}/git        POST /commit, /merge, /update, /pull-request
+//! POST   /api/code/attach                  {name, data} a file for the next message, base64
+//! ```
+
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use futures_util::stream::{self, Stream};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::broadcast::{self, error::RecvError};
+
+use super::{ApiError, App, Reply, fail, ok};
+use crate::code_threads::{Change, Commit, New, Open, Said, Threads};
+
+/// A picture or a log; a whole video is not for a coding agent.
+const ATTACH: usize = 12 * 1024 * 1024;
+
+fn threads(app: &App) -> Result<Arc<Threads>, ApiError> {
+    app.code.clone().ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "There is no home folder to keep threads in."))
+}
+
+fn one(app: &App, id: &str) -> Result<Arc<Open>, ApiError> {
+    threads(app)?.get(id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "There is no such thread."))
+}
+
+fn no(err: anyhow::Error) -> ApiError {
+    let text = format!("{err:#}");
+    let mut chars = text.chars();
+    let first = chars.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+    fail(StatusCode::CONFLICT, format!("{first}{}", chars.as_str()))
+}
+
+/// Git and the disk may be slow; they do not hold up anybody else's request.
+async fn aside<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("It stopped: {err}")))?.map_err(no)
+}
+
+pub async fn overview(State(app): State<Arc<App>>) -> Reply {
+    let threads = threads(&app)?;
+    let here = app.project();
+    aside(move || {
+        let mut paths = threads.projects();
+        if here.join(".git").exists() && !paths.contains(&here) {
+            paths.push(here);
+        }
+        let projects: Vec<Value> = paths
+            .iter()
+            .filter(|p| p.is_dir())
+            .map(|p| {
+                json!({
+                    "path": p,
+                    "name": p.file_name().map(|n| n.to_string_lossy()),
+                    "git": crate::git::is_repo(p) && crate::git::has_head(p),
+                    "branch": crate::git::current_branch(p),
+                })
+            })
+            .collect();
+        Ok(json!({ "projects": projects, "threads": threads.all() }))
+    })
+    .await
+    .and_then(ok)
+}
+
+#[derive(Deserialize)]
+pub struct Folder {
+    path: PathBuf,
+}
+
+pub async fn add_project(State(app): State<Arc<App>>, Json(body): Json<Folder>) -> Reply {
+    let path = threads(&app)?.add_project(&body.path).map_err(no)?;
+    ok(json!({ "path": path }))
+}
+
+pub async fn drop_project(State(app): State<Arc<App>>, Query(body): Query<Folder>) -> Reply {
+    threads(&app)?.drop_project(&body.path).map_err(no)?;
+    ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+pub struct Find {
+    root: PathBuf,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    about: Option<u8>,
+}
+
+pub async fn find(State(app): State<Arc<App>>, Query(query): Query<Find>) -> Reply {
+    let threads = threads(&app)?;
+    // Only folders the person put here; the search is not a way to read the rest of the disk.
+    let known = threads.projects().contains(&query.root) || query.root == app.project() || threads.all().iter().any(|t| t["cwd"] == json!(query.root));
+    if !known {
+        return Err(fail(StatusCode::NOT_FOUND, "That folder is not one of your projects."));
+    }
+    aside(move || {
+        let began = std::time::Instant::now();
+        let places = if query.about == Some(1) { threads.finder.locate(&query.root, &query.q, 10) } else { threads.finder.mention(&query.root, query.q.trim(), 14) };
+        Ok(json!({ "places": places, "ms": began.elapsed().as_millis() as u64 }))
+    })
+    .await
+    .and_then(ok)
+}
+
+#[derive(Deserialize)]
+pub struct Words {
+    #[serde(default)]
+    q: String,
+}
+
+pub async fn search(State(app): State<Arc<App>>, Query(query): Query<Words>) -> Reply {
+    let threads = threads(&app)?;
+    aside(move || Ok(json!({ "found": threads.search(&query.q, 30) }))).await.and_then(ok)
+}
+
+pub async fn start(State(app): State<Arc<App>>, Json(mut body): Json<New>) -> Reply {
+    let threads = threads(&app)?;
+    let said = Said { text: body.text.clone(), files: std::mem::take(&mut body.files) };
+    let me = Arc::clone(&threads);
+    let open = aside(move || me.make(body)).await?;
+    let id = open.view().id;
+    threads.say(&id, said, false).map_err(no)?;
+    ok(json!({ "thread": open.shown() }))
+}
+
+pub async fn change(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Change>) -> Reply {
+    let open = threads(&app)?.change(&id, body).map_err(no)?;
+    ok(json!({ "thread": open.shown() }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Sure {
+    sure: u8,
+}
+
+pub async fn delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(query): Query<Sure>) -> Reply {
+    let threads = threads(&app)?;
+    one(&app, &id)?;
+    aside(move || threads.delete(&id, query.sure == 1)).await?;
+    ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Before {
+    before: Option<usize>,
+}
+
+pub async fn log(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(query): Query<Before>) -> Reply {
+    ok(one(&app, &id)?.page(query.before))
+}
+
+pub async fn entry(State(app): State<Arc<App>>, UrlPath((id, n)): UrlPath<(String, usize)>) -> Reply {
+    one(&app, &id)?.entry(n).map(|e| json!({ "entry": e })).ok_or_else(|| fail(StatusCode::NOT_FOUND, "That is not there.")).and_then(ok)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Say {
+    text: String,
+    files: Vec<String>,
+    now: bool,
+}
+
+pub async fn say(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Say>) -> Reply {
+    if body.text.trim().is_empty() && body.files.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "There is nothing to send."));
+    }
+    let open = one(&app, &id)?;
+    threads(&app)?.say(&id, Said { text: body.text, files: body.files }, body.now).map_err(no)?;
+    ok(json!({ "thread": open.shown() }))
+}
+
+pub async fn stop(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    threads(&app)?.stop(&id).map_err(no)?;
+    ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Answer {
+    yes: bool,
+    all: bool,
+}
+
+pub async fn answer(State(app): State<Arc<App>>, UrlPath((id, ask)): UrlPath<(String, String)>, Json(body): Json<Answer>) -> Reply {
+    if !one(&app, &id)?.answer(&ask, body.yes, body.all) {
+        return Err(fail(StatusCode::GONE, "That question is no longer open."));
+    }
+    ok(json!({ "ok": true }))
+}
+
+pub async fn unqueue(State(app): State<Arc<App>>, UrlPath((id, at)): UrlPath<(String, usize)>) -> Reply {
+    ok(json!({ "said": threads(&app)?.unqueue(&id, at).map_err(no)? }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct DiffOf {
+    turn: Option<usize>,
+    path: Option<String>,
+}
+
+pub async fn diff(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(query): Query<DiffOf>) -> Reply {
+    let thread = one(&app, &id)?.view();
+    aside(move || Ok(json!(crate::code_threads::diff(&thread, query.turn, query.path.as_deref())))).await.and_then(ok)
+}
+
+#[derive(Deserialize)]
+pub struct Restore {
+    turn: usize,
+    #[serde(default)]
+    undo: bool,
+}
+
+pub async fn restore(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Restore>) -> Reply {
+    let threads = threads(&app)?;
+    let kept = aside(move || threads.restore(&id, body.turn, body.undo)).await?;
+    ok(json!({ "kept": kept }))
+}
+
+pub async fn git(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let thread = one(&app, &id)?.view();
+    aside(move || Ok(crate::code_threads::status(&thread))).await.and_then(ok)
+}
+
+pub async fn commit(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Commit>) -> Reply {
+    let thread = one(&app, &id)?.view();
+    let commit = aside(move || crate::code_threads::commit(&thread, &body)).await?;
+    ok(json!({ "commit": commit }))
+}
+
+pub async fn merge(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let thread = one(&app, &id)?.view();
+    aside(move || crate::code_threads::merge(&thread)).await?;
+    ok(json!({ "ok": true }))
+}
+
+pub async fn update(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let thread = one(&app, &id)?.view();
+    let clean = aside(move || crate::code_threads::update(&thread)).await?;
+    ok(json!({ "clean": clean }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Pull {
+    title: String,
+    body: String,
+    draft: bool,
+}
+
+pub async fn pull_request(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Pull>) -> Reply {
+    let threads = threads(&app)?;
+    let url = aside(move || threads.pull_request(&id, &body.title, &body.body, body.draft)).await?;
+    ok(json!({ "url": url }))
+}
+
+#[derive(Deserialize)]
+pub struct Attach {
+    name: String,
+    data: String,
+}
+
+pub async fn attach(State(app): State<Arc<App>>, Json(body): Json<Attach>) -> Reply {
+    let threads = threads(&app)?;
+    aside(move || {
+        let bytes = crate::attachments::decode_base64(&body.data)?;
+        anyhow::ensure!(bytes.len() <= ATTACH, "that file is larger than 12 MB");
+        Ok(json!({ "path": threads.attach(&body.name, &bytes)? }))
+    })
+    .await
+    .and_then(ok)
+}
+
+type Many = std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>>;
+type Frames = Sse<axum::response::sse::KeepAliveStream<Many>>;
+
+fn sent(frames: Many) -> Frames {
+    Sse::new(frames).keep_alive(KeepAlive::default())
+}
+
+/// `first`, then every frame. A viewer that fell behind gets `again` and carries on.
+fn frames(first: String, rx: broadcast::Receiver<Arc<str>>, again: impl Fn() -> (String, broadcast::Receiver<Arc<str>>) + Send + 'static) -> Many {
+    Box::pin(stream::unfold((Some(first), rx, again), |(first, mut rx, again)| async move {
+        if let Some(first) = first {
+            return Some((Ok(SseEvent::default().data(first)), (None, rx, again)));
+        }
+        match rx.recv().await {
+            Ok(frame) => Some((Ok(SseEvent::default().data(&*frame)), (None, rx, again))),
+            Err(RecvError::Lagged(_)) => {
+                let (page, rx) = again();
+                Some((Ok(SseEvent::default().data(page)), (None, rx, again)))
+            }
+            Err(RecvError::Closed) => None,
+        }
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Token {
+    token: Option<String>,
+    /// Also what changes in the other threads, so that a screen with the list needs one connection and not two.
+    list: u8,
+}
+
+pub async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(query): Query<Token>, headers: HeaderMap) -> Result<Frames, ApiError> {
+    app.identify_any(&headers, query.token.as_deref()).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "a token is required"))?;
+    let open = one(&app, &id)?;
+    let threads = threads(&app)?;
+    let rx = threads.watch();
+    let all = json!({ "threads": threads.all() }).to_string();
+    let others = frames(all, rx, move || {
+        let rx = threads.watch();
+        (json!({ "threads": threads.all() }).to_string(), rx)
+    });
+    let (page, rx) = open.watch();
+    let this = frames(page, rx, move || open.watch());
+    Ok(sent(if query.list == 1 { Box::pin(stream::select(others, this)) } else { this }))
+}
+
+pub async fn events(State(app): State<Arc<App>>, Query(query): Query<Token>, headers: HeaderMap) -> Result<Frames, ApiError> {
+    app.identify_any(&headers, query.token.as_deref()).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "a token is required"))?;
+    let threads = threads(&app)?;
+    let rx = threads.watch();
+    let all = json!({ "threads": threads.all() }).to_string();
+    Ok(sent(frames(all, rx, move || {
+        let rx = threads.watch();
+        (json!({ "threads": threads.all() }).to_string(), rx)
+    })))
+}

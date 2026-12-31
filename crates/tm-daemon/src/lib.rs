@@ -33,6 +33,7 @@ pub mod bots;
 pub mod checkins;
 pub mod checkpoints;
 pub mod chrome_extension;
+pub mod code_threads;
 pub mod commons;
 pub mod cred_proxy;
 pub mod computer_access;

@@ -421,6 +421,14 @@ impl Harness for ClaudeCode {
         self.sandbox.is_some()
     }
 
+    fn unboxed(&self) -> Option<Arc<dyn Harness>> {
+        Some(Arc::new(ClaudeCode { sandbox: None, ..self.clone() }))
+    }
+
+    fn can_ask(&self) -> bool {
+        false
+    }
+
     fn has_native_search(&self) -> bool {
         true
     }

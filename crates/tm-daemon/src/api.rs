@@ -227,6 +227,7 @@ mod call_clock;
 pub(crate) mod calls;
 mod code;
 mod code_run;
+mod code_pull;
 pub(crate) mod duplex;
 pub(crate) mod auth_api;
 pub(crate) mod connect;
@@ -901,6 +902,15 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/code/threads/{id}/merge", post(code::merge))
         .route("/api/code/threads/{id}/update", post(code::update))
         .route("/api/code/threads/{id}/pull-request", post(code::pull_request))
+        .route("/api/code/threads/{id}/ship", post(code_pull::ship).delete(code_pull::clear_or_stop_ship))
+        .route("/api/code/threads/{id}/words", post(code_pull::words))
+        .route("/api/code/threads/{id}/pull", get(code_pull::pull))
+        .route("/api/code/threads/{id}/pull/log", get(code_pull::pull_log))
+        .route("/api/code/threads/{id}/pull/merge", post(code_pull::pull_merge))
+        .route("/api/code/threads/{id}/pull/ready", post(code_pull::pull_ready))
+        .route("/api/code/threads/{id}/pull/reply", post(code_pull::pull_reply))
+        .route("/api/code/threads/{id}/pull/watch", post(code_pull::pull_watch))
+        .route("/api/code/pulls", get(code_pull::pulls))
         .route("/api/terminals", get(terms::list).post(terms::open))
         .route("/api/terminals/{id}/input", post(terms::input))
         .route("/api/terminals/{id}/resize", post(terms::resize))

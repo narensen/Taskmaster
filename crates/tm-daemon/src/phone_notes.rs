@@ -56,6 +56,8 @@ pub struct Feed {
     rang: watch::Sender<VecDeque<(u64, String)>>,
     /// A coding thread is at work.
     pub coding: std::sync::atomic::AtomicBool,
+    /// Threads on the Code screen whose agent works now.
+    pub threads: std::sync::atomic::AtomicUsize,
 }
 
 fn now_ms() -> u64 {
@@ -64,7 +66,7 @@ fn now_ms() -> u64 {
 
 impl Default for Feed {
     fn default() -> Self {
-        Self { notes: Mutex::default(), last: watch::channel(now_ms()).0, asked: Mutex::default(), rings: Mutex::default(), rang: watch::channel(VecDeque::new()).0, coding: Default::default() }
+        Self { notes: Mutex::default(), last: watch::channel(now_ms()).0, asked: Mutex::default(), rings: Mutex::default(), rang: watch::channel(VecDeque::new()).0, coding: Default::default(), threads: Default::default() }
     }
 }
 

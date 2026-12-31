@@ -42,6 +42,7 @@ The run is a state machine. The models do the writing. Taskmaster decides the ne
 
 ## Features
 
+- **Code.** Coding threads: one agent, one project, turn after turn. A diff and a way back for every message, a branch of its own if you want, a terminal per thread, a queue, and commit, merge and pull request from the same screen. `crates/tm-daemon/src/code_threads`.
 - **Locked plan.** Contracts and Dictionary entries are committed before any page is built, and each page is granted only the keys it cites.
 - **Parallel pages.** Each page builds in its own git worktree on a run branch, `taskmaster/<run id>`. Only files matching the page's glob are merged. Up to four build at once.
 - **Five harnesses.** `claude`, `agy`, `grok`, `codex` and `opencode`, each assigned per role (master, mid, worker, reviewer, verifier).
@@ -294,6 +295,11 @@ GET  /api/templates
 GET  /api/dictionary            ?q=<text>
 GET  /api/dictionary/{key}
 GET  /api/errorography
+GET  /api/code                  projects and coding threads
+POST /api/code/threads          {project, text, engine?, model?, mode?, own_branch?}
+POST /api/code/threads/{id}/say {text, files?, now?}
+GET  /api/code/threads/{id}/stream   a thread as it happens
+GET  /api/code/find             ?root=<path>&q=<words> files and names, and where to look
 GET  /api/reviews
 POST /api/reviews               {target?, base?, head?, pr?, dirty?}
 GET  /api/reviews/{id}

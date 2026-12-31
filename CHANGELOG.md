@@ -3,6 +3,19 @@
 What changed in each release, for the people who use Taskmaster. The section for a version is
 also its GitHub release notes (`scripts/release-notes.sh` takes it from here).
 
+## Unreleased
+
+### Code
+
+- A new screen for coding threads: pick a project, talk to one agent about it, see every change, and
+  go back to before any message. Threads run side by side, in the project or on a branch of their own.
+- Messages queue while the agent works. Stop, Send now, and changing the engine work in the middle.
+- Plan first and press Build it, or have the agent ask before each command.
+- `.flow` finds the files your words are about while you type and hands them to the agent.
+- Commit, update, merge and pull request, a terminal per thread, and a note on the desktop and the
+  phone when a thread nobody is looking at is done or needs you.
+- A very deeply nested source file can no longer end the daemon.
+
 ## 4.0.0
 
 Taskmaster 4 is a new app around the bots. The front end is rebuilt from scratch, every bot

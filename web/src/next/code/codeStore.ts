@@ -50,8 +50,14 @@ class CodeStore {
     if (this.source && this.wanted === id) return;
     this.wanted = id;
     this.source?.close();
-    this.log = new ThreadLog();
     this.set({ open: id ? { id, turns: [], from: 0, ready: false } : null });
+    this.connect(id);
+    if (!this.now.ready) void this.load();
+  }
+
+  /** What is on the screen stays there until the first frame of the new line replaces it. */
+  private connect(id: string | null) {
+    this.log = new ThreadLog();
     const source = new EventSource(streamUrl(id));
     this.source = source;
     source.onmessage = (e) => this.source === source && this.hear(JSON.parse(e.data as string) as Frame);
@@ -65,10 +71,10 @@ class CodeStore {
         window.setTimeout(() => this.source === null && this.wanted === id && this.heard.size && this.follow(id), 2500);
       }
     };
-    if (!this.now.ready) void this.load();
   }
 
   leave() {
+    window.clearTimeout(this.sleep);
     this.source?.close();
     this.source = null;
     this.wanted = null;
@@ -88,6 +94,20 @@ class CodeStore {
       this.fetching = false;
     }
     if (!this.now.engines.length) code.providers().then((all) => this.set({ engines: all.filter((p) => p.installed), looked: true }), () => this.set({ looked: true }));
+  }
+
+  /** Nobody can see the page: let go of the line, so that the daemon knows to call the person over. */
+  private sleep = 0;
+  seen(yes: boolean) {
+    window.clearTimeout(this.sleep);
+    if (!yes) {
+      this.sleep = window.setTimeout(() => {
+        this.source?.close();
+        this.source = null;
+      }, 4000);
+    } else if (!this.source && this.wanted) {
+      this.connect(this.wanted);
+    }
   }
 
   private hear(frame: Frame) {
@@ -134,7 +154,10 @@ class CodeStore {
 export const codeStore = new CodeStore();
 if (typeof document !== "undefined") {
   // Frames stop with the page, and the last one asked for may never come.
-  document.addEventListener("visibilitychange", () => { if (codeStore.get().open?.ready) codeStore["draw"](); });
+  document.addEventListener("visibilitychange", () => {
+    codeStore.seen(!document.hidden);
+    if (codeStore.get().open?.ready) codeStore["draw"]();
+  });
 }
 
 export function useCode<T>(pick: (s: Snapshot) => T): T {

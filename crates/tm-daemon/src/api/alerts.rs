@@ -193,7 +193,9 @@ pub(super) async fn phone_notes(State(app): State<Arc<App>>, Query(q): Query<Not
     }
     let (last, notes) = feed.after(q.after, std::time::Duration::from_secs(q.wait)).await;
     // Work goes on, so a phone does well to hold the line. Otherwise it saves its battery and asks now and then.
-    let busy = feed.coding.load(std::sync::atomic::Ordering::Relaxed) || app.computer_team.list().iter().any(|s| s.status == "running");
+    let busy = feed.coding.load(std::sync::atomic::Ordering::Relaxed)
+        || feed.threads.load(std::sync::atomic::Ordering::Relaxed) > 0
+        || app.computer_team.list().iter().any(|s| s.status == "running");
     ok(json!({ "last": last, "notes": notes, "busy": busy }))
 }
 

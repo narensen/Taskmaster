@@ -77,6 +77,8 @@ impl Threads {
     }
 
     async fn drive(self: Arc<Self>, open: Arc<Open>) {
+        let at_work = &crate::phone_notes::feed().threads;
+        at_work.fetch_add(1, Ordering::Relaxed);
         loop {
             open.halt.store(false, Ordering::Release);
             while !open.halt.load(Ordering::Acquire)
@@ -94,6 +96,7 @@ impl Threads {
                 break;
             }
         }
+        at_work.fetch_sub(1, Ordering::Relaxed);
         self.tell(&open);
         open.rest();
         tokio::spawn(async move {
@@ -129,6 +132,7 @@ impl Threads {
             () = open.stop.notified() => None,
         };
         open.asks.lock().unwrap().clear();
+        crate::phone_notes::feed().clear(open.tag());
         for n in open.unfinished() {
             open.rewrite(n, |e| e["ok"] = json!(over.is_some()));
         }
@@ -182,6 +186,11 @@ impl Threads {
             t.changed = rfc3339_now();
         });
         self.tell(open);
+        let after = open.view();
+        // With more in the queue it is not over yet, and the one who pressed Stop knows.
+        if after.unread && state != State::Stopped && (after.queue.is_empty() || state == State::Failed) {
+            open.call_over(&after, if state == State::Failed { "failed" } else { "done" }, None);
+        }
     }
 
     async fn ask_agent(self: &Arc<Self>, open: &Arc<Open>, thread: &super::Thread, said: &Said) -> Over {
@@ -350,6 +359,44 @@ impl Open {
                 e["refused"] = json!(true);
             });
         }
+    }
+
+    fn tag(&self) -> String {
+        format!("code-{}", self.view().id)
+    }
+
+    /// Nobody has this thread on a screen: say it on the desktop and on the phone, in the agent's own words.
+    /// Once per message or question, so its cost does not grow with the length of a turn.
+    fn call_over(&self, thread: &super::Thread, kind: &str, wants: Option<&str>) {
+        let last = |k: &str, field: &str| {
+            let turn = json!(thread.turns);
+            self.log().entries.iter().rev().take_while(|e| e["turn"] == turn).find(|e| e["kind"] == k).and_then(|e| e[field].as_str().map(str::to_string))
+        };
+        let limit = || {
+            let log = self.log();
+            log.entries.last().and_then(|e| e["limit"]["text"].as_str().map(str::to_string))
+        };
+        let words = match kind {
+            "needs" => format!("May I run this? {}", wants.unwrap_or("Open the thread to see it.")),
+            "failed" => limit().or_else(|| last("end", "text")).unwrap_or_else(|| "It stopped before it was done.".into()),
+            _ => last("text", "text").unwrap_or_else(|| "It is done.".into()),
+        };
+        let title = match kind {
+            "needs" => format!("Waiting for you: {}", thread.title),
+            "failed" => format!("Stopped: {}", thread.title),
+            _ => thread.title.clone(),
+        };
+        let words = crate::redact::redact(&words).into_owned();
+        crate::notify::try_send_desktop(&title, &crate::notify::first_sentence(&words, 180));
+        crate::phone_notes::feed().push(crate::phone_notes::PhoneNote {
+            kind: kind.into(),
+            title,
+            body: crate::notify::phone_text(&words, 600),
+            path: format!("/code/{}", thread.id),
+            tag: self.tag(),
+            about: thread.title.clone(),
+            ..Default::default()
+        });
     }
 
     fn used_model(&self, used: &str) {
@@ -546,9 +593,13 @@ impl PermissionGate for Gate {
         self.open.asks.lock().unwrap().insert(id, Ask { view, answer: tx });
         self.open.edit(|t| t.state = State::Asking);
         self.threads.tell(&self.open);
+        if self.open.frames.receiver_count() == 0 {
+            self.open.call_over(&self.open.view(), "needs", request.command.as_deref().or(request.url.as_deref()));
+        }
         // It waits as long as the person needs. Stopping the turn drops the question.
         let yes = rx.await.unwrap_or(false);
         if self.open.asks.lock().unwrap().is_empty() {
+            crate::phone_notes::feed().clear(self.open.tag());
             self.open.edit(|t| {
                 if t.state == State::Asking {
                     t.state = State::Working;

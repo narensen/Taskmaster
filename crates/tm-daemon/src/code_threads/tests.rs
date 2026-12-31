@@ -428,3 +428,37 @@ fn the_right_file_is_found_and_a_changed_one_is_read_again() {
     assert!(!shop.join(".flow").exists(), "nothing is written into the project");
     assert_eq!(find::terms("Why does the parser fail when total_price is called by Basket::sum in src/a.rs?").split(' ').take(3).collect::<Vec<_>>(), ["total_price", "Basket::sum", "src/a.rs"]);
 }
+
+#[tokio::test]
+async fn a_thread_nobody_looks_at_calls_the_person_over() {
+    let desk = desk();
+    let feed = crate::phone_notes::feed();
+    let (from, _) = feed.after(0, Duration::ZERO).await;
+    let notes = |id: String| async move {
+        let mut all = feed.after(from, Duration::ZERO).await.1;
+        all.retain(|n| n.tag == format!("code-{id}"));
+        all
+    };
+
+    let open = desk.start(New { mode: Mode::Ask, ..desk.about("run make") }).await;
+    until("a question", || !open.shown()["asks"].as_array().unwrap().is_empty()).await;
+    let id = open.view().id;
+    let asked = notes(id.clone()).await;
+    assert_eq!((asked.len(), asked[0].kind.as_str()), (1, "needs"));
+    assert!(asked[0].body.contains("make"), "{}", asked[0].body);
+    let ask = open.shown()["asks"][0]["id"].as_str().unwrap().to_string();
+    open.answer(&ask, true, false);
+    rest(&open).await;
+    let kinds: Vec<String> = notes(id.clone()).await.into_iter().map(|n| n.kind).collect();
+    assert_eq!(kinds, ["needs", "clear", "done"], "an answered question leaves the phone");
+
+    // Someone has it on the screen, so nothing rings.
+    let watching = open.frames.subscribe();
+    desk.say(&open, "run date", false);
+    until("a question", || !open.shown()["asks"].as_array().unwrap().is_empty()).await;
+    let ask = open.shown()["asks"][0]["id"].as_str().unwrap().to_string();
+    open.answer(&ask, true, false);
+    rest(&open).await;
+    assert_eq!(notes(id).await.len(), 3);
+    drop(watching);
+}

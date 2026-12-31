@@ -107,6 +107,18 @@ taskmaster run "Add dark mode and a command palette, then wire tests"   # plan, 
 
 Building from source, desktop installers and the phone app are in [docs/SURFACES.md#install](docs/SURFACES.md#install).
 
+## Code
+
+**Code** in the side bar is for working on a project with one agent, message after message, on the engine you already pay for.
+
+- **A thread for each piece of work,** in the project itself or on a branch of its own. Several can work at once, each with its own terminal. A thread nobody is looking at calls you over, on the desktop and on the phone, when it is done or needs a yes.
+- **A way back from every message.** Each message shows the files it changed, line by line. Go back to before any message, and undo that too. A file you changed yourself since then is left alone.
+- **It is told where to look.** While you type, Taskmaster shows the files your words are likely about, found on your computer by `.flow` without a model, and the agent starts with that list.
+- **Plan, build, or ask first.** Let it only write a plan and press **Build it**, let it work inside the project, or have it ask before each command.
+- **Send the next message any time.** It waits its turn, or press **Send now**. Change the engine in the middle of a thread and the new one hears what was said.
+- **Down to the pull request.** Commit only what the thread changed, take in the newest work, merge, or open a pull request.
+- **A limit is said plainly,** with its reset time and a button to go on with another engine.
+
 ## Coding runs
 
 For code, Taskmaster plans first, then builds with agents from several providers in parallel, each in its own git worktree behind an OS sandbox. Shared contracts are committed before any worker starts, edits outside a worker's own files are dropped at merge, and a crashed run is rebuilt from its event log. Open it with Ctrl+K, **Studio**, or from the command line.

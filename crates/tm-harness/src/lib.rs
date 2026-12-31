@@ -1203,6 +1203,8 @@ pub enum HarnessEvent {
     Context(live::ContextUse),
     /// The engine made the conversation shorter, by itself or because it was asked.
     Compacted,
+    /// The engine's name for this place in the conversation, at the end of a turn. [`live::Live::fork`] goes back to it.
+    Mark(String),
     /// Something a subagent of the engine did, under the tool call `under` that started it.
     Inside { under: String, event: Box<HarnessEvent> },
 }

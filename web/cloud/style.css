@@ -236,7 +236,7 @@ html, body, #root { overscroll-behavior: none; -webkit-tap-highlight-color: tran
 @keyframes ph-key { from { opacity: 0; transform: scale(0.3) rotate(-70deg); } }
 .cloud-msg-bot { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .cloud-reply .tm-md { font-size: 16px; }
-.cloud-reply .tm-md a:not([href^="http"]) { color: inherit; text-decoration: none; }
+.cloud-reply .tm-md a:not([href^="http"], [href^="/code/"]) { color: inherit; text-decoration: none; }
 .cloud-reply[aria-busy="true"] .tm-md > :last-child::after { content: ""; display: inline-block; width: 7px; height: 7px; margin-left: 5px; border-radius: 50%; background: var(--bot-accent-ink); animation: ph-breathe 1.2s ease-in-out infinite; }
 .cloud-stop-reply { align-self: flex-start; }
 .ph-itself { color: var(--muted); font-size: 14px; }

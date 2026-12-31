@@ -20,7 +20,7 @@ const done = [
 ];
 
 /** The app with a computer that has Code. Threads and logs can be changed between two looks. */
-async function phone(page: Page, state: { threads: Row[]; logs: Record<string, Row[]>; down?: boolean }, more: (method: string, path: string, body: Row) => unknown = () => undefined, host: Row = {}) {
+async function phone(page: Page, state: { threads: Row[]; logs: Record<string, Row[]>; down?: boolean }, more: (method: string, path: string, body: Row) => unknown = () => undefined, host: Row = {}, sessions: Row[] = []) {
   const { html } = JSON.parse(readFileSync(resolve("../mobile/phone-shell.json"), "utf8"));
   const calls: { method: string; path: string; body: Row }[] = [];
   const errors: string[] = [];
@@ -30,7 +30,7 @@ async function phone(page: Page, state: { threads: Row[]; logs: Record<string, R
     if (!id) return;
     let value: unknown = null;
     let error: string | undefined;
-    if (action === "cloudWorkspace") value = { name: "Laptop", route: "direct", online: true, current: true, synced: Date.now(), seen: Date.now(), bots: [{ id: "taskmaster-pa", name: "Taskmaster" }], sessions: [] };
+    if (action === "cloudWorkspace") value = { name: "Laptop", route: "direct", online: true, current: true, synced: Date.now(), seen: Date.now(), bots: [{ id: "taskmaster-pa", name: "Taskmaster" }], sessions };
     if (action === "botProviders") value = [{ id: "codex", name: "Codex", installed: true, models: [{ id: "big", name: "Big" }] }, { id: "claude", name: "Claude Code", installed: true, models: [] }, { id: "grok", name: "Grok", installed: false, models: [] }];
     if (action === "code") {
       const [method, path, body] = args as [string, string, Row];
@@ -198,6 +198,14 @@ test("what a bot asked for says whose words they are", async ({ page }) => {
   await page.getByRole("button", { name: /Fix the total/ }).click();
   await expect(page.getByText("From Scout")).toBeVisible();
   await expect(page.locator(".cloud-msg-user")).toHaveText("Add a test for the tax");
+});
+
+test("a bot's link to a thread opens it", async ({ page }) => {
+  const p = await phone(page, { threads: [thread("a")], logs: { a: done } }, undefined, {}, [{ id: "c", bot_id: "taskmaster-pa", task: "Fix it", status: "done", created_at: Date.now() / 1000, origin: "user", final_reply: "[Fix the total](/code/a) is done.", step_count: 0, job: { milestones: [] } }]);
+  await page.getByRole("button", { name: /^Chat with Taskmaster/ }).click();
+  await page.getByRole("link", { name: "Fix the total" }).click();
+  await expect(page.getByRole("region", { name: "Thread Fix the total at checkout" })).toBeVisible();
+  expect(p.errors).toEqual([]);
 });
 
 test("an app that cannot carry Code does not show it", async ({ page }) => {

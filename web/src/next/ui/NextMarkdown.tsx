@@ -2,6 +2,7 @@ import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } 
 import { Check, Copy } from "lucide-react";
 import type { ThemedToken } from "../../files/highlight";
 import { openLinkedFile } from "../../fileLinks";
+import { go } from "../store/router";
 import { parseMarkdownIncremental, type MarkdownParseState, type MdBlock } from "./nextMarkdownBlocks";
 
 function decodeFileLabel(href: string): string {
@@ -87,6 +88,9 @@ const CodeBlock = memo(function CodeBlock({ lang, code }: { lang: string; code: 
     </div>
   );
 });
+
+/** Pages of Taskmaster itself: a coding thread, or a chat with a bot. */
+const OWN_PAGE = /^\/(?:code\/[\w-]+|\?bot=)/;
 
 const INLINE_HINT_RE = /[*~`[:/]/;
 const INLINE_SOURCE =
@@ -176,7 +180,8 @@ function renderInline(text: string, depth = 0, cacheable = true): ReactNode[] {
             className="tm-md-link"
             onClick={(e) => {
               e.preventDefault();
-              openLinkedFile(href);
+              if (OWN_PAGE.test(href)) go(href);
+              else openLinkedFile(href);
             }}
           >
             {match[8]}

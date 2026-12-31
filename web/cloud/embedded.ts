@@ -66,6 +66,8 @@ addEventListener("click", (e) => {
   e.preventDefault();
   e.stopPropagation();
   if (web) native("link", link.getAttribute("href"));
+  const thread = /^\/code\/([\w-]+)$/.exec(link.getAttribute("href") ?? "")?.[1];
+  if (thread && host?.code) window.tmOpenSession?.({ bot: "", code: thread });
 }, true);
 let serial = 0;
 const pending = new Map<number, (value: unknown, error?: string) => void>();

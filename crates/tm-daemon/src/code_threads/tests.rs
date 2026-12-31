@@ -1011,14 +1011,20 @@ async fn a_message_is_taken_back_with_what_the_agent_remembers_and_that_is_undon
         rest(&open).await;
     }
     let before = open.view().session.clone();
+    let shown = || (open.view().added, work::diff(&open.view(), None, None).patch.contains("+three"));
+    assert_eq!(shown(), (1, true));
+    std::fs::write(desk.dir.join("shop/mine.txt"), "a person made this\n").unwrap();
     let (words, kept) = desk.threads.rewind(&id, 2, true).await.unwrap();
     assert_eq!((words.text.as_str(), kept.len(), desk.file("a.txt").as_str()), ("say second\nwrite a.txt three", 0, "two"));
     assert_eq!(open.view().session.unwrap().id, "fork-of-m1");
     assert_eq!(open.view().cuts, [(2, 3)]);
+    assert_eq!(shown(), (1, false), "what was taken back is no change any more, and a file of the person is not the agent's");
+    assert!(work::diff(&open.view(), None, None).patch.contains("+two"));
     assert!(desk.threads.rewind(&id, 3, false).await.is_err(), "it is gone already");
 
     desk.threads.unwind(&id).await.unwrap();
     assert_eq!((open.view().session, open.view().cuts.len(), desk.file("a.txt").as_str()), (before, 0, "three"));
+    assert_eq!(shown(), (1, true));
     desk.threads.rewind(&id, 2, true).await.unwrap();
     desk.say(&open, "say other", false);
     rest(&open).await;

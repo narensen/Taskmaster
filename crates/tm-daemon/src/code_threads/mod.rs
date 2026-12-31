@@ -329,6 +329,13 @@ impl Open {
         log
     }
 
+    /// Count anew what the thread changed, after files were put back.
+    fn recount(&self) {
+        let t = self.view();
+        let total = work::total(&t.cwd, &t.id, t.turns, &t.theirs);
+        self.edit(|t| (t.added, t.removed) = total);
+    }
+
     /// Put an entry in the log, on disk and on the screens that show this thread.
     fn write(&self, mut entry: Value) -> usize {
         let mut log = self.log();
@@ -719,6 +726,7 @@ impl Threads {
         if let Ok(kept) = &kept {
             open.write(json!({ "kind": "restored", "to": turn, "undo": undo, "kept": kept }));
         }
+        open.recount();
         drop(folder);
         self.release(&open);
         self.tell(&open);

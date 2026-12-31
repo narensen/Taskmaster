@@ -1,9 +1,14 @@
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, lowContrast, test } from "./fixtures";
 
 /** The live line to an engine: it asks, plans, listens while it works, and forgets what was taken back. */
 const shot = async (page: Page, name: string) => { if (process.env.SHOTS_DIR) await page.screenshot({ path: join(process.env.SHOTS_DIR, `live-${name}.png`) }); };
+const folder = (page: Page) => page.evaluate(async () => {
+  const r = await fetch("/api/code", { headers: { authorization: `Bearer ${localStorage.getItem("taskmaster.token")}` } });
+  return ((await r.json()) as { projects: { path: string }[] }).projects[0]!.path;
+});
 const themes = ["dark", "light"] as const;
 const choices = JSON.stringify([
   { title: "Prices", text: "How should the shop round prices?", choices: [["To the cent", "Half up, as the receipts do"], ["To five cents", "As cash is paid here"], ["Not at all", ""]] },
@@ -53,7 +58,7 @@ for (const theme of themes) {
     await expect(page.getByTestId("code-memory")).toBeVisible();
     await shot(page, `done-${theme}`);
     expect(await lowContrast(page)).toEqual([]);
-    await page.getByRole("button", { name: /^Worked/ }).first().click();
+    await page.getByRole("button", { name: /^(Worked|\d+ steps)/ }).first().click();
     await page.getByTestId("code-sub").first().getByRole("button").first().click();
     await expect(page.getByText("I looked into it: find where prices are added.")).toBeVisible();
     await shot(page, `open-${theme}`);
@@ -72,6 +77,7 @@ for (const theme of themes) {
     await page.getByRole("menuitem", { name: "The message and the files" }).click();
     await expect(page.getByTestId("code-cut")).toContainText("A message was taken back, and the files with it");
     await expect(page.getByTestId("code-input")).toHaveValue(/The second thing/);
+    await expect(page.getByTestId("code-show-changes")).toHaveText("Changes");
     await shot(page, `cut-${theme}`);
     expect(await lowContrast(page)).toEqual([]);
     await page.getByTestId("code-cut").getByRole("button", { name: "Undo" }).click();
@@ -83,7 +89,8 @@ for (const theme of themes) {
     await expect(page.getByText("The second thing.")).toHaveCount(0);
     await shot(page, `split-${theme}`);
     await say(page, "Another way.");
-    await expect(page.getByTestId("code-turn")).toHaveCount(2);
+    await expect(page.getByTestId("code-split")).toHaveCount(2);
+    rmSync(join(await folder(page), `taken-${theme}.ts`), { force: true });
   });
 
   test(`commands, a full memory and a limit are said, in ${theme}`, async ({ openFixture }) => {
@@ -95,6 +102,7 @@ for (const theme of themes) {
     await page.getByTestId("code-input").fill("/");
     const list = page.getByRole("listbox", { name: "Commands" });
     await expect(list.getByRole("option", { name: /review/ })).toBeVisible();
+    await page.waitForTimeout(300);
     await shot(page, `commands-${theme}`);
     expect(await lowContrast(page)).toEqual([]);
     await page.getByTestId("code-input").fill("");
@@ -103,9 +111,9 @@ for (const theme of themes) {
     await expect(page.getByTestId("code-memory")).not.toContainText("%");
     await shot(page, `shorter-${theme}`);
     await say(page, "limit");
-    await expect(page.getByRole("button", { name: /^Go on at/ })).toBeVisible();
-    await page.getByRole("button", { name: /^Go on at/ }).click();
-    await expect(page.getByText("Goes on by itself at")).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Go on (\w+ )?at/ })).toBeVisible();
+    await page.getByRole("button", { name: /^Go on (\w+ )?at/ }).click();
+    await expect(page.getByText(/Goes on by itself (\w+ )?at/)).toBeVisible();
     await shot(page, `later-${theme}`);
     expect(await lowContrast(page)).toEqual([]);
     await page.getByRole("button", { name: "Do not" }).click();
@@ -138,6 +146,7 @@ test("Stop ends the turn and the same agent goes on; After this waits", async ({
   await page.getByTestId("code-input").fill("Then this.");
   await page.getByTestId("code-after").click();
   await expect(page.getByRole("list", { name: "Waiting messages" })).toContainText("Then this.");
+  await page.waitForTimeout(400);
   await shot(page, "after");
   await page.getByTestId("code-stop").click();
   await expect(page.locator("[data-went=stopped]")).toBeVisible();

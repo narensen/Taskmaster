@@ -266,7 +266,7 @@ impl Threads {
         if turn == 0 || turn > thread.turns || thread.was_cut(turn) {
             bail!("there is no such message");
         }
-        let kept = if files { self.files_back(&thread, turn, false).await? } else { Vec::new() };
+        let kept = if files { self.files_back(&open, turn, false).await? } else { Vec::new() };
         let session = self.session_at(&open, &thread, turn - 1).await;
         if let Some(kept) = open.kept.lock().await.take() {
             open.let_go(kept.session);
@@ -286,10 +286,9 @@ impl Threads {
     pub async fn unwind(self: &Arc<Self>, id: &str) -> anyhow::Result<Vec<String>> {
         let open = self.get(id).context("there is no such thread")?;
         let _held = self.hold(&open)?;
-        let thread = open.view();
         let last = open.log().entries.last().cloned().filter(|e| e["kind"] == "rewound" && e["undo"] != true).context("something was said since")?;
         let turn = last["to"].as_u64().unwrap_or_default() as usize;
-        let kept = if last["files"] == true { self.files_back(&thread, turn, true).await? } else { Vec::new() };
+        let kept = if last["files"] == true { self.files_back(&open, turn, true).await? } else { Vec::new() };
         if let Some(kept) = open.kept.lock().await.take() {
             open.let_go(kept.session);
         }
@@ -301,10 +300,16 @@ impl Threads {
         Ok(kept)
     }
 
-    async fn files_back(self: &Arc<Self>, thread: &Thread, turn: usize, undo: bool) -> anyhow::Result<Vec<String>> {
+    async fn files_back(self: &Arc<Self>, open: &Arc<Open>, turn: usize, undo: bool) -> anyhow::Result<Vec<String>> {
+        let thread = open.view();
         let folder = self.folders.of(&thread.cwd).try_take(&thread.title).map_err(|by| anyhow::anyhow!("“{by}” is working in this folder; stop it or wait for it"))?;
-        let thread = thread.clone();
-        let kept = tokio::task::spawn_blocking(move || if undo { work::unrestore(&thread, turn) } else { work::restore(&thread, turn) }).await?;
+        let open = Arc::clone(open);
+        let kept = tokio::task::spawn_blocking(move || {
+            let kept = if undo { work::unrestore(&thread, turn) } else { work::restore(&thread, turn) };
+            open.recount();
+            kept
+        })
+        .await?;
         drop(folder);
         kept
     }

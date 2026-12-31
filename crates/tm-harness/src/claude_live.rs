@@ -109,9 +109,10 @@ pub(super) fn live_args(
         "default"
     } else {
         match task.permission_mode {
-            Some(PermissionMode::Supervised) => "default",
+            // With `acceptEdits` Claude also runs `rm`, `mv` and `touch` unasked. So all of it comes to the gate, which lets edits pass.
+            Some(PermissionMode::Supervised | PermissionMode::AutoEdits) => "default",
             Some(PermissionMode::FullAccess) => "bypassPermissions",
-            Some(PermissionMode::AutoEdits | PermissionMode::Auto) | None => "acceptEdits",
+            Some(PermissionMode::Auto) | None => "acceptEdits",
         }
     };
     args.extend(["--permission-mode".into(), permission.into()]);
@@ -1660,7 +1661,8 @@ impl IoContext {
                         let message = reason
                             .map(|r| r.trim().to_string())
                             .filter(|r| !r.is_empty())
-                            .unwrap_or_else(|| "User declined tool execution.".to_string());
+                            // Said as what it is, or the model takes it for an error of the program.
+                            .map_or_else(|| "The user said no to this.".to_string(), |r| format!("The user said no to this and wrote to you: {r}"));
                         (false, json!({ "behavior": "deny", "message": message }))
                     }
                 };
@@ -2421,7 +2423,7 @@ while True:
         };
         for (mode, expected_perm) in [
             (PermissionMode::Supervised, "default"),
-            (PermissionMode::AutoEdits, "acceptEdits"),
+            (PermissionMode::AutoEdits, "default"),
         ] {
             let mut t = live_task(std::path::Path::new("/w"), "hi", Line::default());
             t.shell = Some(crate::ShellScope::default());
@@ -2576,7 +2578,7 @@ while True:
         let s = sess.follow_up("APPROVAL_NO".into(), tx, Duration::from_secs(10)).await.unwrap();
         assert!(s.ok && s.denied == 1);
         let evs = drain_events(&mut rx);
-        assert!(collect_text(&evs).contains("denied:deny:too dangerous"));
+        assert!(collect_text(&evs).contains("denied:deny:The user said no to this and wrote to you: too dangerous"));
         assert!(evs.contains(&HarnessEvent::PermissionDecided { tool: "Bash".into(), allowed: false }));
 
         // Two requests open at once; also set a very short stall timeout to prove open gates pause timers.

@@ -45,6 +45,7 @@ test("a thread answers, shows what it changed, and goes back", async ({ openFixt
   await expect(page.getByTestId("code-notes")).toHaveCount(0);
 
   await page.getByRole("button", { name: "Go back to before this" }).click();
+  await page.getByRole("menuitem", { name: "Only the files" }).click();
   await expect(page.getByText("The files are as they were before message 1.")).toBeVisible();
   expect(existsSync(join(dir, "hello.txt"))).toBe(false);
   await page.getByRole("button", { name: "Undo that" }).click();
@@ -69,7 +70,7 @@ test("messages wait their turn, can be taken back, and one can go first", async 
   await expect(turns(page).nth(0)).toContainText("Stopped.");
 });
 
-test("it asks before a command, and Codex is not offered that", async ({ openFixture }) => {
+test("it asks before a command, and Codex can ask too", async ({ openFixture }) => {
   const page = await openFixture("/code/new");
   await engine(page);
   await page.getByTestId("code-mode").click();
@@ -83,9 +84,11 @@ test("it asks before a command, and Codex is not offered that", async ({ openFix
   await expect(ask).toHaveCount(0);
 
   await engine(page, "Codex");
-  await expect(page.getByTestId("code-mode")).toHaveAttribute("data-value", "plan");
-  await page.getByTestId("code-mode").click();
-  await expect(page.getByRole("option", { name: /Ask first/ })).toHaveCount(0);
+  await expect(page.getByTestId("code-mode")).toHaveAttribute("data-value", "ask");
+  await say(page, "run npm test");
+  await expect(ask).toContainText("npm test");
+  await ask.getByRole("button", { name: "No", exact: true }).click();
+  await expect(ask).toHaveCount(0);
 });
 
 test("a branch of its own is committed and merged", async ({ openFixture }) => {
@@ -114,7 +117,7 @@ test("a limit says when it is over and offers Switch and Retry", async ({ openFi
   await engine(page);
   await say(page, "limit");
   await expect(page.getByText("Grok Build has used up what your plan allows for now.")).toBeVisible();
-  await expect(page.getByText("It is back at 6:30 PM.")).toBeVisible();
+  await expect(page.getByText(/It is back (\w+ )?at 6:30 PM\./)).toBeVisible();
   await page.getByRole("button", { name: "Switch" }).click();
   await expect(page.getByRole("listbox", { name: "Engine and model" })).toBeVisible();
   await page.keyboard.press("Escape");

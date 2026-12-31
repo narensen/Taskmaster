@@ -128,10 +128,23 @@ fn ends(cwd: &Path, id: &str, turns: usize) -> Option<(String, String)> {
     Some((known(checkpoints::turn_ref(id, 1))?, known(checkpoints::after_ref(id, turns)).or_else(|| known(checkpoints::turn_ref(id, turns)))?))
 }
 
+/// The files as they are when some were put back after the last turn. `None` when none were.
+fn now_of(id: &str) -> String {
+    format!("{id}-now")
+}
+
+/// What is left of the thread's change, and where it ends. Files that came up after the last turn are not its work.
+fn files_now(cwd: &Path, id: &str, turns: usize, a: &str, b: &str) -> (String, Vec<Touched>) {
+    let files = files_between(cwd, a, b);
+    let Some(now) = commit_at(cwd, &checkpoints::turn_ref(&now_of(id), turns)) else { return (b.to_string(), files) };
+    let left = files_between(cwd, a, &now).into_iter().filter(|f| files.iter().any(|g| g.path == f.path)).collect();
+    (now, left)
+}
+
 /// Lines added and removed since the thread began, without the files that are only the person's.
 pub fn total(cwd: &Path, id: &str, turns: usize, theirs: &[String]) -> (usize, usize) {
     let Some((a, b)) = ends(cwd, id, turns) else { return (0, 0) };
-    files_between(cwd, &a, &b).iter().filter(|f| !theirs.contains(&f.path)).fold((0, 0), |sum, f| (sum.0 + f.added, sum.1 + f.removed))
+    files_now(cwd, id, turns, &a, &b).1.iter().filter(|f| !theirs.contains(&f.path)).fold((0, 0), |sum, f| (sum.0 + f.added, sum.1 + f.removed))
 }
 
 #[derive(Debug, Serialize)]
@@ -207,7 +220,12 @@ pub fn diff(thread: &Thread, turn: Option<usize>, path: Option<&str>) -> Diffed 
             None => return nothing("The files were not saved before this thread began."),
         },
     };
-    let mut files = files_between(&thread.cwd, &a, &b);
+    let (b, mut files) = if turn.is_some() {
+        let files = files_between(&thread.cwd, &a, &b);
+        (b, files)
+    } else {
+        files_now(&thread.cwd, &thread.id, thread.turns, &a, &b)
+    };
     if turn.is_none() {
         files.retain(|f| !thread.theirs.contains(&f.path));
     }
@@ -252,6 +270,7 @@ pub fn restore(thread: &Thread, turn: usize) -> anyhow::Result<Vec<String>> {
     checkpoints::capture(cwd, &undo_of(thread), turn)?;
     let (theirs, paths): (Vec<_>, Vec<_>) = files_between_raw(&top, &prefix, &before, &after).into_iter().partition(|p| thread.theirs.iter().any(|t| t.as_bytes() == p));
     let mut kept = put_back(&top, &prefix, &before, &after, &paths)?;
+    checkpoints::capture(cwd, &now_of(&thread.id), thread.turns)?;
     kept.extend(theirs.iter().map(|p| String::from_utf8_lossy(p).into_owned()));
     Ok(kept)
 }
@@ -267,7 +286,9 @@ pub fn unrestore(thread: &Thread, turn: usize) -> anyhow::Result<Vec<String>> {
         bail!("{why}");
     }
     let paths = files_between_raw(&top, &prefix, &before, &saved);
-    put_back(&top, &prefix, &saved, &before, &paths)
+    let kept = put_back(&top, &prefix, &saved, &before, &paths)?;
+    checkpoints::capture(&thread.cwd, &now_of(&thread.id), thread.turns)?;
+    Ok(kept)
 }
 
 fn undo_of(thread: &Thread) -> String {
@@ -1037,5 +1058,6 @@ pub fn clear(thread: &Thread, sure: bool) -> anyhow::Result<()> {
     }
     checkpoints::prune_run(&proj_top, &thread.id);
     checkpoints::prune_run(&proj_top, &undo_of(thread));
+    checkpoints::prune_run(&proj_top, &now_of(&thread.id));
     Ok(())
 }

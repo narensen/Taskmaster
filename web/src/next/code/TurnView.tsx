@@ -9,7 +9,7 @@ import { complain } from "./codeStore";
 import { Copy } from "./Copy";
 import { DiffLines } from "./DiffLines";
 import { HelperCard, Report, threadPath } from "./Helpers";
-import { Later, Plan } from "./Live";
+import { Later, Plan, clockOf } from "./Live";
 import { isPicture, Pictures } from "./pictures";
 import { parts, shortCount, step, stretches, type StepKind, type Turn } from "./threadLog";
 
@@ -199,6 +199,7 @@ const LIMITS = {
 };
 
 function resetWords(limit: NonNullable<Entry["limit"]>, at: string): string {
+  if (limit.when) return `It is back ${clockOf(limit.when)}.`;
   if (limit.reset) return `It is back ${/^\d/.test(limit.reset) ? "at " : ""}${limit.reset}.`;
   if (!limit.after) return "";
   const when = new Date(new Date(at).getTime() + limit.after * 1000);

@@ -40,7 +40,8 @@ export function Memory({ thread, can, onCompact }: { thread: CodeThread; can: bo
   );
 }
 
-const clock = (at: Date) => (at.toDateString() === new Date().toDateString() ? "" : `${at.toLocaleDateString([], { weekday: "long" })} `) + at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+/** "at 6:30 PM", or "Friday at 6:30 PM" when that is not today. */
+const clock = (at: Date) => (at.toDateString() === new Date().toDateString() ? "" : `${at.toLocaleDateString([], { weekday: "long" })} `) + "at " + at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 export const clockOf = (secs: number) => clock(new Date(secs * 1000));
 
 /** Said once there is little left, before it runs out in the middle of something. */
@@ -64,6 +65,6 @@ export function Left({ thread }: { thread: CodeThread }) {
 /** Go on when the limit is over, without the person. */
 export function Later({ thread, when }: { thread: CodeThread; when?: number | null }) {
   const set = (on: boolean) => void code.later(thread.id, on).catch((e) => complain(e, "That could not be saved."));
-  if (thread.later) return <p className="tm-code-later">Goes on by itself at {clockOf(thread.later)}. <button type="button" className="tm-btn-text" onClick={() => set(false)}>Do not</button></p>;
-  return when && when * 1000 > Date.now() ? <button type="button" className="tm-btn-subtle" onClick={() => set(true)}>Go on at {clockOf(when)}</button> : null;
+  if (thread.later) return <p className="tm-code-later">Goes on by itself {clockOf(thread.later)}. <button type="button" className="tm-btn-text" onClick={() => set(false)}>Do not</button></p>;
+  return when && when * 1000 > Date.now() ? <button type="button" className="tm-btn-subtle" onClick={() => set(true)}>Go on {clockOf(when)}</button> : null;
 }

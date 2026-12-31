@@ -781,8 +781,10 @@ fn item7_subfolder_project_works_end_to_end() {
     assert_eq!(std::fs::read_to_string(mono.join("outside.txt")).unwrap(), "out2\n");
 
     // commit() commits only subfolder files and leaves outside.txt uncommitted.
+    checkpoints::capture(&sub, "tsubf", 2).unwrap();
     std::fs::write(sub.join("app.txt"), "v3\n").unwrap();
-    checkpoints::capture_after(&sub, "tsubf", 1).unwrap();
+    checkpoints::capture_after(&sub, "tsubf", 2).unwrap();
+    let thread = make_thread("tsubf", &sub, &sub, None, None, 2);
     work::commit(&thread, &Commit { message: "web change".into(), paths: vec![] }).unwrap();
     let committed = git::git_readonly(&mono, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
     assert!(committed.contains("apps/web/app.txt") && !committed.contains("outside.txt"), "{committed}");

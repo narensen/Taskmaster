@@ -53,16 +53,19 @@ impl Codex {
         if enforce_code_mode {
             args.extend(["--disable".into(), "shell_tool".into()]);
         }
+        let sandbox = if task.read_only || enforce_code_mode {
+            "read-only"
+        } else if task.permission_mode == Some(crate::PermissionMode::FullAccess) {
+            "danger-full-access"
+        } else {
+            "workspace-write"
+        };
         if resume.is_none() {
             args.extend(["-C".into(), task.cwd.display().to_string()]);
-            let sandbox = if task.read_only || enforce_code_mode {
-                "read-only"
-            } else if task.permission_mode == Some(crate::PermissionMode::FullAccess) {
-                "danger-full-access"
-            } else {
-                "workspace-write"
-            };
             args.extend(["--sandbox".into(), sandbox.into()]);
+        } else {
+            // `codex exec resume` rejects `--sandbox`, so pass the sandbox via `-c`.
+            args.extend(["-c".into(), format!("sandbox_mode={sandbox:?}")]);
         }
         if let Some(model) = &task.model {
             args.extend(["--model".into(), model.clone()]);
@@ -782,6 +785,39 @@ mod tests {
         let mut reader = own_tools.clone();
         reader.read_only = true;
         assert_eq!(sandbox(&reader), "read-only");
+    }
+
+    #[test]
+    fn exec_resume_passes_sandbox_mode_for_every_mode() {
+        let harness = Codex::default();
+        let base = WorkerTask {
+            brief: "follow up".into(),
+            cwd: "/w".into(),
+            timeout: std::time::Duration::from_secs(10),
+            ..WorkerTask::default()
+        };
+        let resume_sandbox = |t: &WorkerTask| {
+            let args = harness.args_with(t, "follow up", true, Some("thr_12345678"));
+            assert!(!args.iter().any(|a| a == "--sandbox"), "codex exec resume rejects --sandbox: {args:?}");
+            args.windows(2)
+                .find(|w| w[0] == "-c" && w[1].starts_with("sandbox_mode="))
+                .map(|w| w[1].clone())
+        };
+
+        assert_eq!(resume_sandbox(&base).as_deref(), Some("sandbox_mode=\"workspace-write\""));
+
+        let mut plan = base.clone();
+        plan.read_only = true;
+        assert_eq!(resume_sandbox(&plan).as_deref(), Some("sandbox_mode=\"read-only\""));
+
+        let mut full = base.clone();
+        full.permission_mode = Some(crate::PermissionMode::FullAccess);
+        assert_eq!(resume_sandbox(&full).as_deref(), Some("sandbox_mode=\"danger-full-access\""));
+
+        // Read-only always wins over FullAccess on resume too.
+        let mut plan_full = full.clone();
+        plan_full.read_only = true;
+        assert_eq!(resume_sandbox(&plan_full).as_deref(), Some("sandbox_mode=\"read-only\""));
     }
 
     #[test]

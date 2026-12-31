@@ -1,11 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode, type Ref } from "react";
-import { ArrowUp, Command as CommandMark, FileCode2, FileText, GitBranch, Folder, Paperclip, Sparkle, Square, X } from "lucide-react";
+import { ArrowUp, Command as CommandMark, FileCode2, FileText, GitBranch, GitPullRequestArrow, Folder, Paperclip, Sparkle, Square, X } from "lucide-react";
 import type { Provider } from "../../api";
 import { providerName } from "../../providers/logos";
 import { go } from "../store/router";
 import { Select, type Choice as Option } from "../ui/Select";
 import { filesAreHere } from "../ui/filesHere";
-import { code, takesEffort, type Command, type Mode, type Place, type Said } from "./codeApi";
+import { code, takesEffort, type Command, type Mode, type OpenPull, type Place, type Said } from "./codeApi";
+import { MOD } from "../../desktop";
 import { codeStore, useCode } from "./codeStore";
 import { isPicture, Pictures } from "./pictures";
 import { fileName } from "./TurnView";
@@ -25,6 +26,7 @@ const MODES: Record<Mode, { label: string; says: string }> = {
 
 const EFFORTS: Record<string, string> = { none: "No", minimal: "Least", low: "Low", medium: "Medium", high: "High", xhigh: "Very high", max: "Highest", ultra: "Ultra" };
 const FILES = ":files";
+const ASIDE = ":aside";
 const readDraft = (key: string) => {
   try { return localStorage.getItem(DRAFT + key) ?? ""; } catch { return ""; }
 };
@@ -64,7 +66,16 @@ export function matching(all: Command[], q: string): Command[] {
   return all.map((c) => [rank(c), c] as const).filter(([r]) => r < 3).sort((a, b) => a[0] - b[0] || a[1].name.localeCompare(b[1].name)).map(([, c]) => c);
 }
 
-export interface Writer { add: (text: string, files?: string[]) => void; focus: () => void; pickEngine: () => void }
+/** A pull request being named: `#` before any word. */
+export function pullAt(text: string, caret: number): { from: number; q: string } | null {
+  const m = /(?:^|\s)#([^\s#]*)$/.exec(text.slice(0, caret));
+  return m ? { from: caret - m[1]!.length - 1, q: m[1]! } : null;
+}
+
+const LATELY = "taskmaster.code.models.v1";
+const readLately = (): string[] => { try { return JSON.parse(localStorage.getItem(LATELY) ?? "[]") as string[]; } catch { return []; } };
+
+export interface Writer { quote: (words: string) => void; add: (text: string, files?: string[]) => void; focus: () => void; pickEngine: () => void }
 interface Attached { key: string; name: string; path?: string; bad?: string; /** Of a picture that came from here. */ url?: string; /** Of a long paste, to put it into the box after all. */ words?: string }
 
 const read = (file: File) => new Promise<string>((done, failed) => {
@@ -75,10 +86,12 @@ const read = (file: File) => new Promise<string>((done, failed) => {
 });
 
 /** The box a message is written in, for a new thread and for one that exists. */
-export function Compose({ draftKey, root, engines, looking, setting, onSetting, place, onPlace, busy, steers, compacts, meter, asking, placeholder, onSend, onStop, onText, said, notes = 0, onEdit, above, ref, inputRef }: {
+export function Compose({ draftKey, root, project, engines, looking, setting, onSetting, place, onPlace, busy, steers, compacts, meter, asking, placeholder, onSend, onStop, onText, said, notes = 0, onEdit, above, ref, inputRef }: {
   draftKey: string;
   /** Where `@` looks for files. */
   root: string | null;
+  /** Whose pull requests `#` names. */
+  project: string | null;
   engines: Provider[];
   /** The list of engines is not there yet. */
   looking?: boolean;
@@ -136,6 +149,8 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
     past.current = -1;
     setText(readDraft(draftKey));
     setFiles(readFiles(draftKey));
+    setAside(readDraft(draftKey + ASIDE));
+    setHash(null);
     setAt(null);
     setCmd(null);
   }, [draftKey]);
@@ -168,7 +183,49 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
     setText((was) => (was && !/\s$/.test(was) ? `${was} ${more}` : was + more));
     requestAnimationFrame(() => { const el = inputRef.current; el?.focus(); el?.setSelectionRange(el.value.length, el.value.length); });
   }, [inputRef]);
-  useImperativeHandle(ref, () => ({ add, focus: () => inputRef.current?.focus(), pickEngine: () => bar.current?.querySelector<HTMLButtonElement>("[data-testid=code-engine]")?.click() }), [add, inputRef]);
+  /** Marked words go in front, and the caret stands under them. */
+  const quote = useCallback((words: string) => {
+    setText((was) => `${was.trimEnd()}${was.trim() ? "\n\n" : ""}${words.split("\n").map((l) => `> ${l}`).join("\n")}\n`);
+    requestAnimationFrame(() => { const el = inputRef.current; el?.focus(); el?.setSelectionRange(el.value.length, el.value.length); });
+  }, [inputRef]);
+  useImperativeHandle(ref, () => ({ add, quote, focus: () => inputRef.current?.focus(), pickEngine: () => bar.current?.querySelector<HTMLButtonElement>("[data-testid=code-engine]")?.click() }), [add, quote, inputRef]);
+
+  // Open pull requests are asked for when the first `#` is typed, and again after a minute.
+  const [hash, setHash] = useState<ReturnType<typeof pullAt>>(null);
+  const [pulls, setPulls] = useState<{ of: string; at: number; items: OpenPull[]; why: string | null } | null>(null);
+  const naming = Boolean(hash);
+  useEffect(() => {
+    if (!naming || !project || (pulls?.of === project && Date.now() - pulls.at < 60_000)) return;
+    let live = true;
+    code.pullsOf(project).then((r) => live && setPulls({ of: project, at: Date.now(), ...r }), (e: Error) => live && setPulls({ of: project, at: Date.now(), items: [], why: e.message }));
+    return () => { live = false; };
+  }, [naming, project]); // eslint-disable-line react-hooks/exhaustive-deps
+  const named = useMemo(() => {
+    if (!hash || pulls?.of !== project) return [];
+    const q = hash.q.toLowerCase();
+    return pulls.items.filter((p) => String(p.number).startsWith(q) || p.title.toLowerCase().includes(q)).slice(0, 8);
+  }, [hash, pulls, project]);
+  useEffect(() => setActive(0), [hash?.q]);
+  const namePull = (p: OpenPull) => {
+    if (!hash) return;
+    const el = inputRef.current;
+    const put = `pull request #${p.number} (“${p.title}”, branch ${p.head}) `;
+    setText(text.slice(0, hash.from) + put + text.slice(el?.selectionStart ?? text.length));
+    setHash(null);
+    const end = hash.from + put.length;
+    requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(end, end); });
+  };
+
+  // One draft can lie aside while something else is asked first.
+  const [aside, setAside] = useState(() => readDraft(draftKey + ASIDE));
+  const swap = () => {
+    if (!text.trim() && !aside) return;
+    const [out, back] = [text.trim() ? text : "", aside];
+    keepDraft(key.current + ASIDE, out);
+    setAside(out);
+    setText(back);
+    requestAnimationFrame(() => { const el = inputRef.current; el?.focus(); el?.setSelectionRange(el.value.length, el.value.length); });
+  };
 
   const mention = (hit: Place) => {
     if (!at) return;
@@ -285,6 +342,13 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
       if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return mention(found[active]!); }
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return setAt(null); }
     }
+    if (hash && named.length) {
+      const to = { ArrowDown: active + 1, ArrowUp: active - 1 }[e.key];
+      if (to !== undefined) { e.preventDefault(); return setActive((to + named.length) % named.length); }
+      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return namePull(named[active]!); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return setHash(null); }
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s") { e.preventDefault(); return swap(); }
     if (!e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && remember(e)) return e.preventDefault();
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -297,6 +361,7 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
   const secret = SECRET.test(text);
   const why = can ? undefined : waits ? "A file is still on its way" : !setting.engine ? "Choose an engine first" : sending ? "On its way" : "Write something first";
 
+  const [lately, setLately] = useState(readLately);
   const options = useMemo<Option[]>(() => {
     const all: Option[] = [];
     for (const p of engines) {
@@ -308,13 +373,18 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
     }
     const mine = `${setting.engine}|${setting.model ?? ""}`;
     if (setting.engine && !all.some((o) => o.value === mine)) all.unshift({ value: mine, label: setting.model ?? providerName(setting.engine), note: providerName(setting.engine) });
+    // The few one goes back and forth between stand first, once the list is long enough to look for something in it.
+    if (all.length > 8) for (const v of lately.slice(0, 4).reverse()) { const i = all.findIndex((o) => o.value === v); if (i > 0) all.unshift(...all.splice(i, 1)); }
     return all;
-  }, [engines, setting.engine, setting.model, catalog]);
+  }, [engines, setting.engine, setting.model, catalog, lately]);
   const efforts = (catalog?.models.find((m) => (setting.model ? m.id === setting.model : m.standard))?.efforts ?? []).filter(Boolean);
 
   const choose = (value: string) => {
     const cut = value.indexOf("|");
     const engine = value.slice(0, cut);
+    const next = [value, ...lately.filter((v) => v !== value)].slice(0, 6);
+    setLately(next);
+    try { localStorage.setItem(LATELY, JSON.stringify(next)); } catch { /* A private window forgets. */ }
     onSetting({ engine, model: value.slice(cut + 1) || null, ...(takesEffort(engine) ? {} : { effort: null }) });
   };
 
@@ -332,6 +402,17 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
                 {hit.names.length ? <FileCode2 size={14} aria-hidden /> : <FileText size={14} aria-hidden />}
                 <span>{fileName(hit.path)}</span>
                 <small className="tm-mono">{hit.names.length ? hit.names.slice(0, 2).map(([name]) => name).join(", ") : hit.path.split("/").slice(0, -1).join("/")}</small>
+              </div>
+            ))}
+          </div>
+        )}
+        {hash && (named.length > 0 || pulls?.of !== project || (pulls?.why && !hash.q)) && (
+          <div className="tm-code-mention" role="listbox" aria-label="Pull requests" id="code-pulls">
+            {pulls?.of !== project ? <p>Asking GitHub…</p> : pulls?.why && !named.length ? <p>{pulls.why}</p> : named.map((p, i) => (
+              <div key={p.number} id={`code-pull-${i}`} role="option" aria-selected={i === active} className={i === active ? "is-active" : ""} onPointerMove={() => i !== active && setActive(i)} onPointerDown={(e) => { e.preventDefault(); namePull(p); }}>
+                <GitPullRequestArrow size={14} aria-hidden />
+                <span>#{p.number} {p.title}</span>
+                <small className="tm-mono">{p.head}</small>
               </div>
             ))}
           </div>
@@ -360,10 +441,10 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
           </div>
         )}
         <div className="tm-composer-grow" data-replicated-value={text.endsWith("\n") ? `${text} ` : text}>
-          <textarea ref={inputRef} rows={1} value={text} placeholder={placeholder} aria-label={placeholder} aria-controls={cmd && listed.length ? "code-commands" : at && found.length ? "code-mention" : undefined} aria-activedescendant={cmd && listed.length ? `code-command-${active}` : at && found.length ? `code-mention-${active}` : undefined}
-            onChange={(e) => { setText(e.target.value); setAt(mentionAt(e.target.value, e.target.selectionStart)); setCmd(commandAt(e.target.value, e.target.selectionStart)); }}
-            onSelect={(e) => { if (cmd) setCmd(commandAt(e.currentTarget.value, e.currentTarget.selectionStart)); if (at) setAt(mentionAt(e.currentTarget.value, e.currentTarget.selectionStart)); }}
-            onBlur={() => { setAt(null); setCmd(null); }} onKeyDown={keys}
+          <textarea ref={inputRef} rows={1} value={text} placeholder={placeholder} aria-label={placeholder} aria-controls={cmd && listed.length ? "code-commands" : at && found.length ? "code-mention" : hash && named.length ? "code-pulls" : undefined} aria-activedescendant={cmd && listed.length ? `code-command-${active}` : at && found.length ? `code-mention-${active}` : hash && named.length ? `code-pull-${active}` : undefined}
+            onChange={(e) => { setText(e.target.value); setAt(mentionAt(e.target.value, e.target.selectionStart)); setCmd(commandAt(e.target.value, e.target.selectionStart)); setHash(pullAt(e.target.value, e.target.selectionStart)); }}
+            onSelect={(e) => { if (cmd) setCmd(commandAt(e.currentTarget.value, e.currentTarget.selectionStart)); if (at) setAt(mentionAt(e.currentTarget.value, e.currentTarget.selectionStart)); if (hash) setHash(pullAt(e.currentTarget.value, e.currentTarget.selectionStart)); }}
+            onBlur={() => { setAt(null); setCmd(null); setHash(null); }} onKeyDown={keys}
             onPaste={paste}
             data-testid="code-input" />
         </div>
@@ -387,6 +468,7 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
           <span className="tm-code-send" data-tip={why}><button type="submit" className="tm-btn-accent tm-send-btn" disabled={!can} data-testid="code-send"><ArrowUp size={15} strokeWidth={2} aria-hidden /> {busy && !steers ? "Queue" : "Send"}</button></span>
         </div>
       </div>
+      {aside && <p className="tm-code-aside" data-testid="code-aside"><span>Put aside: {aside.trim().split("\n")[0]}</span><button type="button" className="tm-btn-text" data-keys={`${MOD} S`} data-tip={text.trim() ? "Change it with what is in the box" : "Back into the box"} onClick={swap}>{text.trim() ? "Swap" : "Bring back"}</button><button type="button" className="tm-icon-btn" aria-label="Forget what was put aside" onClick={() => { keepDraft(key.current + ASIDE, ""); setAside(""); }}><X size={12} aria-hidden /></button></p>}
       {secret && <p className="tm-code-warn" role="status" data-testid="code-secret">That looks like a key. {providerName(setting.engine)} would read it. <button type="button" className="tm-btn-text" onClick={() => setText((was) => was.replace(new RegExp(SECRET.source, "g"), "").trimEnd())}>Take it out</button></p>}
       {setting.mode === "full" && <p className="tm-code-warn">{MODES.full.says}</p>}
       {picking && (

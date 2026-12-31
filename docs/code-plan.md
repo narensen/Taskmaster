@@ -71,7 +71,7 @@ Known limits: agy, grok and opencode cannot hear a message in the middle of a tu
 - Pull request beside the thread: state, checks, CI log, comments, "fix this", watch, merge. A thread can begin on somebody's open one. Only the words of members and bots reach the agent by themselves; a stranger's wait for the person.
 - Project actions (`taskmaster.yaml`, `t3.json`): setup on a new branch, dev, test. Several terminals with links, which survive a reload.
 - Preview of the running app.
-- Still to come: pick an element in the preview and send a picture of it.
+- Point at something in the preview: the agent gets the element, its words, its styles and, when the framework says so, the file it comes from.
 
 ## Stage 4. Fast hands
 

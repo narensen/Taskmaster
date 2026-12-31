@@ -132,13 +132,13 @@ pub async fn run(State(app): State<Arc<App>>, UrlPath((id, action)): UrlPath<(St
     ok(json!({ "terminal": terminal }))
 }
 
-async fn spawn(app: &App, thread: &Thread, action: ResolvedAction) -> Result<Value, ApiError> {
+async fn spawn(app: &Arc<App>, thread: &Thread, action: ResolvedAction) -> Result<Value, ApiError> {
     let Ok(resolved) = thread_place(app, &thread.id)? else {
         return Err(fail(StatusCode::CONFLICT, "Its folder is not there."));
     };
     let long = action.kind == "long_lived";
     let port = if long { crate::preview::free_port().await } else { None };
-    app.terms.spawn_action_pty(SpawnActionSpec {
+    let view = app.terms.spawn_action_pty(SpawnActionSpec {
         resolved,
         action_id: action.id,
         action_name: action.name,
@@ -148,11 +148,20 @@ async fn spawn(app: &App, thread: &Thread, action: ResolvedAction) -> Result<Val
         preview_url: action.preview_url,
         auto_open_preview: action.auto_open_preview,
         port,
-    })
+    })?;
+    if let (Ok(threads), Some(term)) = (super::code::threads(app), view["id"].as_str().map(str::to_string)) {
+        threads.running(&thread.id, true);
+        let (app, id) = (Arc::clone(app), thread.id.clone());
+        tokio::spawn(async move {
+            app.terms.over(&term).await;
+            threads.running(&id, false);
+        });
+    }
+    Ok(view)
 }
 
 /// A new branch has a folder of its own: run what the project wants there, as far as the person allowed it before.
-pub(super) async fn set_up(app: &App, thread: &Thread) {
+pub(super) async fn set_up(app: &Arc<App>, thread: &Thread) {
     let (project, cwd) = (thread.project.clone(), thread.cwd.clone());
     let wanted = tokio::task::spawn_blocking(move || actions(&project, &cwd).into_iter().filter(|a| a.run_on_worktree_create && a.trusted).collect::<Vec<_>>()).await.unwrap_or_default();
     for action in wanted {

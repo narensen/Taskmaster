@@ -9,12 +9,19 @@ import { code, type CodeThread, type Project } from "./codeApi";
 import { codeStore, complain, useCode } from "./codeStore";
 import { atWork } from "./Helpers";
 import { Menu } from "./Menu";
+import { snooze, snoozeItems } from "./snooze";
+import { wakeWords } from "./snoozeTimes";
 import { Count } from "./TurnView";
+import { providerName } from "../../providers/logos";
 
 const KEY = isMac ? "Meta" : "Control";
 const pathOf = (id: string) => `/code/${encodeURIComponent(id)}`;
 
 const STATE: Record<string, string> = { working: "Working", asking: "Waits for you", failed: "Did not finish", stopped: "Stopped" };
+
+const PULL = { open: "Has a pull request", going: "Checks run", ok: "Checks passed", bad: "Checks failed", merged: "Merged", closed: "Closed" };
+/** What one wants to know without opening it is said in words, not only in a colour. */
+const SHOWN = new Set(["bad", "merged"]);
 
 /** Pinned ones first, then by when something last happened. In the same second, the one heard of last stays first. */
 export function sorted(threads: CodeThread[]): CodeThread[] {
@@ -35,7 +42,15 @@ export function family(threads: CodeThread[]): { top: CodeThread[]; under: Map<s
 }
 
 /** Every open thread, from the top of the list to its end. */
-export const inOrder = (projects: Project[], threads: CodeThread[]) => projects.flatMap((p) => sorted(family(threads).top.filter((t) => t.project === p.path && !t.done)));
+export const inOrder = (projects: Project[], threads: CodeThread[]) => projects.flatMap((p) => sorted(family(threads).top.filter((t) => t.project === p.path && !t.done && !t.sleeps)));
+
+/** Put several away in one go, with one way back. */
+export async function putAwayAll(threads: CodeThread[]) {
+  if (threads.length < 2) return threads[0] && putAway(threads[0]);
+  const went = (await Promise.all(threads.map((t) => code.change(t.id, { done: true }).then((n) => { codeStore.put(n); return n; }, () => null)))).filter((t) => t !== null);
+  if (went.length < threads.length) store.pushNotice(`${threads.length - went.length} could not be put away.`, "error");
+  if (went.length) store.pushNotice(`${went.length} threads are put away.`, "info", { label: "Undo", run: () => went.forEach((t) => void putAway(t, false)) });
+}
 
 /** Put a thread away, or bring it back. A slip is one press away from being undone. */
 export function putAway(thread: CodeThread, done = !thread.done): Promise<void> {
@@ -45,36 +60,38 @@ export function putAway(thread: CodeThread, done = !thread.done): Promise<void> 
   }, (e) => complain(e, "That could not be saved."));
 }
 
-const Row = memo(function Row({ thread, current, nr, helpers = 0, onMenu }: { thread: CodeThread; current: boolean; nr?: number; /** How many work for it now. */ helpers?: number; onMenu: (thread: CodeThread, x: number, y: number) => void }) {
-  const word = thread.behind ? "Waits its turn" : thread.admin?.length ? "Waits for you" : STATE[thread.state] ?? (helpers ? `${helpers} ${helpers === 1 ? "helper" : "helpers"} at work` : undefined);
+const Row = memo(function Row({ thread, current, nr, helpers = 0, onMenu, onSweep }: { thread: CodeThread; current: boolean; nr?: number; /** How many work for it now. */ helpers?: number; /** The check was pressed, and may be drawn over others. */ onSweep: (e: React.PointerEvent, thread: CodeThread) => void; onMenu: (thread: CodeThread, x: number, y: number) => void }) {
+  const word = thread.sleeps ? `Until ${wakeWords(thread.sleeps)}` : thread.behind ? "Waits its turn" : thread.admin?.length ? "Waits for you" : STATE[thread.state] ?? (helpers ? `${helpers} ${helpers === 1 ? "helper" : "helpers"} at work` : undefined);
   return (
-    <div className="tm-code-row" data-state={thread.admin?.length ? "asking" : thread.state} data-under={thread.parent ? "" : undefined} data-unread={thread.unread && !current ? "" : undefined}>
-      <button type="button" aria-current={current ? "page" : undefined} onClick={() => go(pathOf(thread.id))} onContextMenu={(e) => { e.preventDefault(); onMenu(thread, e.clientX, e.clientY); }} data-testid={`code-thread-${thread.id}`}>
+    <div className="tm-code-row" data-state={thread.admin?.length ? "asking" : thread.state} data-under={thread.parent ? "" : undefined} data-unread={thread.unread && !current ? "" : undefined} data-id={thread.id}>
+      <button type="button" aria-current={current ? "page" : undefined} onClick={() => go(pathOf(thread.id))} onContextMenu={(e) => { e.preventDefault(); onMenu(thread, e.clientX, e.clientY); }} title={[thread.title, `${providerName(thread.engine)}${thread.model ? `, ${thread.model}` : ""}`, thread.branch ? `On ${thread.branch}` : "In the project itself"].join("\n")} data-testid={`code-thread-${thread.id}`}>
         <i className="tm-code-dot" aria-hidden />
         <span className="tm-code-row-title">{thread.title}</span>
         <span className="tm-code-row-sub tm-tabular">
           {word ? <em>{word}</em> : formatPosted(Date.parse(thread.changed))}
           {thread.unread && !current && <span className="sr-only">New answer</span>}
-          {thread.pr && <GitPullRequestArrow size={11} aria-label="Has a pull request" />}
+          {thread.pr && <span className="tm-code-row-pr" data-mark={thread.pr_mark}><GitPullRequestArrow size={11} aria-hidden /><span className={thread.pr_mark && SHOWN.has(thread.pr_mark) ? undefined : "sr-only"}>{PULL[thread.pr_mark ?? "open"]}</span></span>}
+          {thread.runs && <span className="tm-code-row-runs"><i aria-hidden /><span className="sr-only">A command runs here</span></span>}
           <Count added={thread.added} removed={thread.removed} />
         </span>
         {nr ? <kbd className="tm-code-nr">{nr}</kbd> : thread.pinned && <Pin size={11} className="tm-code-pinned" aria-label="Pinned" />}
       </button>
-      <button type="button" className="tm-code-row-done" aria-label={thread.done ? `Bring back ${thread.title}` : `Put away ${thread.title}`} data-tip={thread.done ? "Bring back" : "Done, put away"} onClick={() => void putAway(thread)}><Check size={13} strokeWidth={2.2} aria-hidden /></button>
+      <button type="button" className="tm-code-row-done" aria-label={thread.done ? `Bring back ${thread.title}` : `Put away ${thread.title}`} data-tip={thread.done ? "Bring back" : "Done, put away"} onPointerDown={(e) => !thread.done && onSweep(e, thread)} onClick={(e) => { if (e.detail === 0 || thread.done) void putAway(thread); }}><Check size={13} strokeWidth={2.2} aria-hidden /></button>
     </div>
   );
 });
 
-function Group({ project, threads, current, nrs, onMenu, onNew }: { project: Project; threads: CodeThread[]; current: string | null; nrs: Map<string, number> | null; onMenu: (t: CodeThread, x: number, y: number) => void; onNew: () => void }) {
+function Group({ project, threads, current, nrs, onMenu, onSweep, onNew }: { onSweep: (e: React.PointerEvent, thread: CodeThread) => void; project: Project; threads: CodeThread[]; current: string | null; nrs: Map<string, number> | null; onMenu: (t: CodeThread, x: number, y: number) => void; onNew: () => void }) {
   const rows = useRef<HTMLDivElement>(null);
   const [away, setAway] = useState(false);
-  const { open, done, under } = useMemo(() => {
+  const [dreams, setDreams] = useState(false);
+  const { open, asleep, done, under } = useMemo(() => {
     const { top, under } = family(threads);
-    return { open: sorted(top.filter((t) => !t.done)), done: sorted(top.filter((t) => t.done)), under };
+    return { open: sorted(top.filter((t) => !t.done && !t.sleeps)), asleep: top.filter((t) => !t.done && t.sleeps).sort((a, b) => a.sleeps! - b.sleeps!), done: sorted(top.filter((t) => t.done)), under };
   }, [threads]);
   const here = (t: CodeThread) => t.id === current || Boolean(under.get(t.id)?.some((h) => h.id === current));
   // Helpers are shown while they work, and all of them where the person is.
-  const shown = (away ? [...open, ...done] : [...open, ...done.filter(here)]).flatMap((t) => [t, ...(under.get(t.id)?.filter((h) => here(t) || atWork(h)) ?? [])]);
+  const shown = [...open, ...(dreams ? asleep : asleep.filter(here)), ...(away ? done : done.filter(here))].flatMap((t) => [t, ...(under.get(t.id)?.filter((h) => here(t) || atWork(h)) ?? [])]);
   useShuffle(rows, shown.map((t) => t.id).join(), { from: [0, 0], out: { transform: "translateX(-30px) scale(0.95)", opacity: 0 } });
   return (
     <section className="tm-code-group" aria-label={project.name}>
@@ -83,7 +100,8 @@ function Group({ project, threads, current, nrs, onMenu, onNew }: { project: Pro
         {project.branch && <small className="tm-mono">{project.branch}</small>}
         <button type="button" className="tm-icon-btn" aria-label={`New thread in ${project.name}`} data-tip="New thread" onClick={onNew}><Plus size={14} aria-hidden /></button>
       </header>
-      <div ref={rows} className="tm-code-rows">{shown.map((t) => <Row key={t.id} thread={t} current={t.id === current} nr={nrs?.get(t.id)} helpers={under.get(t.id)?.filter(atWork).length} onMenu={onMenu} />)}</div>
+      <div ref={rows} className="tm-code-rows">{shown.map((t) => <Row key={t.id} thread={t} current={t.id === current} nr={nrs?.get(t.id)} helpers={under.get(t.id)?.filter(atWork).length} onMenu={onMenu} onSweep={onSweep} />)}</div>
+      {asleep.length > 0 && <button type="button" className="tm-code-away" aria-expanded={dreams} onClick={() => setDreams(!dreams)}><ChevronRight size={12} className="tm-code-turnable" aria-hidden /> {asleep.length} for later</button>}
       {done.length > 0 && <button type="button" className="tm-code-away" aria-expanded={away} onClick={() => setAway(!away)}><ChevronRight size={12} className="tm-code-turnable" aria-hidden /> {done.length} put away</button>}
     </section>
   );
@@ -132,7 +150,41 @@ export function ThreadList({ current, onNew, onAddProject, back }: { current: st
   }, [asked]);
 
   const onMenu = useCallback((thread: CodeThread, x: number, y: number) => setMenu({ thread, x, y }), []);
-  const closeMenu = useCallback(() => { setMenu(null); setRenaming(null); }, []);
+  // Pressed on one check and drawn over others, they are all put away when it is let go. Each move looks at one place.
+  const sweep = useRef<Map<string, CodeThread> | null>(null);
+  const onSweep = useCallback((e: React.PointerEvent, first: CodeThread) => {
+    if (e.button) return;
+    e.preventDefault();
+    const all = new Map([[first.id, first]]);
+    sweep.current = all;
+    const mark = (id: string, on: boolean) => box.current?.querySelector(`.tm-code-row[data-id="${CSS.escape(id)}"]`)?.toggleAttribute("data-swept", on);
+    mark(first.id, true);
+    const move = (at: PointerEvent) => {
+      const id = document.elementFromPoint(at.clientX, at.clientY)?.closest<HTMLElement>(".tm-code-row")?.dataset.id;
+      const thread = id && !all.has(id) ? codeStore.get().threads.find((t) => t.id === id) : null;
+      if (!thread || thread.done || thread.parent) return;
+      all.set(thread.id, thread);
+      mark(thread.id, true);
+    };
+    const end = (at: Event) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      window.removeEventListener("keydown", stop, true);
+      sweep.current = null;
+      for (const id of all.keys()) mark(id, false);
+      // Let go beside the list, or somewhere else than where one press began: no.
+      const over = at instanceof PointerEvent && document.elementFromPoint(at.clientX, at.clientY);
+      if (at.type === "pointerup" && over && box.current?.contains(over) && (all.size > 1 || over.closest(".tm-code-row-done"))) void putAwayAll([...all.values()]);
+    };
+    const stop = (k: KeyboardEvent) => { if (k.key === "Escape") { k.stopPropagation(); end(k); } };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    window.addEventListener("keydown", stop, true);
+  }, []);
+  const [resting, setResting] = useState(false);
+  const closeMenu = useCallback(() => { setMenu(null); setRenaming(null); setResting(false); }, []);
   const closeSure = useCallback(() => setSure(null), []);
   const change = (id: string, what: Parameters<typeof code.change>[1]) => void code.change(id, what).then((t) => codeStore.put(t), (e) => complain(e, "That could not be saved."));
   const remove = (thread: CodeThread, at: { x: number; y: number }, really = false) => code.remove(thread.id, really).then(() => { if (current === thread.id) go("/code"); }, (e: Error) => (really ? complain(e, "It could not be deleted.") : setSure({ thread, why: e.message, at })));
@@ -152,12 +204,14 @@ export function ThreadList({ current, onNew, onAddProject, back }: { current: st
             ))}
             {found?.q === asked && !found.hits.length && !inTitles.length && <p className="tm-code-quiet">Nobody said “{asked}” here.</p>}
           </div>
-        ) : groups.map((g) => <Group key={g.project.path} project={g.project} threads={g.threads} current={current} nrs={nrs} onMenu={onMenu} onNew={() => onNew(g.project.path)} />)}
+        ) : groups.map((g) => <Group key={g.project.path} project={g.project} threads={g.threads} current={current} nrs={nrs} onMenu={onMenu} onSweep={onSweep} onNew={() => onNew(g.project.path)} />)}
       </div>
-      {menu && renaming === null && (
+      {menu && resting && <Menu at={menu} title="Put off until" items={snoozeItems(menu.thread)} onClose={closeMenu}><p className="tm-code-menu-says">A question or an error brings it back sooner.</p></Menu>}
+      {menu && renaming === null && !resting && (
         <Menu at={menu} title={menu.thread.title} onClose={() => { if (renaming === null) setMenu(null); }} items={[
           { label: menu.thread.pinned ? "Unpin" : "Pin to the top", run: () => change(menu.thread.id, { pinned: !menu.thread.pinned }) },
           { label: "Rename", run: () => { setMenu(menu); setRenaming(menu.thread.title); } },
+          ...(menu.thread.done ? [] : [menu.thread.sleeps ? { label: "Wake it now", run: () => void snooze(menu.thread, null) } : { label: "Put off until…", run: () => { setMenu(menu); setResting(true); } }]),
           { label: menu.thread.done ? "Bring back" : "Done, put away", run: () => void putAway(menu.thread) },
           { label: "Mark as unread", run: () => change(menu.thread.id, { unread: true }) },
           { label: "Delete", danger: true, run: () => void remove(menu.thread, menu) },

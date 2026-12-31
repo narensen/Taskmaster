@@ -1205,3 +1205,51 @@ fn the_end_of_a_limit_is_read_only_when_it_is_clear() {
         assert_eq!(read(unclear), None, "{unclear}");
     }
 }
+
+#[tokio::test]
+async fn a_thread_that_sleeps_comes_back_in_time_or_with_a_question() {
+    let desk = desk();
+    let open = desk.start(desk.about("say hello")).await;
+    rest(&open).await;
+    let sleep = |at: u64| desk.threads.change(&open.view().id, Change { sleeps: Some(Some(at)), ..Default::default() }).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    open.edit(|t| t.unread = false);
+    sleep(now + 1);
+    assert!(open.view().sleeps.is_some());
+    until("the time to come", || open.view().sleeps.is_none()).await;
+    assert!(open.view().unread);
+    sleep(now + 9000);
+    open.edit(|t| t.state = State::Working);
+    assert!(open.view().sleeps.is_some(), "work alone wakes nobody");
+    open.edit(|t| t.state = State::Asking);
+    assert!(open.view().sleeps.is_none());
+}
+
+#[tokio::test]
+async fn waiting_messages_change_places_only_as_they_were_seen() {
+    let desk = desk();
+    let open = desk.start(desk.about("hang")).await;
+    let id = open.view().id;
+    until("work", || open.view().state == State::Working).await;
+    for text in ["say a", "say b", "say c"] {
+        desk.threads.say(&id, Said { text: text.into(), ..Default::default() }, false).unwrap();
+    }
+    desk.threads.arrange(&id, 2, 0, "say c").unwrap();
+    assert!(desk.threads.arrange(&id, 0, 1, "say a").is_err(), "something else stands there now");
+    assert_eq!(open.view().queue.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["say c", "say a", "say b"]);
+}
+
+#[tokio::test]
+async fn a_long_request_gets_a_name_and_a_chosen_name_stays() {
+    let desk = desk();
+    let long = "say Basket rounding fixed\nplease look at why the basket is off by one cent when three things are in it";
+    let open = desk.start(desk.about(long)).await;
+    rest(&open).await;
+    let id = open.view().id;
+    // The scripted engine says what the request in the question tells it to say.
+    desk.threads.name_it(&id).await;
+    assert_eq!(open.view().title, "Basket rounding fixed");
+    desk.threads.change(&id, Change { title: Some("Mine".into()), ..Default::default() }).unwrap();
+    desk.threads.name_it(&id).await;
+    assert_eq!(open.view().title, "Mine");
+}

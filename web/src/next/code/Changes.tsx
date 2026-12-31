@@ -173,7 +173,7 @@ export function Changes({ thread, want, onOpen, onAsk, onPull }: { thread: CodeT
                 <div className="tm-code-change-top">
                   <button type="button" className="tm-code-change-head" aria-expanded={shows} onClick={() => open(f.path, !shows)}>
                     <ChevronRight size={13} className="tm-code-turnable" aria-hidden />
-                    <span className="tm-mono" title={f.was ? `${f.was} → ${f.path}` : f.path}><b>{fileName(f.path)}</b> <small>{f.was ? `was ${f.was}` : f.path.split("/").slice(0, -1).join("/")}</small></span>
+                    <span className="tm-mono" data-file={f.path} title={f.was ? `${f.was} → ${f.path}` : f.path}><b>{fileName(f.path)}</b> <small>{f.was ? `was ${f.was}` : f.path.split("/").slice(0, -1).join("/")}</small></span>
                     {f.status && f.status !== "changed" && <span className="tm-code-status" data-is={f.status}>{WORD[f.status]}</span>}
                     <Count added={f.added} removed={f.removed} />
                   </button>

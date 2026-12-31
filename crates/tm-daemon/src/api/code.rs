@@ -7,7 +7,7 @@
 //! GET    /api/code/find?root=&q=           files and names for `@`; with `about=1` the files a request is about
 //! GET    /api/code/search?q=               what was said in any thread
 //! POST   /api/code/threads                 start one, with its first message
-//! PATCH  /api/code/threads/{id}            title, engine, model, effort, mode, pinned, done, unread
+//! PATCH  /api/code/threads/{id}            title, engine, model, effort, mode, pinned, done, unread, sleeps
 //! DELETE /api/code/threads/{id}?sure=1
 //! GET    /api/code/threads/{id}/stream     the last entries, then each change; with `list=1` also /events
 //! GET    /api/code/threads/{id}/log?before= older entries; /entries/{n} one of them, whole
@@ -19,7 +19,7 @@
 //! POST   /api/code/threads/{id}/split      {turn} go on from there in a second thread
 //! POST   /api/code/threads/{id}/later      {on} go on by itself when the limit is over
 //! GET    /api/code/engine?engine=&root=    what an engine can do there: commands, skills, models, limits
-//! DELETE /api/code/threads/{id}/queue/{at}
+//! DELETE /api/code/threads/{id}/queue/{at} take a waiting message back; POST {to, was} puts it elsewhere
 //! GET    /api/code/threads/{id}/diff?turn=&path=
 //! POST   /api/code/threads/{id}/restore    {turn, undo}
 //! GET    /api/code/threads/{id}/git        POST /commit, /merge, /update, /pull-request
@@ -219,7 +219,19 @@ pub async fn start(State(app): State<Arc<App>>, Json(mut body): Json<New>) -> Re
         super::code_run::set_up(&app, &open.view()).await;
     }
     threads.say(&id, said, false).map_err(no)?;
+    tokio::spawn(async move { threads.name_it(&id).await });
     ok(json!({ "thread": open.shown() }))
+}
+
+#[derive(Deserialize)]
+pub struct Arrange {
+    to: usize,
+    was: String,
+}
+
+pub async fn arrange(State(app): State<Arc<App>>, UrlPath((id, at)): UrlPath<(String, usize)>, Json(body): Json<Arrange>) -> Reply {
+    threads(&app)?.arrange(&id, at, body.to, &body.was).map_err(no)?;
+    ok(json!({ "ok": true }))
 }
 
 pub async fn change(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Change>) -> Reply {

@@ -209,6 +209,7 @@ for (const theme of ["dark", "light"] as const) test(`a pull request is opened, 
     await expect(page.getByTestId("code-shipped")).toContainText("Pull request 12");
     expect(readFileSync(join(gh, "calls"), "utf8")).toMatch(/pr create --head tm\/\S+ --title Add the basket .*--base /);
     await expect(side).toContainText("One or more checks failed.");
+    await expect(page.locator(".tm-code-row-pr[data-mark=bad]").first()).toContainText("Checks failed");
     await expect(side.locator("img")).toHaveCount(0);
     await expect(side.getByText("Old one")).toHaveCount(0);
     await side.getByRole("button", { name: "test", exact: true }).click();
@@ -248,6 +249,12 @@ test("a thread begins on somebody's open pull request, and a file opens in the p
   await page.route("**/api/editors", (route) => route.fulfill({ json: { editors: [{ id: "zed", name: "Zed", command: "zed", installed: true }], default: "zed" } }));
   await page.route("**/api/open", (route) => { opened.push(route.request().postDataJSON()); return route.fulfill({ json: {} }); });
   try {
+    // Named in a message with `#`.
+    await page.getByTestId("code-input").pressSequentially("look at #sea");
+    await expect(page.getByRole("listbox", { name: "Pull requests" }).getByRole("option")).toContainText("#31 Search the shop");
+    await shot(page, "hash");
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("code-input")).toHaveValue("look at pull request #31 (“Search the shop”, branch feat/search) ");
     await page.getByTestId("code-place").click();
     await page.getByTestId("code-from").click();
     const menu = page.getByTestId("code-branches");

@@ -891,7 +891,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/code/threads/{id}/say", post(code::say))
         .route("/api/code/threads/{id}/stop", post(code::stop))
         .route("/api/code/threads/{id}/asks/{ask}", post(code::answer))
-        .route("/api/code/threads/{id}/queue/{at}", axum::routing::delete(code::unqueue))
+        .route("/api/code/threads/{id}/queue/{at}", axum::routing::delete(code::unqueue).post(code::arrange))
         .route("/api/code/threads/{id}/compact", post(code::compact))
         .route("/api/code/threads/{id}/rewind", post(code::rewind))
         .route("/api/code/threads/{id}/split", post(code::split))

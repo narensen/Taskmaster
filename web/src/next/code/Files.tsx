@@ -122,7 +122,7 @@ const Folder = memo(function Folder({ thread, path, depth, onOpen }: { thread: C
         const open = item.dir && mine.has(at);
         return (
           <div key={item.name}>
-            <button type="button" role="treeitem" aria-level={depth + 1} aria-expanded={item.dir ? open : undefined} data-ignored={item.ignored || undefined} style={{ paddingLeft: 10 + depth * 15 }}
+            <button type="button" role="treeitem" data-file={item.dir ? undefined : at} aria-level={depth + 1} aria-expanded={item.dir ? open : undefined} data-ignored={item.ignored || undefined} style={{ paddingLeft: 10 + depth * 15 }}
               onClick={() => { if (!item.dir) return onOpen(at); if (open) mine.delete(at); else mine.add(at); again((n) => n + 1); }}>
               {item.dir ? <ChevronRight size={13} className="tm-code-turnable" aria-hidden /> : <i />}<span>{item.name}</span>
               {!item.dir && edits.get(cwd, at) && <em>Not saved</em>}

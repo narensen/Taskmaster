@@ -49,6 +49,22 @@
 .tm-code-row-done:hover { background: var(--ok); color: var(--bg); }
 .tm-code-away { display: flex; align-items: center; gap: 5px; padding: 6px 9px; border: 0; background: none; color: var(--muted); font-size: var(--text-xs); cursor: pointer; }
 .tm-code-away:hover { color: var(--ink); }
+.tm-code-row-pr { display: inline-flex; align-items: center; gap: 3px; }
+.tm-code-row-pr[data-mark="ok"] { color: var(--ok); }
+.tm-code-row-pr[data-mark="bad"] { color: var(--danger); }
+.tm-code-row-pr[data-mark="going"] svg { animation: tm-knot 1.5s ease-in-out infinite; }
+.tm-code-row-runs { display: inline-flex; align-items: center; }
+.tm-code-row-runs i { width: 6px; height: 6px; border-radius: 2px; background: var(--ok); }
+.tm-code-row[data-swept] { border-radius: var(--radius-sm); background: color-mix(in srgb, var(--ok) 16%, transparent); }
+.tm-code-row[data-swept] .tm-code-row-title { text-decoration: line-through; text-decoration-thickness: 1px; }
+.tm-code-row[data-swept] .tm-code-row-done { opacity: 1; background: var(--ok); color: var(--bg); }
+.tm-code-row-done { touch-action: none; }
+/* A notice does not lie over the button one is about to press. */
+@media (min-width: 769px) { body:has(.tm-code-dock) .tm-notices { bottom: 148px; } }
+.tm-code-menu-says { margin: 0; padding: 6px 12px 8px; font-size: var(--text-xs); color: var(--ink-secondary); }
+.tm-code-quote { position: fixed; z-index: 20; translate: -50% -100%; display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border: 0; border-radius: 999px; background: var(--ink); color: var(--bg); font: 600 var(--text-xs)/1.4 var(--font-sans); box-shadow: 0 6px 20px -8px rgba(0, 0, 0, 0.5); cursor: pointer; animation: tm-code-in 160ms var(--glide); }
+.tm-code-aside { display: flex; align-items: center; gap: 8px; margin: 0; padding: 0 6px 0 14px; font-size: var(--text-xs); color: var(--ink-secondary); }
+.tm-code-aside > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tm-code-hits { display: flex; flex-direction: column; gap: 1px; }
 .tm-code-hits > button { display: flex; flex-direction: column; gap: 1px; padding: 8px 10px; border: 0; border-radius: var(--radius-sm); background: none; text-align: left; cursor: pointer; }
 .tm-code-hits > button:hover { background: var(--surface-hover); }
@@ -580,6 +596,13 @@ button.tm-code-check-name { cursor: pointer; }
 .tm-code-pad { padding: 0 18px 10px; }
 .tm-code-preview { flex: 1; min-height: 0; display: flex; justify-content: center; background: var(--surface-subtle); }
 .tm-code-preview iframe { width: 100%; height: 100%; border: 0; background: #fff; }
+.tm-code-preview[data-picking] { box-shadow: inset 0 0 0 2px var(--bot-accent); padding: 2px; }
+.tm-code-pointed { flex-shrink: 0; display: flex; flex-direction: column; gap: 8px; max-height: 38%; margin: 0; padding: 10px 12px 12px; overflow-y: auto; list-style: none; border-top: 1px solid var(--rule); }
+.tm-code-pointed li { display: flex; flex-direction: column; gap: 6px; padding: 6px 6px 8px 10px; border-radius: var(--radius-md); background: var(--room-tint-strong); animation: tm-code-in 220ms var(--glide); }
+.tm-code-pointed li > div { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--text-sm); }
+.tm-code-pointed b { flex-shrink: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.tm-code-pointed small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); color: var(--ink-secondary); }
+.tm-code-pointed .tm-input { width: 100%; font-size: var(--text-sm); }
 
 .tm-code-term { --term-bg: #141210; --ink: #e9e5dd; flex: 1; min-height: 0; position: relative; margin: 0 10px 10px; padding: 10px; border-radius: var(--radius-md); background: var(--term-bg); color: var(--ink); overflow: hidden; }
 .tm-code-term > div { height: 100%; }

@@ -52,6 +52,9 @@ fn make_thread(id: &str, project: &Path, cwd: &Path, branch: Option<&str>, base:
     Thread {
         id: id.into(),
         title: "Test thread".into(),
+        named: false,
+        sleeps: None,
+        pr_mark: None,
         project: project.to_path_buf(),
         cwd: cwd.to_path_buf(),
         branch: branch.map(str::to_string),

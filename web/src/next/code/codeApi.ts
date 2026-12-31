@@ -37,6 +37,10 @@ export interface CodeThread {
   removed: number;
   tokens: number;
   pr?: string;
+  /** How the pull request stood when it was last asked for. */
+  pr_mark?: "open" | "going" | "ok" | "bad" | "merged" | "closed";
+  /** Commands of the project that run in its terminals now. */
+  runs?: number;
   made: string;
   changed: string;
   asks?: Ask[];
@@ -56,6 +60,8 @@ export interface CodeThread {
   cuts?: [number, number][];
   /** When it goes on by itself after a limit, in seconds since 1970. */
   later?: number;
+  /** Out of the way until then, in seconds since 1970. */
+  sleeps?: number;
   /** While the engine is there. */
   offers?: Offers;
   limits?: Limits;
@@ -161,7 +167,7 @@ export interface GitState {
 /** A pull request that is open on the server. */
 export interface OpenPull { number: number; title: string; who: string; head: string; base: string; at: string; draft: boolean; checks: "ok" | "bad" | "going" | null }
 export interface NewThread { project: string; text: string; files: string[]; engine: string; model: string | null; effort: string | null; mode: Mode; own_branch: boolean; from?: string | null; fetch?: boolean; /** Work on the branch of this open pull request. */ pull?: number }
-type Change = Partial<Pick<CodeThread, "title" | "engine" | "model" | "effort" | "mode" | "pinned" | "done" | "unread">>;
+type Change = Partial<Pick<CodeThread, "title" | "engine" | "model" | "effort" | "mode" | "pinned" | "done" | "unread">> & { sleeps?: number | null };
 
 const enc = encodeURIComponent;
 const at = (id: string, rest = "") => `/api/code/threads/${enc(id)}${rest}`;
@@ -191,6 +197,7 @@ export const code = {
   later: (id: string, on: boolean) => call<unknown>("POST", at(id, "/later"), { on }),
   engine: (engine: string, root: string) => call<Catalog>("GET", `/api/code/engine?engine=${enc(engine)}&root=${enc(root)}`, undefined, 60_000),
   unqueue: (id: string, i: number) => call<{ said: Said }>("DELETE", at(id, `/queue/${i}`)).then((r) => r.said),
+  arrange: (id: string, i: number, to: number, was: string) => call<unknown>("POST", at(id, `/queue/${i}`), { to, was }),
   diff: (id: string, scope: Scope, how: { path?: string; space?: boolean; around?: number } = {}) => call<Diffed>("GET", at(id, `/diff?${new URLSearchParams({
     ...(scope.of === "turn" ? { turn: String(scope.turn) } : scope.of === "thread" ? {} : { of: scope.of }), ...(scope.of === "commit" ? { rev: scope.rev } : {}),
     ...(how.path ? { path: how.path } : {}), ...(how.space ? { space: "1" } : {}), ...(how.around ? { around: String(how.around) } : {}),
@@ -202,6 +209,7 @@ export const code = {
   branch: (id: string, name: string, create: boolean, from: string | null = null) => call<{ branch: string }>("POST", at(id, "/branch"), { name, create, from }, SLOW),
   ownBranch: (id: string) => call<{ thread: CodeThread }>("POST", at(id, "/own-branch"), { name: null }, SLOW).then((r) => r.thread),
   ship: (id: string, what: Ship) => call<unknown>("POST", at(id, "/ship"), what),
+  look: (id: string, url: string) => call<{ url: string; origin: string }>("POST", at(id, "/look"), { url }),
   unship: (id: string) => call<unknown>("DELETE", at(id, "/ship")),
   words: (id: string, what: "commit" | "pull", paths: string[]) => call<{ title: string; body: string; plain?: boolean }>("POST", at(id, "/words"), { for: what, paths }, SLOW),
   runs: (id: string) => call<Runs>("GET", at(id, "/actions")),

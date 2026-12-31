@@ -783,6 +783,19 @@ fn watch_fingerprint(pull: &PullInfo) -> String {
     format!("{}|{}|{}|{}", pull.state, pull.sha, checks.join(","), comments.join(","))
 }
 
+/// One word for the line of the thread in the list.
+fn mark_of(pull: &PullInfo) -> &'static str {
+    let any = |state: &str| pull.checks.iter().any(|c| c.state == state);
+    match pull.state.as_str() {
+        "merged" => "merged",
+        "closed" => "closed",
+        _ if any("bad") => "bad",
+        _ if any("going") => "going",
+        _ if any("ok") => "ok",
+        _ => "open",
+    }
+}
+
 impl Threads {
     /// Fetch pull request status for a thread (at most 1 real `gh` call per 5s per thread).
     /// Frequency x cardinality: open threads × UI poll rate, capped at 1 GraphQL call per 5s per thread.
@@ -822,6 +835,13 @@ impl Threads {
             let mut kept = last_pull.clone();
             kept.watch = thread.pull_watch.on;
             reply.pull = Some(kept);
+        }
+        if let Some(pull) = &reply.pull {
+            let mark = mark_of(pull);
+            if open.view().pr_mark.as_deref() != Some(mark) {
+                open.edit(|t| t.pr_mark = Some(mark.into()));
+                self.tell(&open);
+            }
         }
         cache.insert(
             id.to_string(),

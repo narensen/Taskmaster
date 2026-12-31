@@ -33,6 +33,7 @@ const WORDS_MESSAGES_MAX: usize = 4 * 1024;
 /// Max bytes of a PR template included in the words brief.
 const WORDS_TEMPLATE_MAX: usize = 8 * 1024;
 /// Timeout for drafting commit or PR words before falling back to the thread title.
+const NAME_TIMEOUT: Duration = Duration::from_secs(60);
 const WORDS_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -751,6 +752,14 @@ pub struct WordsReply {
     pub plain: bool,
 }
 
+/// A name is one short line. Anything else is an answer to something we did not ask.
+fn clean_name(said: &str) -> Option<String> {
+    let mut lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
+    let name = lines.next()?.trim_matches(['"', '“', '”', '\'', '`', '*', '#', ' ']).trim_end_matches('.').trim();
+    let fits = lines.next().is_none() && (2..=64).contains(&name.chars().count()) && name.split_whitespace().count() <= 9 && !name.contains(['{', '<', '\n']);
+    fits.then(|| name.to_string())
+}
+
 fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
 }
@@ -1038,16 +1047,42 @@ impl Threads {
             .await
             .unwrap_or_default();
 
-        let Ok(harness) = self.engine(&thread) else {
-            return Ok(fallback);
-        };
-        let effort = self.lowest_effort(&thread).await;
+        let said = self.aside(&open, &thread, thread.model.clone(), brief, WORDS_TIMEOUT).await;
+        Ok(said.as_deref().and_then(parse_words_json).unwrap_or(fallback))
+    }
+
+    /// Give a new thread the name of its work instead of its first words. A short request is its own best name, and
+    /// a name the person chose stays.
+    pub async fn name_it(self: &Arc<Self>, id: &str) {
+        let Some(open) = self.get(id) else { return };
+        let thread = open.view();
+        let Some(first) = open.log().entries.iter().find(|e| e["kind"] == "person").and_then(|e| e["text"].as_str().map(str::to_string)).or_else(|| thread.queue.first().map(|s| s.text.clone())) else { return };
+        if thread.named || !self.names || first.split_whitespace().count() <= 8 || first.starts_with('/') {
+            return;
+        }
+        let brief = format!(
+            "Name this piece of work for a list, as a person would: two to six words in the language of the request, no quotes, no full stop. Do not do the work, use no tools, and answer with the name alone. The request:\n\n{}",
+            clip_utf8(&first, WORDS_MESSAGES_MAX)
+        );
+        // The smallest model is enough for this.
+        let model = if thread.engine == "claude" { Some("haiku".to_string()) } else { thread.model.clone() };
+        let Some(name) = self.aside(&open, &thread, model, brief, NAME_TIMEOUT).await.as_deref().and_then(clean_name) else { return };
+        // It may have been named or put into other words meanwhile.
+        if open.edit(|t| (!t.named && t.title == thread.title).then(|| t.title = name)).is_some() {
+            self.tell(&open);
+        }
+    }
+
+    /// Ask the thread's engine something small in a session of its own that can only read.
+    async fn aside(self: &Arc<Self>, open: &Arc<Open>, thread: &Thread, model: Option<String>, brief: String, patience: Duration) -> Option<String> {
+        let harness = self.engine(thread).ok()?;
+        let effort = self.lowest_effort(thread).await;
         let task = WorkerTask {
             brief,
             cwd: thread.cwd.clone(),
-            model: thread.model.clone(),
+            model,
             effort,
-            timeout: WORDS_TIMEOUT,
+            timeout: patience,
             read_only: true,
             permission_mode: Some(PermissionMode::Auto),
             ..WorkerTask::default()
@@ -1064,18 +1099,14 @@ impl Threads {
             said
         });
 
-        let run_res = tokio::time::timeout(WORDS_TIMEOUT, harness.run(task, gate, tx)).await;
+        let run_res = tokio::time::timeout(patience, harness.run(task, gate, tx)).await;
         let said = reader.await.unwrap_or_default();
-        if let Ok(Ok(summary)) = run_res {
-            let used = summary.usage.total();
-            if used > 0 {
-                open.edit(|t| t.tokens += used);
-                self.tell(&open);
-            }
-            if let Some(parsed) = parse_words_json(&said) {
-                return Ok(parsed);
-            }
+        let Ok(Ok(summary)) = run_res else { return None };
+        let used = summary.usage.total();
+        if used > 0 {
+            open.edit(|t| t.tokens += used);
+            self.tell(open);
         }
-        Ok(fallback)
+        Some(said)
     }
 }

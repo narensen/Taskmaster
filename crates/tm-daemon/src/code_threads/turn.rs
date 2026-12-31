@@ -76,6 +76,7 @@ impl Threads {
             t.done = false;
             t.unread = false;
             t.later = None;
+            t.sleeps = None;
             t.changed = rfc3339_now();
         });
         gear.fresh = true;

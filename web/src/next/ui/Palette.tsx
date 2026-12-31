@@ -2,7 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 
 import { Bell, CalendarClock, History, Code2, Layers, MessageSquareText, Plus, Search, Send, Settings, SunMoon } from "lucide-react";
 import { api, type SaidHit } from "../../api";
 import { code as coding } from "../code/codeApi";
-import { codeStore, useCode } from "../code/codeStore";
+import { codeStore, deedsHere, useCode } from "../code/codeStore";
 import { isMac } from "../../desktop";
 import { Grow } from "../motion/move";
 import { store, useStore } from "../store/clientStore";
@@ -183,10 +183,15 @@ function PaletteDialog({
       },
     ];
 
-    const all = [...botItems, ...navItems];
+    const deeds = deedsHere().map<PaletteItem>((d, i) => ({ id: `deed:${d.id}`, label: d.label, hint: d.hint, keywords: `${d.label} thread`.toLowerCase(), heads: i === 0 ? "In this thread" : undefined, icon: <Code2 size={15} strokeWidth={1.7} aria-hidden />,
+      // After the palette is gone, so that what opens can take the focus.
+      run: () => { onClose(); requestAnimationFrame(d.run); } }));
+    const all = [...botItems, ...navItems, ...deeds];
     const q = query.trim().toLowerCase();
     if (!q) return all;
     const places = all.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q));
+    const deed = places.find((i) => i.id.startsWith("deed:"));
+    if (deed) places[places.indexOf(deed)] = { ...deed, heads: "In this thread" };
 
     const toThread = (id: string) => () => { onClose(); go(`/code/${encodeURIComponent(id)}`); };
     const named = threads.filter((t) => t.title.toLowerCase().includes(q)).slice(0, 6);

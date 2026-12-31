@@ -359,8 +359,8 @@ impl Threads {
         let now = rfc3339_now();
         let title: String = format!("{} (2)", old.title.trim_end_matches(" (2)")).chars().take(120).collect();
         let thread = Thread {
-            id: new.clone(), title, session, turns: turn, state: State::Idle, queue: Vec::new(), pinned: false, done: false, unread: false,
-            parent: None, taken: 0, waits: Vec::new(), context: None, later: None, made: now.clone(), changed: now, rev: 0,
+            id: new.clone(), title, session, sleeps: None, turns: turn, state: State::Idle, queue: Vec::new(), pinned: false, done: false, unread: false,
+            parent: None, taken: 0, waits: Vec::new(), context: None, later: None, pr_mark: None, made: now.clone(), changed: now, rev: 0,
             cuts: old.cuts.iter().copied().filter(|c| c.1 <= turn).collect(), ..old.clone()
         };
         let open = Arc::new(Open::new(dir, thread, Arc::clone(&self.admin)));
@@ -421,6 +421,35 @@ impl Threads {
                 false => Said { text: "The limit is over. Go on where you stopped.".into(), by: Some(tools::TASKMASTER.into()), ..Default::default() },
             };
             let _ = me.say(&thread.id, said, false);
+        });
+    }
+}
+
+impl Threads {
+    /// Bring a thread back at the time the person chose. One look at the clock a minute for each that sleeps.
+    pub(super) fn wake_later(self: &Arc<Self>, open: Arc<Open>) {
+        let Ok(hand) = tokio::runtime::Handle::try_current() else { return };
+        let Some(at) = open.view().sleeps else { return };
+        let me = Arc::downgrade(self);
+        hand.spawn(async move {
+            loop {
+                let left = at.saturating_sub(now_unix());
+                if left == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(left.min(60))).await;
+            }
+            let Some(me) = me.upgrade() else { return };
+            let woke = open.edit(|t| {
+                (t.sleeps == Some(at)).then(|| {
+                    t.sleeps = None;
+                    t.unread = true;
+                    t.changed = crate::time::rfc3339_now();
+                })
+            });
+            if woke.is_some() {
+                me.tell(&open);
+            }
         });
     }
 }

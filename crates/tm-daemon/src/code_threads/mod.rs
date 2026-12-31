@@ -38,7 +38,7 @@ mod work_tests;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
@@ -103,6 +103,12 @@ pub struct Said {
 pub struct Thread {
     pub id: String,
     pub title: String,
+    /// The person chose the name, and nothing else changes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
+    /// Out of the way until then, in seconds since 1970. A question or a failure brings it back at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeps: Option<u64>,
     /// The project as the person knows it.
     pub project: PathBuf,
     /// Where the agent works: the project, or a folder with a branch of its own.
@@ -143,6 +149,9 @@ pub struct Thread {
     pub tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<String>,
+    /// How that stood when it was last asked for: open, going, ok, bad, merged or closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_mark: Option<String>,
     pub made: String,
     pub changed: String,
     /// Files somebody else changed while the agent worked. They are not the thread's to put back or to commit.
@@ -232,6 +241,12 @@ pub struct Change {
     pub pinned: Option<bool>,
     pub done: Option<bool>,
     pub unread: Option<bool>,
+    #[serde(deserialize_with = "given_time")]
+    pub sleeps: Option<Option<u64>>,
+}
+
+fn given_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(d).map(Some)
 }
 
 /// Tells `"model": null` (go back to the engine's own choice) from no `model` at all.
@@ -300,6 +315,8 @@ pub struct Open {
     ship: Mutex<Option<ship::ShipSlot>>,
     /// What the thread's own agent shows to use Taskmaster's tools.
     pass: String,
+    /// Commands of the project that run in its terminals now.
+    runs: AtomicUsize,
     admin: Arc<Admin>,
     waiting: Mutex<Waiting>,
 }
@@ -330,6 +347,8 @@ pub struct Threads {
     pulls: pull::PullStore,
     /// Tell the agent where to look first. Off only to measure what it is worth.
     hints: bool,
+    /// Ask the engine for a name when the first words are too many. Off where every call of the engine is counted.
+    names: bool,
 }
 
 impl Open {
@@ -339,7 +358,11 @@ impl Open {
 
     fn edit<T>(&self, change: impl FnOnce(&mut Thread) -> T) -> T {
         let mut meta = self.meta.lock().unwrap();
+        let was = meta.state;
         let out = change(&mut meta);
+        if meta.state != was && matches!(meta.state, State::Asking | State::Failed) {
+            meta.sleeps = None;
+        }
         meta.rev += 1;
         if let Err(err) = save(&self.dir.join("thread.json"), &*meta) {
             eprintln!("taskmaster: thread {} could not be saved: {err:#}", meta.id);
@@ -459,6 +482,10 @@ impl Open {
         }
         if let Some(doing) = &*self.doing.lock().unwrap() {
             view["doing"] = json!(doing);
+        }
+        let runs = self.runs.load(Ordering::Acquire);
+        if runs > 0 {
+            view["runs"] = json!(runs);
         }
         if let Some(slot) = &*self.ship.lock().unwrap() {
             view["ship"] = json!(slot.progress);
@@ -580,7 +607,7 @@ impl Threads {
         let projects = std::fs::read(root.join("projects.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let allowed = Mutex::new(live::Allowed::read(&root.join(live::ALLOWED)));
         let outside = Arc::new(Mutex::new(live::Allowed::read(&root.join(live::OUTSIDE))));
-        let me = Arc::new(Self { allowed, outside, catalogs: Default::default(), root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), door: Default::default(), admin, pulls: pull::PullStore::default(), hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
+        let me = Arc::new(Self { allowed, outside, catalogs: Default::default(), root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), door: Default::default(), admin, pulls: pull::PullStore::default(), hints: std::env::var_os("TM_CODE_NO_HINTS").is_none(), names: std::env::var_os("TM_CODE_NO_NAMES").is_none() });
         me.follow_admin();
         if me.open.lock().unwrap().values().any(|t| t.view().pull_watch.on) {
             me.ensure_pull_watcher();
@@ -588,6 +615,8 @@ impl Threads {
         let waiting: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| !t.view().waits.is_empty()).cloned().collect();
         let later: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| t.view().later.is_some()).cloned().collect();
         later.into_iter().for_each(|open| me.wait_for(open));
+        let asleep: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| t.view().sleeps.is_some()).cloned().collect();
+        asleep.into_iter().for_each(|open| me.wake_later(open));
         // One after the other: each reads a repository.
         if !torn.is_empty() || !waiting.is_empty() {
             let me = Arc::clone(&me);
@@ -620,6 +649,17 @@ impl Threads {
         let view = thread.shown();
         let _ = self.list.send(json!({ "thread": view }).to_string().into());
         let _ = thread.frames.send(json!({ "thread": view }).to_string().into());
+    }
+
+    /// A command of the project began or ended in a terminal of the thread, which its line in the list shows.
+    pub fn running(&self, id: &str, began: bool) {
+        let Some(open) = self.get(id) else { return };
+        if began {
+            open.runs.fetch_add(1, Ordering::AcqRel);
+        } else {
+            open.runs.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.tell(&open);
     }
 
     /// Folders the person works in: those they added and those that have threads.
@@ -680,10 +720,10 @@ impl Threads {
         };
         let now = rfc3339_now();
         let thread = Thread {
-            id: id.clone(), title, project, cwd, branch, base,
+            id: id.clone(), title, named: false, sleeps: None, project, cwd, branch, base,
             engine: tm_harness::canonical_name(&new.engine).to_string(), model: new.model, effort: new.effort, mode: new.mode,
             state: State::Idle, turns: 0, queue: Vec::new(), session: None, pinned: false, done: false, unread: false,
-            added: 0, removed: 0, tokens: 0, pr, made: now.clone(), changed: now, theirs: Vec::new(), parent: new.parent, taken: 0, waits: Vec::new(), context: None, cuts: Vec::new(), later: None, pull_watch: pull::PullWatch::default(), began: None, rev: 0,
+            added: 0, removed: 0, tokens: 0, pr, pr_mark: None, made: now.clone(), changed: now, theirs: Vec::new(), parent: new.parent, taken: 0, waits: Vec::new(), context: None, cuts: Vec::new(), later: None, pull_watch: pull::PullWatch::default(), began: None, rev: 0,
         };
         let open = Arc::new(Open::new(dir, thread, Arc::clone(&self.admin)));
         open.edit(|_| ());
@@ -694,7 +734,7 @@ impl Threads {
         Ok(open)
     }
 
-    pub fn change(&self, id: &str, change: Change) -> anyhow::Result<Arc<Open>> {
+    pub fn change(self: &Arc<Self>, id: &str, change: Change) -> anyhow::Result<Arc<Open>> {
         let open = self.get(id).context("there is no such thread")?;
         if let Some(engine) = &change.engine {
             (self.harness)(engine)?;
@@ -705,6 +745,7 @@ impl Threads {
         open.edit(|t| {
             if let Some(title) = change.title.filter(|t| !t.trim().is_empty()) {
                 t.title = title.trim().chars().take(120).collect();
+                t.named = true;
             }
             if let Some(engine) = change.engine {
                 let engine = tm_harness::canonical_name(&engine).to_string();
@@ -726,7 +767,14 @@ impl Threads {
             t.pinned = change.pinned.unwrap_or(t.pinned);
             t.done = change.done.unwrap_or(t.done);
             t.unread = change.unread.unwrap_or(t.unread);
+            t.sleeps = change.sleeps.unwrap_or(t.sleeps);
+            if t.done {
+                t.sleeps = None;
+            }
         });
+        if change.sleeps.flatten().is_some() {
+            self.wake_later(Arc::clone(&open));
+        }
         self.tell(&open);
         Ok(open)
     }
@@ -909,6 +957,20 @@ impl Threads {
         Ok(said)
     }
 
+    /// Put a waiting message somewhere else in the queue. `was` is what stood there on the screen: the queue may have moved on.
+    pub fn arrange(&self, id: &str, at: usize, to: usize, was: &str) -> anyhow::Result<()> {
+        let open = self.get(id).context("there is no such thread")?;
+        open.edit(|t| {
+            t.queue.get(at).filter(|q| q.text == was)?;
+            let said = t.queue.remove(at);
+            t.queue.insert(to.min(t.queue.len()), said);
+            Some(())
+        })
+        .context("it was already sent")?;
+        self.tell(&open);
+        Ok(())
+    }
+
     /// Search what was said in every thread. Reads the logs from disk, newest thread first, and stops at `limit`.
     pub fn search(&self, words: &str, limit: usize) -> Vec<Value> {
         let words = words.trim().to_lowercase();
@@ -965,6 +1027,7 @@ impl Open {
             doing: Mutex::default(),
             ship: Mutex::default(),
             pass: random_hex(24).unwrap_or_default(),
+            runs: AtomicUsize::new(0),
             admin,
             waiting: Mutex::default(),
         }

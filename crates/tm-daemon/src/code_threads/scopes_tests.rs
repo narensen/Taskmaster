@@ -60,6 +60,9 @@ fn init_bare(dir: &Path) {
 
 fn make_thread(id: &str, project: &Path, cwd: &Path, branch: Option<&str>, base: Option<&str>, turns: usize) -> Thread {
     Thread {
+        named: false,
+        sleeps: None,
+        pr_mark: None,
         id: id.into(),
         title: "Test thread".into(),
         project: project.to_path_buf(),

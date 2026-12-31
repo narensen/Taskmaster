@@ -54,7 +54,7 @@ const ToolRow = memo(function ToolRow({ threadId, cwd, entry, live }: { threadId
       <button type="button" className="tm-code-step-head" onClick={toggle} disabled={!holds} aria-expanded={holds ? open : undefined}>
         <Icon size={14} strokeWidth={1.8} aria-hidden />
         <span className="tm-code-step-verb">{entry.refused ? "Not allowed" : running && kind === "run" ? "Running" : running ? verb.replace(/^Used /, "Using ") : verb}</span>
-        <span className="tm-code-step-what tm-mono">{what.split("\n")[0]}</span>
+        <span className="tm-code-step-what tm-mono" data-file={(kind === "edit" || kind === "read") && what ? what : undefined}>{what.split("\n")[0]}</span>
         {stats && <Count {...stats} />}
         {failed && !entry.refused && <span className="tm-code-step-bad">Did not work</span>}
         {holds && <ChevronRight size={13} className="tm-code-turnable" aria-hidden />}
@@ -226,7 +226,7 @@ const Files = memo(function Files({ files, onOpen }: { files: Touched[]; onOpen:
         {files.length} {files.length === 1 ? "file" : "files"} changed <Count added={added} removed={removed} />
       </button>
       {files.slice(0, 5).map((f) => (
-        <button key={f.path} type="button" className="tm-code-file" title={f.path} onClick={() => onOpen(f.path)}>
+        <button key={f.path} type="button" className="tm-code-file" title={f.path} data-file={f.path} onClick={() => onOpen(f.path)}>
           <span className="tm-mono">{fileName(f.path)}</span><Count added={f.added} removed={f.removed} />
         </button>
       ))}
@@ -300,7 +300,7 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
       )}
       {places?.places && (
         <p className="tm-code-places" title="Found with .flow, Taskmaster’s own code search, before the agent began">
-          <Target size={13} strokeWidth={1.9} aria-hidden /> Pointed at {places.places.slice(0, 3).map((p, i) => <span key={p.path}><code className="tm-mono" title={p.path}>{fileName(p.path)}</code>{i < Math.min(places.places!.length, 3) - 1 && ","}</span>)}{places.places.length > 3 && ` and ${places.places.length - 3} more`}
+          <Target size={13} strokeWidth={1.9} aria-hidden /> Pointed at {places.places.slice(0, 3).map((p, i) => <span key={p.path}><code className="tm-mono" title={p.path} data-file={p.path}>{fileName(p.path)}</code>{i < Math.min(places.places!.length, 3) - 1 && ","}</span>)}{places.places.length > 3 && ` and ${places.places.length - 3} more`}
         </p>
       )}
       {pieces.map((piece, i) => piece[0]!.kind === "person" ? <Between key={piece[0]!.n} entry={piece[0]!} />

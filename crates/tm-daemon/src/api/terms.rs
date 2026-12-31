@@ -684,6 +684,17 @@ impl Terminals {
         });
     }
 
+    /// Wait until a command is over, or its terminal is gone.
+    pub(crate) async fn over(&self, id: &str) {
+        let Some(term) = self.open.lock().unwrap().get(id).cloned() else { return };
+        let mut changed = term.changed.subscribe();
+        while term.output.lock().unwrap().exit.is_none() {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// The shells and commands of a coding thread, oldest first.
     pub(crate) fn of_thread(&self, id: &str) -> Vec<Value> {
         let me = format!("thread/{id}");

@@ -181,6 +181,12 @@ class CodeStore {
   }
 }
 
+/** What can be done in the open thread, for the palette. The thread's room says so while it is there. */
+export interface Deed { id: string; label: string; hint: string; run: () => void }
+let deeds: () => Deed[] = () => [];
+export const offerDeeds = (now: () => Deed[]) => { deeds = now; return () => { if (deeds === now) deeds = () => []; }; };
+export const deedsHere = () => deeds();
+
 export const codeStore = new CodeStore();
 if (typeof document !== "undefined") {
   // Frames stop with the page, and the last one asked for may never come.

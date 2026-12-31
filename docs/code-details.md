@@ -55,30 +55,34 @@ Everything the person allows can be done, and nothing they did not see.
 - [ ] A step says what it did in words: "Read 3 files", "Edited basket.rs +4 −1", "Ran npm test · failed". Never a raw tool name when we know better.
 - [ ] A command shows its output as it comes, and can be opened, copied and wrapped.
 - [ ] "Working" says since when, and what runs now. A background command (dev server, watch) stays visible with its own Stop after the turn.
-- [ ] The scroll follows only when one is at the end; a button with the count of new steps brings one back. Reading further up never jumps.
+- [x] The scroll follows only when one is at the end; a button with the count of new steps brings one back. Reading further up never jumps.
 - [ ] Opening a thread puts one where one left it, with a line at what is new.
 - [ ] The to-do list of the agent stays in sight, folded to the current step.
 - [ ] Sending shows the message at once, before the service answers. A message that could not be sent stays in the box.
 
 ## The message box (stage 4)
 
-- [ ] Typing anywhere goes into the box. Focus is there when a thread opens. A draft survives closing the app, per thread, with its files.
-- [ ] Paste a picture and see it; click to enlarge. Long text becomes a file, Ctrl+Shift+V pastes it as text.
+- [x] Typing anywhere goes into the box. Focus is there when a thread opens. A draft survives closing the app, per thread, with its files.
+- [x] Paste a picture and see it; click to enlarge. Long text becomes a file, Ctrl+Shift+V pastes it as text.
 - [ ] A folder or file dragged in becomes its path when it is in the project.
-- [ ] ↑ in an empty box brings the last messages. Alt+↑ edits what waits.
+- [x] ↑ in an empty box brings what waits back into the box, or the last messages. What waits can change places.
 - [ ] `/` lists the engine's own commands with their hint, `$` its skills. The best match is chosen while one types; Tab and Enter take it.
-- [ ] A key or password that is pasted is noticed before it is sent.
+- [x] A key or password that is pasted is noticed before it is sent.
 - [ ] The model picker: search, favourites, effort in one place, and it says what a change costs (a new session hears a summary).
-- [ ] A disabled button says why.
+- [x] A disabled button says why.
+
+- [x] Marked words in the conversation go into the box as a quote.
+- [x] Ctrl+S sets a draft aside and brings it back.
+- [x] `#` names an open pull request of the project.
 
 ## The list (stage 4)
 
 - [ ] What needs the person stands out from what works and what is done, also without colour.
-- [ ] Put away has Undo. Several at once by dragging over the checks.
-- [ ] Snooze until later, tomorrow or a time; a question or an error wakes it.
-- [ ] A dot for a running terminal, a mark for the pull request and its checks.
+- [x] Put away has Undo. Several at once by dragging over the checks.
+- [x] Put off for an hour, until the evening, the morning or Monday; a question or an error wakes it.
+- [x] A dot for a running terminal, a mark for the pull request and its checks.
 - [ ] Hover shows branch, engine, last words. Ctrl held shows 1–9.
-- [ ] Threads name themselves after the work, not after the first words, and the person's own name is never replaced.
+- [x] Threads name themselves after the work, not after the first words, and the person's own name is never replaced.
 
 ## Changes, git, terminal (stage 3)
 
@@ -86,9 +90,11 @@ Everything the person allows can be done, and nothing they did not see.
 - [ ] A comment on lines is a card one can edit and take back; all go with the next message.
 - [ ] Preparing a branch shows its steps and log, with "work in the project instead" when it takes long.
 - [x] Commit, push and pull request show the step and the hook's words. A failure offers "let the agent fix it" with the log.
-- [ ] Every path in the app can be copied, opened in the editor at its line, and shown in the folder.
+- [x] Every path in the app can be copied, opened in the editor at its line, and shown in the folder.
 - [x] A link in a terminal opens; a stack trace line opens the file.
 - [x] Reloading the app loses no terminal.
+
+- [x] Something on the page in the preview is pointed at and goes along with where it stands, its styles, and its file when the framework says so.
 
 ## Everywhere
 

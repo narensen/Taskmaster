@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { Fragment, memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Bot, Brain, ChevronRight, CircleSlash, FileText, GitBranch, GitCommitHorizontal, GitPullRequestArrow, Globe, MessageCircleQuestion, PencilLine, RotateCcw, Search, Sparkle, Split, SquareTerminal, Target, Undo2, Wrench, X } from "lucide-react";
 import { providerName } from "../../providers/logos";
 import { formatElapsed, formatPosted } from "../store/humanize";
@@ -159,11 +159,11 @@ function Steps({ thread, entries, under, live }: { thread: CodeThread; entries: 
 }
 
 /** All of them, and how many cost next to nothing because the provider had read them before. */
-function tokenWords(t: Entry["tokens"]): string | null {
+function tokenWords(t: Entry["tokens"]): ReactNode {
   const all = t ? t.input + t.output + t.cached : 0;
   if (!t || !all) return null;
   const known = Math.round((t.cached / all) * 100);
-  return `${shortCount(all)} tokens${known >= 10 ? `, ${known}% from cache` : ""}`;
+  return <>{shortCount(all)} tokens{known >= 10 && <span className="tm-code-less">, {known}% from cache</span>}</>;
 }
 
 /** One clock, only while this thread works. */
@@ -326,7 +326,7 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
       {end && (
         <footer className="tm-code-foot tm-tabular">
           {answer.length > 0 && <Copy text={() => answer.map((e) => e.text ?? "").join("\n\n")} what="the answer" />}
-          <span title={new Date(end.at).toLocaleString()}>{[formatPosted(Date.parse(end.at)), formatElapsed(secs), tokenWords(end.tokens), used ?? (person?.engine && person.engine !== thread.engine ? providerName(person.engine) : null)].filter(Boolean).join(" · ")}</span>
+          <span title={new Date(end.at).toLocaleString()}>{[formatPosted(Date.parse(end.at)), formatElapsed(secs), tokenWords(end.tokens), used ?? (person?.engine && person.engine !== thread.engine ? providerName(person.engine) : null)].filter(Boolean).map((part, i) => <Fragment key={i}>{i > 0 && " · "}{part}</Fragment>)}</span>
           {last && person?.mode === "plan" && !went && answer.length > 0 && <button type="button" className="tm-btn-accent" onClick={does.build} data-testid="code-build"><Sparkle size={13} aria-hidden /> Build it</button>}
           <button type="button" className="tm-btn-text tm-code-back" onClick={(e) => does.back(turn.turn, e.currentTarget)} data-testid="code-back"><RotateCcw size={12} aria-hidden /> Go back to before this</button>
           <button type="button" className="tm-btn-text tm-code-back" data-tip="Go on from here in a second thread. This one stays as it is." onClick={() => does.split(turn.turn)} data-testid="code-split"><Split size={12} aria-hidden /> Split off</button>

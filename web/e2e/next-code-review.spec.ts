@@ -112,7 +112,7 @@ test("a branch from another one, and commit and push in one go with the hook's w
   try {
     await page.getByTestId("code-place").click();
     await page.getByTestId("code-from").click();
-    await page.getByTestId("code-branches").getByRole("option", { name: /older/ }).click();
+    await page.getByTestId("code-branches").getByRole("option", { name: /^older/ }).click();
     await expect(page.getByTestId("code-from")).toHaveText("older");
     await page.getByTestId("code-place").click();
     await start(page, "write one.txt bad words\nDone.", true);

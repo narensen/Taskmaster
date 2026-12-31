@@ -831,7 +831,7 @@ pub(super) fn prepare_commit(thread: &Thread, commit: &Commit) -> anyhow::Result
         paths.into_iter().filter(|p| dirty.contains(p)).collect()
     };
     // New words alone are enough to amend, and a merge may have nothing left but itself.
-    if to_stage.is_empty() && !merging && !(commit.amend && !said.is_empty()) {
+    if to_stage.is_empty() && !merging && (!commit.amend || said.is_empty()) {
         return Ok(None);
     }
     let mut args: Vec<String> = ["--literal-pathspecs", "commit"].map(str::to_string).to_vec();

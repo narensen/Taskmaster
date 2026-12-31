@@ -71,6 +71,8 @@
 .tm-code-tab:hover { background: var(--surface-hover); }
 .tm-code-tab[aria-pressed="true"] { background: var(--room-tint-strong); color: var(--ink); }
 :root[data-own-window] .tm-code-room:not([data-side]) .tm-code-head, :root[data-own-window] .tm-code-side-head { padding-right: var(--win-w); }
+/* Beside a panel there is less room. What goes is what the sign says already. */
+@container (max-width: 560px) { .tm-code-bar .tm-code-pick svg { display: none; } .tm-code-word, .tm-code-foot .tm-code-less { display: none; } .tm-code-send { margin-left: auto; } }
 @container (max-width: 560px) { .tm-code-tab > span:not(.tm-code-count) { display: none; } }
 
 .tm-code-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; outline: none; }

@@ -380,7 +380,7 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
           )}
           <span className="tm-code-gap" />
           {meter}
-          {busy && onStop && <button type="button" className="tm-btn-subtle" onClick={onStop} data-testid="code-stop"><Square size={12} strokeWidth={2} aria-hidden /> Stop</button>}
+          {busy && onStop && <button type="button" className="tm-btn-subtle" onClick={onStop} aria-label="Stop" data-testid="code-stop"><Square size={12} strokeWidth={2} aria-hidden /> <span className="tm-code-word">Stop</span></button>}
           {busy && can && (steers
             ? <button type="button" className="tm-btn-subtle" onClick={() => void send(false)} data-tip="It reads this when it is done" data-keys="Ctrl Enter" data-testid="code-after">After this</button>
             : !asking && <button type="button" className="tm-btn-subtle" onClick={() => void send(true)} data-tip="Stop what it does and read this first" data-keys="Ctrl Enter" data-testid="code-now">Send now</button>)}

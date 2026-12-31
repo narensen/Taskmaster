@@ -1,10 +1,11 @@
-import { useState, type FormEvent } from "react";
+import { lazy, Suspense, useState, type FormEvent } from "react";
 import { Check } from "lucide-react";
 import type { BotCard, ComputerSession, ComputerSessionSummary } from "../../api";
 import { store, useStore } from "../store/clientStore";
 import { formatLimitReset } from "../store/humanize";
 import { go } from "../store/router";
-import { AdminAskById } from "./AdminCard";
+
+const AdminAskById = lazy(() => import("./AdminCard").then((m) => ({ default: m.AdminAskById })));
 
 function handoffChoices(handoff: NonNullable<ComputerSession["handoff"]>): string[] {
   if (handoff.category === "secret") return [];
@@ -45,7 +46,7 @@ export function HandoffAsk({
     void submit();
   };
 
-  if (card) return <AdminAskById id={card} busy={busy} onEnded={() => void submit("Go on")} />;
+  if (card) return <Suspense fallback={null}><AdminAskById id={card} busy={busy} onEnded={() => void submit("Go on")} /></Suspense>;
   return (
     <form className="tm-ask" onSubmit={onSubmit} data-testid={`handoff-ask-${sessionId}`}>
       <div className="tm-ask-title">{handoff.reason || "Waiting for your input"}</div>

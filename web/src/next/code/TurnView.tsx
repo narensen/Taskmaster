@@ -189,7 +189,7 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
       )}
       {places?.places && (
         <p className="tm-code-places" title="Found with .flow, Taskmaster’s own code search, before the agent began">
-          <Target size={13} strokeWidth={1.9} aria-hidden /> Pointed at {places.places.slice(0, 3).map((p, i) => <span key={p.path}>{i > 0 && ", "}<code className="tm-mono" title={p.path}>{fileName(p.path)}</code></span>)}{places.places.length > 3 && ` and ${places.places.length - 3} more`}
+          <Target size={13} strokeWidth={1.9} aria-hidden /> Pointed at {places.places.slice(0, 3).map((p, i) => <span key={p.path}><code className="tm-mono" title={p.path}>{fileName(p.path)}</code>{i < Math.min(places.places!.length, 3) - 1 && ","}</span>)}{places.places.length > 3 && ` and ${places.places.length - 3} more`}
         </p>
       )}
       {fold ? (

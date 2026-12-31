@@ -19682,8 +19682,13 @@ async fn slice3_workflow_restart_mid_child_approval_schedule_concurrency_and_ver
     drop(server1);
     hold.store(false, Ordering::SeqCst);
     release.notify_waiters();
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     let recs = Records::files(&tmp.0);
+    // The old service still writes how its run ended. What the new one finds is put down after that.
+    let began = std::time::Instant::now();
+    while recs.status(&child_run_id).ok().flatten().is_none() && began.elapsed().as_secs() < 10 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     recs.save_events(
         &child_run_id,
         &[
@@ -19710,7 +19715,7 @@ async fn slice3_workflow_restart_mid_child_approval_schedule_concurrency_and_ver
 
     let (server2, addr2, tok2) = start_server(&tmp.0, hold.clone(), release.clone()).await;
     let mut resumed_ok = false;
-    for _ in 0..200 {
+    for _ in 0..100 {
         if let Some(ex) = crate::workflows::get_execution(&tmp.0, &exec_child_id)
             && ex.status == "ok"
         {

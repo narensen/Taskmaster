@@ -63,6 +63,7 @@
 .tm-code-head-words { flex: 1; min-width: 0; }
 .tm-code-head h2 { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-display); font-size: 16px; font-weight: 620; line-height: 1.3; letter-spacing: -0.01em; }
 .tm-code-head p { display: flex; align-items: center; gap: 5px; margin: 0; font-size: var(--text-xs); line-height: 1.35; color: var(--muted); white-space: nowrap; overflow: hidden; }
+.tm-code-head p .tm-btn-text { min-height: 0; padding: 0; margin-right: 6px; font-size: inherit; line-height: inherit; }
 .tm-code-head p span + span { margin-left: 8px; }
 .tm-code-head p .tm-mono { overflow: hidden; text-overflow: ellipsis; }
 .tm-code-head-do { display: flex; align-items: center; gap: 4px; }
@@ -91,6 +92,7 @@
 .tm-code-said p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; max-height: 40vh; overflow-y: auto; }
 .tm-code-said-files { display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 6px; font-size: var(--text-xs); color: var(--ink-secondary); }
 .tm-code-places { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 0 0 10px; font-size: var(--text-xs); color: var(--muted); }
+.tm-code-places span { margin-left: -1px; }
 .tm-code-places svg { color: var(--bot-accent-ink); }
 .tm-code-places code { color: var(--ink-secondary); }
 .tm-code-turn .tm-md { max-width: 72ch; }
@@ -181,6 +183,7 @@ button.tm-select.tm-code-pick:hover { background: var(--surface-hover); }
 /* Helpers: threads an agent asked for */
 .tm-code-row[data-under] > button:first-child { padding-left: 24px; }
 .tm-code-row[data-under]::before { content: ""; position: absolute; left: 14px; top: -3px; height: 21px; width: 9px; border: solid var(--code-line); border-width: 0 0 1.5px 1.5px; border-bottom-left-radius: 8px; pointer-events: none; }
+.tm-code-row[data-under] + .tm-code-row[data-under]::before { top: -30px; height: 48px; }
 .tm-code-helpers { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 12px; }
 .tm-code-helper { position: relative; display: flex; align-items: center; max-width: 560px; border-radius: 14px; background: var(--surface-subtle); animation: tm-code-in 320ms var(--glide); }
 .tm-code-helper > button:first-child { flex: 1; min-width: 0; display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; column-gap: 10px; align-items: center; padding: 9px 12px; border: 0; border-radius: inherit; background: none; text-align: left; cursor: pointer; }

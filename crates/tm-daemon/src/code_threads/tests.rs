@@ -47,6 +47,14 @@ impl Script {
                         tx.send(HarnessEvent::Text { text: format!("w{n} ") }).await?;
                     }
                 }
+                // Somebody else's hand, not the agent's.
+                "person" => {
+                    let (file, text) = rest.split_once(' ').unwrap();
+                    std::fs::write(cwd.join(file), text)?;
+                }
+                "wait" => while !cwd.join(rest).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                },
                 "hang" => std::future::pending::<()>().await,
                 "limit" => anyhow::bail!("You've hit your usage limit. Your limit resets at 5pm."),
                 _ => {}
@@ -163,7 +171,7 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 async fn rest(open: &Open) {
-    until("the thread to rest", || !open.driving.load(Ordering::Acquire)).await;
+    until("the thread to rest", || !open.gear.lock().unwrap().busy).await;
 }
 
 fn kinds(open: &Open) -> Vec<String> {
@@ -408,7 +416,7 @@ async fn many_threads_and_a_flood_of_words_arrive_whole() {
     println!("240,000 words to 12 screens in {:?}, {resynced} screens caught up", began.elapsed());
     for open in &all {
         rest(open).await;
-        assert_eq!(read_log(&open.dir.join("log.jsonl")).iter().find(|e| e["kind"] == "text").unwrap()["text"].as_str().unwrap().len(), whole.len());
+        assert_eq!(read_log(&open.dir.join("log.jsonl")).0.iter().find(|e| e["kind"] == "text").unwrap()["text"].as_str().unwrap().len(), whole.len());
     }
 }
 
@@ -424,6 +432,7 @@ fn the_right_file_is_found_and_a_changed_one_is_read_again() {
     std::fs::write(shop.join("src/mail.rs"), "pub fn refund_customer() {}\n").unwrap();
     std::fs::remove_file(shop.join("src/basket.rs")).unwrap();
     assert_eq!(finder.locate(&shop, "refund_customer", 3)[0].path, "src/mail.rs");
+    finder.look_again(&shop);
     assert!(finder.mention(&shop, "total_price", 5).is_empty());
     assert!(!shop.join(".flow").exists(), "nothing is written into the project");
     assert_eq!(find::terms("Why does the parser fail when total_price is called by Basket::sum in src/a.rs?").split(' ').take(3).collect::<Vec<_>>(), ["total_price", "Basket::sum", "src/a.rs"]);
@@ -461,4 +470,122 @@ async fn a_thread_nobody_looks_at_calls_the_person_over() {
     rest(&open).await;
     assert_eq!(notes(id).await.len(), 3);
     drop(watching);
+}
+
+#[tokio::test]
+async fn two_threads_in_one_folder_go_one_after_the_other() {
+    let desk = desk();
+    let first = desk.start(desk.about("write one.txt 1\nwait go")).await;
+    until("the first to work", || desk.file("one.txt") == "1").await;
+    let second = desk.start(desk.about("write two.txt 2")).await;
+    until("the second to say what it waits for", || second.shown()["behind"].is_string()).await;
+    assert_eq!(second.view().queue.len(), 1, "it can still be taken back");
+    assert!(desk.file("two.txt").is_empty());
+    let busy = desk.threads.restore(&second.view().id, 1, false).unwrap_err().to_string();
+    assert!(busy.contains("is working in this folder"), "{busy}");
+
+    // Reading goes on beside it.
+    let reader = desk.start(New { mode: Mode::Plan, ..desk.about("say hello") }).await;
+    rest(&reader).await;
+    assert_eq!(reader.view().state, State::Idle);
+
+    // Stop takes it out of the line and keeps the message.
+    desk.threads.stop(&second.view().id).unwrap();
+    rest(&second).await;
+    assert_eq!((second.view().state, second.view().queue.len()), (State::Stopped, 1));
+    assert!(second.shown()["behind"].is_null());
+    desk.say(&second, "write three.txt 3", false);
+
+    std::fs::write(desk.dir.join("shop/go"), "").unwrap();
+    rest(&first).await;
+    rest(&second).await;
+    assert_eq!((desk.file("two.txt"), desk.file("three.txt")), ("2".into(), "3".into()));
+    let files = |open: &Open| -> Vec<String> { open.log().entries.iter().filter(|e| e["kind"] == "end").flat_map(|e| e["files"].as_array().unwrap().clone()).filter(|f| f["theirs"].is_null()).map(|f| f["path"].as_str().unwrap().to_string()).collect() };
+    assert_eq!(files(&first), ["one.txt"]);
+    assert_eq!(files(&second), ["two.txt", "three.txt"]);
+}
+
+#[tokio::test]
+async fn what_the_person_changes_while_the_agent_works_is_not_the_agents() {
+    let desk = desk();
+    let open = desk.start(desk.about("write mine.txt agent\nperson notes.txt person\nperson a.txt person")).await;
+    rest(&open).await;
+    let mut theirs = open.view().theirs;
+    theirs.sort();
+    assert_eq!(theirs, ["a.txt", "notes.txt"]);
+    // Once the agent edits it too, it is part of the work.
+    desk.say(&open, "write a.txt agent", false);
+    rest(&open).await;
+    assert_eq!(open.view().theirs, ["notes.txt"]);
+}
+
+#[tokio::test]
+async fn a_turn_cut_off_by_a_crash_can_be_seen_and_taken_back() {
+    let desk = desk();
+    let open = desk.start(desk.about("write a.txt half done\nrun make\nhang")).await;
+    let id = open.view().id;
+    until("the change", || desk.file("a.txt") == "half done" && open.log().entries.iter().any(|e| e["name"] == "shell")).await;
+    open.write(json!({ "kind": "tool", "id": "last", "name": "shell", "input": { "command": "sleep 99" } }));
+    // A new service on the same folder, while the old one never said goodbye.
+    let again = threads_of(&desk.dir, &desk.script);
+    let open = again.get(&id).unwrap();
+    rest(&open).await;
+    assert_eq!(open.view().state, State::Stopped);
+    let log = open.log().entries.clone();
+    assert_eq!(log.last().unwrap()["files"][0]["path"], "a.txt");
+    assert!(log.iter().filter(|e| e["kind"] == "tool").all(|e| e["ok"].is_boolean()), "no step runs for ever");
+    assert_eq!(again.restore(&id, 1, false).unwrap(), Vec::<String>::new());
+    assert_eq!(desk.file("a.txt"), "one\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_sent_as_a_turn_ends_is_never_left_behind() {
+    let desk = desk();
+    let open = desk.start(New { mode: Mode::Plan, ..desk.about("say 0") }).await;
+    for n in 1..40 {
+        let end = if n % 3 == 0 { "limit" } else { "say x" };
+        desk.say(&open, end, false);
+        tokio::time::sleep(Duration::from_micros(150 * (n % 9))).await;
+        if n % 4 == 0 {
+            let _ = desk.threads.stop(&open.view().id);
+        }
+        // The person sees the end of a turn and writes at once.
+        until("an end", || !matches!(open.view().state, State::Working | State::Asking)).await;
+        desk.say(&open, &format!("say last {n}"), false);
+        rest(&open).await;
+        let view = open.view();
+        assert!(view.queue.is_empty() || view.state == State::Failed, "{n}: {:?} {:?}", view.state, view.queue);
+        if view.state == State::Failed {
+            desk.say(&open, "say on", false);
+            rest(&open).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_thread_reads_only_the_files_given_to_it() {
+    let desk = desk();
+    let mine = desk.threads.attach("mine.txt", b"x").unwrap();
+    let other = desk.threads.attach("other.txt", b"x").unwrap();
+    let open = desk.threads.make(desk.about("say hello")).unwrap();
+    desk.threads.say(&open.view().id, Said { text: "say hello".into(), files: vec![mine.display().to_string(), "/etc/passwd".into(), format!("{}/../../thread.json", other.display())] }, false).unwrap();
+    rest(&open).await;
+    assert_eq!(desk.threads.attached(&open), [mine.parent().unwrap()]);
+}
+
+#[tokio::test]
+async fn a_log_is_packed_when_nobody_looks_and_reads_the_same() {
+    let desk = desk();
+    let open = desk.start(desk.about("say hello")).await;
+    rest(&open).await;
+    for i in 0..500 {
+        open.rewrite(0, |e| e["seen"] = json!(i));
+    }
+    let (before, path) = (open.log().entries.clone(), open.dir.join("log.jsonl"));
+    let long = std::fs::metadata(&path).unwrap().len();
+    open.rest();
+    assert!(std::fs::metadata(&path).unwrap().len() * 20 < long);
+    assert_eq!(open.log().entries, before);
+    open.write(json!({ "kind": "text", "text": "after" }));
+    assert_eq!(read_log(&path).0.len(), before.len() + 1);
 }

@@ -571,8 +571,15 @@ pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> 
     if !pty::AVAILABLE {
         return Err(fail(StatusCode::NOT_IMPLEMENTED, pty::UNAVAILABLE));
     }
-    if app.terms.open.lock().unwrap().len() >= MAX_OPEN {
-        return Err(fail(StatusCode::CONFLICT, format!("{MAX_OPEN} terminals are open; close one first")));
+    {
+        let mut open = app.terms.open.lock().unwrap();
+        if open.len() >= MAX_OPEN {
+            // A shell that ended keeps its last words, but not at the cost of a new one.
+            open.retain(|_, t| t.output.lock().unwrap().exit.is_none());
+        }
+        if open.len() >= MAX_OPEN {
+            return Err(fail(StatusCode::CONFLICT, format!("{MAX_OPEN} terminals are open; close one first")));
+        }
     }
     let resolved = match body.thread_id.as_deref().map(|id| thread_place(&app, id)).unwrap_or_else(|| resolve_terminal_cwd_for_repo(
         &app,

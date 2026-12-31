@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tm_harness::{Decision, Harness, HarnessEvent, PermissionGate, PermissionMode, PermissionRequest, RunSummary, Session, ShellScope, ToolKind, WorkerTask, WorktreeGate};
 use tokio::sync::{mpsc, oneshot};
 
+use super::share::{Hold, Marks};
 use super::{Ask, Mode, Open, Resume, Said, State, Threads, find};
 use crate::secret::random_hex;
 use crate::time::rfc3339_now;
@@ -39,6 +40,7 @@ impl Threads {
     /// Say something in a thread. While a turn is on it waits, or with `now` stops the turn and goes first.
     pub fn say(self: &Arc<Self>, id: &str, said: Said, now: bool) -> anyhow::Result<()> {
         let open = self.get(id).context("there is no such thread")?;
+        let mut gear = open.gear.lock().unwrap();
         open.edit(|t| {
             if now {
                 t.queue.insert(0, said);
@@ -49,23 +51,93 @@ impl Threads {
             t.unread = false;
             t.changed = rfc3339_now();
         });
-        if open.driving.swap(true, Ordering::AcqRel) {
+        gear.fresh = true;
+        if std::mem::replace(&mut gear.busy, true) {
+            drop(gear);
             if now {
                 self.stop_turn(&open);
             }
             self.tell(&open);
             return Ok(());
         }
+        drop(gear);
         let me = Arc::clone(self);
         tokio::spawn(async move { me.drive(open).await });
         Ok(())
     }
 
+    /// The files are back, or an old turn is closed. What was said meanwhile goes on now.
+    pub(super) fn release(self: &Arc<Self>, open: &Arc<Open>) {
+        let mut gear = open.gear.lock().unwrap();
+        gear.busy = gear.fresh && !open.view().queue.is_empty() && tokio::runtime::Handle::try_current().is_ok();
+        if gear.busy {
+            let (me, open) = (Arc::clone(self), Arc::clone(open));
+            tokio::spawn(async move { me.drive(open).await });
+        }
+    }
+
+    /// The service ended in the middle of a turn. Save the files as they are, so that what it did can be seen and taken back.
+    pub(super) fn mend(self: &Arc<Self>, open: &Arc<Open>) {
+        let thread = open.view();
+        let mut marks = Marks::default();
+        for n in open.unfinished() {
+            open.rewrite(n, |e| e["ok"] = json!(false));
+        }
+        for e in open.log().entries.iter().filter(|e| e["turn"] == json!(thread.turns) && e["kind"] == "tool") {
+            marks.call(e["id"].as_str().unwrap_or_default(), e["name"].as_str().unwrap_or_default(), &e["input"]);
+            marks.result(e["id"].as_str().unwrap_or_default(), e["diff"].as_str());
+        }
+        marks.until(std::fs::metadata(open.dir.join("log.jsonl")).and_then(|m| m.modified()).unwrap_or_else(|_| SystemTime::now()));
+        let mut end = json!({ "kind": "end", "state": "stopped", "text": "Taskmaster was closed in the middle of this. Send a message to go on." });
+        let before = checkpoints::turn_ref(&thread.id, thread.turns);
+        if thread.mode != Mode::Plan
+            && let Ok(Some(after)) = checkpoints::capture_after(&thread.cwd, &thread.id, thread.turns)
+        {
+            end["files"] = open.sort_out(&marks, super::work::files_between(&thread.cwd, &before, &after));
+        }
+        open.write(end);
+        self.release(open);
+        self.tell(open);
+        open.rest();
+    }
+
+    /// Wait until no other thread changes files in this folder. `None` when the person pressed Stop meanwhile.
+    async fn my_turn(&self, open: &Arc<Open>) -> Option<Option<Hold>> {
+        let thread = open.view();
+        if thread.mode == Mode::Plan {
+            return Some(None);
+        }
+        let folder = self.folders.of(&thread.cwd);
+        let by = match folder.try_take(&thread.title) {
+            Ok(hold) => return Some(Some(hold)),
+            Err(by) => by,
+        };
+        *open.behind.lock().unwrap() = Some(by);
+        open.edit(|t| t.state = State::Working);
+        self.tell(open);
+        let hold = loop {
+            tokio::select! {
+                hold = folder.take(&thread.title) => break Some(Some(hold)),
+                () = open.stop.notified() => if open.gear.lock().unwrap().halt { break None },
+            }
+        };
+        *open.behind.lock().unwrap() = None;
+        if hold.is_none() {
+            open.edit(|t| t.state = State::Stopped);
+        }
+        hold
+    }
+
     /// End the turn. What waits in the queue stays there until the person says something again.
     pub fn stop(&self, id: &str) -> anyhow::Result<()> {
         let open = self.get(id).context("there is no such thread")?;
-        if open.driving.load(Ordering::Acquire) {
-            open.halt.store(true, Ordering::Release);
+        let busy = {
+            let mut gear = open.gear.lock().unwrap();
+            gear.halt = gear.busy;
+            gear.fresh = false;
+            gear.busy
+        };
+        if busy {
             self.stop_turn(&open);
         }
         Ok(())
@@ -80,20 +152,21 @@ impl Threads {
         let at_work = &crate::phone_notes::feed().threads;
         at_work.fetch_add(1, Ordering::Relaxed);
         loop {
-            open.halt.store(false, Ordering::Release);
-            while !open.halt.load(Ordering::Acquire)
-                && let Some(said) = open.edit(|t| (!t.queue.is_empty()).then(|| t.queue.remove(0)))
             {
-                self.turn(&open, said).await;
-                if open.view().state == State::Failed {
+                let mut gear = open.gear.lock().unwrap();
+                let now = open.view();
+                if now.queue.is_empty() || ((gear.halt || now.state == State::Failed) && !gear.fresh) {
+                    gear.busy = false;
                     break;
                 }
+                (gear.halt, gear.fresh) = (false, false);
             }
-            open.driving.store(false, Ordering::Release);
-            // A message that came in between saw a turn going on and only queued itself.
-            let more = !open.halt.load(Ordering::Acquire) && open.view().state != State::Failed && !open.view().queue.is_empty();
-            if !more || open.driving.swap(true, Ordering::AcqRel) {
-                break;
+            let Some(_folder) = self.my_turn(&open).await else { continue };
+            // It may have been taken back while it waited.
+            if let Some(said) = open.edit(|t| (!t.queue.is_empty()).then(|| t.queue.remove(0))) {
+                self.turn(&open, said).await;
+            } else {
+                open.edit(|t| t.state = State::Idle);
             }
         }
         at_work.fetch_sub(1, Ordering::Relaxed);
@@ -137,12 +210,18 @@ impl Threads {
             open.rewrite(n, |e| e["ok"] = json!(over.is_some()));
         }
 
-        let after = checkpoints::capture_after_async(&thread.cwd, &thread.id, thread.turns).await;
+        // An agent that only reads changed nothing. What did change is somebody else's.
+        let after = match thread.mode {
+            Mode::Plan => None,
+            _ => checkpoints::capture_after_async(&thread.cwd, &thread.id, thread.turns).await,
+        };
         let (cwd, id, turn) = (thread.cwd.clone(), thread.id.clone(), thread.turns);
         let files = match (before, after) {
             (Some(a), Some(b)) => tokio::task::spawn_blocking(move || super::work::files_between(&cwd, &a, &b)).await.unwrap_or_default(),
             _ => Vec::new(),
         };
+        let marks = std::mem::take(&mut *open.marks.lock().unwrap());
+        let files = open.sort_out(&marks, files);
         let (cwd2, turns) = (thread.cwd.clone(), thread.turns);
         let total = tokio::task::spawn_blocking(move || super::work::total(&cwd2, &id, turns)).await.unwrap_or_default();
 
@@ -178,6 +257,10 @@ impl Threads {
         };
         end["state"] = json!(state);
         open.write(end);
+        let (me, root) = (Arc::clone(self), thread.cwd.clone());
+        // Not waited for: somebody may be asking just now, and holds the index.
+        tokio::task::spawn_blocking(move || me.finder.look_again(&root));
+        open.gear.lock().unwrap().fresh = false;
         open.edit(|t| {
             t.state = state;
             t.tokens += used;
@@ -211,22 +294,26 @@ impl Threads {
             message = format!("{}{message}", allowed_now(old.mode, thread.mode));
         }
         let fits = (thread.engine.clone(), thread.model.clone(), thread.effort.clone(), thread.mode);
-        let gate: Arc<dyn PermissionGate> = Arc::new(Gate { inner: gate(thread, harness.as_ref()), open: Arc::clone(open), threads: Arc::clone(self), mode: thread.mode });
+        let gate: Arc<dyn PermissionGate> = Arc::new(Gate { inner: gate(thread, harness.as_ref(), self.attached(open)), open: Arc::clone(open), threads: Arc::clone(self), mode: thread.mode });
 
         let mut kept = open.kept.lock().await;
         if let Some(mut warm) = kept.take() {
             if warm.fits == fits {
                 warm.session.rebind_gate(Arc::clone(&gate));
-                let result = warm.session.follow_up(message, tx, crate::settings::NO_LIMIT).await;
+                let result = warm.session.follow_up(message.clone(), tx.clone(), crate::settings::NO_LIMIT).await;
                 if result.as_ref().is_ok_and(|r| r.ok) {
                     warm.used = Instant::now();
                     *kept = Some(warm);
-                } else {
-                    warm.session.detach();
+                    return result;
                 }
-                return result;
+                warm.session.detach();
+                // It died between two messages, as after a night with the lid closed. Nobody heard this one, so start it again.
+                if result.is_ok() || !open.silent(thread.turns) || result.as_ref().err().and_then(reply::limit_from_error).is_some() {
+                    return result;
+                }
+            } else {
+                warm.session.detach();
             }
-            warm.session.detach();
         }
 
         let (root, find) = (thread.cwd.clone(), said.text.clone());
@@ -296,6 +383,7 @@ async fn listen(open: &Arc<Open>, mut rx: mpsc::Receiver<HarnessEvent>) -> Strin
         }
         match event {
             HarnessEvent::ToolCall { id, name, input } => {
+                open.marks.lock().unwrap().call(&id, &name, &input);
                 if let Some((n, _)) = at.take() {
                     open.close_entry(n);
                 }
@@ -308,6 +396,7 @@ async fn listen(open: &Arc<Open>, mut rx: mpsc::Receiver<HarnessEvent>) -> Strin
                 }
             }
             HarnessEvent::ToolResult { id, text, diff } => {
+                open.marks.lock().unwrap().result(&id, diff.as_deref());
                 if let Some(n) = open.tool(&id) {
                     let text = crate::redact::redact(&text).into_owned();
                     open.rewrite(n, |e| {
@@ -322,6 +411,7 @@ async fn listen(open: &Arc<Open>, mut rx: mpsc::Receiver<HarnessEvent>) -> Strin
                 }
             }
             HarnessEvent::ToolDiff { id, diff, .. } => {
+                open.marks.lock().unwrap().result(&id, Some(&diff));
                 if let Some(n) = open.tool(&id) {
                     open.rewrite(n, |e| e["diff"] = json!(diff));
                 }
@@ -343,6 +433,26 @@ impl Open {
     fn tool(&self, id: &str) -> Option<usize> {
         let turn = json!(self.view().turns);
         self.log().entries.iter().rev().take_while(|e| e["turn"] == turn).find(|e| e["kind"] == "tool" && e["id"] == id).and_then(|e| e["n"].as_u64()).map(|n| n as usize)
+    }
+
+    /// Say of each file whether the agent changed it, and remember the ones it did not.
+    fn sort_out(&self, marks: &Marks, files: Vec<super::work::Touched>) -> Value {
+        let cwd = self.view().cwd;
+        let files: Vec<(bool, super::work::Touched)> = files.into_iter().map(|f| (marks.made(&cwd, &f.path), f)).collect();
+        self.edit(|t| {
+            t.theirs.retain(|p| !files.iter().any(|(_, f)| f.path == *p));
+            t.theirs.extend(files.iter().filter(|(made, _)| !made).map(|(_, f)| f.path.clone()));
+        });
+        files
+            .into_iter()
+            .map(|(made, f)| {
+                let mut file = json!(f);
+                if !made {
+                    file["theirs"] = json!(true);
+                }
+                file
+            })
+            .collect()
     }
 
     fn unfinished(&self) -> Vec<usize> {
@@ -541,7 +651,7 @@ fn shell(thread: &super::Thread) -> ShellScope {
     scope
 }
 
-fn gate(thread: &super::Thread, harness: &dyn Harness) -> WorktreeGate {
+fn gate(thread: &super::Thread, harness: &dyn Harness, attached: Vec<PathBuf>) -> WorktreeGate {
     let mut gate = WorktreeGate::new(&thread.cwd, Vec::new()).with_public_https_fetch();
     if harness.has_native_search() {
         gate = gate.with_native_search();
@@ -556,7 +666,9 @@ fn gate(thread: &super::Thread, harness: &dyn Harness) -> WorktreeGate {
         for dir in tm_harness::HARNESS_STATE_DIRS {
             gate = gate.with_readable(home.join(dir));
         }
-        gate = gate.with_readable(home.join(".taskmaster/code"));
+    }
+    for dir in attached {
+        gate = gate.with_readable(dir);
     }
     gate
 }
@@ -580,7 +692,8 @@ impl PermissionGate for Gate {
         let risky = matches!(request.kind, ToolKind::Execute | ToolKind::Fetch);
         // Without a sandbox a command is refused by the rules, and only a person can allow it.
         let ask = match self.mode {
-            Mode::Ask => risky,
+            // An address on this computer or in the house is refused, and no yes changes that.
+            Mode::Ask => risky && !(request.kind == ToolKind::Fetch && base == Decision::Deny),
             Mode::Free => base == Decision::Deny && request.kind == ToolKind::Execute && !self.inner.allows_shell(),
             Mode::Plan | Mode::Full => false,
         };

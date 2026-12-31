@@ -5,6 +5,7 @@ The reference is T3 Code, read from its public source (MIT) on 31 December 2026.
 
 ## Rules for every stage
 
+- The small things count as much as the features. They are listed in `code-details.md`, and a stage is not done while one of its boxes is open.
 - Nothing is called done from its code alone. Each item has a test that fails without it, and each stage ends with real engines on a real repository.
 - Screens live in `web/src/next/code`, use the tokens, and are checked in both themes, narrow and wide, with 60 threads and a 6,000 entry thread.
 - Reuse before writing: much of what is missing exists for Runs (table at the end).
@@ -36,9 +37,11 @@ Found by review. Items marked * were confirmed again by hand; the rest are prove
 Today Claude Code and Codex are started once per message and cannot ask anything. That one fact blocks most of what makes T3 Code feel good. Keep a live session with each engine (Claude's two-way stream, Codex's app server, ACP for the others) and translate it into the same events.
 
 - Approvals that work with every engine: once, for this thread, always in this project, or no with a reason.
+- Administrator commands and secrets, for bots and Code: a card with the exact command and a password field. The password goes straight to `sudo`; no agent ever holds it.
 - Questions with choices, answered in the thread and from the phone.
 - Steering: a message reaches the agent while it works, without ending the turn.
 - The agent's own to-do list and its subagents, shown live.
+- **Delegated tasks**: an agent hands a piece of work to another agent on any engine, on a branch of its own if wanted, goes on, and is woken when it is done. The person sees each helper, can open it, write to it and stop it.
 - How full the context is, and Compact.
 - Limits before they are hit, Resume at reset, sign-in state and versions.
 - Rewind and fork of the conversation, not only of the files.
@@ -76,7 +79,7 @@ Jira and Linear, forges besides GitHub (clone and push work today), remote machi
 
 ## How it is built
 
-- Screens and the final word on every change: Claude. Backend pieces: agy (Gemini Neon, medium), one bounded piece each with its failing test, in its own git worktree, reviewed before it goes in.
+- All screens, without exception, and the final word on every change: Claude. Backend pieces: agy (Gemini Neon, medium), one bounded piece each with its failing test, in its own git worktree, reviewed before it goes in.
 - One heavy build at a time: the computer has 14 GB of memory and about 11 GB of free disk.
 - After each stage: full tests, the drill, an install on the PC when no bot is working, and a note of what is still missing.
 - The last test is use: from stage 3 on, Taskmaster itself is developed in Code, and what gets in the way is fixed first.

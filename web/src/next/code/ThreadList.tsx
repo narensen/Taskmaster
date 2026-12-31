@@ -18,7 +18,7 @@ export function sorted(threads: CodeThread[]): CodeThread[] {
 }
 
 const Row = memo(function Row({ thread, current, onMenu }: { thread: CodeThread; current: boolean; onMenu: (thread: CodeThread, x: number, y: number) => void }) {
-  const word = STATE[thread.state];
+  const word = thread.behind ? "Waits its turn" : STATE[thread.state];
   return (
     <div className="tm-code-row" data-state={thread.state} data-unread={thread.unread && !current ? "" : undefined}>
       <button type="button" aria-current={current ? "page" : undefined} onClick={() => go(pathOf(thread.id))} onContextMenu={(e) => { e.preventDefault(); onMenu(thread, e.clientX, e.clientY); }} data-testid={`code-thread-${thread.id}`}>

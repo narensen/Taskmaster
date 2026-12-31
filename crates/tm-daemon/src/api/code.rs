@@ -139,6 +139,11 @@ pub async fn search(State(app): State<Arc<App>>, Query(query): Query<Words>) -> 
 
 pub async fn start(State(app): State<Arc<App>>, Json(mut body): Json<New>) -> Reply {
     let threads = threads(&app)?;
+    // A new folder is added first, which only the person's own app may do.
+    let folder = std::fs::canonicalize(&body.project).unwrap_or_else(|_| body.project.clone());
+    if folder != app.project() && !threads.projects().contains(&folder) {
+        return Err(fail(StatusCode::FORBIDDEN, "Add that folder to your projects first."));
+    }
     let said = Said { text: body.text.clone(), files: std::mem::take(&mut body.files) };
     let me = Arc::clone(&threads);
     let open = aside(move || me.make(body)).await?;
@@ -256,14 +261,14 @@ pub async fn commit(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, J
 }
 
 pub async fn merge(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
-    let thread = one(&app, &id)?.view();
-    aside(move || crate::code_threads::merge(&thread)).await?;
+    let (threads, thread) = (threads(&app)?, one(&app, &id)?.view());
+    aside(move || threads.quietly(&thread, true, || crate::code_threads::merge(&thread))).await?;
     ok(json!({ "ok": true }))
 }
 
 pub async fn update(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
-    let thread = one(&app, &id)?.view();
-    let clean = aside(move || crate::code_threads::update(&thread)).await?;
+    let (threads, thread) = (threads(&app)?, one(&app, &id)?.view());
+    let clean = aside(move || threads.quietly(&thread, false, || crate::code_threads::update(&thread))).await?;
     ok(json!({ "clean": clean }))
 }
 
@@ -330,6 +335,15 @@ pub struct Token {
     list: u8,
 }
 
+/// The log of a thread leaves the memory with the last screen that shows it.
+struct Viewer(Arc<Open>);
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.0.rest();
+    }
+}
+
 pub async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(query): Query<Token>, headers: HeaderMap) -> Result<Frames, ApiError> {
     app.identify_any(&headers, query.token.as_deref()).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "a token is required"))?;
     let open = one(&app, &id)?;
@@ -341,7 +355,8 @@ pub async fn stream(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Q
         (json!({ "threads": threads.all() }).to_string(), rx)
     });
     let (page, rx) = open.watch();
-    let this = frames(page, rx, move || open.watch());
+    let open = Viewer(open);
+    let this = frames(page, rx, move || open.0.watch());
     Ok(sent(if query.list == 1 { Box::pin(stream::select(others, this)) } else { this }))
 }
 

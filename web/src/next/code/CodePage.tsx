@@ -273,6 +273,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
               </div>
             </div>
           ))}
+          {thread.behind && <p className="tm-code-behind" role="status" data-testid="code-behind">Waits until “{thread.behind}” is done, because both work in {fileName(thread.cwd)}. A thread on a branch of its own does not have to wait.</p>}
           <Compose ref={writer} draftKey={id} root={thread.cwd} engines={engines} setting={thread} onSetting={(next) => void change(next)} busy={busy} asking={asks.length > 0}
             placeholder={busy ? "Say what comes next. It waits its turn." : thread.mode === "plan" ? "Ask, or plan the next step" : "What next?"} onSend={send} inputRef={composerRef}
             onStop={() => void code.stop(id).catch((e) => complain(e, "It could not be stopped."))}

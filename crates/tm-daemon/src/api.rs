@@ -1244,7 +1244,7 @@ fn required_scope(method: &Method, path: &str) -> &'static str {
     if path.starts_with("/api/connect/supabase") || matches!(path,
         "/api/connect/network" | "/api/connect/anywhere" | "/api/t3-code/connect" | "/api/t3-code/sync"
         // The person's own folders are for their own app, not for a device that may only read runs.
-        | "/api/computer/browse" | "/api/computer/browse/thumb" | "/api/computer/browse/json" | "/api/computer/files/pick") {
+        | "/api/computer/browse" | "/api/computer/browse/thumb" | "/api/computer/browse/json" | "/api/computer/files/pick" | "/api/code/projects") {
         return "admin";
     }
     if *method == Method::GET || *method == Method::HEAD || path == "/api/auth/logout" {

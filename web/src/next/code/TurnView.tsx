@@ -144,6 +144,8 @@ const Files = memo(function Files({ files, onOpen }: { files: Touched[]; onOpen:
   );
 });
 
+const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", ").replace(/, ([^,]*)$/, " and $1"));
+
 export interface TurnDoes {
   changes: (turn: number, path?: string) => void;
   back: (turn: number, undo: boolean) => void;
@@ -158,7 +160,9 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
   // With one or two steps there is nothing to put away.
   const [open, setOpen] = useState(false);
   const fold = !live && steps.length > 2;
-  const files = (end?.files as Touched[] | undefined) ?? [];
+  const touched = (end?.files as Touched[] | undefined) ?? [];
+  const files = touched.filter((f) => !f.theirs);
+  const theirs = touched.filter((f) => f.theirs).map((f) => fileName(f.path));
   const used = person?.used && person.used !== person.model ? person.used : null;
   const secs = end?.secs ?? 0;
   const went = end && (end.state === "failed" || end.state === "stopped");
@@ -189,6 +193,7 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
       {live && !answer.length && thread.state === "working" && !steps.some((e) => e.kind === "tool" && e.ok === undefined) && <p className="tm-code-wait"><i /><i /><i /><span className="sr-only">Working</span></p>}
       {live && person && thread.state === "working" && <LiveFoot since={person.at} />}
       {files.length > 0 && <Files files={files} onOpen={(path) => does.changes(turn.turn, path)} />}
+      {theirs.length > 0 && <p className="tm-code-theirs">{listed(theirs)} changed too, but not by the agent. {theirs.length === 1 ? "It is" : "They are"} left alone when you go back or commit.</p>}
       {end?.limit && (
         <div className="tm-code-limit" role="status">
           <p><strong>{LIMITS[end.limit.kind](providerName(end.limit.engine))}</strong> {resetWords(end.limit, end.at)}</p>

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use tm_flow::{Node, SearchConfig};
@@ -15,12 +15,18 @@ const KEPT: usize = 6;
 /// What an issue is searched by. More words blur the ranking; Cleave's own test used the same number.
 const TERMS: usize = 20;
 
+/// Answers while somebody types may be this old.
+const TYPING: Duration = Duration::from_secs(4);
+
 type Stamp = (SystemTime, u64);
 
 #[derive(Default)]
 struct Index {
     files: HashMap<String, (Stamp, Vec<Node>)>,
     nodes: Arc<Vec<Node>>,
+    /// When every file was last looked at.
+    looked: Option<Instant>,
+    all: Option<(Instant, Arc<Vec<String>>)>,
 }
 
 #[derive(Default)]
@@ -49,9 +55,20 @@ impl Finder {
         index
     }
 
-    fn nodes(&self, root: &Path) -> Arc<Vec<Node>> {
+    /// Files changed here: look again at the next question.
+    pub fn look_again(&self, root: &Path) {
         let index = self.index(root);
         let mut index = index.lock().unwrap();
+        (index.looked, index.all) = (None, None);
+    }
+
+    /// `old` is how old the answer may be: looking at every file for every key somebody types is `keys/s × files`.
+    fn nodes(&self, root: &Path, old: Duration) -> Arc<Vec<Node>> {
+        let index = self.index(root);
+        let mut index = index.lock().unwrap();
+        if index.looked.is_some_and(|at| at.elapsed() < old) {
+            return Arc::clone(&index.nodes);
+        }
         let mut changed = index.nodes.is_empty();
         let mut seen = HashSet::new();
         // One thread with room for deep syntax trees, for all files that changed.
@@ -77,7 +94,22 @@ impl Finder {
             paths.sort();
             index.nodes = Arc::new(paths.into_iter().flat_map(|p| index.files[p].1.iter().cloned()).collect());
         }
+        index.looked = Some(Instant::now());
         Arc::clone(&index.nodes)
+    }
+
+    /// Every file git knows or could know, also those without code in them.
+    fn files(&self, root: &Path) -> Arc<Vec<String>> {
+        let index = self.index(root);
+        let mut index = index.lock().unwrap();
+        if let Some((at, files)) = &index.all
+            && at.elapsed() < TYPING
+        {
+            return Arc::clone(files);
+        }
+        let files = Arc::new(all_files(root));
+        index.all = Some((Instant::now(), Arc::clone(&files)));
+        files
     }
 
     /// The files a request is most likely about, best first.
@@ -86,7 +118,7 @@ impl Finder {
         if query.is_empty() {
             return Vec::new();
         }
-        let nodes = self.nodes(root);
+        let nodes = self.nodes(root, TYPING);
         let hits = tm_flow::hybrid_locate_files_in_tree_with_config(root, &nodes, &[], &query, limit, SearchConfig::from_ablation("bm25_ast"));
         let lines: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         hits.into_iter()
@@ -101,7 +133,7 @@ impl Finder {
     pub fn mention(&self, root: &Path, typed: &str, limit: usize) -> Vec<Place> {
         let typed = typed.to_lowercase();
         let mut found: Vec<(u32, usize, Place)> = Vec::new();
-        for path in all_files(root) {
+        for path in self.files(root).iter().cloned() {
             let low = path.to_lowercase();
             let file = low.rsplit('/').next().unwrap_or(&low);
             let rank = if file.starts_with(&typed) {
@@ -118,7 +150,7 @@ impl Finder {
             found.push((rank, path.len(), Place { path, names: Vec::new() }));
         }
         if typed.len() >= 3 {
-            for node in self.nodes(root).iter() {
+            for node in self.nodes(root, TYPING).iter() {
                 let low = node.name.to_lowercase();
                 if low.contains(&typed) && !node.path.is_empty() && !node.path.ends_with(&node.name) {
                     let rank = if low == typed { 0 } else if low.starts_with(&typed) { 1 } else { 2 };
@@ -133,7 +165,6 @@ impl Finder {
     }
 }
 
-/// Every file git knows or could know, also those without code in them.
 fn all_files(root: &Path) -> Vec<String> {
     let listed = crate::git::git_bytes_readonly(root, &["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
     let Ok(listed) = listed else { return tm_flow::discover_source_files(root) };

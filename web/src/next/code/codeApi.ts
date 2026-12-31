@@ -29,9 +29,14 @@ export interface CodeThread {
   made: string;
   changed: string;
   asks?: Ask[];
+  /** The thread that changes files in the same folder now. This one starts when it is done. */
+  behind?: string;
+  /** Files somebody else changed while the agent worked. */
+  theirs?: string[];
 }
 
-export interface Touched { path: string; added: number; removed: number }
+/** `theirs`: somebody else changed it while the agent worked, so it is not put back or committed. */
+export interface Touched { path: string; added: number; removed: number; theirs?: boolean }
 export interface Place { path: string; names: [string, number][] }
 
 /** One line of a thread's log. Which fields are there depends on `kind`. */

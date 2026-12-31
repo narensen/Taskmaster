@@ -14,13 +14,14 @@
 //! one). The list of threads is sent only when a thread changes state, never per word.
 
 pub mod find;
+mod share;
 mod turn;
 mod work;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -121,6 +122,9 @@ pub struct Thread {
     pub pr: Option<String>,
     pub made: String,
     pub changed: String,
+    /// Files somebody else changed while the agent worked. They are not the thread's to put back or to commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub theirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -188,6 +192,18 @@ struct Log {
     entries: Vec<Value>,
     file: Option<std::fs::File>,
     loaded: bool,
+    lines: usize,
+}
+
+/// Whether something works on the thread. One lock for all of it, so that no message falls between two of them.
+#[derive(Default)]
+struct Gear {
+    /// A turn is on, or the files are being put back.
+    busy: bool,
+    /// The person pressed Stop, so what waits does not start by itself.
+    halt: bool,
+    /// Something was said since the last turn ended or Stop was pressed.
+    fresh: bool,
 }
 
 pub struct Open {
@@ -199,9 +215,10 @@ pub struct Open {
     /// "Yes to everything like this" for the rest of the turn.
     trusted: AtomicBool,
     stop: Notify,
-    /// The person pressed Stop, so what waits does not start by itself.
-    halt: AtomicBool,
-    driving: AtomicBool,
+    gear: Mutex<Gear>,
+    marks: Mutex<share::Marks>,
+    /// The thread that works in this folder now, while this one waits for it.
+    behind: Mutex<Option<String>>,
     /// A provider session that is still running between two turns.
     kept: tokio::sync::Mutex<Option<turn::Kept>>,
 }
@@ -213,6 +230,7 @@ pub struct Threads {
     list: broadcast::Sender<Arc<str>>,
     projects: Mutex<Vec<PathBuf>>,
     pub finder: find::Finder,
+    folders: share::Folders,
     /// Tell the agent where to look first. Off only to measure what it is worth.
     hints: bool,
 }
@@ -234,7 +252,7 @@ impl Open {
     fn log(&self) -> std::sync::MutexGuard<'_, Log> {
         let mut log = self.log.lock().unwrap();
         if !log.loaded {
-            log.entries = read_log(&self.dir.join("log.jsonl"));
+            (log.entries, log.lines) = read_log(&self.dir.join("log.jsonl"));
             log.loaded = true;
         }
         log
@@ -281,6 +299,7 @@ impl Open {
         if log.file.is_none() {
             log.file = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("log.jsonl")).ok();
         }
+        log.lines += 1;
         let mut line = entry.to_string();
         line.push('\n');
         if let Some(Err(err)) = log.file.as_mut().map(|f| f.write_all(line.as_bytes())) {
@@ -314,6 +333,9 @@ impl Open {
     /// The thread as the app shows it, with the questions that wait.
     pub fn shown(&self) -> Value {
         let mut view = json!(self.view());
+        if let Some(title) = &*self.behind.lock().unwrap() {
+            view["behind"] = json!(title);
+        }
         view["asks"] = self.asks.lock().unwrap().values().map(|a| a.view.clone()).collect();
         view
     }
@@ -328,9 +350,12 @@ impl Open {
     }
 }
 
-fn read_log(path: &Path) -> Vec<Value> {
+/// The entries, and how many lines it took to write them.
+fn read_log(path: &Path) -> (Vec<Value>, usize) {
     let mut entries: Vec<Value> = Vec::new();
+    let mut lines = 0;
     for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+        lines += 1;
         let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
         match entry["n"].as_u64().map(|n| n as usize) {
             Some(n) if n < entries.len() => entries[n] = entry,
@@ -338,7 +363,7 @@ fn read_log(path: &Path) -> Vec<Value> {
             _ => {}
         }
     }
-    entries
+    (entries, lines)
 }
 
 /// An entry without the parts nobody reads before they open it.
@@ -362,6 +387,17 @@ fn wire(entry: &Value) -> Value {
     entry
 }
 
+/// Each entry once. A step is written again whenever it changes, and all but the last are of no use.
+fn pack(path: &Path, entries: &[Value]) -> std::io::Result<()> {
+    let new = path.with_extension("new");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&new)?);
+    for entry in entries {
+        writeln!(out, "{entry}")?;
+    }
+    out.into_inner()?.sync_all()?;
+    std::fs::rename(&new, path)
+}
+
 fn save(path: &Path, what: &impl Serialize) -> anyhow::Result<()> {
     let new = path.with_extension("new");
     std::fs::write(&new, serde_json::to_vec_pretty(what)?)?;
@@ -382,6 +418,7 @@ fn title_of(text: &str) -> String {
 impl Threads {
     pub fn at(root: PathBuf, harness: HarnessFactory) -> Arc<Self> {
         let mut open = HashMap::new();
+        let mut torn = Vec::new();
         for dir in std::fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()) {
             let Some(mut thread) = std::fs::read(dir.join("thread.json")).ok().and_then(|b| serde_json::from_slice::<Thread>(&b).ok()) else { continue };
             // The service went away in the middle of a turn. What the provider heard is still in its session.
@@ -390,14 +427,25 @@ impl Threads {
                 thread.state = State::Stopped;
             }
             let one = Open::new(dir, thread);
+            one.gear.lock().unwrap().busy = cut;
+            let one = Arc::new(one);
             if cut {
-                one.write(json!({ "kind": "end", "state": "stopped", "text": "Taskmaster was closed in the middle of this. Send a message to go on." }));
-                one.edit(|_| ());
+                torn.push(Arc::clone(&one));
             }
-            open.insert(one.view().id, Arc::new(one));
+            open.insert(one.view().id, one);
         }
         let projects = std::fs::read(root.join("projects.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Arc::new(Self { root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() })
+        let me = Arc::new(Self { root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
+        // One after the other: each reads a repository.
+        if !torn.is_empty() {
+            let me = Arc::clone(&me);
+            let hand = tokio::runtime::Handle::try_current().ok();
+            std::thread::spawn(move || {
+                let _inside = hand.as_ref().map(|h| h.enter());
+                torn.iter().for_each(|open| me.mend(open));
+            });
+        }
+        me
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Open>> {
@@ -479,7 +527,7 @@ impl Threads {
             id: id.clone(), title, project, cwd, branch, base,
             engine: tm_harness::canonical_name(&new.engine).to_string(), model: new.model, effort: new.effort, mode: new.mode,
             state: State::Idle, turns: 0, queue: Vec::new(), session: None, pinned: false, done: false, unread: false,
-            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now,
+            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now, theirs: Vec::new(),
         };
         let open = Arc::new(Open::new(dir, thread));
         open.edit(|_| ());
@@ -523,10 +571,17 @@ impl Threads {
     pub fn delete(&self, id: &str, sure: bool) -> anyhow::Result<()> {
         let open = self.get(id).context("there is no such thread")?;
         let thread = open.view();
-        if open.driving.load(Ordering::Acquire) {
+        if std::mem::replace(&mut open.gear.lock().unwrap().busy, true) {
             bail!("stop it first");
         }
-        work::clear(&thread, sure)?;
+        if let Err(err) = work::clear(&thread, sure) {
+            open.gear.lock().unwrap().busy = false;
+            return Err(err);
+        }
+        // An engine that stayed for the next message has no next message.
+        if let Ok(mut kept) = open.kept.try_lock() {
+            kept.take();
+        }
         self.open.lock().unwrap().remove(id);
         std::fs::remove_dir_all(&open.dir)?;
         let _ = self.list.send(json!({ "gone": id }).to_string().into());
@@ -534,20 +589,34 @@ impl Threads {
     }
 
     /// Bring the files back to before a turn, or undo that. Returns the files that stayed as somebody else left them.
-    pub fn restore(&self, id: &str, turn: usize, undo: bool) -> anyhow::Result<Vec<String>> {
+    pub fn restore(self: &Arc<Self>, id: &str, turn: usize, undo: bool) -> anyhow::Result<Vec<String>> {
         let open = self.get(id).context("there is no such thread")?;
-        // Held for the whole of it, so no turn begins on files that are being put back.
-        if open.driving.swap(true, Ordering::AcqRel) {
-            bail!("stop the agent first");
-        }
         let thread = open.view();
+        // Held for the whole of it, so no turn begins on files that are being put back.
+        let folder = self.folders.of(&thread.cwd).try_take(&thread.title).map_err(|by| anyhow::anyhow!("“{by}” is working in this folder; stop it or wait for it"))?;
+        {
+            let mut gear = open.gear.lock().unwrap();
+            if std::mem::replace(&mut gear.busy, true) {
+                bail!("stop the agent first");
+            }
+            gear.fresh = false;
+        }
         let kept = if undo { work::unrestore(&thread, turn) } else { work::restore(&thread, turn) };
         if let Ok(kept) = &kept {
             open.write(json!({ "kind": "restored", "to": turn, "undo": undo, "kept": kept }));
         }
-        open.driving.store(false, Ordering::Release);
+        drop(folder);
+        self.release(&open);
         self.tell(&open);
         kept
+    }
+
+    /// Do something with git while no agent changes files there. `project` is the folder a merge goes into.
+    pub fn quietly<T>(&self, thread: &Thread, project: bool, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let busy = |by: String| anyhow::anyhow!("“{by}” is working in this folder; stop it or wait for it");
+        let _own = self.folders.of(&thread.cwd).try_take(&thread.title).map_err(busy)?;
+        let _main = (project && thread.cwd != thread.project).then(|| self.folders.of(&thread.project).try_take(&thread.title).map_err(busy)).transpose()?;
+        f()
     }
 
     pub fn pull_request(&self, id: &str, title: &str, body: &str, draft: bool) -> anyhow::Result<String> {
@@ -568,6 +637,15 @@ impl Threads {
         Ok(path)
     }
 
+    /// The files the person gave to this thread. Those of other threads are not its business.
+    fn attached(&self, open: &Open) -> Vec<PathBuf> {
+        let root = self.root.join("attached");
+        let mut dirs: Vec<PathBuf> = open.log().entries.iter().filter(|e| e["kind"] == "person").filter_map(|e| e["files"].as_array()).flatten().filter_map(|f| Path::new(f.as_str()?).parent().map(Path::to_path_buf)).filter(|d| d.starts_with(&root) && *d != root && !d.components().any(|c| c == std::path::Component::ParentDir)).collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+
     /// Take a message that waits back out of the queue.
     pub fn unqueue(&self, id: &str, at: usize) -> anyhow::Result<Said> {
         let open = self.get(id).context("there is no such thread")?;
@@ -586,7 +664,13 @@ impl Threads {
         threads.sort_by(|a, b| b.0.changed.cmp(&a.0.changed));
         let mut out = Vec::new();
         for (thread, dir) in threads {
-            for entry in read_log(&dir.join("log.jsonl")) {
+            let Ok(file) = std::fs::File::open(dir.join("log.jsonl")) else { continue };
+            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                // Steps with their output are most of a log. They are not read.
+                if !line.contains(r#""kind":"person""#) && !line.contains(r#""kind":"text""#) {
+                    continue;
+                }
+                let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
                 if !matches!(entry["kind"].as_str(), Some("person" | "text")) {
                     continue;
                 }
@@ -615,16 +699,23 @@ impl Open {
             asks: Mutex::default(),
             trusted: AtomicBool::new(false),
             stop: Notify::new(),
-            halt: AtomicBool::new(false),
-            driving: AtomicBool::new(false),
+            gear: Mutex::default(),
+            marks: Mutex::default(),
+            behind: Mutex::default(),
             kept: tokio::sync::Mutex::new(None),
         }
     }
 
     /// Give the memory back when nobody looks and nothing runs. The log is read again when it is opened.
     pub fn rest(&self) {
-        if self.frames.receiver_count() == 0 && !self.driving.load(Ordering::Acquire) {
-            *self.log.lock().unwrap() = Log::default();
+        let mut log = self.log.lock().unwrap();
+        // Asked with the log held: a turn that begins now has not written a word yet.
+        if !log.loaded || self.frames.receiver_count() > 0 || self.gear.lock().unwrap().busy {
+            return;
         }
+        if log.lines > 200 && log.lines > 2 * log.entries.len() {
+            let _ = pack(&self.dir.join("log.jsonl"), &log.entries);
+        }
+        *log = Log::default();
     }
 }

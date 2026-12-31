@@ -239,6 +239,7 @@ pub async fn delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Q
     let gone = id.clone();
     aside(move || threads.delete(&id, query.sure == 1)).await?;
     app.terms.close_thread(&gone);
+    app.look.close_thread(&gone);
     ok(json!({ "ok": true }))
 }
 

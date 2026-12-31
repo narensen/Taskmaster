@@ -639,6 +639,7 @@ impl Server {
         });
         if let Some(code) = &app.code {
             let _ = app.computer_team.admin.set(Arc::clone(&code.admin));
+            let _ = app.computer_team.code.set(Arc::clone(code));
             let host = if addr.ip().is_unspecified() { std::net::IpAddr::from([127, 0, 0, 1]) } else { addr.ip() };
             let cache = app.providers.clone();
             code.open_door(crate::code_threads::tools::Door {

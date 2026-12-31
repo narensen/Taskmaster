@@ -455,7 +455,9 @@ impl Evidence {
                     None => t.outbound |= !reads_only(arg("tool")),
                 }
             }
-            _ if crate::t3_code::bot_tools::gives_work(tool) => {
+            _ if crate::t3_code::bot_tools::gives_work(tool)
+                || crate::code_threads::bot_tools::gives_work(tool) =>
+            {
                 t.outbound = true;
                 let said = words(out.pointer("/content/0/text").and_then(Value::as_str).unwrap_or(""));
                 let lost = [" unconfirmed ", " timed out ", " timeout "].iter().any(|p| said.contains(p));
@@ -1017,7 +1019,7 @@ fn only_looks(step: &ComputerStep) -> bool {
         "computer_files" => !acts(&["write", "edit", "move", "copy", "mkdir", "zip", "unzip"]),
         "computer_schedule" => acts(&["list"]),
         "report_milestone" | "tell_person" | "finish_goal" | "request_human_intervention" | "request_secret" | "computer_screen" | "browser_dom" | "browser_extract" | "computer_inspect_point" | "list_bots" | "connector_tools"
-        | "t3_code_status" | "t3_code_threads" | "t3_code_read" | "t3_code_environments" | "web_search" | "web_fetch" | "read_file" | "doc_inspect" | "routine_offer" | "render_ui_preview" => true,
+        | "t3_code_status" | "t3_code_threads" | "t3_code_read" | "t3_code_environments" | "code_threads" | "code_read" | "web_search" | "web_fetch" | "read_file" | "doc_inspect" | "routine_offer" | "render_ui_preview" => true,
         _ => tool.starts_with("user_memory"),
     }
 }
@@ -1099,7 +1101,10 @@ impl Evidence {
         let mut out = Claims { files: Vec::new(), promises: Vec::new(), loose_promise: None, said_sent: None, only_drafted: false, t3: None };
         // Something done on the screen or elsewhere may be another queue.
         let only_t3 = !t.loose && t.presses.is_empty() && t.calls.is_empty() && (!t.outbound || !t.t3.is_empty());
-        let near_t3 = steps.iter().any(|s| normalize_tool_name(&s.tool).starts_with("t3_code_")) || words(request).contains(" t3 ");
+        let near_t3 = steps.iter().any(|s| {
+            let n = normalize_tool_name(&s.tool);
+            n.starts_with("t3_code_") || matches!(n, "code_threads" | "code_read" | "code_start" | "code_send" | "code_answer" | "code_stop")
+        }) || words(request).contains(" t3 ");
         if only_t3 && near_t3 && asks_for_t3(request) && sounds_given(reply) {
             out.t3 = Some(t.t3.last().copied());
         }

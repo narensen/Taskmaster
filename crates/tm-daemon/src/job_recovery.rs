@@ -221,7 +221,10 @@ pub fn may_have_sent_offline(session: &ComputerSession, base_may_have_sent: bool
         if crate::bot_cards::infer_outbound_by_name(tool) {
             return true;
         }
-        if crate::t3_code::bot_tools::gives_work(tool) || matches!(tool, "handoff_to_bot" | "use_terminal") {
+        if crate::t3_code::bot_tools::gives_work(tool)
+            || crate::code_threads::bot_tools::gives_work(tool)
+            || matches!(tool, "handoff_to_bot" | "use_terminal")
+        {
             return true;
         }
         if tool == "computer_files"

@@ -1462,6 +1462,8 @@ pub struct ComputerTeamManager {
     handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
     /// Set by the service. Without it nothing runs as administrator.
     pub(crate) admin: std::sync::OnceLock<Arc<crate::admin::Admin>>,
+    /// Set by the service. Without it bots have no access to Code threads.
+    pub(crate) code: std::sync::OnceLock<Arc<crate::code_threads::Threads>>,
     /// Keeps the bot's computer up while its turn works. One per running turn that has its own.
     leases: Mutex<HashMap<String, crate::virtual_desktop::ComputerLease>>,
     /// When the engine's own time limit ends each running turn.
@@ -1619,6 +1621,7 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             admin: Default::default(),
+            code: Default::default(),
             leases: Mutex::default(),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
@@ -1694,6 +1697,7 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             admin: Default::default(),
+            code: Default::default(),
             leases: Mutex::default(),
             steer_ctx: Mutex::new(HashMap::new()),
             paused_ctx: Mutex::new(HashMap::new()),
@@ -3566,7 +3570,11 @@ impl ComputerTeamManager {
                     .get(&w.target_id)
                     .filter(|s| !matches!(s.status.as_str(), "needs_human" | "paused" | "interrupted"))
                     .map(|s| s.bot_name.clone()),
-                _ => (w.status != "needs_you").then(|| if w.kind == "t3_thread" { "T3 Code".into() } else { "the coding run".into() }),
+                _ => (w.status != "needs_you").then(|| match w.kind.as_str() {
+                    "t3_thread" => "T3 Code".into(),
+                    "code_thread" => "Code".into(),
+                    _ => "the coding run".into(),
+                }),
             })
             .collect()
     }
@@ -5079,6 +5087,9 @@ impl ComputerTeamManager {
         let t3_enabled = bot.has_capability("code");
         if t3_enabled {
             extensions.push(Arc::new(crate::t3_code::T3CodeTools::new(project.clone())));
+            if let Some(threads) = self.code.get() {
+                extensions.push(Arc::new(crate::code_threads::CodeThreadTools::new(Arc::clone(threads), bot.id.clone())));
+            }
         }
         if bot.has_capability("code") && (project.join(".flow").is_dir() || project.join(".git").is_dir()) {
             extensions.push(crate::flow_tools::FlowTools::new(project.clone(), live.clone()));
@@ -5598,7 +5609,13 @@ impl ComputerTeamManager {
                         .map(|st| format!("{} ({})", normalize_tool_name(&st.tool), if st.ok && st.result_received { "returned" } else { "unconfirmed" }))
                         .collect::<Vec<_>>().join(", ");
                     if let Some(gap) = gap.as_ref().filter(|_| owes_t3) {
-                        continuation = format!("\n\nContinue this same run. Your answer was checked and it is not true yet: {gap}\nThe person asked for it, so do it now: find the thread with `t3_code_threads` and send it with `t3_code_send` (`when: queue` if they said queue), in their own words. Their request may be in the turn before this one. Then say what the tool answered. If it cannot be done, say plainly that nothing was sent.");
+                        let used_code = snapshot.steps.iter().any(|s| matches!(normalize_tool_name(&s.tool), "code_threads" | "code_read" | "code_start" | "code_send" | "code_answer" | "code_stop"))
+                            && !snapshot.steps.iter().any(|s| normalize_tool_name(&s.tool).starts_with("t3_code_"));
+                        if used_code {
+                            continuation = format!("\n\nContinue this same run. Your answer was checked and it is not true yet: {gap}\nThe person asked for it, so do it now: find the thread with `code_threads` and send it with `code_send`, in their own words. Their request may be in the turn before this one. Then say what the tool answered. If it cannot be done, say plainly that nothing was sent.");
+                        } else {
+                            continuation = format!("\n\nContinue this same run. Your answer was checked and it is not true yet: {gap}\nThe person asked for it, so do it now: find the thread with `t3_code_threads` and send it with `t3_code_send` (`when: queue` if they said queue), in their own words. Their request may be in the turn before this one. Then say what the tool answered. If it cannot be done, say plainly that nothing was sent.");
+                        }
                         continue;
                     }
                     if let Some(gap) = gap {
@@ -6586,6 +6603,72 @@ impl SteerAware {
                 return Some(mcp_err(&format!("Nothing was sent. Instead of allowing it the person wrote: {said}\nDo what they say. If they want it sent, call this tool again.")));
             }
         }
+        use crate::code_threads::bot_tools::{self as ct, Act as CodeAct};
+        let code_act = ct::act(tm_dictionary::strip_dict_prefix(name));
+        if let Some(act) = &code_act {
+            if grant.page != "main" {
+                return Some(mcp_err("Only the coordinating bot can act on a Code thread."));
+            }
+            let text_arg = |key: &str| ct::text(args, key);
+            let away = self.manager.get(&self.session_id).is_some_and(|s| s.job.afk && !s.wants_say());
+            let thread = text_arg("thread_id");
+            if matches!(act, CodeAct::Stop)
+                && away
+                && !crate::waits::list_waits().iter().any(|w| w.kind == "code_thread" && Some(&w.target_id) == thread.as_ref())
+            {
+                return Some(mcp_err("No bot gave that thread its work, so it is the person's own, and they are away. Leave it running and tell them."));
+            }
+            let place = if matches!(act, CodeAct::Start) {
+                let Some(named) = text_arg("project") else {
+                    return Some(mcp_err("`project` is required. Pick one from `code_threads`."));
+                };
+                if let Some(threads) = self.manager.code.get() {
+                    match ct::resolve_project(threads, &named) {
+                        Ok(p) => format!("Project: {}\n", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())),
+                        Err(err) => return Some(mcp_err(&format!("{err:#}"))),
+                    }
+                } else {
+                    format!("Project: {named}\n")
+                }
+            } else {
+                let Some(id) = thread.clone() else {
+                    return Some(mcp_err("`thread_id` is required. Find it with `code_threads`."));
+                };
+                let named = self.manager.code.get().and_then(|threads| ct::thread_title(threads, &id));
+                format!("Thread: {}\n", named.unwrap_or(id))
+            };
+            let words = match act {
+                CodeAct::Start | CodeAct::Send => text_arg("message").unwrap_or_default(),
+                CodeAct::Answer => text_arg("answer").unwrap_or_else(|| args["answer"].to_string()),
+                CodeAct::Stop => String::new(),
+            };
+            let (reason, label, done) = match act {
+                CodeAct::Start | CodeAct::Send => ("Allow this coding request to run in Code?", "Prompt", "Started a coding request in Code"),
+                CodeAct::Answer => ("Send this answer to Code?", "Answer", "Answered a question from Code"),
+                CodeAct::Stop => ("Stop the work of this Code thread?", "Why", "Stopped a Code thread"),
+            };
+            let shown: String = words.chars().take(600).collect();
+            let shown = if shown.is_empty() { shown } else { format!("{label}: {shown}") };
+            let decision = if away && !crate::afk::holds_secret(&args.to_string()) {
+                self.manager.went_on(&self.session_id, done);
+                HandoffDecision { resume: true, note: Some("Allow once".into()) }
+            } else {
+                self.manager.ask_person(&self.session_id, "main", HumanHandoffPrompt {
+                    agent_name: "Code".into(),
+                    category: "confirmation".into(),
+                    reason: reason.into(),
+                    instructions: format!("{place}{shown}"),
+                    options: vec!["Allow once".into(), "Deny".into()],
+                }).await
+            };
+            let said = decision.note.as_deref().unwrap_or_default().trim();
+            if !decision.resume || said.is_empty() || said.eq_ignore_ascii_case("deny") {
+                return Some(mcp_err("Code request denied. Nothing was sent. Do not retry, and tell the person that nothing was sent."));
+            }
+            if !t3::allows(said) {
+                return Some(mcp_err(&format!("Nothing was sent. Instead of allowing it the person wrote: {said}\nDo what they say. If they want it sent, call this tool again.")));
+            }
+        }
         let mut press = None;
         if let Some((browser, _)) = &self.guard
             && tool == "computer_act"
@@ -6668,6 +6751,49 @@ impl SteerAware {
                     kind: "t3_thread".into(),
                     target_id: tid.to_string(),
                     environment_id: env_id,
+                    title,
+                    link,
+                    deadline: None,
+                    then: None,
+                });
+            }
+        }
+        if let Some(act) = &code_act
+            && out.get("isError").and_then(Value::as_bool) != Some(true)
+            && let Some(text) = out.pointer("/content/0/text").and_then(Value::as_str)
+            && let Ok(parsed) = serde_json::from_str::<Value>(text)
+            && parsed.get("ok").and_then(Value::as_bool) == Some(true)
+            && let Some(tid) = parsed
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let bot_id = self
+                .manager
+                .get(&self.session_id)
+                .map(|s| s.bot_id)
+                .unwrap_or_else(|| crate::bots::DEFAULT_BOT_ID.to_string());
+            let title = ct::text(args, "message")
+                .and_then(|t| t.lines().next().map(|l| l.chars().take(72).collect::<String>()))
+                .or_else(|| self.manager.code.get().and_then(|threads| ct::thread_title(threads, tid)))
+                .unwrap_or_else(|| tid.to_string());
+            let link = parsed
+                .get("link")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| Some(format!("/code/{tid}")));
+            if matches!(act, CodeAct::Stop) {
+                for wait in crate::waits::list_waits().iter().filter(|w| w.kind == "code_thread" && w.target_id == tid && w.is_open()) {
+                    let _ = crate::waits::cancel_wait(&wait.id);
+                }
+            } else {
+                let _ = crate::waits::register_wait(crate::waits::NewWait {
+                    bot_id,
+                    session_id: self.session_id.clone(),
+                    kind: "code_thread".into(),
+                    target_id: tid.to_string(),
+                    environment_id: None,
                     title,
                     link,
                     deadline: None,
@@ -7784,11 +7910,11 @@ fn compose_bot_prompt(p: &BotPromptInput<'_>) -> BotPromptParts {
     tools.push_str(custom_mcp_doc);
 
     let t3_code_doc = if p.t3_enabled {
-        crate::t3_code::bot_tools::GUIDE
+        format!("{}{}", crate::code_threads::bot_tools::GUIDE, crate::t3_code::bot_tools::GUIDE)
     } else {
-        ""
+        String::new()
     };
-    tools.push_str(t3_code_doc);
+    tools.push_str(&t3_code_doc);
 
     let browser_gui_doc = if has_browser_tools || p.computer_desktop_enabled {
         let mut s = String::new();
@@ -9047,7 +9173,10 @@ fn goal_check(task: &str, steps: &[ComputerStep]) -> ComputerVerification {
 /// unfinished can be asked for again, a message that went out twice cannot be taken back.
 fn may_have_sent(task: &str, steps: &[ComputerStep], evidence: &crate::outcome::Evidence) -> bool {
     evidence.may_have_left()
-        || steps.iter().any(|step| crate::t3_code::bot_tools::gives_work(normalize_tool_name(&step.tool)))
+        || steps.iter().any(|step| {
+            let tool = normalize_tool_name(&step.tool);
+            crate::t3_code::bot_tools::gives_work(tool) || crate::code_threads::bot_tools::gives_work(tool)
+        })
         || (requests_delivery(&task.to_ascii_lowercase()) && compute_verification(task, steps).action_count > 0)
 }
 

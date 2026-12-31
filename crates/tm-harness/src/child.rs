@@ -334,6 +334,15 @@ impl AgentIo {
         !matches!(self, AgentIo::Local { .. })
     }
 
+    /// True if a held agent has already exited.
+    pub fn is_dead(&self) -> bool {
+        match self {
+            AgentIo::Local { .. } => false,
+            #[cfg(unix)]
+            AgentIo::Held(held) => held.is_dead(),
+        }
+    }
+
     /// Redacted last lines of the engine's stderr, if any were written.
     pub async fn stderr_tail(&self) -> Option<String> {
         match self {
@@ -360,6 +369,15 @@ pub enum AgentProc {
 }
 
 impl AgentProc {
+    /// True if the engine process has already exited (non-blocking check).
+    pub fn is_dead(&mut self) -> bool {
+        match self {
+            AgentProc::Local { child, .. } => matches!(child.try_wait(), Ok(Some(_))),
+            #[cfg(unix)]
+            AgentProc::Held { .. } => false,
+        }
+    }
+
     /// Free the agent and everything it started, and say what that freed.
     pub async fn release(self) -> Freed {
         match self {

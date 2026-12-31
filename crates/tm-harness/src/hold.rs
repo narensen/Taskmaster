@@ -482,6 +482,21 @@ mod unix {
             &self.holder
         }
 
+        /// True if the held agent is known to have exited.
+        pub fn is_dead(&self) -> bool {
+            if self.exit.is_some() {
+                return true;
+            }
+            if self.pid > 1 {
+                // SAFETY: signal 0 only probes existence.
+                let rc = unsafe { libc::kill(self.pid as libc::pid_t, 0) };
+                if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    return true;
+                }
+            }
+            false
+        }
+
         /// Whether the agent is inside a turn: only then is it kept through a hand-off.
         pub fn set_in_turn(&self, on: bool) {
             self.tracked.in_turn.store(on, Ordering::SeqCst);

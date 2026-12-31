@@ -588,6 +588,25 @@ impl std::fmt::Display for Stalled {
 
 impl std::error::Error for Stalled {}
 
+/// A kept (warm) engine process died while idle before the next turn's message was sent.
+/// Callers can safely start a fresh session without losing or doubling the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmSessionDead {
+    pub reason: String,
+}
+
+impl std::fmt::Display for WarmSessionDead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.reason.is_empty() {
+            write!(f, "the kept engine session ended while idle")
+        } else {
+            write!(f, "the kept engine session ended while idle: {}", self.reason)
+        }
+    }
+}
+
+impl std::error::Error for WarmSessionDead {}
+
 /// A provider quota exhaustion or HTTP 429 rate-limit error detected directly inside a harness
 /// (for example Antigravity's `Individual quota reached ... Resets in XhYmZs.` or
 /// `RESOURCE_EXHAUSTED (code 429)`).

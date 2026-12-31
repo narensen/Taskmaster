@@ -209,6 +209,10 @@ impl PhoneLink {
         self.door.guests.lock().unwrap().values().filter(|g| !g.devices.is_empty()).count()
     }
 
+    pub fn ports(&self) -> Vec<u16> {
+        self.endpoint.bound_sockets().iter().map(SocketAddr::port).collect()
+    }
+
     /// Closes every connection a removed device used.
     pub fn cut(&self, device: &str) {
         self.door.guests.lock().unwrap().retain(|_, guest| {

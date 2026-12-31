@@ -229,6 +229,7 @@ mod code;
 mod code_run;
 mod code_pull;
 mod code_git;
+mod code_look;
 pub(crate) mod duplex;
 pub(crate) mod auth_api;
 pub(crate) mod connect;
@@ -371,6 +372,7 @@ impl Drop for Server {
         }
         self.app.supabase.mark_offline_best_effort();
         self.app.jobs.stop_all();
+        self.app.look.close_all();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
@@ -468,6 +470,7 @@ pub(crate) struct App {
     editor: Mutex<String>,
     jobs: Arc<crate::jobs::Jobs>,
     terms: terms::Terminals,
+    pub(crate) look: crate::look::Look,
     skills_root: PathBuf,
     skills_fetch: Arc<dyn crate::skills::Fetch>,
     /// Cached responses for POST requests carrying an `Idempotency-Key` header (Item 3.9).
@@ -611,6 +614,7 @@ impl Server {
             editor: Mutex::new(options.editor),
             jobs: Arc::new(crate::jobs::Jobs::new(options.setup_planner.unwrap_or_else(crate::jobs::default_planner))),
             terms: terms::Terminals::default(),
+            look: crate::look::Look::new(),
             skills_root: options.skills,
             skills_fetch: options.skills_fetch,
             idempotency: Mutex::new(HashMap::new()),
@@ -901,6 +905,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/code/threads/{id}/git", get(code::git))
         .route("/api/code/threads/{id}/actions", get(code_run::list).post(code_run::keep))
         .route("/api/code/threads/{id}/actions/{action}", post(code_run::run).delete(code_run::drop))
+        .route("/api/code/threads/{id}/look", post(code_look::open))
         .route("/api/code/threads/{id}/tree", get(code::tree))
         .route("/api/code/threads/{id}/file", get(code::file).post(code::save_file).layer(upload))
         .route("/api/code/threads/{id}/picture", get(code::picture))
@@ -4815,6 +4820,7 @@ mod tests {
             editor: Mutex::new(String::new()),
             jobs: Arc::new(crate::jobs::Jobs::new(crate::jobs::default_planner())),
             terms: terms::Terminals::default(),
+            look: crate::look::Look::new(),
             skills_root: root.join("skills"),
             skills_fetch: Arc::new(crate::skills::Web),
             idempotency: Mutex::new(HashMap::new()),

@@ -40,7 +40,6 @@ test("a picture is seen before and after it is sent, and a long paste goes as a 
 
   // What was attached is still there after the app was closed.
   await input(page).fill("See the picture.");
-  await page.waitForTimeout(400);
   await page.reload();
   await expect(input(page)).toHaveValue("See the picture.");
   const small = page.getByRole("button", { name: "Show screen.png large" });

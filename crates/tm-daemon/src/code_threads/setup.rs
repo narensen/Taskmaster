@@ -26,7 +26,8 @@ const CACHES: [(&str, &str); 11] = [
 
 /// What a command may touch besides the folder the agent works in. The rest of the home folder is not there for it.
 pub fn shell(thread: &Thread) -> ShellScope {
-    let home = crate::settings::home_dir().unwrap_or_default();
+    // A test leaves the home folder of whoever runs it alone.
+    let home = if cfg!(test) { std::env::temp_dir().join(format!("tm-code-home-{}", std::process::id())) } else { crate::settings::home_dir().unwrap_or_default() };
     let cache = home.join(".taskmaster/code/cache");
     let text = |p: PathBuf| p.display().to_string();
     let mut scope = ShellScope { writable: vec![cache.clone()], ..ShellScope::default() };

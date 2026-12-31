@@ -148,7 +148,12 @@ export function Compose({ draftKey, root, engines, looking, setting, onSetting, 
     return () => window.clearTimeout(timer);
   }, [text, onText]);
   useEffect(() => keepFiles(key.current, files), [files]);
-  useEffect(() => () => keepDraft(key.current, now.current), []);
+  useEffect(() => {
+    // The window may close before the timer above.
+    const keep = () => keepDraft(key.current, now.current);
+    window.addEventListener("pagehide", keep);
+    return () => { window.removeEventListener("pagehide", keep); keep(); };
+  }, []);
 
   // One question per pause in typing, and only while a word with @ is being typed.
   useEffect(() => {

@@ -443,6 +443,10 @@ impl Harness for ClaudeCode {
         true
     }
 
+    fn has_live(&self) -> bool {
+        true
+    }
+
     async fn run_kept(
         &self,
         task: WorkerTask,

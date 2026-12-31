@@ -18,6 +18,9 @@ use crate::{Decision, Freed, HarnessEvent, PermissionGate, PermissionMode, Permi
 
 use super::{ClaudeCode, WRITING_TOOLS, content_events, denials, summary, tool_results};
 
+/// How long the engine may take to go on by itself after an agent in the background reported.
+const GOES_ON_IN: Duration = Duration::from_secs(3);
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_uuid() -> String {
@@ -266,6 +269,14 @@ struct GateResponse {
 }
 
 struct ActiveTurn {
+    /// The message that began it, as the engine lists it in the result that answers it.
+    uuid: String,
+    answered: bool,
+    /// Between two answers, while agents in the background still work: nothing of the engine runs that could be stopped.
+    resting: bool,
+    /// An agent in the background reported since the last answer, so the engine may go on by itself in a moment.
+    reported: bool,
+    said: HashMap<String, String>,
     events: mpsc::Sender<HarnessEvent>,
     reply: oneshot::Sender<anyhow::Result<RunSummary>>,
     timeout: Duration,
@@ -288,6 +299,7 @@ struct ActiveTurn {
 
 impl ActiveTurn {
     fn new(
+        (uuid, text): (String, String),
         events: mpsc::Sender<HarnessEvent>,
         reply: oneshot::Sender<anyhow::Result<RunSummary>>,
         timeout: Duration,
@@ -297,6 +309,11 @@ impl ActiveTurn {
     ) -> Self {
         let now = Instant::now();
         Self {
+            said: HashMap::from([(uuid.clone(), text)]),
+            uuid,
+            answered: false,
+            resting: false,
+            reported: false,
             events,
             reply,
             timeout,
@@ -668,9 +685,11 @@ fn usage_tokens(usage: &Value) -> u64 {
         + usage["output_tokens"].as_u64().unwrap_or(0)
 }
 
-fn model_context_window(result: &Value) -> Option<u64> {
-    let obj = result["modelUsage"].as_object()?;
-    obj.values().find_map(|entry| entry["contextWindow"].as_u64().filter(|&n| n > 0))
+/// The window of the model that answers. Smaller ones that helped are listed beside it.
+fn model_context_window(result: &Value, model: Option<&str>) -> Option<u64> {
+    let all = result["modelUsage"].as_object()?;
+    let window = |entry: &Value| entry["contextWindow"].as_u64().filter(|&n| n > 0);
+    model.and_then(|m| all.get(m).and_then(window)).or_else(|| all.values().filter_map(window).max())
 }
 
 fn wrap_inside(parent: Option<&str>, events: Vec<HarnessEvent>) -> Vec<HarnessEvent> {
@@ -922,9 +941,7 @@ impl crate::Session for ClaudeLiveSession {
     }
 
     fn session_id(&self) -> Option<&str> {
-        // Session trait returns &str; return None here if unknown? No, store or borrow?
-        // Wait: session_id can update dynamically, so we keep a cached copy on self?
-        // Let's check below: we update cached_session_id after each turn!
+        // Kept by `KeptLiveSession`, which can lend it.
         None
     }
 
@@ -1018,9 +1035,56 @@ struct IoContext {
     active_compact: Option<oneshot::Sender<anyhow::Result<()>>>,
     open_gates: usize,
     tasks: TaskTracker,
+    /// Agents in the background. What they report is a part of the turn that called them.
+    agents: HashSet<String>,
+    /// Messages taken back on a stop, by the request that did it, and the words of those the engine had not read.
+    withdrawn: HashMap<String, String>,
+    unheard: Vec<String>,
+    /// This version names the messages a result answers.
+    names_messages: bool,
+    /// The engine counts the cost of the whole session. `None` until it is known where this process began.
+    spent: Option<f64>,
+    grace: Option<tokio::time::Instant>,
+    last_used: Option<u64>,
 }
 
 impl IoContext {
+    /// `last` is the answer that ends it, without those absorbed before.
+    async fn end_turn(&mut self, mut last: RunSummary) {
+        self.grace = None;
+        let Some(mut turn) = self.active_turn.take() else { return };
+        self.io.set_in_turn(false);
+        last.ok &= !turn.interrupted;
+        if last.ok
+            && let Some(mark) = turn.last_assistant_uuid.clone()
+        {
+            let _ = turn.events.send(HarnessEvent::Mark(mark)).await;
+        }
+        let whole = turn.finalize(last);
+        let _ = turn.reply.send(Ok(whole));
+    }
+
+    fn note_agents(&mut self, msg: &Value) {
+        let Some(id) = msg["task_id"].as_str() else { return };
+        match msg["subtype"].as_str() {
+            // A foreground one ends before its caller goes on, and a shell may run for good.
+            Some("task_started") if msg["task_type"] == "local_agent" && msg["is_backgrounded"] == true && msg["parent_task_id"].is_null() => {
+                self.agents.insert(id.to_string());
+            }
+            Some("task_notification") => {
+                if self.agents.remove(id)
+                    && let Some(turn) = self.active_turn.as_mut()
+                {
+                    turn.reported = true;
+                    if turn.resting {
+                        self.grace = Some(tokio::time::Instant::now() + GOES_ON_IN);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     async fn run(mut self) {
         loop {
             let deadline = self.active_turn.as_ref().and_then(|t| t.next_deadline(self.open_gates));
@@ -1053,6 +1117,10 @@ impl IoContext {
                             }
                         }
                     }
+                }
+                _ = async { tokio::time::sleep_until(self.grace.unwrap()).await }, if self.grace.is_some() => {
+                    let whole = self.active_turn.as_mut().and_then(|t| t.accumulated.take()).unwrap_or_default();
+                    self.end_turn(whole).await;
                 }
                 line = self.io.next_line() => {
                     match line {
@@ -1098,6 +1166,12 @@ impl IoContext {
                     let _ = reply.send(Err(crate::WarmSessionDead { reason }.into()));
                     return true;
                 }
+                // A command has to stand alone, so what was not heard waits for an ordinary message.
+                let text = if self.unheard.is_empty() || text.starts_with('/') {
+                    text
+                } else {
+                    format!("{text}\n\nBefore I stopped you I also said this, and you did not get it:\n{}", std::mem::take(&mut self.unheard).join("\n\n"))
+                };
                 let line = user_message_json(&text, &uuid);
                 if let Err(err) = self.io.write_line(&line).await {
                     let tail = self.io.stderr_tail().await;
@@ -1115,6 +1189,7 @@ impl IoContext {
                     (g.session_id.clone(), g.model_used.clone())
                 };
                 self.active_turn = Some(ActiveTurn::new(
+                    (uuid, text),
                     events,
                     reply,
                     timeout,
@@ -1138,7 +1213,10 @@ impl IoContext {
                     let _ = reply.send(Err(anyhow::anyhow!("failed to send steer: {err}")));
                     return false;
                 }
+                turn.said.insert(uuid.clone(), text);
                 turn.pending_steers.insert(uuid);
+                turn.resting = false;
+                self.grace = None;
                 let _ = reply.send(Ok(()));
                 false
             }
@@ -1147,6 +1225,20 @@ impl IoContext {
                     && let Some(turn) = self.active_turn.as_mut()
                 {
                     turn.interrupted = true;
+                    // The engine would go on with whatever still waits, in a turn nobody listens to.
+                    let waiting: Vec<String> = turn.pending_steers.iter().chain((!turn.answered).then_some(&turn.uuid)).cloned().collect();
+                    let resting = turn.resting;
+                    for uuid in waiting {
+                        let id = next_request_id("cancel");
+                        let _ = self.io.write_line(&control_request_json(&id, "cancel_async_message", json!({ "message_uuid": uuid }))).await;
+                        self.withdrawn.insert(id, uuid);
+                    }
+                    for agent in std::mem::take(&mut self.agents) {
+                        let _ = self.io.write_line(&control_request_json(&next_request_id("stop"), "stop_task", json!({ "task_id": agent }))).await;
+                    }
+                    if resting {
+                        self.end_turn(RunSummary::default()).await;
+                    }
                 }
                 let req_id = next_request_id(subtype);
                 let line = control_request_json(&req_id, subtype, payload);
@@ -1216,7 +1308,7 @@ impl IoContext {
 
         // Inbound control requests (can_use_tool, AskUserQuestion) run concurrently so stdout reading continues.
         if msg["type"].as_str() == Some("control_request") {
-            self.handle_control_request(&msg);
+            self.handle_control_request(&msg).await;
             return;
         }
 
@@ -1273,6 +1365,15 @@ impl IoContext {
             if let Some(report) = crate::parse_rate_limit_value(&msg, "claude-cli") {
                 out.push(HarnessEvent::RateLimit(report));
             }
+        }
+
+        // The engine goes on by itself.
+        if parent.is_none()
+            && (matches!(msg["type"].as_str(), Some("stream_event" | "assistant")) || msg["subtype"] == "init")
+            && let Some(turn) = self.active_turn.as_mut()
+        {
+            turn.resting = false;
+            self.grace = None;
         }
 
         match msg["type"].as_str() {
@@ -1349,6 +1450,7 @@ impl IoContext {
                 if parent.is_none() {
                     let used = usage_tokens(&msg["message"]["usage"]);
                     if used > 0 {
+                        self.last_used = Some(used);
                         let window = self.shared.lock().unwrap().context_window;
                         out.push(HarnessEvent::Context(ContextUse { used, window }));
                     }
@@ -1373,13 +1475,17 @@ impl IoContext {
                 out.extend(wrap_inside(parent, res_events));
             }
             Some("system") => {
+                self.note_agents(&msg);
                 if msg["subtype"].as_str() == Some("compact_boundary") {
                     out.push(HarnessEvent::Compacted);
                 }
             }
             Some("result") => {
-                if let Some(window) = model_context_window(&msg) {
-                    self.shared.lock().unwrap().context_window = Some(window);
+                {
+                    let mut shared = self.shared.lock().unwrap();
+                    if let Some(window) = model_context_window(&msg, shared.model_used.as_deref()) {
+                        shared.context_window = Some(window);
+                    }
                 }
                 if let Some(reply) = self.active_compact.take() {
                     let s = summary(&msg);
@@ -1394,7 +1500,10 @@ impl IoContext {
                     }
                     return;
                 }
-                let res_summary = summary(&msg);
+                let mut res_summary = summary(&msg);
+                let total = res_summary.cost_usd;
+                res_summary.cost_usd = total.zip(self.spent).map(|(all, before)| (all - before).max(0.0));
+                self.spent = total.or(self.spent);
                 let already_decided = self
                     .active_turn
                     .as_ref()
@@ -1416,37 +1525,33 @@ impl IoContext {
                         }
                     }
                 }
-                let used = usage_tokens(&msg["usage"]);
-                if used > 0 {
-                    let window = self.shared.lock().unwrap().context_window;
+                // The usage of a result is the sum of all its calls. The last call says how full the context is.
+                let window = self.shared.lock().unwrap().context_window;
+                if let Some(used) = self.last_used.filter(|_| window.is_some()) {
                     out.push(HarnessEvent::Context(ContextUse { used, window }));
                 }
+                let answers = msg["user_message_uuids"].as_array();
+                self.names_messages |= answers.is_some();
                 if let Some(turn) = self.active_turn.as_mut() {
                     for ev in out.drain(..) {
                         let _ = turn.events.send(ev).await;
                     }
-                    // If a steer was written just before this result arrived, Claude will carry on
-                    // with it and emit a second result; absorb this one and keep the turn open.
-                    if !turn.pending_steers.is_empty() && res_summary.ok && !turn.interrupted {
+                    turn.answered |= !self.names_messages || answers.is_some_and(|all| all.iter().any(|u| *u == *turn.uuid));
+                    // Claude goes on by itself with a message that came as this answer ended, and when an agent in the
+                    // background reports. All of it is one turn here.
+                    let more = !turn.answered || (res_summary.ok && (!turn.pending_steers.is_empty() || !self.agents.is_empty()));
+                    if !turn.interrupted && (more || (res_summary.ok && turn.reported)) {
                         turn.absorb_result(res_summary);
-                        turn.touch_activity(self.stall, self.open_gates);
+                        turn.resting = turn.answered && turn.pending_steers.is_empty();
+                        turn.reported = false;
+                        turn.touch_activity(None, self.open_gates);
+                        if !more {
+                            self.grace = Some(tokio::time::Instant::now() + GOES_ON_IN);
+                        }
                         return;
                     }
                 }
-                if let Some(mut turn) = self.active_turn.take() {
-                    self.io.set_in_turn(false);
-                    let mut final_res = res_summary;
-                    if turn.interrupted {
-                        final_res.ok = false;
-                    }
-                    if final_res.ok
-                        && let Some(mark) = turn.last_assistant_uuid.clone()
-                    {
-                        let _ = turn.events.send(HarnessEvent::Mark(mark)).await;
-                    }
-                    let final_summary = turn.finalize(final_res);
-                    let _ = turn.reply.send(Ok(final_summary));
-                }
+                self.end_turn(res_summary).await;
                 return;
             }
             _ => {}
@@ -1465,6 +1570,14 @@ impl IoContext {
     fn handle_control_response(&mut self, msg: &Value) {
         let resp = &msg["response"];
         let Some(req_id) = resp["request_id"].as_str() else { return };
+        if let Some(uuid) = self.withdrawn.remove(req_id) {
+            if resp["response"]["cancelled"] == true
+                && let Some(text) = self.active_turn.as_mut().and_then(|t| t.said.remove(&uuid))
+            {
+                self.unheard.push(text);
+            }
+            return;
+        }
         let Some(reply) = self.pending_controls.remove(req_id) else { return };
         if resp["subtype"].as_str() == Some("success") {
             let _ = reply.send(Ok(resp["response"].clone()));
@@ -1474,10 +1587,12 @@ impl IoContext {
         }
     }
 
-    fn handle_control_request(&mut self, msg: &Value) {
+    async fn handle_control_request(&mut self, msg: &Value) {
         let Some(request_id) = msg["request_id"].as_str().map(str::to_string) else { return };
         let req = &msg["request"];
         if req["subtype"].as_str() != Some("can_use_tool") {
+            // Said, or the engine would wait for good.
+            let _ = self.io.write_line(&json!({ "type": "control_response", "response": { "subtype": "error", "request_id": request_id, "error": "not supported here" } }).to_string()).await;
             return;
         }
         let tool_name = req["tool_name"].as_str().unwrap_or("tool").to_string();
@@ -1729,6 +1844,13 @@ async fn open_live_session(
         active_compact: None,
         open_gates: 0,
         tasks: TaskTracker::default(),
+        agents: HashSet::new(),
+        withdrawn: HashMap::new(),
+        unheard: Vec::new(),
+        names_messages: false,
+        spent: resume.is_none().then_some(0.0),
+        grace: None,
+        last_used: None,
     };
     tokio::spawn(ctx.run());
 
@@ -1757,10 +1879,10 @@ pub(super) async fn run_kept(
         Ok(s) => s,
         Err(err) => return (Err(err), None),
     };
+    if let Some(id) = session.cached_session_id.clone() {
+        let _ = events.send(HarnessEvent::SessionStarted { session_id: id }).await;
+    }
     if empty_brief {
-        if let Some(id) = session.cached_session_id.clone() {
-            let _ = events.send(HarnessEvent::SessionStarted { session_id: id }).await;
-        }
         return (Ok(RunSummary { ok: true, ..Default::default() }), Some(Box::new(session)));
     }
     let result = crate::Session::follow_up(&mut session, prompt, events, task.timeout).await;
@@ -1785,10 +1907,10 @@ pub(super) async fn resume_kept(
         Ok(s) => s,
         Err(err) => return (Err(err), None),
     };
+    if let Some(id) = session.cached_session_id.clone() {
+        let _ = events.send(HarnessEvent::SessionStarted { session_id: id }).await;
+    }
     if empty_prompt {
-        if let Some(id) = session.cached_session_id.clone() {
-            let _ = events.send(HarnessEvent::SessionStarted { session_id: id }).await;
-        }
         return (Ok(RunSummary { ok: true, ..Default::default() }), Some(Box::new(session)));
     }
     let result = crate::Session::follow_up(&mut session, prompt, events, task.timeout).await;
@@ -2077,6 +2199,42 @@ while True:
             "num_turns": 1, "total_cost_usd": 0.001, "usage": {"input_tokens": 5, "output_tokens": 2},
         })
         # Now the main loop picks up the queued steer as the next user message and emits result #2.
+        continue
+
+    if "BACKGROUND" in prompt:
+        # As 2.1.358 does it: an answer, an agent that goes on, and another answer of its own that names no message.
+        def answer(text, uuids, cost):
+            emit({"type": "assistant", "uuid": f"mark-{text}", "session_id": session_id, "message": {"model": "haiku", "content": [{"type": "text", "text": text}], "usage": {"input_tokens": 100, "output_tokens": 1}}})
+            emit({"type": "result", "subtype": "success", "is_error": False, "session_id": session_id, "num_turns": 1, "total_cost_usd": cost, "user_message_uuids": uuids,
+                "usage": {"input_tokens": 9999, "output_tokens": 1}, "modelUsage": {"helper": {"contextWindow": 7}, "haiku": {"contextWindow": 1000}}})
+        emit({"type": "system", "subtype": "task_started", "task_id": "shell", "task_type": "local_bash", "is_backgrounded": True})
+        emit({"type": "system", "subtype": "task_started", "task_id": "bg", "task_type": "local_agent", "is_backgrounded": True})
+        answer("started", [puuid], 0.01)
+        if "FOREVER" in prompt:
+            continue
+        time.sleep(0.2)
+        emit({"type": "system", "subtype": "task_notification", "task_id": "bg", "status": "completed"})
+        time.sleep(0.2)
+        answer("reported", None, 0.03)
+        continue
+
+    if "QUEUED_AT_STOP" in prompt:
+        emit({"type": "assistant", "uuid": "m", "session_id": session_id, "message": {"model": "haiku", "content": [{"type": "text", "text": "working"}]}})
+        waiting = []
+        while True:
+            m = read_next_msg()
+            if m.get("type") == "user":
+                waiting.append(m["uuid"])
+                emit({"type": "assistant", "uuid": "m2", "session_id": session_id, "message": {"model": "haiku", "content": [{"type": "text", "text": "queued"}]}})
+                continue
+            req = m.get("request", {})
+            if req.get("subtype") == "cancel_async_message":
+                gone = req["message_uuid"] in waiting
+                emit({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {"cancelled": gone}}})
+            elif req.get("subtype") == "interrupt":
+                handle_control(m)
+                emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": session_id, "num_turns": 1, "user_message_uuids": [puuid]})
+                break
         continue
 
     if "SLOW_INTERRUPT" in prompt:
@@ -2523,6 +2681,63 @@ while True:
     }
 
     #[tokio::test]
+    async fn an_agent_in_the_background_is_a_part_of_the_turn() {
+        let (dir, harness) = make_fake_claude("background");
+        let line = Line::default();
+        let (tx, mut rx) = mpsc::channel(64);
+        let (res, sess) = harness.run_kept(live_task(&dir, "BACKGROUND", line.clone()), allow_all_gate(), tx).await;
+        let done = res.unwrap();
+        assert!(done.ok);
+        // The engine counts the whole session: 0.01, then 0.03.
+        assert!((done.cost_usd.unwrap() - 0.03).abs() < 1e-9, "{done:?}");
+        let evs = drain_events(&mut rx);
+        assert!(matches!(evs[0], HarnessEvent::SessionStarted { .. }), "{evs:?}");
+        assert!(collect_text(&evs).contains("startedreported"), "{evs:?}");
+        let marks: Vec<_> = evs.iter().filter_map(|e| if let HarnessEvent::Mark(m) = e { Some(m.as_str()) } else { None }).collect();
+        assert_eq!(marks, ["mark-reported"]);
+        // How full it is comes from the last call and the model that answers, not from the sum of all.
+        let last = evs.iter().rev().find_map(|e| if let HarnessEvent::Context(c) = e { Some(c.clone()) } else { None });
+        assert_eq!(last, Some(ContextUse { used: 101, window: Some(1000) }));
+
+        // Stopped while only the agent works: no answer comes, and the turn ends all the same.
+        let mut sess = sess.unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        let turn = tokio::spawn(async move { (sess.follow_up("BACKGROUND FOREVER".into(), tx, Duration::from_secs(20)).await, sess) });
+        while !matches!(rx.recv().await, Some(HarnessEvent::Text { text }) if text == "started") {}
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        line.get().unwrap().interrupt().await.unwrap();
+        let (res, sess) = tokio::time::timeout(Duration::from_secs(5), turn).await.unwrap().unwrap();
+        assert!(!res.unwrap().ok);
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn what_was_said_just_before_a_stop_comes_with_the_next_message() {
+        let (dir, harness) = make_fake_claude("queued");
+        let line = Line::default();
+        let (tx, _rx) = mpsc::channel(64);
+        let mut sess = harness.run_kept(live_task(&dir, "", line.clone()), allow_all_gate(), tx).await.1.unwrap();
+        let live = line.get().unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        let turn = tokio::spawn(async move { (sess.follow_up("QUEUED_AT_STOP".into(), tx, Duration::from_secs(20)).await, sess) });
+        while !matches!(rx.recv().await, Some(HarnessEvent::Text { text }) if text == "working") {}
+        live.steer("use tabs".into()).await.unwrap();
+        while !matches!(rx.recv().await, Some(HarnessEvent::Text { text }) if text == "queued") {}
+        live.interrupt().await.unwrap();
+        let (res, mut sess) = turn.await.unwrap();
+        assert!(!res.unwrap().ok);
+        for (text, heard) in [("/first", false), ("go on", true), ("again", false)] {
+            let (tx, mut rx) = mpsc::channel(64);
+            assert!(sess.follow_up(text.into(), tx, Duration::from_secs(10)).await.unwrap().ok);
+            let said = collect_text(&drain_events(&mut rx));
+            assert_eq!(said.contains("use tabs"), heard, "{text}: {said}");
+        }
+        sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn fork_at_mark_works_even_after_restart() {
         let (dir, harness) = make_fake_claude("fork");
         let line = Line::default();
@@ -2760,6 +2975,23 @@ while True:
         assert!(s3.ok);
 
         sess.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_agent_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("tm-real-claude-bg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = Line::default();
+        let (tx, mut rx) = mpsc::channel(512);
+        let ask = "Use the Agent tool once, general-purpose, run_in_background true, with the prompt: `Think for a moment, then answer PEAR.` Say that it is running, and when it reports, say its word in lower case.";
+        let (res, sess) = ClaudeCode::default().run_kept(real_claude_task(&dir, ask, line.clone()), allow_all_gate(), tx).await;
+        let evs = drain_events(&mut rx);
+        println!("BACKGROUND {res:?} {:?}", collect_text(&evs));
+        println!("CONTEXT {:?}", evs.iter().filter(|e| matches!(e, HarnessEvent::Context(_))).collect::<Vec<_>>());
+        assert!(res.unwrap().ok && collect_text(&evs).contains("pear"));
+        sess.unwrap().close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

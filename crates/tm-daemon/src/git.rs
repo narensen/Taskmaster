@@ -279,6 +279,18 @@ pub fn head(repo: &Path) -> anyhow::Result<String> {
     Ok(git(repo, &["rev-parse", "HEAD"])?.trim().to_string())
 }
 
+/// Resolve a path inside the git directory (`git rev-parse --git-path <rel>`),
+/// handling linked worktrees and subdirectories.
+pub(crate) fn git_path(repo: &Path, rel: &str) -> Option<PathBuf> {
+    let raw = git_readonly(repo, &["rev-parse", "--git-path", rel]).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    Some(if p.is_absolute() { p } else { repo.join(p) })
+}
+
 /// Active `.git` directory of `repo` (`git rev-parse --git-dir`), resolved against `repo`.
 pub fn git_dir_path(repo: &Path) -> PathBuf {
     if let Ok(raw) = git_readonly(repo, &["rev-parse", "--git-dir"]) {
@@ -500,7 +512,7 @@ pub fn head_and_dirty(repo: &Path) -> Option<(Option<String>, bool, bool)> {
 /// Keep the daemon's own run state and dictionary out of `git status`. Local exclude only;
 /// the project's committed gitignore is left alone. Architecture and change docs stay visible.
 pub fn ensure_exclude(repo: &Path) -> anyhow::Result<()> {
-    let path = repo.join(".git/info/exclude");
+    let path = git_path(repo, "info/exclude").unwrap_or_else(|| repo.join(".git/info/exclude"));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

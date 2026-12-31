@@ -86,6 +86,34 @@ pub struct Diffed {
     pub why: Option<String>,
 }
 
+/// Verify that current HEAD is still a continuation of `checkpoint` (same branch, no history rewrite).
+/// Returns one plain sentence explaining why when it is not.
+fn check_continuation(cwd: &Path, checkpoint: &str, where_ran: &str) -> Result<(), String> {
+    let was_branch = checkpoints::checkpoint_branch(cwd, checkpoint);
+    let now_branch = git::current_branch(cwd);
+    match (was_branch.as_deref(), now_branch.as_deref()) {
+        (Some("(detached)"), Some(now)) => {
+            return Err(format!("The repository is now on branch `{now}`, not the detached HEAD where {where_ran} ran."));
+        }
+        (Some(was), Some(now)) if was != "(detached)" && was != now => {
+            return Err(format!("The repository is now on branch `{now}`, not `{was}` where {where_ran} ran."));
+        }
+        (Some(was), None) if was != "(detached)" => {
+            return Err(format!("The repository is on a detached HEAD instead of branch `{was}` where {where_ran} ran."));
+        }
+        _ => {}
+    }
+    if let (Some(was_head), Ok(now_head)) = (commit_at(cwd, &format!("{checkpoint}^1")), git::head(cwd))
+        && !checkpoints::is_ancestor(cwd, &was_head, &now_head)
+    {
+        return Err(match now_branch {
+            Some(b) => format!("History on branch `{b}` was rewritten since {where_ran} ran."),
+            None => format!("Git history was rewritten since {where_ran} ran."),
+        });
+    }
+    Ok(())
+}
+
 /// The change of one turn, or of the whole thread. `path` narrows it to one file, whole.
 pub fn diff(thread: &Thread, turn: Option<usize>, path: Option<&str>) -> Diffed {
     let nothing = |why: &str| Diffed { files: Vec::new(), patch: String::new(), cut: false, why: Some(why.into()) };
@@ -101,7 +129,24 @@ pub fn diff(thread: &Thread, turn: Option<usize>, path: Option<&str>) -> Diffed 
             checkpoints::TurnDiffRange::Unavailable { reason } => return nothing(&reason),
         },
         None => match ends(&thread.cwd, &thread.id, thread.turns) {
-            Some(ends) => ends,
+            Some((a, b)) => {
+                if let Err(why) = check_continuation(&thread.cwd, &a, "this thread") {
+                    return nothing(&why);
+                }
+                if let (Some(ab), Some(bb)) = (
+                    checkpoints::checkpoint_branch(&thread.cwd, &a),
+                    checkpoints::checkpoint_branch(&thread.cwd, &b),
+                ) && ab != bb
+                {
+                    return nothing(&format!("The thread crossed from branch `{ab}` to `{bb}`, so its whole diff cannot be shown."));
+                }
+                if let (Some(ah), Some(bh)) = (commit_at(&thread.cwd, &format!("{a}^1")), commit_at(&thread.cwd, &format!("{b}^1")))
+                    && !checkpoints::is_ancestor(&thread.cwd, &ah, &bh)
+                {
+                    return nothing("Git history was rewritten during this thread, so its whole diff cannot be shown.");
+                }
+                (a, b)
+            }
             None => return nothing("The files were not saved before this thread began."),
         },
     };
@@ -138,6 +183,9 @@ pub fn restore(thread: &Thread, turn: usize) -> anyhow::Result<Vec<String>> {
     let cwd = &thread.cwd;
     let before = commit_at(cwd, &checkpoints::turn_ref(&thread.id, turn)).context("the files were not saved before that turn")?;
     let after = ends(cwd, &thread.id, thread.turns).context("the files were not saved after the last turn")?.1;
+    if let Err(why) = check_continuation(cwd, &before, &format!("turn {turn}")) {
+        bail!("{why}");
+    }
     checkpoints::capture(cwd, &undo_of(thread), turn)?;
     let paths = files_between(cwd, &before, &after).into_iter().map(|f| f.path).collect::<Vec<_>>();
     put_back(cwd, &before, &after, &paths)
@@ -147,6 +195,9 @@ pub fn restore(thread: &Thread, turn: usize) -> anyhow::Result<Vec<String>> {
 pub fn unrestore(thread: &Thread, turn: usize) -> anyhow::Result<Vec<String>> {
     let saved = commit_at(&thread.cwd, &checkpoints::turn_ref(&undo_of(thread), turn)).context("there is nothing to undo")?;
     let before = commit_at(&thread.cwd, &checkpoints::turn_ref(&thread.id, turn)).context("there is nothing to undo")?;
+    if let Err(why) = check_continuation(&thread.cwd, &saved, "the restore") {
+        bail!("{why}");
+    }
     let paths = files_between(&thread.cwd, &before, &saved).into_iter().map(|f| f.path).collect::<Vec<_>>();
     put_back(&thread.cwd, &saved, &before, &paths)
 }

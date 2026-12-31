@@ -171,3 +171,167 @@ fn item3_benchmark_capture_20000_files() {
     assert!(!sha.is_empty());
     eprintln!("BENCHMARK 20,000 files capture: {:?}", elapsed);
 }
+
+// ---------------------------------------------------------------------------
+// Item 3: Seeded capture, split index, mid-merge, >50 MB untracked, linked wt exclude
+// ---------------------------------------------------------------------------
+
+#[test]
+fn item3_ensure_exclude_works_in_linked_worktree() {
+    let tmp = TempDir::new("item3-exclude-wt");
+    let repo = tmp.path().join("repo");
+    let wt = tmp.path().join("wt");
+    init_repo(&repo);
+    git::open_branch(&repo, &wt, "feat/wt", "main").unwrap();
+
+    git::ensure_exclude(&wt).expect("ensure_exclude must work in linked worktrees");
+    let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains(".taskmaster/runs/"), "expected exclude entry in common git dir, got: {exclude}");
+}
+
+#[test]
+fn item3_capture_handles_split_index_and_mid_merge() {
+    let tmp = TempDir::new("item3-split-merge");
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    // Split index enabled: capture must succeed and include working tree edits.
+    git::git(&repo, &["config", "core.splitIndex", "true"]).unwrap();
+    std::fs::write(repo.join("a.txt"), "split-edit\n").unwrap();
+    let c1 = checkpoints::capture(&repo, "split", 1).unwrap().expect("checkpoint with split index");
+    let blob = git::git_readonly(&repo, &["show", &format!("{c1}:a.txt")]).unwrap();
+    assert_eq!(blob, "split-edit\n");
+
+    // Mid-merge with unmerged conflict entries: capture must still succeed.
+    git::git(&repo, &["checkout", "--", "a.txt"]).unwrap();
+    git::git(&repo, &["checkout", "-q", "-b", "side"]).unwrap();
+    std::fs::write(repo.join("a.txt"), "side\n").unwrap();
+    git::git(&repo, &["commit", "-qam", "side"]).unwrap();
+    git::git(&repo, &["checkout", "-q", "main"]).unwrap();
+    std::fs::write(repo.join("a.txt"), "main-edit\n").unwrap();
+    git::git(&repo, &["commit", "-qam", "main"]).unwrap();
+    let _ = git::git(&repo, &["merge", "side"]); // leaves unmerged conflict in index
+    assert!(git::git_dir_path(&repo).join("MERGE_HEAD").exists());
+    let c2 = checkpoints::capture(&repo, "midmerge", 1).unwrap().expect("checkpoint mid-merge");
+    assert!(!c2.is_empty());
+}
+
+#[test]
+fn item3_capture_skips_untracked_over_50mb_and_restore_preserves_it() {
+    let tmp = TempDir::new("item3-big");
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    // Sparse 51 MiB untracked file before turn 1.
+    let big1 = repo.join("big1.bin");
+    std::fs::File::create(&big1).unwrap().set_len(51 * 1024 * 1024).unwrap();
+
+    let before = checkpoints::capture(&repo, "tbig", 1).unwrap().unwrap();
+    std::fs::write(repo.join("a.txt"), "after-turn\n").unwrap();
+    let big2 = repo.join("big2.bin");
+    std::fs::File::create(&big2).unwrap().set_len(51 * 1024 * 1024).unwrap();
+    let after = checkpoints::capture_after(&repo, "tbig", 1).unwrap().unwrap();
+
+    let tree_before = git::git_readonly(&repo, &["ls-tree", "-r", "--name-only", &before]).unwrap();
+    let tree_after = git::git_readonly(&repo, &["ls-tree", "-r", "--name-only", &after]).unwrap();
+    assert!(!tree_before.contains("big1.bin"), "big1.bin should be excluded from checkpoint");
+    assert!(!tree_after.contains("big2.bin"), "big2.bin should be excluded from checkpoint");
+
+    let thread = make_thread("tbig", &repo, &repo, None, None, 1);
+    let diff = work::diff(&thread, None, None);
+    assert_eq!(diff.files.len(), 1, "big untracked files must not be counted: {:?}", diff.files);
+    assert_eq!(diff.files[0].path, "a.txt");
+
+    let kept = work::restore(&thread, 1).unwrap();
+    assert!(kept.is_empty(), "big untracked files must not be reported in kept: {kept:?}");
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
+    assert!(big1.exists(), "big1.bin must not be deleted by work::restore");
+    assert!(big2.exists(), "big2.bin must not be deleted by work::restore");
+
+    // Also verify checkpoints::restore (used by Runs) never deletes >50 MB untracked files.
+    checkpoints::restore(&repo, "tbig", 1).unwrap();
+    assert!(big2.exists(), "big2.bin must not be deleted by checkpoints::restore");
+}
+
+// ---------------------------------------------------------------------------
+// Item 1: restore() refuses branch switch & rewritten history; diff() sets why
+// ---------------------------------------------------------------------------
+
+#[test]
+fn item1_restore_refuses_branch_switch_and_diff_sets_why() {
+    let tmp = TempDir::new("item1-branch");
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    checkpoints::capture(&repo, "t1", 1).unwrap();
+    std::fs::write(repo.join("a.txt"), "edited-on-main\n").unwrap();
+    checkpoints::capture_after(&repo, "t1", 1).unwrap();
+    let thread = make_thread("t1", &repo, &repo, None, None, 1);
+
+    // Switch to another branch and commit something different.
+    git::git(&repo, &["checkout", "-q", "-b", "other-branch"]).unwrap();
+    std::fs::write(repo.join("a.txt"), "on-other-branch\n").unwrap();
+    git::git(&repo, &["commit", "-qam", "other work"]).unwrap();
+
+    let err = work::restore(&thread, 1).unwrap_err().to_string();
+    assert!(err.contains("main") && err.contains("other-branch"), "error should name both branches: {err}");
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "on-other-branch\n");
+
+    let diff = work::diff(&thread, None, None);
+    assert!(diff.files.is_empty(), "whole-thread diff should not show files from another branch");
+    let why = diff.why.expect("whole-thread diff should set why on branch switch");
+    assert!(why.contains("main") && why.contains("other-branch"), "why should name both branches: {why}");
+}
+
+#[test]
+fn item1_restore_refuses_rewritten_history_amend_and_reset() {
+    let tmp = TempDir::new("item1-rewrite");
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    std::fs::write(repo.join("b.txt"), "b1\n").unwrap();
+    git::git(&repo, &["add", "b.txt"]).unwrap();
+    git::git(&repo, &["commit", "-q", "-m", "second"]).unwrap();
+
+    checkpoints::capture(&repo, "t2", 1).unwrap();
+    std::fs::write(repo.join("a.txt"), "turn1\n").unwrap();
+    checkpoints::capture_after(&repo, "t2", 1).unwrap();
+    let thread = make_thread("t2", &repo, &repo, None, None, 1);
+
+    // Amend HEAD: history rewritten on same branch.
+    git::git(&repo, &["commit", "--amend", "--allow-empty", "-q", "-m", "amended"]).unwrap();
+    let err = work::restore(&thread, 1).unwrap_err().to_string();
+    assert!(err.contains("main"), "error should mention branch: {err}");
+    let diff = work::diff(&thread, None, None);
+    assert!(diff.why.is_some(), "diff should set why after amend");
+
+    // Reset back to parent commit: also rewritten history.
+    git::git(&repo, &["reset", "--hard", "HEAD~1"]).unwrap();
+    assert!(work::restore(&thread, 1).is_err());
+}
+
+#[test]
+fn item1_restore_allows_plain_new_commit_on_same_branch() {
+    let tmp = TempDir::new("item1-forward");
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    checkpoints::capture(&repo, "t3", 1).unwrap();
+    std::fs::write(repo.join("a.txt"), "turn1\n").unwrap();
+    checkpoints::capture_after(&repo, "t3", 1).unwrap();
+    let thread = make_thread("t3", &repo, &repo, None, None, 1);
+
+    // Person makes a plain new commit on the same branch.
+    std::fs::write(repo.join("other.txt"), "person\n").unwrap();
+    git::git(&repo, &["add", "other.txt"]).unwrap();
+    git::git(&repo, &["commit", "-q", "-m", "person commit"]).unwrap();
+
+    let diff = work::diff(&thread, None, None);
+    assert!(diff.why.is_none(), "diff should still work after plain new commit: {:?}", diff.why);
+    assert_eq!(diff.files.len(), 1);
+
+    let kept = work::restore(&thread, 1).unwrap();
+    assert!(kept.is_empty());
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
+    assert_eq!(std::fs::read_to_string(repo.join("other.txt")).unwrap(), "person\n");
+}

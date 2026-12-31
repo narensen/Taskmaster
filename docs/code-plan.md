@@ -68,9 +68,10 @@ Known limits: agy, grok and opencode cannot hear a message in the middle of a tu
 - Comments on lines, collected and sent together.
 - Files: tree, viewer, quick edit that notices when the file changed on disk, open in the person's editor at the line.
 - Git: choose, create and switch branches, start from the newest remote branch, move a thread to its own branch midway, pick files to commit, written commit message and pull request text, commit + push + pull request in one go with the hook output live.
-- Pull request beside the thread: state, checks, CI log, comments, "fix this", watch, merge.
+- Pull request beside the thread: state, checks, CI log, comments, "fix this", watch, merge. A thread can begin on somebody's open one. Only the words of members and bots reach the agent by themselves; a stranger's wait for the person.
 - Project actions (`taskmaster.yaml`, `t3.json`): setup on a new branch, dev, test. Several terminals with links, which survive a reload.
-- Preview of the running app, pick an element, send a picture of it.
+- Preview of the running app.
+- Still to come: pick an element in the preview and send a picture of it.
 
 ## Stage 4. Fast hands
 

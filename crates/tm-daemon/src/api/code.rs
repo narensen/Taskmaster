@@ -211,10 +211,11 @@ pub async fn start(State(app): State<Arc<App>>, Json(mut body): Json<New>) -> Re
         return Err(fail(StatusCode::FORBIDDEN, "Add that folder to your projects first."));
     }
     let said = Said { text: body.text.clone(), files: std::mem::take(&mut body.files), ..Default::default() };
-    let me = Arc::clone(&threads);
+    let (me, strange) = (Arc::clone(&threads), body.pull.is_some());
     let open = aside(move || me.make(body)).await?;
     let id = open.view().id;
-    if open.view().branch.is_some() {
+    // Setting up runs what the branch says, and a pull request may be a stranger's. The person starts that one.
+    if open.view().branch.is_some() && !strange {
         super::code_run::set_up(&app, &open.view()).await;
     }
     threads.say(&id, said, false).map_err(no)?;
@@ -330,18 +331,6 @@ pub async fn unqueue(State(app): State<Arc<App>>, UrlPath((id, at)): UrlPath<(St
     ok(json!({ "said": threads(&app)?.unqueue(&id, at).map_err(no)? }))
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-pub struct DiffOf {
-    turn: Option<usize>,
-    path: Option<String>,
-}
-
-pub async fn diff(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(query): Query<DiffOf>) -> Reply {
-    let thread = one(&app, &id)?.view();
-    aside(move || Ok(json!(crate::code_threads::diff(&thread, query.turn, query.path.as_deref())))).await.and_then(ok)
-}
-
 #[derive(Deserialize)]
 pub struct Restore {
     turn: usize,
@@ -361,8 +350,8 @@ pub async fn git(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> R
 }
 
 pub async fn commit(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<Commit>) -> Reply {
-    let thread = one(&app, &id)?.view();
-    let commit = aside(move || crate::code_threads::commit(&thread, &body)).await?;
+    let (threads, thread) = (threads(&app)?, one(&app, &id)?.view());
+    let commit = aside(move || threads.quietly(&thread, false, || crate::code_threads::commit(&thread, &body))).await?;
     ok(json!({ "commit": commit }))
 }
 
@@ -373,8 +362,9 @@ pub async fn merge(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) ->
 }
 
 pub async fn update(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
-    let (threads, thread) = (threads(&app)?, one(&app, &id)?.view());
-    let clean = aside(move || threads.quietly(&thread, false, || crate::code_threads::update(&thread))).await?;
+    let threads = threads(&app)?;
+    one(&app, &id)?;
+    let clean = aside(move || threads.take_base(&id)).await?;
     ok(json!({ "clean": clean }))
 }
 

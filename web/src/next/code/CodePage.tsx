@@ -12,9 +12,10 @@ import { AdminCard } from "../ui/AdminCard";
 import { Select } from "../ui/Select";
 import { BranchMenu } from "./Branches";
 import { Changes, type Want } from "./Changes";
-import { code, type CodeThread, type Place, type Said } from "./codeApi";
+import { code, type CodeThread, type OpenPull, type Place, type Said } from "./codeApi";
 import { codeStore, complain, keepChoice, readChoice, useCode, type Choice } from "./codeStore";
 import { Compose, type Setting, type Writer } from "./Compose";
+import { openInEditor, useEditor } from "./outside";
 import { Files } from "./Files";
 import { FindBar } from "./FindBar";
 import { AskCard } from "./Asks";
@@ -128,13 +129,13 @@ function Fresh({ composerRef, wants, onAddProject, problem, ready }: { composerR
 
   const owns = Boolean(choice.own_branch) && Boolean(project?.git);
   /** The branch the new one starts from. Null: the one the project is on. */
-  const [from, setFrom] = useState<{ name: string; remote: boolean } | null>(null);
+  const [from, setFrom] = useState<{ name: string; remote: boolean; pull?: OpenPull } | null>(null);
   const [branches, setBranches] = useState<{ x: number; y: number } | null>(null);
   useEffect(() => setFrom(null), [root]);
   const send = async (said: Said) => {
     if (!project) return false;
     try {
-      const thread = await code.start({ project: project.path, text: said.text, files: said.files ?? [], ...setting, own_branch: owns, ...(owns && from ? { from: from.name, fetch: from.remote } : {}) });
+      const thread = await code.start({ project: project.path, text: said.text, files: said.files ?? [], ...setting, own_branch: owns, ...(owns && from ? (from.pull ? { pull: from.pull.number } : { from: from.name, fetch: from.remote }) : {}) });
       codeStore.put(thread);
       go(pathOf(thread.id));
       return true;
@@ -154,8 +155,8 @@ function Fresh({ composerRef, wants, onAddProject, problem, ready }: { composerR
             <h2>What should change in <Select className="tm-code-project" aria-label="Project" value={project.path} options={projects.map((p) => ({ value: p.path, label: p.name, note: p.branch ?? "" }))} onChange={(path) => put({ project: path })} data-testid="code-project" />?</h2>
             <Compose ref={writer} draftKey={`new:${project.path}`} root={project.path} engines={engines} looking={!looked} setting={setting} onSetting={put} place={project.git ? (choice.own_branch ? "branch" : "here") : null} onPlace={(p) => put({ own_branch: p === "branch" })}
               busy={false} placeholder="Say what is wrong, or what you want. @ names a file." onSend={send} onText={setText} inputRef={composerRef} />
-            {owns && <p className="tm-code-from">A new branch from <button type="button" className="tm-btn-text tm-mono" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setBranches({ x: r.left, y: r.bottom + 6 }); }} data-testid="code-from">{from?.name ?? project.branch ?? "where the project is"}</button>{from?.remote && ", as new as it is on the server"}</p>}
-            {branches && <BranchMenu at={branches} title="Start from" now={from?.name ?? project.branch} load={() => code.branchesOf(project.path)} onPick={(b) => setFrom({ name: b.name, remote: b.remote })} onClose={() => setBranches(null)} />}
+            {owns && <p className="tm-code-from">{from?.pull ? "On the branch of " : "A new branch from "}<button type="button" className="tm-btn-text tm-mono" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setBranches({ x: r.left, y: r.bottom + 6 }); }} data-testid="code-from">{from?.name ?? project.branch ?? "where the project is"}</button>{from?.pull ? <>, “{from.pull.title}”. What you push goes there.</> : from?.remote && ", as new as it is on the server"}</p>}
+            {branches && <BranchMenu at={branches} title="Start from" now={from?.name ?? project.branch} load={() => code.branchesOf(project.path)} loadPulls={() => code.pullsOf(project.path)} onPull={(p) => setFrom({ name: `#${p.number}`, remote: true, pull: p })} onPick={(b) => setFrom({ name: b.name, remote: b.remote })} onClose={() => setBranches(null)} />}
             <div className="tm-code-about" data-on={seen.length > 0 || undefined} data-testid="code-about">
               {seen.length > 0 && <><p><Target size={13} strokeWidth={1.9} aria-hidden /> Likely about</p>{seen.map((p) => <button key={p.path} type="button" title={p.path} onClick={() => writer.current?.add(`${p.path} `)}><b className="tm-mono">{fileName(p.path)}</b>{p.names[0] && <small className="tm-mono">{p.names[0][0]}</small>}</button>)}</>}
             </div>
@@ -202,6 +203,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
   const open = useCode((s) => s.open);
   const engines = useCode((s) => s.engines);
   const mine = open?.id === thread.id ? open : null;
+  const editor = useEditor();
   const turns = mine?.turns ?? NO_TURNS;
   const [side, setSide] = useState<Side>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -494,6 +496,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
         { label: "Rename", keys: "F2", run: () => setNaming(thread.title) },
         { label: "Find in this thread", keys: `${MOD} F`, run: () => setFinding(true) },
         { label: thread.done ? "Bring back" : "Done, put away", run: () => void putAway(thread).then(() => { if (!thread.done) go("/code"); }) },
+        ...(editor ? [{ label: `Open the folder in ${editor}`, run: () => openInEditor(thread.cwd) }] : []),
         { label: "Copy the folder’s path", run: () => void navigator.clipboard?.writeText(thread.cwd).then(() => store.pushNotice("Copied.")) },
         ...(thread.branch ? [{ label: "Copy the branch’s name", run: () => void navigator.clipboard?.writeText(thread.branch!).then(() => store.pushNotice("Copied.")) }] : []),
       ]} />}

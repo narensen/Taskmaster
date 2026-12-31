@@ -82,6 +82,28 @@ export default async function setup() {
     const codex = join(bins, "codex");
     writeFileSync(codex, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.0.0'; fi\nexit 0\n");
     chmodSync(codex, 0o755);
+    // GitHub's program, answering from files in the test's home. Without them it is not signed in.
+    const gh = join(bins, "gh");
+    writeFileSync(gh, `#!/bin/sh
+at="$HOME/gh"
+[ -d "$at" ] || { echo "not signed in" >&2; exit 1; }
+echo "$*" | tr '\\n' ' ' >> "$at/calls"; echo >> "$at/calls"
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "pr create") cat "$at/url" ;;
+  "pr view") cat "$at/view.json" ;;
+  "pr checkout") git checkout -q -b "$(cat "$at/head")" ;;
+  "run view") cat "$at/log" ;;
+  "api graphql")
+    case "$*" in
+      *resolveReviewThread*) cp "$at/settled.json" "$at/pull.json"; echo '{}' ;;
+      *first:50,orderBy*) cat "$at/pulls.json" ;;
+      *mutation*) echo '{}' ;;
+      *) cat "$at/pull.json" ;;
+    esac ;;
+esac
+`);
+    chmodSync(gh, 0o755);
     // Only the fixture providers are scripted. Inheriting a developer's PATH
     // starts unrelated model discovery and can stall the entire provider list.
     const fixturePath = [bins, dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter);

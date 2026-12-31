@@ -158,7 +158,9 @@ export interface GitState {
   remote?: string | null;
   pr?: string | null;
 }
-export interface NewThread { project: string; text: string; files: string[]; engine: string; model: string | null; effort: string | null; mode: Mode; own_branch: boolean; from?: string | null; fetch?: boolean }
+/** A pull request that is open on the server. */
+export interface OpenPull { number: number; title: string; who: string; head: string; base: string; at: string; draft: boolean; checks: "ok" | "bad" | "going" | null }
+export interface NewThread { project: string; text: string; files: string[]; engine: string; model: string | null; effort: string | null; mode: Mode; own_branch: boolean; from?: string | null; fetch?: boolean; /** Work on the branch of this open pull request. */ pull?: number }
 type Change = Partial<Pick<CodeThread, "title" | "engine" | "model" | "effort" | "mode" | "pinned" | "done" | "unread">>;
 
 const enc = encodeURIComponent;
@@ -195,6 +197,7 @@ export const code = {
   })}`), undefined, SLOW),
   commits: (id: string, before?: string) => call<{ commits: CommitLine[]; more: boolean }>("GET", at(id, `/commits${before ? `?before=${enc(before)}` : ""}`)),
   branches: (id: string) => call<Branches>("GET", at(id, "/branches"), undefined, 60_000),
+  pullsOf: (root: string) => call<{ items: OpenPull[]; why: string | null }>("GET", `/api/code/pulls?root=${enc(root)}`, undefined, 60_000),
   branchesOf: (root: string) => call<Branches>("GET", `/api/code/branches?root=${enc(root)}`, undefined, 60_000),
   branch: (id: string, name: string, create: boolean, from: string | null = null) => call<{ branch: string }>("POST", at(id, "/branch"), { name, create, from }, SLOW),
   ownBranch: (id: string) => call<{ thread: CodeThread }>("POST", at(id, "/own-branch"), { name: null }, SLOW).then((r) => r.thread),

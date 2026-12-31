@@ -9,6 +9,7 @@ import { complain, says } from "./codeStore";
 import { Copy } from "./Copy";
 import { Writing } from "./DiffLines";
 import { Editor } from "./Editor";
+import { openInEditor, useEditor } from "./outside";
 import { FindBar } from "./FindBar";
 import { notesOf, setNotes } from "./notes";
 import { isPicture } from "./pictures";
@@ -171,6 +172,8 @@ function File({ thread, open, onBack, onClose }: { thread: CodeThread; open: Ope
   last.current = edit;
   useEffect(() => () => edits.put(cwd, path, last.current), [cwd, path]);
 
+  const editor = useEditor();
+  const outside = editor && !picture ? `Open in ${editor}` : "Open in its own program";
   const text = edit?.text ?? file?.text ?? "";
   const other = Boolean(edit && file?.text != null && file.mark !== edit.was);
   const type = (next: string) => file && setEdit(next === file.text ? null : { text: next, was: edit?.was ?? file.mark });
@@ -200,7 +203,7 @@ function File({ thread, open, onBack, onClose }: { thread: CodeThread; open: Ope
         <h3 title={path}>{fileName(path)}<small className="tm-mono">{path.split("/").slice(0, -1).join("/")}</small></h3>
         {reads && <button type="button" className="tm-icon-btn" aria-label="Read as a page" data-tip="Read as a page" aria-pressed={asPage} onClick={() => setAsPage(!asPage)}><BookOpen size={15} aria-hidden /></button>}
         <Copy text={path} what="the path" />
-        <button type="button" className="tm-icon-btn" aria-label="Open in its own program" data-tip="Open in its own program" onClick={() => openLinkedFile(`${cwd}/${path}`)}><ExternalLink size={14} aria-hidden /></button>
+        <button type="button" className="tm-icon-btn" aria-label={outside} data-tip={outside} onClick={() => (editor && !picture ? openInEditor(`${cwd}/${path}`, marked?.from ?? (typeof open.line === "number" ? open.line : open.line?.n)) : openLinkedFile(`${cwd}/${path}`))}><ExternalLink size={14} aria-hidden /></button>
         <button type="button" className="tm-icon-btn" aria-label="Close" onClick={onClose}><X size={16} aria-hidden /></button>
       </header>
       {problem && <p className="tm-code-quiet" role="alert">{problem}</p>}

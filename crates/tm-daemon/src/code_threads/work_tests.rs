@@ -77,6 +77,7 @@ fn make_thread(id: &str, project: &Path, cwd: &Path, branch: Option<&str>, base:
         parent: None,
         taken: 0,
         waits: Vec::new(), context: None, cuts: Vec::new(), later: None, pull_watch: Default::default(),
+        began: None,
         rev: 0,
     }
 }
@@ -608,7 +609,7 @@ fn item4_commit_failing_hook_preserves_partial_hunks_and_returns_output() {
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let thread = make_thread("thook", &repo, &repo, None, None, 1);
-    let err = work::commit(&thread, &Commit { message: "add agent".into(), paths: vec![] })
+    let err = work::commit(&thread, &Commit { message: "add agent".into(), paths: vec![], ..Default::default() })
         .unwrap_err()
         .to_string();
     assert!(err.contains("HOOK_FAILED_DETAIL_XYZ"), "hook output must be returned in error: {err}");
@@ -667,7 +668,7 @@ fn item4_commit_merge_head_refuses_unrelated_dirty_unless_explicit() {
     std::fs::write(repo.join("unrelated.txt"), "do not sweep\n").unwrap();
 
     let thread = make_thread("tmh", &repo, &repo, None, None, 1);
-    let err = work::commit(&thread, &Commit { message: "finish merge".into(), paths: vec![] })
+    let err = work::commit(&thread, &Commit { message: "finish merge".into(), paths: vec![], ..Default::default() })
         .unwrap_err()
         .to_string();
     assert!(err.contains("unrelated.txt"), "must refuse and name unrelated dirty file: {err}");
@@ -676,7 +677,7 @@ fn item4_commit_merge_head_refuses_unrelated_dirty_unless_explicit() {
     // Passing unrelated.txt explicitly allows committing the merge.
     work::commit(
         &thread,
-        &Commit { message: "finish merge".into(), paths: vec!["a.txt".into(), "unrelated.txt".into()] },
+        &Commit { message: "finish merge".into(), paths: vec!["a.txt".into(), "unrelated.txt".into()], ..Default::default() },
     )
     .unwrap();
     assert!(!git::git_dir_path(&repo).join("MERGE_HEAD").exists());
@@ -785,7 +786,7 @@ fn item7_subfolder_project_works_end_to_end() {
     std::fs::write(sub.join("app.txt"), "v3\n").unwrap();
     checkpoints::capture_after(&sub, "tsubf", 2).unwrap();
     let thread = make_thread("tsubf", &sub, &sub, None, None, 2);
-    work::commit(&thread, &Commit { message: "web change".into(), paths: vec![] }).unwrap();
+    work::commit(&thread, &Commit { message: "web change".into(), paths: vec![], ..Default::default() }).unwrap();
     let committed = git::git_readonly(&mono, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
     assert!(committed.contains("apps/web/app.txt") && !committed.contains("outside.txt"), "{committed}");
     assert_eq!(std::fs::read_to_string(mono.join("outside.txt")).unwrap(), "out2\n");

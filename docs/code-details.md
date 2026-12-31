@@ -85,10 +85,10 @@ Everything the person allows can be done, and nothing they did not see.
 - [ ] The diff keeps its place and its open files when new changes arrive.
 - [ ] A comment on lines is a card one can edit and take back; all go with the next message.
 - [ ] Preparing a branch shows its steps and log, with "work in the project instead" when it takes long.
-- [ ] Commit, push and pull request show the step and the hook's words. A failure offers "let the agent fix it" with the log.
+- [x] Commit, push and pull request show the step and the hook's words. A failure offers "let the agent fix it" with the log.
 - [ ] Every path in the app can be copied, opened in the editor at its line, and shown in the folder.
-- [ ] A link in a terminal opens; a stack trace line opens the file.
-- [ ] Reloading the app loses no terminal.
+- [x] A link in a terminal opens; a stack trace line opens the file.
+- [x] Reloading the app loses no terminal.
 
 ## Everywhere
 

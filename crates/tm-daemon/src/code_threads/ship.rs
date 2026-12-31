@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tm_harness::{HarnessEvent, PermissionMode, WorkerTask, WorktreeGate};
 use tokio::sync::mpsc;
 
+use super::scopes::{self, DiffOpts, DiffScope};
 use super::{Commit, Open, Thread, Threads, work};
 use crate::git;
 use crate::time::rfc3339_now;
@@ -42,6 +43,8 @@ pub struct ShipRequest {
     pub pull: bool,
     pub message: String,
     pub paths: Vec<String>,
+    pub all: bool,
+    pub amend: bool,
     pub title: String,
     pub body: String,
     pub draft: bool,
@@ -553,7 +556,7 @@ impl Threads {
                 let busy = |by: String| anyhow::anyhow!("“{by}” is working in this folder; stop it or wait for it.");
                 let _hold = self.folders.of(&thread.cwd).try_take(&thread.title).map_err(busy)?;
 
-                let commit_req = Commit { message: req.message.clone(), paths: req.paths.clone() };
+                let commit_req = Commit { message: req.message.clone(), paths: req.paths.clone(), all: req.all, amend: req.amend };
                 if let Some(plan) = work::prepare_commit(&thread, &commit_req)? {
                     let real_index = git::git_path(&thread.cwd, "index");
                     let index_backup = real_index.as_ref().and_then(|p| std::fs::read(p).ok());
@@ -569,12 +572,7 @@ impl Threads {
                         }
                         let mut cmd = Command::new("git");
                         cmd.arg("-C").arg(&thread.cwd).args(["-c", "core.askPass="]);
-                        if plan.merging {
-                            cmd.args(["commit", "-m", plan.message.as_str()]);
-                        } else {
-                            cmd.args(["--literal-pathspecs", "commit", "-m", plan.message.as_str(), "--only", "--"])
-                                .args(&to_stage);
-                        }
+                        cmd.args(&plan.args);
                         git::apply_noninteractive_git_env(&mut cmd);
                         let res = run_streaming(&mut cmd, &cancel, git::TIMEOUT_COMMIT, COMMIT_HARD_CAP, "git commit", |c| {
                             push_chunk(c);
@@ -623,17 +621,13 @@ impl Threads {
             if req.push {
                 self.update_ship(&open, |p| p.step = "push".into());
                 let remote_name = remote.as_deref().context("the project has no remote to push to")?;
-                let has_upstream = git::git_readonly(
-                    &thread.cwd,
-                    &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-                )
-                .ok()
-                .is_some_and(|s| !s.trim().is_empty());
+                let upstream = git::git_readonly(&thread.cwd, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).unwrap_or_default();
 
                 let mut cmd = Command::new("git");
-                cmd.arg("-C").arg(&thread.cwd).args(["-c", "core.askPass="]);
-                if has_upstream {
-                    cmd.args(["push"]);
+                cmd.arg("-C").arg(&thread.cwd).args(["-c", "core.askPass=", "-c", "push.default=simple"]);
+                // A branch made from `origin/main` may follow that one. It must never be pushed there.
+                if upstream.trim().ends_with(&format!("/{branch_name}")) {
+                    cmd.arg("push");
                 } else {
                     cmd.args(["push", "-u", remote_name, &branch_name]);
                 }
@@ -890,6 +884,23 @@ pub(crate) fn parse_words_json(raw: &str) -> Option<WordsReply> {
     None
 }
 
+/// The parts of a patch that are about `paths`.
+pub(super) fn only_files(patch: &str, paths: &[String]) -> String {
+    let start = "diff --git ";
+    let mut out = String::new();
+    let mut keep = false;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with(start) {
+            let head = line.trim_end();
+            keep = paths.iter().any(|p| head.ends_with(&format!(" b/{p}")));
+        }
+        if keep {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 fn build_words_brief(thread: &Thread, person_messages: &str, kind: &str, paths: &[String]) -> String {
     let recent_log = git::git_readonly(&thread.cwd, &["log", "-15", "--format=%s"]).unwrap_or_default();
     let (commits, template, raw_diff) = if kind == "pull" {
@@ -918,11 +929,10 @@ fn build_words_brief(thread: &Thread, person_messages: &str, kind: &str, paths: 
             .unwrap_or_default();
         (commits, find_pr_template(&thread.cwd), diff)
     } else {
-        let mut args = vec!["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-renames", "HEAD", "--"];
-        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        args.extend(path_refs);
-        let diff = git::git_readonly(&thread.cwd, &args).unwrap_or_default();
-        (String::new(), None, diff)
+        // Also files git does not know yet; the thread's own when the person did not choose.
+        let own: Vec<String> = if paths.is_empty() { work::diff(thread, None, None).files.into_iter().map(|f| f.path).collect() } else { paths.to_vec() };
+        let loose = scopes::diff_with_opts(thread, &DiffOpts { of: DiffScope::Loose, around: 3, ..Default::default() });
+        (String::new(), None, only_files(&loose.patch, &own))
     };
 
     let clipped_diff = clip_diff_whole_files(&raw_diff, WORDS_DIFF_MAX);

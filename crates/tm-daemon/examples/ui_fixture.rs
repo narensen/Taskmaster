@@ -408,7 +408,7 @@ impl Harness for Scripted {
 #[cfg(unix)]
 fn harmless_sudo() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = PathBuf::from(std::env::args().nth(1).expect("a project directory")).join(".taskmaster/bin");
+    let dir = PathBuf::from(std::env::args().nth(1).expect("a project directory")).with_file_name("admin-bin");
     std::fs::create_dir_all(&dir)?;
     let sudo = dir.join("sudo");
     std::fs::write(&sudo, "#!/bin/sh\nfor a; do case $a in --) break;; -n) exit 1;; esac; done\nread -r pw\n[ \"$pw\" = good ] || { echo 'Sorry, try again.' >&2; exit 1; }\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n")?;

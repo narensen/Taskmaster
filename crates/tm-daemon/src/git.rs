@@ -967,7 +967,7 @@ pub fn open_branch(repo: &Path, path: &Path, branch: &str, base: &str) -> anyhow
     if branch_exists(repo, branch) {
         git(repo, &["worktree", "add", "--quiet", path, branch]).map(|_| ())
     } else {
-        git(repo, &["worktree", "add", "--quiet", "-b", branch, path, base]).map(|_| ())
+        git(repo, &["worktree", "add", "--quiet", "--no-track", "-b", branch, path, base]).map(|_| ())
     }
 }
 

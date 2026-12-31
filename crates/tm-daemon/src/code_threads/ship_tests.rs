@@ -207,6 +207,7 @@ fn ship_all_in_one_go_against_local_bare_repo() {
                 title: "Add greeting".into(),
                 body: "Adds a greeting.".into(),
                 draft: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -558,4 +559,47 @@ fn strip_ansi_and_lenient_words_json_helpers() {
     assert_eq!(parsed.title, "Fix bug");
     assert_eq!(parsed.body, "Details");
     assert!(!parsed.plain);
+}
+
+#[cfg(unix)]
+#[test]
+fn ship_does_not_wait_for_what_a_hook_left_running() {
+    let tmp = TempDir::new("left-running");
+    let (repo, _) = init_repo_with_bare_remote(tmp.path());
+    write_hook(&repo, "pre-commit", "sleep 20 &\necho checked");
+    let threads = Threads::at(tmp.path().join("state"), factory("{}", 0));
+    let open = threads.make(New { project: repo.clone(), text: "Left".into(), engine: "fake".into(), mode: Mode::Free, ..Default::default() }).unwrap();
+    let t = open.view();
+    std::fs::write(t.cwd.join("a.txt"), "left\n").unwrap();
+    let began = Instant::now();
+    threads.ship(&t.id, ShipRequest { commit: true, message: "left".into(), paths: vec!["a.txt".into()], ..Default::default() }).unwrap();
+    let ship = wait_ship_done(&threads, &t.id, Duration::from_secs(10));
+    assert_eq!(ship["state"], "done", "{ship}");
+    assert!(began.elapsed() < Duration::from_secs(8));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_that_follows_the_base_is_pushed_under_its_own_name() {
+    let tmp = TempDir::new("follows");
+    let (repo, bare) = init_repo_with_bare_remote(tmp.path());
+    git::git(&repo, &["fetch", "-q", "origin"]).unwrap();
+    git::git(&repo, &["checkout", "-q", "-b", "work", "--track", "origin/main"]).unwrap();
+    let before = git::git(&bare, &["rev-parse", "main"]).unwrap();
+    let threads = Threads::at(tmp.path().join("state"), factory("{}", 0));
+    let open = threads.make(New { project: repo.clone(), text: "Follow".into(), engine: "fake".into(), mode: Mode::Free, ..Default::default() }).unwrap();
+    let t = open.view();
+    std::fs::write(t.cwd.join("a.txt"), "mine\n").unwrap();
+    threads.ship(&t.id, ShipRequest { commit: true, push: true, message: "mine".into(), paths: vec!["a.txt".into()], ..Default::default() }).unwrap();
+    let ship = wait_ship_done(&threads, &t.id, Duration::from_secs(10));
+    assert_eq!(ship["state"], "done", "{ship}");
+    assert_eq!(git::git(&bare, &["rev-parse", "main"]).unwrap(), before);
+    assert!(git::git(&bare, &["rev-parse", "--verify", "work"]).is_ok());
+}
+
+#[test]
+fn words_are_about_the_chosen_files_only() {
+    let patch = "diff --git a/a.txt b/a.txt\n+one\ndiff --git a/new b/new\n+two\ndiff --git a/theirs b/theirs\n+three\n";
+    let out = super::ship::only_files(patch, &["a.txt".into(), "new".into()]);
+    assert!(out.contains("+one") && out.contains("+two") && !out.contains("+three"));
 }

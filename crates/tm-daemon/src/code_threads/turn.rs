@@ -288,15 +288,15 @@ impl Threads {
             Mode::Plan => None,
             _ => checkpoints::capture_after_async(&thread.cwd, &thread.id, thread.turns).await,
         };
-        let (cwd, id, turn) = (thread.cwd.clone(), thread.id.clone(), thread.turns);
+        let (cwd, turn) = (thread.cwd.clone(), thread.turns);
         let files = match (before, after) {
             (Some(a), Some(b)) => tokio::task::spawn_blocking(move || super::work::files_between(&cwd, &a, &b)).await.unwrap_or_default(),
             _ => Vec::new(),
         };
         let marks = std::mem::take(&mut *open.marks.lock().unwrap());
         let files = open.sort_out(&marks, files);
-        let (cwd2, turns, theirs) = (thread.cwd.clone(), thread.turns, open.view().theirs);
-        let total = tokio::task::spawn_blocking(move || super::work::total(&cwd2, &id, turns, &theirs)).await.unwrap_or_default();
+        let now = open.view();
+        let total = tokio::task::spawn_blocking(move || super::work::total(&now)).await.unwrap_or_default();
 
         let mut end = json!({ "kind": "end", "secs": began.elapsed().as_secs(), "files": files, "turn": turn });
         if let (Some(at), Some(session)) = (open.mark.lock().unwrap().take(), open.view().session) {
@@ -723,7 +723,7 @@ impl Open {
         let mut room = RETOLD;
         for entry in self.log().entries.iter().rev().filter(|e| e["turn"].as_u64().is_some_and(|t| (t as usize) < turn && !thread.was_cut(t as usize)) && e["under"].is_null()) {
             let part = match entry["kind"].as_str() {
-                Some("person") => format!("{}: {}\n", entry["from"].as_str().unwrap_or("Person"), entry["text"].as_str().unwrap_or_default()),
+                Some("person") => format!("{}: {}\n", entry["from"].as_str().unwrap_or(if entry["by"] == json!(super::tools::TASKMASTER) { "Taskmaster" } else { "Person" }), entry["text"].as_str().unwrap_or_default()),
                 Some("text") => format!("You: {}\n", entry["text"].as_str().unwrap_or_default()),
                 Some("end") => {
                     let files: Vec<&str> = entry["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str()).take(20).collect();

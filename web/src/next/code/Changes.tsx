@@ -164,7 +164,7 @@ export function Changes({ thread, want, onOpen, onAsk, onPull }: { thread: CodeT
         {look.list && files.length > 1 && <FileList files={files} seen={isSeen} onPick={(p) => { open(p, true); requestAnimationFrame(() => jump(p)); }} />}
         <div className="tm-code-changes" ref={box} onKeyDown={onKeyDown} data-testid="code-changes">
           {error && <p className="tm-problem" role="alert">{error} <button type="button" className="tm-btn-text" onClick={() => setNudge((n) => n + 1)}>Try again</button></p>}
-          {diff?.why && <p className="tm-code-quiet">{diff.why}</p>}
+          {diff?.why && <p className="tm-code-quiet">{diff.why}{scope.of === "thread" && thread.turns > 0 && <> <button type="button" className="tm-btn-text" onClick={() => setScope({ of: "loose" })}>Show what is not committed</button></>}</p>}
           {diff && !diff.why && !files.length && <p className="tm-code-quiet">{empty}</p>}
           {files.map((f, i) => {
             const shows = isOpen(f, i);

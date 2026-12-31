@@ -465,7 +465,7 @@ async fn a_commit_takes_only_what_the_thread_changed_and_conflicts_are_for_the_a
     commit(&own.view(), &Commit::default()).unwrap();
     std::fs::write(desk.dir.join("shop/a.txt"), "ours\n").unwrap();
     git::git(&desk.dir.join("shop"), &["commit", "-qam", "ours"]).unwrap();
-    assert!(!update(&own.view()).unwrap(), "a conflict is said, not hidden");
+    assert!(!desk.threads.take_base(&own.view().id).unwrap(), "a conflict is said, not hidden");
     desk.say(&own, "write a.txt both", false);
     rest(&own).await;
     commit(&own.view(), &Commit { message: "Bring in main".into(), ..Default::default() }).unwrap();

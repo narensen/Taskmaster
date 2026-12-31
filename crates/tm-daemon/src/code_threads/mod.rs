@@ -14,6 +14,8 @@
 //! one). The list of threads is sent only when a thread changes state, never per word.
 
 pub mod files;
+pub mod pull;
+pub mod ship;
 pub mod tools;
 pub mod find;
 mod live;
@@ -21,6 +23,10 @@ mod setup;
 mod share;
 mod turn;
 mod work;
+#[cfg(test)]
+mod pull_tests;
+#[cfg(test)]
+mod ship_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -156,6 +162,9 @@ pub struct Thread {
     /// When it goes on by itself after a limit, in seconds since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub later: Option<u64>,
+    /// Pull request watch state, persisted across restarts.
+    #[serde(default, skip_serializing_if = "pull::PullWatch::is_empty")]
+    pub pull_watch: pull::PullWatch,
     /// Counts every change, so that a late answer never replaces what is newer.
     #[serde(default)]
     pub rev: u64,
@@ -275,6 +284,8 @@ pub struct Open {
     limits: Mutex<Option<RateLimitReport>>,
     /// Something that is not a turn is going on.
     doing: Mutex<Option<&'static str>>,
+    /// Active or finished ship job, in memory only.
+    ship: Mutex<Option<ship::ShipSlot>>,
     /// What the thread's own agent shows to use Taskmaster's tools.
     pass: String,
     admin: Arc<Admin>,
@@ -303,6 +314,8 @@ pub struct Threads {
     catalogs: tokio::sync::Mutex<HashMap<(String, PathBuf), (std::time::Instant, Value)>>,
     door: std::sync::OnceLock<tools::Door>,
     pub admin: Arc<Admin>,
+    /// Pull request caches and the single background watcher for all watched threads.
+    pulls: pull::PullStore,
     /// Tell the agent where to look first. Off only to measure what it is worth.
     hints: bool,
 }
@@ -435,6 +448,9 @@ impl Open {
         if let Some(doing) = &*self.doing.lock().unwrap() {
             view["doing"] = json!(doing);
         }
+        if let Some(slot) = &*self.ship.lock().unwrap() {
+            view["ship"] = json!(slot.progress);
+        }
         view["asks"] = self.asks.lock().unwrap().values().map(|a| a.view.clone()).collect();
         view
     }
@@ -552,8 +568,11 @@ impl Threads {
         let projects = std::fs::read(root.join("projects.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let allowed = Mutex::new(live::Allowed::read(&root.join(live::ALLOWED)));
         let outside = Arc::new(Mutex::new(live::Allowed::read(&root.join(live::OUTSIDE))));
-        let me = Arc::new(Self { allowed, outside, catalogs: Default::default(), root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), door: Default::default(), admin, hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
+        let me = Arc::new(Self { allowed, outside, catalogs: Default::default(), root, harness, open: Mutex::new(open), list: broadcast::channel(256).0, projects: Mutex::new(projects), finder: find::Finder::default(), folders: share::Folders::default(), door: Default::default(), admin, pulls: pull::PullStore::default(), hints: std::env::var_os("TM_CODE_NO_HINTS").is_none() });
         me.follow_admin();
+        if me.open.lock().unwrap().values().any(|t| t.view().pull_watch.on) {
+            me.ensure_pull_watcher();
+        }
         let waiting: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| !t.view().waits.is_empty()).cloned().collect();
         let later: Vec<Arc<Open>> = me.open.lock().unwrap().values().filter(|t| t.view().later.is_some()).cloned().collect();
         later.into_iter().for_each(|open| me.wait_for(open));
@@ -649,7 +668,7 @@ impl Threads {
             id: id.clone(), title, project, cwd, branch, base,
             engine: tm_harness::canonical_name(&new.engine).to_string(), model: new.model, effort: new.effort, mode: new.mode,
             state: State::Idle, turns: 0, queue: Vec::new(), session: None, pinned: false, done: false, unread: false,
-            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now, theirs: Vec::new(), parent: new.parent, taken: 0, waits: Vec::new(), context: None, cuts: Vec::new(), later: None, rev: 0,
+            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now, theirs: Vec::new(), parent: new.parent, taken: 0, waits: Vec::new(), context: None, cuts: Vec::new(), later: None, pull_watch: pull::PullWatch::default(), rev: 0,
         };
         let open = Arc::new(Open::new(dir, thread, Arc::clone(&self.admin)));
         open.edit(|_| ());
@@ -855,6 +874,7 @@ impl Open {
             mark: Mutex::default(),
             limits: Mutex::default(),
             doing: Mutex::default(),
+            ship: Mutex::default(),
             pass: random_hex(24).unwrap_or_default(),
             admin,
             waiting: Mutex::default(),

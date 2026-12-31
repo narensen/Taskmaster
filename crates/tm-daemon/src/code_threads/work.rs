@@ -60,7 +60,7 @@ pub struct Touched {
     pub removed: usize,
 }
 
-fn safe_commit(rev: &str) -> bool {
+pub(super) fn safe_commit(rev: &str) -> bool {
     !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b)) && !rev.starts_with('-')
 }
 
@@ -680,7 +680,7 @@ fn put_back(top: &Path, prefix: &str, to: &str, expected: &str, rel_paths: &[Vec
 }
 
 /// Files that are not committed (within `cwd` when inside a subfolder), without build artifacts.
-fn loose(cwd: &Path) -> Vec<String> {
+pub(super) fn loose(cwd: &Path) -> Vec<String> {
     let Some((top, prefix)) = git::repo_prefix(cwd) else {
         return Vec::new();
     };
@@ -769,7 +769,7 @@ pub struct Commit {
     pub paths: Vec<String>,
 }
 
-fn mid_operation_name(gdir: &Path) -> Option<&'static str> {
+pub(super) fn mid_operation_name(gdir: &Path) -> Option<&'static str> {
     if gdir.join("rebase-merge").exists() || gdir.join("rebase-apply").exists() {
         Some("rebase")
     } else if gdir.join("CHERRY_PICK_HEAD").exists() {
@@ -781,7 +781,7 @@ fn mid_operation_name(gdir: &Path) -> Option<&'static str> {
     }
 }
 
-fn restore_index_backup(real_index: &Option<PathBuf>, backup: &Option<Vec<u8>>) {
+pub(super) fn restore_index_backup(real_index: &Option<PathBuf>, backup: &Option<Vec<u8>>) {
     let Some(idx_path) = real_index else { return };
     match backup {
         Some(bytes) => {
@@ -800,15 +800,22 @@ fn restore_index_backup(real_index: &Option<PathBuf>, backup: &Option<Vec<u8>>) 
     }
 }
 
-/// Commit what the thread changed, and nothing else that lies around in the folder.
-pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
+pub(super) struct PreparedCommit {
+    pub message: String,
+    pub to_stage: Vec<String>,
+    pub merging: bool,
+}
+
+/// Validate commit preconditions and choose the exact paths to stage.
+/// Returns `Ok(None)` when there is nothing left to commit.
+pub(super) fn prepare_commit(thread: &Thread, commit: &Commit) -> anyhow::Result<Option<PreparedCommit>> {
     let gdir = git::git_dir_path(&thread.cwd);
     if let Some(op) = mid_operation_name(&gdir) {
         bail!("Cannot commit while a {op} is in progress.");
     }
     git::require_identity(&thread.cwd)?;
     let message = commit.message.trim();
-    let message = if message.is_empty() { thread.title.as_str() } else { message };
+    let message = if message.is_empty() { thread.title.clone() } else { message.to_string() };
     let paths: Vec<String> = if commit.paths.is_empty() {
         diff(thread, None, None).files.into_iter().map(|f| f.path).collect()
     } else {
@@ -820,7 +827,7 @@ pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
     let dirty = loose(&thread.cwd);
     let merging = gdir.join("MERGE_HEAD").exists();
 
-    let to_stage: Vec<&str> = if merging {
+    let to_stage: Vec<String> = if merging {
         let allowed: HashSet<&str> = paths.iter().map(String::as_str).collect();
         let wt_dirty = unstaged_or_untracked(&thread.cwd);
         let unrelated: Vec<&str> = wt_dirty.iter().map(String::as_str).filter(|p| !allowed.contains(p)).collect();
@@ -830,14 +837,23 @@ pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
                 unrelated.join(", ")
             );
         }
-        paths.iter().filter(|p| dirty.contains(p)).map(String::as_str).collect()
+        paths.into_iter().filter(|p| dirty.contains(p)).collect()
     } else {
-        let selected: Vec<&str> = paths.iter().filter(|p| dirty.contains(p)).map(String::as_str).collect();
+        let selected: Vec<String> = paths.into_iter().filter(|p| dirty.contains(p)).collect();
         if selected.is_empty() {
-            bail!("nothing of this thread is left to commit");
+            return Ok(None);
         }
         selected
     };
+    Ok(Some(PreparedCommit { message, to_stage, merging }))
+}
+
+/// Commit what the thread changed, and nothing else that lies around in the folder.
+pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
+    let Some(plan) = prepare_commit(thread, commit)? else {
+        bail!("nothing of this thread is left to commit");
+    };
+    let to_stage: Vec<&str> = plan.to_stage.iter().map(String::as_str).collect();
 
     // Back up the real index so a failing hook, signing failure, or add error leaves it byte-for-byte intact.
     let real_index = git::git_path(&thread.cwd, "index");
@@ -851,11 +867,11 @@ pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
                 bail!("git add failed: {}", git::tail_output(&out.stdout, &out.stderr, 2048));
             }
         }
-        let commit_args: Vec<&str> = if merging {
-            vec!["commit", "-q", "-m", message]
+        let commit_args: Vec<&str> = if plan.merging {
+            vec!["commit", "-q", "-m", plan.message.as_str()]
         } else {
             // `--only`: what the person has staged for a commit of their own stays staged.
-            [&["--literal-pathspecs", "commit", "-q", "-m", message, "--only", "--"], to_stage.as_slice()].concat()
+            [&["--literal-pathspecs", "commit", "-q", "-m", plan.message.as_str(), "--only", "--"], to_stage.as_slice()].concat()
         };
         let out = git::run_git_timeout(&thread.cwd, &commit_args, &[], git::TIMEOUT_COMMIT)?;
         if !out.status.success() {
@@ -974,9 +990,42 @@ pub(crate) fn pick_push_remote(cwd: &Path, branch: &str) -> anyhow::Result<Strin
     remotes.first().map(|r| r.0.clone()).context("the project has no remote to push to")
 }
 
+pub(super) fn gh_program() -> String {
+    std::env::var("TASKMASTER_GH").unwrap_or_else(|_| "gh".into())
+}
+
+pub(super) fn pr_create_args(thread: &Thread, branch: &str, base: &str, title: &str, body: &str, draft: bool) -> Vec<String> {
+    let title = if title.trim().is_empty() { thread.title.as_str() } else { title.trim() };
+    let mut args = vec![
+        "pr".into(),
+        "create".into(),
+        "--head".into(),
+        branch.into(),
+        "--title".into(),
+        title.into(),
+        "--body".into(),
+        body.into(),
+    ];
+    if !base.is_empty() && !base.contains('/') {
+        args.extend(["--base".into(), base.into()]);
+    }
+    if draft {
+        args.push("--draft".into());
+    }
+    args
+}
+
+pub(super) fn parse_pr_url(out: &str) -> anyhow::Result<String> {
+    out.lines()
+        .rev()
+        .find(|l| l.starts_with("https://"))
+        .map(str::to_string)
+        .context("GitHub did not say where the pull request is")
+}
+
 /// Push the thread's branch and open a pull request for it. Called only when the person pressed the button.
 pub fn pull_request(thread: &Thread, title: &str, body: &str, draft: bool) -> anyhow::Result<String> {
-    pull_request_with_gh(thread, title, body, draft, "gh")
+    pull_request_with_gh(thread, title, body, draft, &gh_program())
 }
 
 pub(crate) fn pull_request_with_gh(thread: &Thread, title: &str, body: &str, draft: bool, gh_program: &str) -> anyhow::Result<String> {
@@ -1001,16 +1050,10 @@ pub(crate) fn pull_request_with_gh(thread: &Thread, title: &str, body: &str, dra
     if let Some(pr) = &thread.pr {
         return Ok(pr.clone());
     }
-    let title = if title.trim().is_empty() { thread.title.as_str() } else { title.trim() };
-    let mut args = vec!["pr", "create", "--head", branch.as_str(), "--title", title, "--body", body];
-    if !base.is_empty() && !base.contains('/') {
-        args.extend(["--base", base.as_str()]);
-    }
-    if draft {
-        args.push("--draft");
-    }
-    let out = gh_bin(gh_program, &thread.cwd, &args)?;
-    out.lines().rev().find(|l| l.starts_with("https://")).map(str::to_string).context("GitHub did not say where the pull request is")
+    let args = pr_create_args(thread, &branch, &base, title, body, draft);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = gh_bin(gh_program, &thread.cwd, &arg_refs)?;
+    parse_pr_url(&out)
 }
 
 /// Unlink borrowed dependency symlinks (`node_modules`, `.venv`, `venv`) at any depth inside

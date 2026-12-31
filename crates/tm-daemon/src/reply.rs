@@ -1404,7 +1404,44 @@ pub fn limit_from_error(err: &anyhow::Error) -> Option<ProviderLimit> {
             raw: q.raw.clone(),
         });
     }
-    limit_of(&format!("{err:#}"))
+    let text = format!("{err:#}");
+    if let Some(hit) = limit_of(&text) {
+        return Some(hit);
+    }
+    // An error with an attached stderr tail can have a trailing help or exit line after
+    // the real auth/limit line, so check each non-empty line of the error text.
+    let raw = text.trim();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lower = line.to_ascii_lowercase();
+        let kind = if balance_failure(&lower) {
+            Some(LimitKind::Balance)
+        } else if auth_failure(&lower) {
+            Some(LimitKind::Auth)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let mut cut = raw.chars().take(2000).collect::<String>();
+            if raw.chars().count() > 2000 {
+                cut.push('…');
+            }
+            let reset = tm_harness::extract_reset_time(line);
+            let retry_after_secs = reset
+                .as_deref()
+                .and_then(tm_harness::parse_retry_after_secs)
+                .or_else(|| tm_harness::parse_retry_after_secs(line));
+            return Some(ProviderLimit { kind, reset, retry_after_secs, raw: cut });
+        }
+        if let Some(hit) = tm_harness::detect_quota_or_rate_limit(line) {
+            return Some(ProviderLimit {
+                kind: if hit.is_rate_limit { LimitKind::RateLimit } else { LimitKind::Quota },
+                reset: hit.reset,
+                retry_after_secs: hit.retry_after_secs,
+                raw: hit.raw,
+            });
+        }
+    }
+    None
 }
 
 /// A quota, rate-limit, or auth failure in a harness reply. A plan, a review, or an
@@ -1487,24 +1524,43 @@ fn has_answer_json(text: &str) -> bool {
 fn auth_failure(text: &str) -> bool {
     const PHRASES: &[&str] = &[
         "please run /login",
+        "run /login",
         "please log in",
         "not logged in",
         "not signed in",
         "sign in to",
         "sign in again",
         "auth login",
+        "codex login",
+        "grok login",
         "failed to authenticate",
         "authentication required",
+        "authentication failed",
+        "authenticationerror",
+        "ai.error.authentication",
+        "unauthenticated",
         "login reached its time limit",
         "session expired",
         "auth expired",
         "authentication expired",
         "oauth token expired",
         "token has expired",
+        "token has been expired or revoked",
+        "token expired",
+        "credentials expired",
+        "login expired",
+        "access token could not be refreshed",
+        "refresh_token_reused",
+        "invalid_grant",
         "invalid api key",
         "invalid_api_key",
+        "api key is missing",
+        "missing api key",
         "authentication_error",
         "401 unauthorized",
+        "status 401",
+        "status: 401",
+        "http 401",
     ];
     PHRASES.iter().any(|phrase| text.contains(phrase))
 }
@@ -1884,5 +1940,64 @@ Ready to start once you approve!
 
         let auth = limit_of("401 unauthorized: API key missing").unwrap();
         assert_eq!(auth.disposition(0, 120), LimitDisposition::FatalAuth { kind: LimitKind::Auth });
+    }
+
+    #[test]
+    fn recognizes_signed_out_and_expired_login_for_all_engines() {
+        let cases = [
+            // Claude (stdout result + stderr with trailing line)
+            ("claude", "Not logged in · Please run /login"),
+            (
+                "claude",
+                "claude exited without a result event\nFailed to authenticate: this login reached its time limit and cannot be renewed.\nSee `claude --help`.",
+            ),
+            // Codex (empty-HOME stderr + expired token)
+            (
+                "codex",
+                "codex exited without completing its turn\nWARNING: proceeding...\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.",
+            ),
+            (
+                "codex",
+                "codex: Your access token could not be refreshed. Run `codex login`.",
+            ),
+            // Antigravity (ACP -32000 + OAuth UNAUTHENTICATED/invalid_grant with trailing line)
+            (
+                "agy",
+                r#"`session/new` failed: {"code":-32000,"message":"Authentication required"}"#,
+            ),
+            (
+                "agy",
+                "agent closed its output during `initialize`\nUNAUTHENTICATED: invalid_grant: Token has been expired or revoked.\nprocess exited with status 1",
+            ),
+            // Grok (ACP -32000 + binary auth strings)
+            (
+                "grok",
+                r#"`session/new` failed: {"code":-32000,"message":"Authentication required","data":"no auth method id provided"}"#,
+            ),
+            (
+                "grok",
+                "agent closed its output during `session/new`\nRun `grok login` to sign in with the required team.\nFor more info see docs.",
+            ),
+            (
+                "grok",
+                "could not renew it in the background. Run /login to sign in again.",
+            ),
+            // OpenCode (binary auth strings + stderr with trailing line)
+            (
+                "opencode",
+                "agent closed its output during `session/prompt`\nAuthentication failed. Check your credentials\nSee `opencode auth --help`.",
+            ),
+            (
+                "opencode",
+                "API key is missing. Pass it as the 'apiKey' parameter",
+            ),
+            ("opencode", "Authentication expired"),
+        ];
+        for (engine, text) in cases {
+            let err = anyhow::anyhow!("{text}");
+            let hit = limit_from_error(&err)
+                .unwrap_or_else(|| panic!("expected LimitKind::Auth for {engine}: {text:?}"));
+            assert_eq!(hit.kind, LimitKind::Auth, "wrong kind for {engine}: {text:?}");
+        }
     }
 }

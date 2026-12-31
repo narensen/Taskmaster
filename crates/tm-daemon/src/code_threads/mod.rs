@@ -14,6 +14,7 @@
 //! one). The list of threads is sent only when a thread changes state, never per word.
 
 pub mod files;
+pub mod scopes;
 pub mod tools;
 pub mod find;
 mod live;
@@ -21,6 +22,8 @@ mod setup;
 mod share;
 mod turn;
 mod work;
+#[cfg(test)]
+mod scopes_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -45,6 +48,7 @@ use crate::secret::random_hex;
 use crate::time::rfc3339_now;
 
 pub use live::Answer;
+pub use scopes::{BranchesView, CommitPage, DiffOpts, DiffScope, branches, commits, diff_with_opts};
 pub use work::{Commit, Diffed, commit, diff, merge, status, update};
 
 /// What a viewer gets when it opens a thread. Older entries are fetched when it scrolls up.
@@ -192,6 +196,8 @@ pub struct New {
     pub own_branch: bool,
     /// The branch or commit to start from; the current one when empty.
     pub from: Option<String>,
+    /// Fetch the base branch from its remote before creating the worktree.
+    pub fetch: bool,
     /// Only the agent of another thread has one, so it cannot be asked for from outside.
     #[serde(skip)]
     pub parent: Option<String>,
@@ -636,8 +642,8 @@ impl Threads {
         let dir = self.root.join(&id);
         std::fs::create_dir_all(&dir)?;
         let title = title_of(&new.text);
-        let place = work::place(&project, &self.root, &id, &title, new.own_branch, new.from.as_deref());
-        let (cwd, branch, base) = match place {
+        let place = work::place_with_fetch(&project, &self.root, &id, &title, new.own_branch, new.from.as_deref(), new.fetch);
+        let ((cwd, branch, base), fetch_note) = match place {
             Ok(place) => place,
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -653,6 +659,9 @@ impl Threads {
         };
         let open = Arc::new(Open::new(dir, thread, Arc::clone(&self.admin)));
         open.edit(|_| ());
+        if let Some(text) = fetch_note {
+            open.write(json!({ "kind": "nothing", "text": text }));
+        }
         self.open.lock().unwrap().insert(id, Arc::clone(&open));
         Ok(open)
     }
@@ -756,6 +765,66 @@ impl Threads {
         open.edit(|t| t.pr = Some(url.clone()));
         self.tell(&open);
         Ok(url)
+    }
+
+    /// Switch the folder of `id` to another branch, or create one and switch to it.
+    pub fn switch_branch(&self, id: &str, name: &str, create: bool, from: Option<&str>) -> anyhow::Result<String> {
+        let open = self.get(id).context("there is no such thread")?;
+        let thread = open.view();
+        let branch = self.quietly(&thread, false, || {
+            scopes::switch_branch_in_dir(&thread.cwd, name, create, from)
+        })?;
+        if thread.branch.is_some() {
+            open.edit(|t| t.branch = Some(branch.clone()));
+            self.tell(&open);
+        }
+        Ok(branch)
+    }
+
+    /// Move an in-place thread onto a branch in a worktree of its own between turns.
+    pub fn own_branch(self: &Arc<Self>, id: &str, name: Option<&str>) -> anyhow::Result<Value> {
+        let open = self.get(id).context("there is no such thread")?;
+        let thread = open.view();
+        if thread.branch.is_some() {
+            bail!("This thread already has a branch of its own.");
+        }
+        let folder = self
+            .folders
+            .of(&thread.cwd)
+            .try_take(&thread.title)
+            .map_err(|by| anyhow::anyhow!("“{by}” is working in this folder; stop it or wait for it"))?;
+        {
+            let mut gear = open.gear.lock().unwrap();
+            if std::mem::replace(&mut gear.busy, true) {
+                bail!("stop the agent first");
+            }
+            gear.fresh = false;
+        }
+        let res = scopes::move_to_own_branch_fs(&thread, &self.root, name);
+        let shown = match res {
+            Ok((new_cwd, branch, from_branch)) => {
+                if let Ok(mut kept) = open.kept.try_lock() {
+                    kept.take();
+                }
+                open.edit(|t| {
+                    t.cwd = new_cwd;
+                    t.branch = Some(branch.clone());
+                    t.base = from_branch.clone();
+                    t.session = None;
+                });
+                open.write(json!({
+                    "kind": "moved",
+                    "branch": branch,
+                    "from": from_branch.unwrap_or_else(|| "HEAD".into()),
+                }));
+                Ok(open.shown())
+            }
+            Err(err) => Err(err),
+        };
+        drop(folder);
+        self.release(&open);
+        self.tell(&open);
+        shown
     }
 
     /// Write a file the person changed by hand, and look at the project anew.

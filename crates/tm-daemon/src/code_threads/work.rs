@@ -13,14 +13,28 @@ use super::Thread;
 use crate::{checkpoints, git};
 
 /// More of a diff than anyone reads in one go. The app says when it was cut.
-const DIFF: usize = 1_500_000;
+pub(super) const DIFF: usize = 1_500_000;
 
 type Place = (PathBuf, Option<String>, Option<String>);
 
 /// The folder a new thread works in.
+#[cfg(test)]
 pub fn place(project: &Path, root: &Path, id: &str, title: &str, own_branch: bool, from: Option<&str>) -> anyhow::Result<Place> {
+    place_with_fetch(project, root, id, title, own_branch, from, false).map(|(p, _)| p)
+}
+
+/// Like [`place`], optionally fetching `from` (or the local branch's upstream) first with a 20 s timeout.
+pub fn place_with_fetch(
+    project: &Path,
+    root: &Path,
+    id: &str,
+    title: &str,
+    own_branch: bool,
+    from: Option<&str>,
+    fetch: bool,
+) -> anyhow::Result<(Place, Option<String>)> {
     if !own_branch {
-        return Ok((project.to_path_buf(), None, None));
+        return Ok(((project.to_path_buf(), None, None), None));
     }
     let Some((top, prefix)) = git::repo_prefix(project) else {
         bail!("a branch of its own needs a git project with at least one commit");
@@ -33,13 +47,20 @@ pub fn place(project: &Path, root: &Path, id: &str, title: &str, own_branch: boo
         bail!("that is not a branch");
     }
     let base = from.map(str::to_string).or_else(|| git::current_branch(&top));
+    let (start_ref, note) = if fetch
+        && let Some(ref b) = base
+    {
+        super::scopes::fetch_for_base(&top, b)
+    } else {
+        (base.clone().unwrap_or_else(|| "HEAD".to_string()), None)
+    };
     let slug: String = title.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let slug = slug.split('-').filter(|w| !w.is_empty()).take(6).collect::<Vec<_>>().join("-");
     let tail = id.rsplit('-').next().unwrap_or(id);
     let branch = format!("tm/{}{}", if slug.is_empty() { String::new() } else { format!("{slug}-") }, tail);
     let tree = root.join("trees").join(id);
     std::fs::create_dir_all(root.join("trees"))?;
-    git::open_branch(&top, &tree, &branch, base.as_deref().unwrap_or("HEAD"))?;
+    git::open_branch(&top, &tree, &branch, &start_ref)?;
     git::borrow_node_modules(&top, &tree);
     let cwd = if prefix.is_empty() {
         tree
@@ -50,7 +71,7 @@ pub fn place(project: &Path, root: &Path, id: &str, title: &str, own_branch: boo
         git::borrow_node_modules(project, &sub);
         sub
     };
-    Ok((cwd, Some(branch), base))
+    Ok(((cwd, Some(branch), base), note))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -58,13 +79,18 @@ pub struct Touched {
     pub path: String,
     pub added: usize,
     pub removed: usize,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub binary: bool,
 }
 
-fn safe_commit(rev: &str) -> bool {
+pub(super) fn safe_commit(rev: &str) -> bool {
     !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b)) && !rev.starts_with('-')
 }
 
-fn strip_prefix_str<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+pub(super) fn strip_prefix_str<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix.is_empty() {
         Some(path)
     } else {
@@ -81,27 +107,7 @@ fn strip_prefix_bytes<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
 }
 
 pub fn files_between(cwd: &Path, a: &str, b: &str) -> Vec<Touched> {
-    if a == b || !safe_commit(a) || !safe_commit(b) {
-        return Vec::new();
-    }
-    let Some((top, prefix)) = git::repo_prefix(cwd) else {
-        return Vec::new();
-    };
-    let scope = prefix.trim_end_matches('/');
-    let mut args = vec!["diff", "--numstat", "--no-renames", "-z", a, b, "--"];
-    if !scope.is_empty() {
-        args.push(scope);
-    }
-    let out = git::git_readonly(&top, &args).unwrap_or_default();
-    out.split('\0')
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let (added, removed) = (parts.next()?.parse().unwrap_or(0), parts.next()?.parse().unwrap_or(0));
-            let rel = strip_prefix_str(parts.next()?, &prefix)?;
-            Some(Touched { path: rel.to_string(), added, removed })
-        })
-        .filter(|f| !git::is_artifact(&f.path))
-        .collect()
+    super::scopes::files_detailed(cwd, a, b, false, false)
 }
 
 fn files_between_raw(top: &Path, prefix: &str, a: &str, b: &str) -> Vec<Vec<u8>> {
@@ -123,7 +129,7 @@ fn files_between_raw(top: &Path, prefix: &str, a: &str, b: &str) -> Vec<Vec<u8>>
 }
 
 /// Where the thread began and where it is after its last turn.
-fn ends(cwd: &Path, id: &str, turns: usize) -> Option<(String, String)> {
+pub(super) fn ends(cwd: &Path, id: &str, turns: usize) -> Option<(String, String)> {
     let known = |r: String| git::git_readonly(cwd, &["rev-parse", "--verify", "--quiet", &r]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     Some((known(checkpoints::turn_ref(id, 1))?, known(checkpoints::after_ref(id, turns)).or_else(|| known(checkpoints::turn_ref(id, turns)))?))
 }
@@ -134,7 +140,7 @@ fn now_of(id: &str) -> String {
 }
 
 /// What is left of the thread's change, and where it ends. Files that came up after the last turn are not its work.
-fn files_now(cwd: &Path, id: &str, turns: usize, a: &str, b: &str) -> (String, Vec<Touched>) {
+pub(super) fn files_now(cwd: &Path, id: &str, turns: usize, a: &str, b: &str) -> (String, Vec<Touched>) {
     let files = files_between(cwd, a, b);
     let Some(now) = commit_at(cwd, &checkpoints::turn_ref(&now_of(id), turns)) else { return (b.to_string(), files) };
     let left = files_between(cwd, a, &now).into_iter().filter(|f| files.iter().any(|g| g.path == f.path)).collect();
@@ -154,11 +160,12 @@ pub struct Diffed {
     pub cut: bool,
     /// Why there is nothing to show, when that is not because nothing changed.
     pub why: Option<String>,
+    pub mark: String,
 }
 
 /// Verify that current HEAD is still a continuation of `checkpoint` (same branch, no history rewrite).
 /// Returns one plain sentence explaining why when it is not.
-fn check_continuation(cwd: &Path, checkpoint: &str, where_ran: &str) -> Result<(), String> {
+pub(super) fn check_continuation(cwd: &Path, checkpoint: &str, where_ran: &str) -> Result<(), String> {
     let was_branch = checkpoints::checkpoint_branch(cwd, checkpoint);
     let now_branch = git::current_branch(cwd);
     match (was_branch.as_deref(), now_branch.as_deref()) {
@@ -186,70 +193,7 @@ fn check_continuation(cwd: &Path, checkpoint: &str, where_ran: &str) -> Result<(
 
 /// The change of one turn, or of the whole thread. `path` narrows it to one file, whole.
 pub fn diff(thread: &Thread, turn: Option<usize>, path: Option<&str>) -> Diffed {
-    let nothing = |why: &str| Diffed { files: Vec::new(), patch: String::new(), cut: false, why: Some(why.into()) };
-    if !git::in_repo(&thread.cwd) {
-        return nothing("This folder is not a git repository, so changes cannot be shown or taken back.");
-    }
-    if thread.turns == 0 {
-        return nothing("Nothing has happened yet.");
-    }
-    let (a, b) = match turn {
-        Some(turn) => match checkpoints::turn_range(&thread.cwd, &thread.id, turn) {
-            checkpoints::TurnDiffRange::Available { before, after, .. } => (before, after),
-            checkpoints::TurnDiffRange::Unavailable { reason } => return nothing(&reason),
-        },
-        None => match ends(&thread.cwd, &thread.id, thread.turns) {
-            Some((a, b)) => {
-                if let Err(why) = check_continuation(&thread.cwd, &a, "this thread") {
-                    return nothing(&why);
-                }
-                if let (Some(ab), Some(bb)) = (
-                    checkpoints::checkpoint_branch(&thread.cwd, &a),
-                    checkpoints::checkpoint_branch(&thread.cwd, &b),
-                ) && ab != bb
-                {
-                    return nothing(&format!("The thread crossed from branch `{ab}` to `{bb}`, so its whole diff cannot be shown."));
-                }
-                if let (Some(ah), Some(bh)) = (commit_at(&thread.cwd, &format!("{a}^1")), commit_at(&thread.cwd, &format!("{b}^1")))
-                    && !checkpoints::is_ancestor(&thread.cwd, &ah, &bh)
-                {
-                    return nothing("Git history was rewritten during this thread, so its whole diff cannot be shown.");
-                }
-                (a, b)
-            }
-            None => return nothing("The files were not saved before this thread began."),
-        },
-    };
-    let (b, mut files) = if turn.is_some() {
-        let files = files_between(&thread.cwd, &a, &b);
-        (b, files)
-    } else {
-        files_now(&thread.cwd, &thread.id, thread.turns, &a, &b)
-    };
-    if turn.is_none() {
-        files.retain(|f| !thread.theirs.contains(&f.path));
-    }
-    let mut args = vec!["--literal-pathspecs", "diff", "--relative", "--no-color", "--no-ext-diff", "--no-renames", a.as_str(), b.as_str(), "--"];
-    let wanted: Vec<&str> = match path {
-        Some(path) => vec![path],
-        None => files.iter().map(|f| f.path.as_str()).collect(),
-    };
-    if wanted.is_empty() {
-        return Diffed { files, patch: String::new(), cut: false, why: None };
-    }
-    args.extend(wanted);
-    let mut patch = git::git_readonly(&thread.cwd, &args).unwrap_or_default();
-    let cut = path.is_none() && patch.len() > DIFF;
-    if cut {
-        // At a file, so what is shown is whole.
-        let mut end = DIFF;
-        while !patch.is_char_boundary(end) {
-            end -= 1;
-        }
-        let end = patch[..end].rfind("\ndiff --git ").unwrap_or(end);
-        patch.truncate(end);
-    }
-    Diffed { files, patch, cut, why: None }
+    super::scopes::diff_with_opts(thread, &super::scopes::DiffOpts::thread(turn, path))
 }
 
 /// Give the files this thread changed since `turn` began their old content. A file somebody else has changed since
@@ -295,7 +239,7 @@ fn undo_of(thread: &Thread) -> String {
     format!("{}-undo", thread.id)
 }
 
-fn commit_at(cwd: &Path, name: &str) -> Option<String> {
+pub(super) fn commit_at(cwd: &Path, name: &str) -> Option<String> {
     git::git_readonly(cwd, &["rev-parse", "--verify", "--quiet", name]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
@@ -680,7 +624,7 @@ fn put_back(top: &Path, prefix: &str, to: &str, expected: &str, rel_paths: &[Vec
 }
 
 /// Files that are not committed (within `cwd` when inside a subfolder), without build artifacts.
-fn loose(cwd: &Path) -> Vec<String> {
+pub(super) fn loose(cwd: &Path) -> Vec<String> {
     let Some((top, prefix)) = git::repo_prefix(cwd) else {
         return Vec::new();
     };
@@ -767,6 +711,10 @@ pub struct Commit {
     pub message: String,
     /// The files to commit; those this thread changed when empty.
     pub paths: Vec<String>,
+    /// Commit everything loose in the folder, also what is not the thread's.
+    pub all: bool,
+    /// Amend the last commit instead of making a new one.
+    pub amend: bool,
 }
 
 fn mid_operation_name(gdir: &Path) -> Option<&'static str> {
@@ -807,56 +755,87 @@ pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
         bail!("Cannot commit while a {op} is in progress.");
     }
     git::require_identity(&thread.cwd)?;
-    let message = commit.message.trim();
-    let message = if message.is_empty() { thread.title.as_str() } else { message };
-    let paths: Vec<String> = if commit.paths.is_empty() {
-        diff(thread, None, None).files.into_iter().map(|f| f.path).collect()
-    } else {
-        commit.paths.clone()
-    };
-    if paths.iter().any(|p| !git::safe_rel(p)) {
-        bail!("a path leaves the project");
-    }
-    let dirty = loose(&thread.cwd);
     let merging = gdir.join("MERGE_HEAD").exists();
+    if commit.amend {
+        if merging {
+            bail!("Cannot amend while a merge is in progress.");
+        }
+        super::scopes::amend_allowed(thread)?;
+    }
 
-    let to_stage: Vec<&str> = if merging {
-        let allowed: HashSet<&str> = paths.iter().map(String::as_str).collect();
-        let wt_dirty = unstaged_or_untracked(&thread.cwd);
-        let unrelated: Vec<&str> = wt_dirty.iter().map(String::as_str).filter(|p| !allowed.contains(p)).collect();
-        if !unrelated.is_empty() {
-            bail!(
-                "Cannot commit the merge because unrelated files have uncommitted changes: {}.",
-                unrelated.join(", ")
-            );
+    let raw_msg = commit.message.trim();
+    let message = if raw_msg.is_empty() { thread.title.as_str() } else { raw_msg };
+    let dirty = loose(&thread.cwd);
+
+    let to_stage: Vec<String> = if commit.all {
+        if dirty.is_empty() && (!commit.amend || raw_msg.is_empty()) {
+            bail!("nothing is left to commit");
         }
-        paths.iter().filter(|p| dirty.contains(p)).map(String::as_str).collect()
+        dirty.clone()
     } else {
-        let selected: Vec<&str> = paths.iter().filter(|p| dirty.contains(p)).map(String::as_str).collect();
-        if selected.is_empty() {
-            bail!("nothing of this thread is left to commit");
+        let paths: Vec<String> = if commit.paths.is_empty() {
+            diff(thread, None, None).files.into_iter().map(|f| f.path).collect()
+        } else {
+            commit.paths.clone()
+        };
+        if paths.iter().any(|p| !git::safe_rel(p)) {
+            bail!("a path leaves the project");
         }
-        selected
+        if merging {
+            let allowed: HashSet<&str> = paths.iter().map(String::as_str).collect();
+            let wt_dirty = unstaged_or_untracked(&thread.cwd);
+            let unrelated: Vec<&str> = wt_dirty.iter().map(String::as_str).filter(|p| !allowed.contains(p)).collect();
+            if !unrelated.is_empty() {
+                bail!(
+                    "Cannot commit the merge because unrelated files have uncommitted changes: {}.",
+                    unrelated.join(", ")
+                );
+            }
+            paths.into_iter().filter(|p| dirty.contains(p)).collect()
+        } else {
+            let selected: Vec<String> = paths.into_iter().filter(|p| dirty.contains(p)).collect();
+            if selected.is_empty() && (!commit.amend || raw_msg.is_empty()) {
+                bail!("nothing of this thread is left to commit");
+            }
+            selected
+        }
     };
+    let to_stage_refs: Vec<&str> = to_stage.iter().map(String::as_str).collect();
 
     // Back up the real index so a failing hook, signing failure, or add error leaves it byte-for-byte intact.
     let real_index = git::git_path(&thread.cwd, "index");
     let index_backup = real_index.as_ref().and_then(|p| std::fs::read(p).ok());
 
     let res: anyhow::Result<()> = (|| {
-        if !to_stage.is_empty() {
-            let add_args = [&["--literal-pathspecs", "add", "--"], to_stage.as_slice()].concat();
+        if !to_stage_refs.is_empty() {
+            let add_args = [&["--literal-pathspecs", "add", "--"], to_stage_refs.as_slice()].concat();
             let out = git::run_git_timeout(&thread.cwd, &add_args, &[], git::TIMEOUT_DEFAULT)?;
             if !out.status.success() {
                 bail!("git add failed: {}", git::tail_output(&out.stdout, &out.stderr, 2048));
             }
         }
-        let commit_args: Vec<&str> = if merging {
-            vec!["commit", "-q", "-m", message]
+        let mut commit_args: Vec<&str> = Vec::new();
+        if commit.amend {
+            commit_args.extend(["--literal-pathspecs", "commit", "--amend", "-q"]);
+            if raw_msg.is_empty() {
+                commit_args.push("--no-edit");
+            } else {
+                commit_args.extend(["-m", raw_msg]);
+            }
+            if !commit.all {
+                commit_args.push("--only");
+                if !to_stage_refs.is_empty() {
+                    commit_args.push("--");
+                    commit_args.extend_from_slice(&to_stage_refs);
+                }
+            }
+        } else if merging || commit.all {
+            commit_args.extend(["commit", "-q", "-m", message]);
         } else {
             // `--only`: what the person has staged for a commit of their own stays staged.
-            [&["--literal-pathspecs", "commit", "-q", "-m", message, "--only", "--"], to_stage.as_slice()].concat()
-        };
+            commit_args.extend(["--literal-pathspecs", "commit", "-q", "-m", message, "--only", "--"]);
+            commit_args.extend_from_slice(&to_stage_refs);
+        }
         let out = git::run_git_timeout(&thread.cwd, &commit_args, &[], git::TIMEOUT_COMMIT)?;
         if !out.status.success() {
             let detail = git::tail_output(&out.stdout, &out.stderr, 2048);
@@ -878,6 +857,9 @@ pub fn commit(thread: &Thread, commit: &Commit) -> anyhow::Result<String> {
 /// Bring the thread's branch into the branch it came from, in the project the person has open.
 pub fn merge(thread: &Thread) -> anyhow::Result<()> {
     let (branch, base) = (thread.branch.as_deref().context("this thread works in the project itself")?, thread.base.as_deref().context("the thread does not know its branch")?);
+    if super::scopes::remote_branch_parts(&thread.cwd, base).is_some() {
+        bail!("This thread is based on remote branch `{base}`. Open a pull request to bring its changes in.");
+    }
     let project_top = git::repo_root(&thread.project).unwrap_or_else(|| thread.project.clone());
     let gdir = git::git_dir_path(&project_top);
     if gdir.join("MERGE_HEAD").exists() {
@@ -931,6 +913,9 @@ pub fn update(thread: &Thread) -> anyhow::Result<bool> {
     git::require_identity(&thread.cwd)?;
     if base.starts_with('-') {
         bail!("that is not a branch");
+    }
+    if let Some((remote, remote_branch)) = super::scopes::remote_branch_parts(&thread.cwd, base) {
+        let _ = super::scopes::fetch_branch(&thread.cwd, &remote, &remote_branch);
     }
     if git::git(&thread.cwd, &["merge", "--no-edit", base]).is_ok() {
         return Ok(true);
@@ -1003,8 +988,11 @@ pub(crate) fn pull_request_with_gh(thread: &Thread, title: &str, body: &str, dra
     }
     let title = if title.trim().is_empty() { thread.title.as_str() } else { title.trim() };
     let mut args = vec!["pr", "create", "--head", branch.as_str(), "--title", title, "--body", body];
-    if !base.is_empty() && !base.contains('/') {
-        args.extend(["--base", base.as_str()]);
+    let pr_base = super::scopes::remote_branch_parts(&thread.cwd, &base)
+        .map(|(_, b)| b)
+        .unwrap_or_else(|| base.clone());
+    if !pr_base.is_empty() {
+        args.extend(["--base", pr_base.as_str()]);
     }
     if draft {
         args.push("--draft");
@@ -1015,7 +1003,7 @@ pub(crate) fn pull_request_with_gh(thread: &Thread, title: &str, body: &str, dra
 
 /// Unlink borrowed dependency symlinks (`node_modules`, `.venv`, `venv`) at any depth inside
 /// `dir`, without descending into symlinks or `.git`.
-fn unlink_borrowed_links(dir: &Path) {
+pub(super) fn unlink_borrowed_links(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };

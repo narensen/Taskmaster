@@ -38,8 +38,11 @@ test("a thread answers, shows what it changed, and goes back", async ({ openFixt
   await page.getByRole("button", { name: /1 file changed/ }).click();
   await expect(page.getByTestId("code-changes").getByText("hello there")).toBeVisible();
   await page.getByRole("button", { name: "Write about line 1" }).click();
-  await expect(page.getByTestId("code-input")).toHaveValue("hello.txt:1 ");
-  await page.getByTestId("code-input").fill("");
+  await page.getByTestId("code-note-text").fill("say it louder");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("code-notes")).toContainText("hello.txt:1");
+  await page.getByRole("button", { name: "Take this note back" }).click();
+  await expect(page.getByTestId("code-notes")).toHaveCount(0);
 
   await page.getByRole("button", { name: "Go back to before this" }).click();
   await expect(page.getByText("The files are as they were before message 1.")).toBeVisible();

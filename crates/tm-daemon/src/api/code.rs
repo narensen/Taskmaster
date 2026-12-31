@@ -303,6 +303,25 @@ pub async fn attach(State(app): State<Arc<App>>, Json(body): Json<Attach>) -> Re
     .and_then(ok)
 }
 
+#[derive(Deserialize)]
+pub struct Attached {
+    path: PathBuf,
+}
+
+/// A picture somebody attached to a message, and nothing else of this computer.
+pub async fn attached(State(app): State<Arc<App>>, Query(ask): Query<Attached>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let threads = match threads(&app) {
+        Ok(threads) => threads,
+        Err(err) => return err.into_response(),
+    };
+    match aside(move || threads.picture(&ask.path)).await {
+        // It never changes: every attached file has a folder with a name of its own.
+        Ok((kind, bytes)) => ([(axum::http::header::CONTENT_TYPE, kind), (axum::http::header::CACHE_CONTROL, "private, max-age=86400")], bytes).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
 type Many = std::pin::Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>>;
 type Frames = Sse<axum::response::sse::KeepAliveStream<Many>>;
 

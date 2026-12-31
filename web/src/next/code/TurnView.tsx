@@ -1,11 +1,13 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Brain, ChevronRight, CircleSlash, FileText, Globe, PencilLine, RotateCcw, Search, Sparkle, SquareTerminal, Target, Wrench, X } from "lucide-react";
 import { providerName } from "../../providers/logos";
-import { formatElapsed } from "../store/humanize";
+import { formatElapsed, formatPosted } from "../store/humanize";
 import { NextMarkdown } from "../ui/NextMarkdown";
 import { code, type CodeThread, type Entry, type Touched } from "./codeApi";
 import { complain } from "./codeStore";
+import { Copy } from "./Copy";
 import { DiffLines } from "./DiffLines";
+import { isPicture, Pictures } from "./pictures";
 import { parts, shortCount, step, type StepKind, type Turn } from "./threadLog";
 
 const ICONS: Record<StepKind, typeof FileText> = { run: SquareTerminal, edit: PencilLine, read: FileText, find: Search, web: Globe, other: Wrench };
@@ -45,6 +47,7 @@ const ToolRow = memo(function ToolRow({ threadId, cwd, entry, live }: { threadId
       </button>
       {open && (
         <div className="tm-code-step-body">
+          <Copy text={() => (kind === "run" ? `$ ${what}\n${shown.out ?? ""}` : shown.diff ?? shown.out ?? "")} what={kind === "run" ? "the command and what it printed" : "this"} />
           {kind === "run" && what.includes("\n") && <pre className="tm-mono">{what}</pre>}
           {shown.diff ? <DiffLines path={what || "file"} patch={shown.diff} /> : shown.out ? <pre className="tm-mono">{shown.out}</pre> : <p>{running ? "Nothing printed yet." : "It printed nothing."}</p>}
         </div>
@@ -165,14 +168,19 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
   const theirs = touched.filter((f) => f.theirs).map((f) => fileName(f.path));
   const used = person?.used && person.used !== person.model ? person.used : null;
   const secs = end?.secs ?? 0;
+  const sent = (person?.files as string[] | undefined) ?? [];
+  const shots = useMemo(() => sent.filter(isPicture).map((path) => ({ name: fileName(path), path })), [person]); // eslint-disable-line react-hooks/exhaustive-deps
+  const others = sent.filter((f) => !isPicture(f));
   const went = end && (end.state === "failed" || end.state === "stopped");
   return (
-    <article className="tm-code-turn" data-live={live || undefined} data-went={went ? end.state : undefined} data-testid="code-turn">
+    <article className="tm-code-turn" data-live={live || undefined} data-went={went ? end.state : undefined} data-turn={turn.turn} data-testid="code-turn">
       <i className="tm-code-knot" aria-hidden />
       {person && (
         <div className="tm-code-said">
-          <p>{person.text}</p>
-          {person.files && person.files.length > 0 && <div className="tm-code-said-files">{(person.files as string[]).map((f) => <span key={f} title={f}>{fileName(f)}</span>)}</div>}
+          {person.text && <p>{person.text}</p>}
+          {shots.length > 0 && <div className="tm-code-said-files"><Pictures shots={shots} /></div>}
+          {others.length > 0 && <div className="tm-code-said-files">{others.map((f) => <span key={f} title={f}>{fileName(f)}</span>)}</div>}
+          {person.text && <Copy text={person.text} what="this message" />}
         </div>
       )}
       {places?.places && (
@@ -207,7 +215,8 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
       )}
       {end && (
         <footer className="tm-code-foot tm-tabular">
-          <span>{[formatElapsed(secs), tokenWords(end.tokens), used ?? (person?.engine && person.engine !== thread.engine ? providerName(person.engine) : null)].filter(Boolean).join(" · ")}</span>
+          {answer.length > 0 && <Copy text={() => answer.map((e) => e.text ?? "").join("\n\n")} what="the answer" />}
+          <span title={new Date(end.at).toLocaleString()}>{[formatPosted(Date.parse(end.at)), formatElapsed(secs), tokenWords(end.tokens), used ?? (person?.engine && person.engine !== thread.engine ? providerName(person.engine) : null)].filter(Boolean).join(" · ")}</span>
           {last && person?.mode === "plan" && !went && answer.length > 0 && <button type="button" className="tm-btn-accent" onClick={does.build} data-testid="code-build"><Sparkle size={13} aria-hidden /> Build it</button>}
           {files.length > 0 && <button type="button" className="tm-btn-text tm-code-back" onClick={() => does.back(turn.turn, false)}><RotateCcw size={12} aria-hidden /> Go back to before this</button>}
         </footer>

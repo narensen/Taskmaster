@@ -76,6 +76,8 @@ export interface StoreNotice {
   id: string;
   text: string;
   tone: "info" | "error";
+  /** One thing to do about it, such as Undo. */
+  act?: { label: string; run: () => void };
 }
 
 export interface QueuedMessage {

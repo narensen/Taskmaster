@@ -566,6 +566,14 @@ async fn a_message_sent_as_a_turn_ends_is_never_left_behind() {
 async fn a_thread_reads_only_the_files_given_to_it() {
     let desk = desk();
     let mine = desk.threads.attach("mine.txt", b"x").unwrap();
+    // A picture can be looked at again. Nothing else on the computer can, by whatever name.
+    let shot = desk.threads.attach("shot.png", b"png").unwrap();
+    assert_eq!(desk.threads.picture(&shot).unwrap(), ("image/png", b"png".to_vec()));
+    assert!(desk.threads.picture(&mine).is_err());
+    let outside = desk.threads.root.join("own.png");
+    std::fs::write(&outside, b"x").unwrap();
+    assert!(desk.threads.picture(&outside).is_err());
+    assert!(desk.threads.picture(&shot.parent().unwrap().join("../../own.png")).is_err());
     let other = desk.threads.attach("other.txt", b"x").unwrap();
     let open = desk.threads.make(desk.about("say hello")).unwrap();
     desk.threads.say(&open.view().id, Said { text: "say hello".into(), files: vec![mine.display().to_string(), "/etc/passwd".into(), format!("{}/../../thread.json", other.display())] }, false).unwrap();

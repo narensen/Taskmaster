@@ -27,7 +27,7 @@ export function glide(left: number, dt: number): number {
   return Math.min(left, Math.max(0.5, left * (1 - Math.exp(-dt * 13))));
 }
 
-export function followEnd(scroller: HTMLElement, column: HTMLElement, still: () => boolean): Follower {
+export function followEnd(scroller: HTMLElement, column: HTMLElement, still: () => boolean, onFollow?: (follows: boolean) => void): Follower {
   let follow = true;
   let last = scroller.scrollTop;
   let height = scroller.scrollHeight;
@@ -69,8 +69,13 @@ export function followEnd(scroller: HTMLElement, column: HTMLElement, still: () 
     before = performance.now();
     raf = requestAnimationFrame(step);
   };
+  const set = (next: boolean) => {
+    if (next === follow) return;
+    follow = next;
+    onFollow?.(next);
+  };
   const release = () => {
-    follow = false;
+    set(false);
     stop();
   };
 
@@ -91,7 +96,7 @@ export function followEnd(scroller: HTMLElement, column: HTMLElement, still: () 
     const next = nextFollow(follow, { up: top < last - 0.5, down: top > last + 0.5, left: end() - top, byHand });
     last = top;
     if (next === follow) return;
-    if (next) follow = true;
+    if (next) set(true);
     else release();
   };
   const seen = new ResizeObserver(() => {
@@ -116,7 +121,7 @@ export function followEnd(scroller: HTMLElement, column: HTMLElement, still: () 
 
   return {
     toEnd(now = false) {
-      follow = true;
+      set(true);
       height = scroller.scrollHeight;
       view = scroller.clientHeight;
       if (now) {

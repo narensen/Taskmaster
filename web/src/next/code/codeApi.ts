@@ -33,6 +33,8 @@ export interface CodeThread {
   behind?: string;
   /** Files somebody else changed while the agent worked. */
   theirs?: string[];
+  /** Counts every change of the thread. */
+  rev: number;
 }
 
 /** `theirs`: somebody else changed it while the agent worked, so it is not put back or committed. */

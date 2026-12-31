@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Bell, CalendarClock, History, Code2, Layers, MessageSquareText, Plus, Search, Send, Settings, SunMoon } from "lucide-react";
 import { api, type SaidHit } from "../../api";
+import { code as coding } from "../code/codeApi";
+import { codeStore, useCode } from "../code/codeStore";
 import { isMac } from "../../desktop";
 import { Grow } from "../motion/move";
 import { store, useStore } from "../store/clientStore";
@@ -23,6 +25,7 @@ interface PaletteItem {
 }
 
 const NO_HITS: SaidHit[] = [];
+type CodeHit = Awaited<ReturnType<typeof coding.search>>[number];
 const PAUSE_MS = 140;
 const SEND = "act:send";
 
@@ -71,12 +74,16 @@ function PaletteDialog({
 
   // One request per pause in typing, for one open palette. A late answer to older words is dropped.
   const [found, setFound] = useState<{ q: string; hits: SaidHit[] }>({ q: "", hits: NO_HITS });
+  const threads = useCode((s) => s.threads);
+  const [inCode, setInCode] = useState<CodeHit[]>([]);
+  useEffect(() => { if (!codeStore.get().ready) void codeStore.load(); }, []);
   const asked = query.trim();
   useEffect(() => {
-    if (asked.length < 2) return setFound({ q: "", hits: NO_HITS });
+    if (asked.length < 2) { setInCode([]); return setFound({ q: "", hits: NO_HITS }); }
     let live = true;
     const timer = window.setTimeout(() => {
       api.searchSaid(asked).then((hits) => live && setFound({ q: asked, hits }), () => live && setFound({ q: asked, hits: NO_HITS }));
+      coding.search(asked).then((hits) => live && setInCode(hits), () => live && setInCode([]));
     }, PAUSE_MS);
     return () => {
       live = false;
@@ -181,6 +188,13 @@ function PaletteDialog({
     if (!q) return all;
     const places = all.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q));
 
+    const toThread = (id: string) => () => { onClose(); go(`/code/${encodeURIComponent(id)}`); };
+    const named = threads.filter((t) => t.title.toLowerCase().includes(q)).slice(0, 6);
+    const codeItems = [
+      ...named.map((t) => ({ id: t.id, label: t.title, hint: t.project.split("/").pop() })),
+      ...inCode.filter((h) => !named.some((t) => t.id === h.id)).slice(0, 6).map((h) => ({ id: h.id, label: h.near || h.title, hint: h.title })),
+    ].map<PaletteItem>((t, i) => ({ id: `thread:${t.id}`, label: t.label, hint: t.hint, keywords: "", icon: <Code2 size={15} strokeWidth={1.7} aria-hidden />, heads: i === 0 ? "Coding threads" : undefined, said: true, run: toThread(t.id) }));
+
     const said = found.hits.map<PaletteItem>((hit, i) => {
       const bot = bots.find((b) => b.id === hit.bot_id);
       return {
@@ -206,8 +220,8 @@ function PaletteDialog({
           run: () => { onClose(); go(roomOf(to.id)); void store.sendMessage(to.id, query); },
         }]
       : [];
-    return [...places, ...said, ...ask];
-  }, [bots, botId, found, needsCount, query, onClose, onNewBot]);
+    return [...places, ...codeItems, ...said, ...ask];
+  }, [bots, botId, found, inCode, threads, needsCount, query, onClose, onNewBot]);
 
   // Sending is never the first choice: a quick Enter must not send half a search to a bot.
   const pickedAt = items.findIndex((i) => i.id === picked);

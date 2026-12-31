@@ -601,13 +601,13 @@ export class StoreCore {
     }
   }
 
-  pushNotice(text: string, tone: "info" | "error" = "info") {
+  pushNotice(text: string, tone: "info" | "error" = "info", act?: { label: string; run: () => void }) {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    this.setState((prev) => ({ ...prev, notices: [...prev.notices.slice(-3), { id, text, tone }] }));
+    this.setState((prev) => ({ ...prev, notices: [...prev.notices.slice(-3), { id, text, tone, act }] }));
     const timer = setTimeout(() => {
       this.noticeTimers.delete(id);
       this.dismissNotice(id);
-    }, tone === "error" ? 6000 : 3500);
+    }, act ? 8000 : tone === "error" ? 6000 : 3500);
     this.noticeTimers.set(id, timer);
   }
 

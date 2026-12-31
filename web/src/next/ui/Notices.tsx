@@ -3,8 +3,7 @@ import { X } from "lucide-react";
 import { still, useShuffle } from "../motion/move";
 import { LIVELY, project, QUICK, rubber, Speed, Spring } from "../motion/spring";
 import { store, useStore } from "../store/clientStore";
-
-type Notice = { id: string; text: string; tone?: string };
+import type { StoreNotice as Notice } from "../store/types";
 
 /** A short word in the corner. It can be thrown out of the window to the right, and caught again on the way. */
 const Toast = memo(function Toast({ notice }: { notice: Notice }) {
@@ -46,6 +45,7 @@ const Toast = memo(function Toast({ notice }: { notice: Notice }) {
   return (
     <div ref={box} className={`tm-toast ${notice.tone === "error" ? "is-error" : ""}`} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
       <span>{notice.text}</span>
+      {notice.act && <button type="button" className="tm-btn-text" onClick={() => { store.dismissNotice(notice.id); notice.act!.run(); }}>{notice.act.label}</button>}
       <button type="button" className="tm-icon-btn" aria-label="Dismiss notice" onClick={() => store.dismissNotice(notice.id)}>
         <X size={13} aria-hidden />
       </button>

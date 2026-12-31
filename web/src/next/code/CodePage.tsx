@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { ArrowLeft, FileDiff, Folder, GitBranch, MoreHorizontal, SquareTerminal, Target, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, FileDiff, Folder, GitBranch, MoreHorizontal, SquareTerminal, Target, X } from "lucide-react";
 import { MOD } from "../../desktop";
 import { openLinkedFile } from "../../fileLinks";
+import { typing } from "../../keys";
 import { providerName } from "../../providers/logos";
 import { still, travel } from "../motion/move";
 import { followEnd, type Follower } from "../room/follow";
@@ -12,9 +13,11 @@ import { Changes } from "./Changes";
 import { code, type CodeThread, type Place, type Said } from "./codeApi";
 import { codeStore, complain, keepChoice, readChoice, useCode, type Choice } from "./codeStore";
 import { Compose, type Setting, type Writer } from "./Compose";
+import { FindBar } from "./FindBar";
 import { Menu } from "./Menu";
+import { notesOf, placeOf, setNotes, useNotes, withNotes } from "./notes";
 import { shortCount, type Turn } from "./threadLog";
-import { ThreadList, sorted } from "./ThreadList";
+import { inOrder, putAway, ThreadList } from "./ThreadList";
 import { Count, fileName, TurnView, type TurnDoes } from "./TurnView";
 import "./code.css";
 
@@ -22,6 +25,11 @@ const Term = lazy(() => import("./Term").then((m) => ({ default: m.Term })));
 const FilePicker = lazy(() => import("../ui/FilePicker").then((m) => ({ default: m.FilePicker })));
 const NO_TURNS: Turn[] = [];
 const pathOf = (id: string) => `/code/${encodeURIComponent(id)}`;
+
+/** Where the reader was in each thread, and how much of it was there. */
+const places = new Map<string, { turn: string; off: number }>();
+/** Something lies over the page and takes the keys. */
+const covered = (at: EventTarget | null) => Boolean(document.querySelector("dialog[open], .tm-palette, .tm-menu-at, [role=listbox]")) || (at instanceof Element && Boolean(at.closest("[role=menu], [role=dialog]")));
 
 type Side = { show: "changes" | "terminal"; turn: number | null; path: string | null } | null;
 interface Props { threadId: string | null; fresh: boolean; composerRef: React.RefObject<HTMLTextAreaElement | null>; onMobileBack: () => void }
@@ -48,17 +56,25 @@ export function CodePage({ threadId, fresh, composerRef, onMobileBack }: Props) 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.altKey && !e.shiftKey && /^Digit[1-9]$/.test(e.code)) {
+        const to = inOrder(projects, threads)[Number(e.code.slice(5)) - 1];
+        if (to) { e.preventDefault(); go(pathOf(to.id)); }
+        return;
+      }
+      // Typing anywhere writes the message. The box has the focus before the letter lands.
+      if (!e.altKey && !e.isComposing && !typing(e.target) && (mod ? e.key.toLowerCase() === "v" : e.key.length === 1 && e.key !== " " && e.key !== "/") && !covered(e.target)) return composerRef.current?.focus();
+      if (!e.altKey || mod) return;
       if (e.code === "KeyN") { e.preventDefault(); return start(thread?.project); }
       if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
       e.preventDefault();
-      const all = projects.flatMap((p) => sorted(threads.filter((t) => t.project === p.path && !t.done)));
+      const all = inOrder(projects, threads);
       const next = all[Math.max(0, Math.min(all.length - 1, all.findIndex((t) => t.id === threadId) + (e.key === "ArrowDown" ? 1 : -1)))];
       if (next) go(pathOf(next.id));
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [threads, projects, threadId, thread?.project, start]);
+  }, [threads, projects, threadId, thread?.project, start, composerRef]);
 
   return (
     <section className="tm-code tm-page" data-at={threadId ? "thread" : fresh ? "new" : "list"} aria-label="Code" data-testid="code-page">
@@ -138,6 +154,31 @@ function Fresh({ composerRef, wants, onAddProject, problem, ready }: { composerR
   );
 }
 
+const WIDTH = "taskmaster.code.side.v1";
+const readWidth = (): number | null => {
+  try { return Number(localStorage.getItem(WIDTH)) || null; } catch { return null; }
+};
+
+/** The edge between the conversation and the panel. It is dragged, moved with the arrow keys, and pressed twice for the usual width. */
+function Edge({ of, width, onWidth }: { of: React.RefObject<HTMLElement | null>; width: number | null; onWidth: (width: number | null) => void }) {
+  const hold = useRef<{ x: number; was: number } | null>(null);
+  const fit = (w: number) => Math.round(Math.max(320, Math.min(w, (of.current?.parentElement?.clientWidth ?? 1200) - 380)));
+  const keep = (w: number | null) => {
+    onWidth(w);
+    try { if (w) localStorage.setItem(WIDTH, String(w)); else localStorage.removeItem(WIDTH); } catch { /* A private window forgets. */ }
+  };
+  const now = () => of.current?.offsetWidth ?? 500;
+  return (
+    <div className="tm-code-edge" role="separator" aria-orientation="vertical" aria-label="Width of the panel" aria-valuenow={width ?? undefined} tabIndex={0}
+      onPointerDown={(e) => { if (e.button) return; e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); hold.current = { x: e.clientX, was: now() }; }}
+      // The width is written to the panel itself while it moves, so the conversation is not drawn anew for each step.
+      onPointerMove={(e) => { if (hold.current && of.current) of.current.style.width = `${fit(hold.current.was + hold.current.x - e.clientX)}px`; }}
+      onPointerUp={(e) => { if (hold.current && Math.abs(hold.current.x - e.clientX) > 2) keep(now()); hold.current = null; }}
+      onDoubleClick={() => { of.current?.style.removeProperty("width"); keep(null); }}
+      onKeyDown={(e) => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); keep(fit(now() + (e.key === "ArrowLeft" ? 40 : -40))); } }} />
+  );
+}
+
 function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: Props["composerRef"] }) {
   const open = useCode((s) => s.open);
   const engines = useCode((s) => s.engines);
@@ -146,21 +187,65 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
   const [side, setSide] = useState<Side>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [older, setOlder] = useState(false);
+  const [width, setWidth] = useState(readWidth);
   const scroller = useRef<HTMLDivElement>(null);
   const column = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLElement>(null);
   const follow = useRef<Follower | null>(null);
   const writer = useRef<Writer>(null);
   const busy = thread.state === "working" || thread.state === "asking";
+  /** How many entries there were when the reader went up. Null while the page follows the end. */
+  const [from, setFrom] = useState<number | null>(null);
+  const [finding, setFinding] = useState(false);
+  const [naming, setNaming] = useState<string | null>(null);
+  const total = useRef(0);
+  total.current = (turns.at(-1)?.entries.at(-1)?.n ?? -1) + 1;
+  const missed = from === null ? 0 : Math.max(0, total.current - from);
+  const said = useMemo(() => {
+    const all = turns.flatMap((t) => t.entries.flatMap((e) => (e.kind === "person" && e.text ? [e.text] : []))).reverse();
+    return all.filter((s, i) => s !== all[i - 1]);
+  }, [turns.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const id = thread.id;
 
   useLayoutEffect(() => {
     if (!scroller.current || !column.current) return;
-    const f = followEnd(scroller.current, column.current, still);
+    const f = followEnd(scroller.current, column.current, still, (follows) => setFrom(follows ? null : total.current));
     follow.current = f;
     f.toEnd(true);
+    setFrom(null);
+    setFinding(false);
+    setNaming(null);
     return () => { f.dispose(); follow.current = null; };
   }, [id]);
+  // Back in a thread, one is where one was reading. New answers begin at the end.
+  const was = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!mine?.ready || was.current === id) return;
+    was.current = id;
+    const place = places.get(id);
+    const box = scroller.current;
+    const turn = place && !thread.unread && column.current?.querySelector<HTMLElement>(`[data-turn="${place.turn}"]`);
+    if (!box || !turn) return;
+    follow.current?.release();
+    const there = () => { box.scrollTop += turn.getBoundingClientRect().top - box.getBoundingClientRect().top + place.off; };
+    there();
+    requestAnimationFrame(there);
+  }, [id, mine?.ready, thread.unread]);
+  // One look at the turns per pause in scrolling, only while the reader is away from the end.
+  const noted = useRef(0);
+  const note = () => {
+    if (noted.current) return;
+    noted.current = window.setTimeout(() => {
+      noted.current = 0;
+      const box = scroller.current;
+      if (!box || was.current !== id) return;
+      if (box.scrollHeight - box.scrollTop - box.clientHeight < 40) return void places.delete(id);
+      const top = box.getBoundingClientRect().top;
+      const turn = [...box.querySelectorAll<HTMLElement>("[data-turn]")].find((t) => t.getBoundingClientRect().bottom > top);
+      if (turn) places.set(id, { turn: turn.dataset.turn!, off: top - turn.getBoundingClientRect().top });
+    }, 180);
+  };
+  useEffect(() => () => { window.clearTimeout(noted.current); noted.current = 0; }, [id]);
   useEffect(() => { if (thread.unread) void code.change(id, { unread: false }).then((t) => codeStore.put(t), () => undefined); }, [id, thread.unread]);
   useLayoutEffect(() => { if (matchMedia("(min-width: 769px)").matches) composerRef.current?.focus(); }, [id, composerRef]);
 
@@ -193,10 +278,24 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     left.current = now;
     return () => page?.removeAttribute("data-side");
   }, [beside]);
+  const name = useRef(thread.title);
+  name.current = thread.title;
+  const rename = () => {
+    const title = naming?.trim();
+    setNaming(null);
+    if (title && title !== thread.title) void code.change(id, { title }).then((t) => codeStore.put(t), (e) => complain(e, "The name could not be saved."));
+  };
+  const leaveEnd = useCallback(() => follow.current?.release(), []);
   const show = useCallback((what: "changes" | "terminal") => setSide((was) => (was?.show === what ? null : { show: what, turn: null, path: null })), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "F2" && !covered(e.target)) { e.preventDefault(); return setNaming(name.current); }
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() === "f" && !(e.target as Element).closest?.(".xterm")) {
+        e.preventDefault();
+        const bar = document.querySelector<HTMLInputElement>(".tm-code-seekbar input");
+        return bar ? bar.select() : setFinding(true);
+      }
       const what = { j: "terminal", e: "changes" }[e.key.toLowerCase()] as "terminal" | "changes" | undefined;
       if (what) { e.preventDefault(); show(what); }
     };
@@ -204,6 +303,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     return () => window.removeEventListener("keydown", onKey);
   }, [show]);
 
+  const notes = useNotes(id);
   const send = useCallback(async (said: Said, now: boolean) => {
     follow.current?.toEnd();
     try {
@@ -214,6 +314,13 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
       return false;
     }
   }, [id]);
+  /** What is written goes with the notes on the changes. They stay when it did not go. */
+  const sendAll = useCallback(async (said: Said, now: boolean) => {
+    const mine = notesOf(id);
+    if (!(await send({ ...said, text: withNotes(said.text, mine) }, now))) return false;
+    setNotes(id, notesOf(id).filter((n) => !mine.includes(n)));
+    return true;
+  }, [id, send]);
   const change = useCallback((next: Partial<Setting>) => {
     keepChoice(next);
     return code.change(id, next).then((t) => codeStore.put(t), (e) => complain(e, "That could not be saved."));
@@ -239,14 +346,16 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     openLinkedFile(`${thread.cwd}/${href.replace(/^\.\//, "")}`);
   };
   const asks = thread.asks ?? [];
-  const unqueue = (i: number) => void code.unqueue(id, i).then((said) => writer.current?.add(said.text), (e) => complain(e, "It was already sent."));
+  const unqueue = (i: number) => void code.unqueue(id, i).then((said) => writer.current?.add(said.text, said.files), (e) => complain(e, "It was already sent."));
   return (
     <>
       <div className="tm-code-room" ref={room} data-side={side ? "" : undefined}>
         <header className="tm-page-head tm-code-head">
           <button type="button" className="tm-icon-btn tm-code-tolist" aria-label="Threads" data-tip="Threads" onClick={() => (side ? setSide(null) : go("/code"))}><ArrowLeft size={16} aria-hidden /></button>
           <div className="tm-code-head-words">
-            <h2 title={thread.title}>{thread.title}</h2>
+            {naming === null ? <h2 title={thread.title} onDoubleClick={() => setNaming(thread.title)}>{thread.title}</h2>
+              : <input className="tm-code-name" aria-label="Name of this thread" value={naming} autoFocus onFocus={(e) => e.target.select()} onChange={(e) => setNaming(e.target.value)} onBlur={rename}
+                onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { e.stopPropagation(); setNaming(null); } }} />}
             <p className="tm-tabular">{thread.branch ? <GitBranch size={12} aria-hidden /> : <Folder size={12} aria-hidden />}<span className="tm-mono">{thread.branch ?? fileName(thread.project)}</span>{thread.tokens > 0 && <span>{shortCount(thread.tokens)} tokens</span>}</p>
           </div>
           <div className="tm-code-head-do">
@@ -255,13 +364,15 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
             <button type="button" className="tm-icon-btn" aria-label="More" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.right - 260, y: r.bottom + 6 }); }}><MoreHorizontal size={16} aria-hidden /></button>
           </div>
         </header>
-        <div className="tm-code-scroll" ref={scroller} tabIndex={-1} data-testid="code-scroll">
+        {finding && <FindBar column={column} scroller={scroller} turns={turns} more={mine?.from ? more : undefined} onLeave={leaveEnd} onClose={() => { setFinding(false); composerRef.current?.focus(); }} />}
+        <div className="tm-code-scroll" ref={scroller} onScroll={note} tabIndex={-1} data-testid="code-scroll">
           <div className="tm-code-column" ref={column} onClickCapture={openFile} role="log" aria-label="Conversation" aria-busy={!mine?.ready}>
             {mine && mine.from > 0 && <button type="button" className="tm-btn-subtle tm-code-older" disabled={older} onClick={more}>{older ? "Reading…" : "Show earlier messages"}</button>}
             {turns.map((t, i) => <TurnView key={t.turn} thread={thread} turn={t} last={i === turns.length - 1} does={does} />)}
           </div>
         </div>
         <div className="tm-code-dock">
+          {from !== null && turns.length > 0 && <button type="button" className="tm-code-toend" data-new={missed > 0 || undefined} onClick={() => follow.current?.toEnd()} data-testid="code-toend"><ArrowDown size={14} strokeWidth={2} aria-hidden />{missed > 0 ? `${missed} new ${missed === 1 ? "step" : "steps"}` : "To the end"}</button>}
           {asks.map((ask) => (
             <div key={ask.id} className="tm-code-ask" role="alertdialog" aria-label="The agent asks" data-testid="code-ask">
               <p>{providerName(thread.engine)} wants to {ask.command ? "run" : ask.url ? "open" : `use ${ask.tool}`}</p>
@@ -275,30 +386,39 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
           ))}
           {thread.behind && <p className="tm-code-behind" role="status" data-testid="code-behind">Waits until “{thread.behind}” is done, because both work in {fileName(thread.cwd)}. A thread on a branch of its own does not have to wait.</p>}
           <Compose ref={writer} draftKey={id} root={thread.cwd} engines={engines} setting={thread} onSetting={(next) => void change(next)} busy={busy} asking={asks.length > 0}
-            placeholder={busy ? "Say what comes next. It waits its turn." : thread.mode === "plan" ? "Ask, or plan the next step" : "What next?"} onSend={send} inputRef={composerRef}
+            placeholder={busy ? "Say what comes next. It waits its turn." : thread.mode === "plan" ? "Ask, or plan the next step" : "What next?"} onSend={sendAll} notes={notes.length} inputRef={composerRef} said={said} onEdit={thread.queue.length ? () => unqueue(thread.queue.length - 1) : undefined}
             onStop={() => void code.stop(id).catch((e) => complain(e, "It could not be stopped."))}
-            above={thread.queue.length > 0 && (
+            above={<>{notes.length > 0 && (
+              <div className="tm-code-notes" data-testid="code-notes">
+                <button type="button" className="tm-btn-text" onClick={() => setSide({ show: "changes", turn: side?.turn ?? null, path: notes[0]!.path })}>{notes.length} {notes.length === 1 ? "note goes" : "notes go"} along</button>
+                <span className="tm-mono">{notes.map((n) => placeOf({ ...n, path: fileName(n.path) })).join(", ")}</span>
+                <button type="button" className="tm-icon-btn" aria-label="Take all notes back" onClick={() => { const were = notes; setNotes(id, []); store.pushNotice("The notes are gone.", "info", { label: "Undo", run: () => setNotes(id, [...were, ...notesOf(id)]) }); }}><X size={13} aria-hidden /></button>
+              </div>
+            )}{thread.queue.length > 0 && (
               <ol className="tm-code-queue" aria-label="Waiting messages">
                 {thread.queue.map((q, i) => <li key={`${i}${q.text}`}><span>{q.text || (q.files ?? []).map(fileName).join(", ")}</span><button type="button" className="tm-btn-text" onClick={() => unqueue(i)}>Take back</button></li>)}
                 {!busy && <li className="is-do"><button type="button" className="tm-btn-text" onClick={() => void code.unqueue(id, 0).then((q) => send(q, false), (e) => complain(e, "It was already sent."))}>Send the first one</button></li>}
               </ol>
-            )} />
+            )}</>} />
         </div>
       </div>
       {side && (
-        <aside className="tm-code-side" ref={panel} aria-label={side.show === "changes" ? "Changes" : "Terminal"} data-testid="code-side">
+        <aside className="tm-code-side" ref={panel} style={width ? { width: `${width}px` } : undefined} aria-label={side.show === "changes" ? "Changes" : "Terminal"} data-testid="code-side">
+          <Edge of={panel} width={width} onWidth={setWidth} />
           <header className="tm-page-head tm-code-side-head">
             <h3>{side.show === "changes" ? "Changes" : "Terminal"}</h3>
             <button type="button" className="tm-icon-btn" aria-label="Close" onClick={() => setSide(null)}><X size={16} aria-hidden /></button>
           </header>
           {side.show === "changes"
-            ? <Changes thread={thread} turn={side.turn} path={side.path} onTurn={(turn) => setSide({ show: "changes", turn, path: null })} onRef={(ref) => writer.current?.add(ref)} onAsk={(text) => void send({ text }, false)} />
+            ? <Changes thread={thread} turn={side.turn} path={side.path} onTurn={(turn) => setSide({ show: "changes", turn, path: null })} onAsk={(text) => void send({ text }, false)} />
             : <Suspense fallback={null}><Term threadId={id} /></Suspense>}
         </aside>
       )}
       {menu && <Menu at={menu} title={thread.title} onClose={() => setMenu(null)} items={[
         { label: thread.pinned ? "Unpin" : "Pin to the top", run: () => void code.change(id, { pinned: !thread.pinned }).then((t) => codeStore.put(t)) },
-        { label: thread.done ? "Bring back" : "Done, put away", run: () => void code.change(id, { done: !thread.done }).then((t) => { codeStore.put(t); if (t.done) go("/code"); }) },
+        { label: "Rename", keys: "F2", run: () => setNaming(thread.title) },
+        { label: "Find in this thread", keys: `${MOD} F`, run: () => setFinding(true) },
+        { label: thread.done ? "Bring back" : "Done, put away", run: () => void putAway(thread).then(() => { if (!thread.done) go("/code"); }) },
         { label: "Copy the folder’s path", run: () => void navigator.clipboard?.writeText(thread.cwd).then(() => store.pushNotice("Copied.")) },
         ...(thread.branch ? [{ label: "Copy the branch’s name", run: () => void navigator.clipboard?.writeText(thread.branch!).then(() => store.pushNotice("Copied.")) }] : []),
       ]} />}

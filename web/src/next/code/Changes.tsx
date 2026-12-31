@@ -1,24 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownToLine, Check, ChevronRight, ExternalLink, GitCommitHorizontal, GitMerge, GitPullRequestArrow } from "lucide-react";
+import { ArrowDownToLine, Check, ChevronRight, Columns2, ExternalLink, GitCommitHorizontal, GitMerge, GitPullRequestArrow, WrapText } from "lucide-react";
 import { Select } from "../ui/Select";
 import { code, type CodeThread, type Diffed, type GitState } from "./codeApi";
 import { says } from "./codeStore";
-import { DiffLines } from "./DiffLines";
+import { openLinkedFile } from "../../fileLinks";
+import { Copy } from "./Copy";
+import { DiffLines, type Look, type Noting } from "./DiffLines";
+import { setNotes, notesOf, useNotes, type Note } from "./notes";
 import { byFile } from "./threadLog";
 import { Count, fileName } from "./TurnView";
 
 /** Files that open by themselves. More than this and the person picks. */
 const OPEN = 6;
 const LONG = 400;
+const LOOK = "taskmaster.code.look.v1";
+const readLook = (): Look => {
+  try { return { split: false, wrap: false, ...(JSON.parse(localStorage.getItem(LOOK) ?? "{}") as Partial<Look>) }; } catch { return { split: false, wrap: false }; }
+};
+const NO_NOTES: Note[] = [];
 
-export function Changes({ thread, turn, path, onTurn, onRef, onAsk }: {
+export function Changes({ thread, turn, path, onTurn, onAsk }: {
   thread: CodeThread;
   /** One message's change, or `null` for all of them. */
   turn: number | null;
   path: string | null;
   onTurn: (turn: number | null) => void;
-  /** Put `file:line` in the message being written. */
-  onRef: (ref: string) => void;
   onAsk: (text: string) => void;
 }) {
   const [diff, setDiff] = useState<Diffed | null>(null);
@@ -35,6 +41,22 @@ export function Changes({ thread, turn, path, onTurn, onRef, onAsk }: {
   }, [thread.id, turn, busy, thread.changed]);
   useEffect(() => setFlip({}), [thread.id, turn]);
 
+  const [look, setLook] = useState(readLook);
+  const turnLook = (what: keyof Look) => setLook((was) => {
+    const next = { ...was, [what]: !was[what] };
+    try { localStorage.setItem(LOOK, JSON.stringify(next)); } catch { /* A private window forgets. */ }
+    return next;
+  });
+  const notes = useNotes(thread.id);
+  // Each file gets its own notes, so that a note in one does not draw the others again.
+  const noting = useMemo(() => {
+    const by = new Map<string, Note[]>();
+    for (const n of notes) by.set(n.path, [...(by.get(n.path) ?? []), n]);
+    const add: Noting["add"] = (note) => setNotes(thread.id, [...notesOf(thread.id), { ...note, id: crypto.randomUUID() }]);
+    const change: Noting["change"] = (id, text) => setNotes(thread.id, notesOf(thread.id).flatMap((n) => (n.id !== id ? [n] : text === null ? [] : [{ ...n, text }])));
+    return (path: string): Noting => ({ notes: by.get(path) ?? NO_NOTES, add, change });
+  }, [notes, thread.id]);
+
   const patches = useMemo(() => byFile(diff?.patch ?? ""), [diff]);
   const files = diff?.files ?? [];
   const isOpen = (p: string, i: number, lines: number) => flip[p] ?? (p === path || (!path && i < OPEN && lines < LONG));
@@ -45,7 +67,10 @@ export function Changes({ thread, turn, path, onTurn, onRef, onAsk }: {
   const turns = [{ value: "", label: "Everything in this thread" }, ...Array.from({ length: thread.turns }, (_, i) => ({ value: String(thread.turns - i), label: `Message ${thread.turns - i}` }))];
   return (
     <>
-      <div className="tm-code-side-bar"><Select className="tm-code-pick" aria-label="Which changes" value={turn ? String(turn) : ""} options={turns} onChange={(v) => onTurn(v ? Number(v) : null)} />{files.length > 0 && <Count added={files.reduce((n, f) => n + f.added, 0)} removed={files.reduce((n, f) => n + f.removed, 0)} />}</div>
+      <div className="tm-code-side-bar"><Select className="tm-code-pick" aria-label="Which changes" value={turn ? String(turn) : ""} options={turns} onChange={(v) => onTurn(v ? Number(v) : null)} /><span className="tm-code-gap" />{files.length > 0 && <Count added={files.reduce((n, f) => n + f.added, 0)} removed={files.reduce((n, f) => n + f.removed, 0)} />}
+        <button type="button" className="tm-icon-btn" aria-label="Side by side" data-tip="Side by side" aria-pressed={look.split} onClick={() => turnLook("split")}><Columns2 size={15} aria-hidden /></button>
+        <button type="button" className="tm-icon-btn" aria-label="Wrap long lines" data-tip="Wrap long lines" aria-pressed={look.wrap || look.split} disabled={look.split} onClick={() => turnLook("wrap")}><WrapText size={15} aria-hidden /></button>
+      </div>
       <div className="tm-code-changes" ref={box} data-testid="code-changes">
         {error && <p className="tm-problem" role="alert">{error}</p>}
         {diff?.why && <p className="tm-code-quiet">{diff.why}</p>}
@@ -55,12 +80,15 @@ export function Changes({ thread, turn, path, onTurn, onRef, onAsk }: {
           const patch = patches.get(f.path);
           return (
             <section key={f.path} className="tm-code-change" data-path={f.path}>
+              <div className="tm-code-change-top">
               <button type="button" className="tm-code-change-head" aria-expanded={open} onClick={() => setFlip((was) => ({ ...was, [f.path]: !open }))}>
                 <ChevronRight size={13} className="tm-code-turnable" aria-hidden />
                 <span className="tm-mono" title={f.path}><b>{fileName(f.path)}</b> <small>{f.path.split("/").slice(0, -1).join("/")}</small></span>
                 <Count added={f.added} removed={f.removed} />
               </button>
-              {open && (patch ? <DiffLines path={f.path} patch={patch} onLine={(line) => onRef(`${f.path}:${line} `)} /> : <Rest id={thread.id} turn={turn} path={f.path} />)}
+              <span className="tm-code-change-do"><Copy text={f.path} what="the path" /><button type="button" className="tm-icon-btn tm-code-copy" aria-label={`Open ${fileName(f.path)}`} data-tip="Open the file" onClick={() => openLinkedFile(`${thread.cwd}/${f.path}`)}><ExternalLink size={13} aria-hidden /></button></span>
+              </div>
+              {open && (patch ? <DiffLines path={f.path} patch={patch} noting={noting(f.path)} look={look} /> : <Rest id={thread.id} turn={turn} path={f.path} noting={noting(f.path)} look={look} />)}
             </section>
           );
         })}
@@ -71,14 +99,14 @@ export function Changes({ thread, turn, path, onTurn, onRef, onAsk }: {
 }
 
 /** A file that did not fit in the whole patch is asked for by itself. */
-function Rest({ id, turn, path }: { id: string; turn: number | null; path: string }) {
+function Rest({ id, turn, path, noting, look }: { id: string; turn: number | null; path: string; noting: Noting; look: Look }) {
   const [patch, setPatch] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     code.diff(id, turn, path).then((d) => live && setPatch(d.patch), () => live && setPatch(""));
     return () => { live = false; };
   }, [id, turn, path]);
-  return patch === null ? <p className="tm-code-quiet">Reading…</p> : <DiffLines path={path} patch={patch} />;
+  return patch === null ? <p className="tm-code-quiet">Reading…</p> : <DiffLines path={path} patch={patch} noting={noting} look={look} />;
 }
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;

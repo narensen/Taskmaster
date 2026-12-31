@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { Grow } from "../motion/move";
 
-export interface MenuItem { label: string; danger?: boolean; run: () => void }
+export interface MenuItem { label: string; danger?: boolean; keys?: string; run: () => void }
 
 /** A small list of things to do, where it was asked for. */
 export function Menu({ at, title, items, onClose, children }: { at: { x: number; y: number }; title: string; items: MenuItem[]; onClose: () => void; children?: ReactNode }) {
@@ -34,7 +34,7 @@ export function Menu({ at, title, items, onClose, children }: { at: { x: number;
     >
       <Grow of={box} by={0.1} small={0.86} />
       {children}
-      {items.map((item) => <button key={item.label} type="button" role="menuitem" className={`tm-menu-item ${item.danger ? "is-danger" : ""}`} onClick={() => { onClose(); item.run(); }}>{item.label}</button>)}
+      {items.map((item) => <button key={item.label} type="button" role="menuitem" className={`tm-menu-item ${item.danger ? "is-danger" : ""}`} onClick={() => { onClose(); item.run(); }}>{item.label}{item.keys && <kbd>{item.keys}</kbd>}</button>)}
     </div>
   );
 }

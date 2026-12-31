@@ -1,5 +1,6 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
+import type { ThemedToken } from "../../files/highlight";
 import { openLinkedFile } from "../../fileLinks";
 import { parseMarkdownIncremental, type MarkdownParseState, type MdBlock } from "./nextMarkdownBlocks";
 
@@ -38,8 +39,30 @@ function looksLikeFilePath(raw: string): boolean {
   return /^(?:\.{1,2}\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.@+-]+)+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?$/.test(s);
 }
 
+/** The names people put on a block of code, as the ending the colours go by. */
+const ENDING: Record<string, string> = { typescript: "ts", javascript: "js", python: "py", rust: "rs", golang: "go", markdown: "md", shell: "sh", console: "sh", shellscript: "sh", "shell-session": "sh", patch: "diff" };
+const COLOURED = /^(?:[mc]?[tj]s|[tj]sx|jsonc?|css|html?|md|rs|toml|ya?ml|sh|bash|zsh|py|go)$/;
+const COLOUR_MAX = 30_000;
+
+/** Colours come once the words stand still: open blocks (few) × pauses, never × words. */
+function useColours(lang: string, code: string): ThemedToken[][] | null {
+  const [had, setHad] = useState<{ code: string; tokens: ThemedToken[][] } | null>(null);
+  useEffect(() => {
+    const word = lang.trim().toLowerCase().split(/[\s:,{]/)[0] ?? "";
+    const ending = ENDING[word] ?? word;
+    if (!COLOURED.test(ending) || code.length > COLOUR_MAX) return;
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void import("../../files/highlight").then((m) => m.tokenize(code, `x.${ending}`)).then((tokens) => { if (live && tokens) setHad({ code, tokens }); }, () => undefined);
+    }, 140);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [lang, code]);
+  return had?.code === code ? had.tokens : null;
+}
+
 const CodeBlock = memo(function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const tokens = useColours(lang, code);
   const timer = useRef<number | null>(null);
   useEffect(() => () => { if (timer.current !== null) window.clearTimeout(timer.current); }, []);
 
@@ -60,7 +83,7 @@ const CodeBlock = memo(function CodeBlock({ lang, code }: { lang: string; code: 
           <span>{copied ? "Copied" : "Copy"}</span>
         </button>
       </div>
-      <pre className="tm-md-pre tm-mono"><code>{code}</code></pre>
+      <pre className="tm-md-pre tm-mono"><code>{tokens ? tokens.map((line, i) => <Fragment key={i}>{i > 0 && "\n"}{line.map((t, j) => <span key={j} style={t.color ? { color: t.color } : undefined}>{t.content}</span>)}</Fragment>) : code}</code></pre>
     </div>
   );
 });

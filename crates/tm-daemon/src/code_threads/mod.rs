@@ -125,6 +125,9 @@ pub struct Thread {
     /// Files somebody else changed while the agent worked. They are not the thread's to put back or to commit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub theirs: Vec<String>,
+    /// Counts every change, so that a late answer never replaces what is newer.
+    #[serde(default)]
+    pub rev: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -243,6 +246,7 @@ impl Open {
     fn edit<T>(&self, change: impl FnOnce(&mut Thread) -> T) -> T {
         let mut meta = self.meta.lock().unwrap();
         let out = change(&mut meta);
+        meta.rev += 1;
         if let Err(err) = save(&self.dir.join("thread.json"), &*meta) {
             eprintln!("taskmaster: thread {} could not be saved: {err:#}", meta.id);
         }
@@ -527,7 +531,7 @@ impl Threads {
             id: id.clone(), title, project, cwd, branch, base,
             engine: tm_harness::canonical_name(&new.engine).to_string(), model: new.model, effort: new.effort, mode: new.mode,
             state: State::Idle, turns: 0, queue: Vec::new(), session: None, pinned: false, done: false, unread: false,
-            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now, theirs: Vec::new(),
+            added: 0, removed: 0, tokens: 0, pr: None, made: now.clone(), changed: now, theirs: Vec::new(), rev: 0,
         };
         let open = Arc::new(Open::new(dir, thread));
         open.edit(|_| ());
@@ -625,6 +629,24 @@ impl Threads {
         open.edit(|t| t.pr = Some(url.clone()));
         self.tell(&open);
         Ok(url)
+    }
+
+    /// An attached picture, to look at again. Only pictures, and only from where attached files are kept.
+    pub fn picture(&self, path: &Path) -> anyhow::Result<(&'static str, Vec<u8>)> {
+        let path = path.canonicalize().context("the picture is gone")?;
+        if !path.starts_with(self.root.join("attached").canonicalize()?) {
+            bail!("that file was not attached here");
+        }
+        let kind = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "avif" => "image/avif",
+            "bmp" => "image/bmp",
+            _ => bail!("that is not a picture"),
+        };
+        Ok((kind, std::fs::read(path)?))
     }
 
     /// Keep a file the person attached, where the agent may read it.

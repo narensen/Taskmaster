@@ -1,23 +1,37 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronRight, FolderPlus, Pin, Plus, Search, X } from "lucide-react";
+import { isMac } from "../../desktop";
 import { useMarker, useShuffle } from "../motion/move";
 import { formatPosted } from "../store/humanize";
+import { store } from "../store/clientStore";
 import { go } from "../store/router";
 import { code, type CodeThread, type Project } from "./codeApi";
 import { codeStore, complain, useCode } from "./codeStore";
 import { Menu } from "./Menu";
 import { Count } from "./TurnView";
 
+const KEY = isMac ? "Meta" : "Control";
 const pathOf = (id: string) => `/code/${encodeURIComponent(id)}`;
 
 const STATE: Record<string, string> = { working: "Working", asking: "Waits for you", failed: "Did not finish", stopped: "Stopped" };
 
-/** Pinned ones first, then by when something last happened. */
+/** Pinned ones first, then by when something last happened. In the same second, the one heard of last stays first. */
 export function sorted(threads: CodeThread[]): CodeThread[] {
-  return [...threads].sort((a, b) => Number(b.pinned) - Number(a.pinned) || (a.changed < b.changed ? 1 : -1));
+  return [...threads].sort((a, b) => Number(b.pinned) - Number(a.pinned) || (a.changed < b.changed ? 1 : a.changed > b.changed ? -1 : 0));
 }
 
-const Row = memo(function Row({ thread, current, onMenu }: { thread: CodeThread; current: boolean; onMenu: (thread: CodeThread, x: number, y: number) => void }) {
+/** Every open thread, from the top of the list to its end. */
+export const inOrder = (projects: Project[], threads: CodeThread[]) => projects.flatMap((p) => sorted(threads.filter((t) => t.project === p.path && !t.done)));
+
+/** Put a thread away, or bring it back. A slip is one press away from being undone. */
+export function putAway(thread: CodeThread, done = !thread.done): Promise<void> {
+  return code.change(thread.id, { done }).then((t) => {
+    codeStore.put(t);
+    if (done) store.pushNotice(`“${t.title}” is put away.`, "info", { label: "Undo", run: () => void putAway(t, false) });
+  }, (e) => complain(e, "That could not be saved."));
+}
+
+const Row = memo(function Row({ thread, current, nr, onMenu }: { thread: CodeThread; current: boolean; nr?: number; onMenu: (thread: CodeThread, x: number, y: number) => void }) {
   const word = thread.behind ? "Waits its turn" : STATE[thread.state];
   return (
     <div className="tm-code-row" data-state={thread.state} data-unread={thread.unread && !current ? "" : undefined}>
@@ -29,14 +43,14 @@ const Row = memo(function Row({ thread, current, onMenu }: { thread: CodeThread;
           {thread.unread && !current && <span className="sr-only">New answer</span>}
           <Count added={thread.added} removed={thread.removed} />
         </span>
-        {thread.pinned && <Pin size={11} className="tm-code-pinned" aria-label="Pinned" />}
+        {nr ? <kbd className="tm-code-nr">{nr}</kbd> : thread.pinned && <Pin size={11} className="tm-code-pinned" aria-label="Pinned" />}
       </button>
-      <button type="button" className="tm-code-row-done" aria-label={thread.done ? `Bring back ${thread.title}` : `Put away ${thread.title}`} data-tip={thread.done ? "Bring back" : "Done, put away"} onClick={() => code.change(thread.id, { done: !thread.done }).then((t) => codeStore.put(t), (e) => complain(e, "That could not be saved."))}><Check size={13} strokeWidth={2.2} aria-hidden /></button>
+      <button type="button" className="tm-code-row-done" aria-label={thread.done ? `Bring back ${thread.title}` : `Put away ${thread.title}`} data-tip={thread.done ? "Bring back" : "Done, put away"} onClick={() => void putAway(thread)}><Check size={13} strokeWidth={2.2} aria-hidden /></button>
     </div>
   );
 });
 
-function Group({ project, threads, current, onMenu, onNew }: { project: Project; threads: CodeThread[]; current: string | null; onMenu: (t: CodeThread, x: number, y: number) => void; onNew: () => void }) {
+function Group({ project, threads, current, nrs, onMenu, onNew }: { project: Project; threads: CodeThread[]; current: string | null; nrs: Map<string, number> | null; onMenu: (t: CodeThread, x: number, y: number) => void; onNew: () => void }) {
   const rows = useRef<HTMLDivElement>(null);
   const [away, setAway] = useState(false);
   const { open, done } = useMemo(() => ({ open: sorted(threads.filter((t) => !t.done)), done: sorted(threads.filter((t) => t.done)) }), [threads]);
@@ -49,7 +63,7 @@ function Group({ project, threads, current, onMenu, onNew }: { project: Project;
         {project.branch && <small className="tm-mono">{project.branch}</small>}
         <button type="button" className="tm-icon-btn" aria-label={`New thread in ${project.name}`} data-tip="New thread" onClick={onNew}><Plus size={14} aria-hidden /></button>
       </header>
-      <div ref={rows} className="tm-code-rows">{shown.map((t) => <Row key={t.id} thread={t} current={t.id === current} onMenu={onMenu} />)}</div>
+      <div ref={rows} className="tm-code-rows">{shown.map((t) => <Row key={t.id} thread={t} current={t.id === current} nr={nrs?.get(t.id)} onMenu={onMenu} />)}</div>
       {done.length > 0 && <button type="button" className="tm-code-away" aria-expanded={away} onClick={() => setAway(!away)}><ChevronRight size={12} className="tm-code-turnable" aria-hidden /> {done.length} put away</button>}
     </section>
   );
@@ -71,6 +85,23 @@ export function ThreadList({ current, onNew, onAddProject, back }: { current: st
     return projects.map((p) => ({ project: p, threads: by.get(p.path) ?? [] }));
   }, [projects, threads]);
   useMarker(box, mark, `${current}/${query}/${threads.map((t) => t.id + t.done + t.pinned).join()}`);
+
+  // Ctrl held for a moment shows which number opens which thread.
+  const [held, setHeld] = useState(false);
+  useEffect(() => {
+    let timer = 0;
+    const off = () => { window.clearTimeout(timer); setHeld(false); };
+    const down = (e: KeyboardEvent) => {
+      if (e.repeat && e.key === KEY) return;
+      off();
+      if (e.key === KEY) timer = window.setTimeout(() => setHeld(true), 350);
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", off);
+    window.addEventListener("blur", off);
+    return () => { off(); window.removeEventListener("keydown", down); window.removeEventListener("keyup", off); window.removeEventListener("blur", off); };
+  }, []);
+  const nrs = useMemo(() => (held ? new Map(inOrder(projects, threads).slice(0, 9).map((t, i) => [t.id, i + 1])) : null), [held, projects, threads]);
 
   const asked = query.trim();
   useEffect(() => {
@@ -101,13 +132,13 @@ export function ThreadList({ current, onNew, onAddProject, back }: { current: st
             ))}
             {found?.q === asked && !found.hits.length && !inTitles.length && <p className="tm-code-quiet">Nobody said “{asked}” here.</p>}
           </div>
-        ) : groups.map((g) => <Group key={g.project.path} project={g.project} threads={g.threads} current={current} onMenu={onMenu} onNew={() => onNew(g.project.path)} />)}
+        ) : groups.map((g) => <Group key={g.project.path} project={g.project} threads={g.threads} current={current} nrs={nrs} onMenu={onMenu} onNew={() => onNew(g.project.path)} />)}
       </div>
       {menu && renaming === null && (
         <Menu at={menu} title={menu.thread.title} onClose={() => { if (renaming === null) setMenu(null); }} items={[
           { label: menu.thread.pinned ? "Unpin" : "Pin to the top", run: () => change(menu.thread.id, { pinned: !menu.thread.pinned }) },
           { label: "Rename", run: () => { setMenu(menu); setRenaming(menu.thread.title); } },
-          { label: menu.thread.done ? "Bring back" : "Done, put away", run: () => change(menu.thread.id, { done: !menu.thread.done }) },
+          { label: menu.thread.done ? "Bring back" : "Done, put away", run: () => void putAway(menu.thread) },
           { label: "Mark as unread", run: () => change(menu.thread.id, { unread: true }) },
           { label: "Delete", danger: true, run: () => void remove(menu.thread, menu) },
         ]} />

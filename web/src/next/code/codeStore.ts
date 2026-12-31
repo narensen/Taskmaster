@@ -25,8 +25,14 @@ const byTime = (a: CodeThread, b: CodeThread) => (a.changed < b.changed ? 1 : a.
 export const says = (e: unknown, otherwise: string) => (e instanceof Error && e.message ? e.message : otherwise);
 export const complain = (e: unknown, otherwise: string) => store.pushNotice(says(e, otherwise), "error");
 
+/** Asking every engine what it offers takes seconds. What was there last time stands there until then. */
+const ENGINES = "taskmaster.code.engines.v1";
+function knownEngines(): Provider[] {
+  try { return JSON.parse(localStorage.getItem(ENGINES) ?? "[]") as Provider[]; } catch { return []; }
+}
+
 class CodeStore {
-  private now: Snapshot = { projects: [], threads: [], engines: [], looked: false, ready: false, problem: null, away: false, open: null };
+  private now: Snapshot = { projects: [], threads: [], engines: knownEngines(), looked: false, ready: false, problem: null, away: false, open: null };
   private heard = new Set<() => void>();
   private source: EventSource | null = null;
   private log = new ThreadLog();
@@ -87,13 +93,17 @@ class CodeStore {
     this.fetching = true;
     try {
       const { projects, threads } = await code.overview();
-      this.set({ projects, threads: threads.sort(byTime), ready: true, problem: null });
+      this.set({ projects, threads: threads.map((t) => this.newer(t)).sort(byTime), ready: true, problem: null });
     } catch (e) {
       this.set({ problem: says(e, "Your projects could not be read.") });
     } finally {
       this.fetching = false;
     }
-    if (!this.now.engines.length) code.providers().then((all) => this.set({ engines: all.filter((p) => p.installed), looked: true }), () => this.set({ looked: true }));
+    if (!this.now.looked) code.providers().then((all) => {
+      const engines = all.filter((p) => p.installed);
+      this.set({ engines, looked: true });
+      try { localStorage.setItem(ENGINES, JSON.stringify(engines)); } catch { /* A private window forgets. */ }
+    }, () => this.set({ looked: true }));
   }
 
   /** Nobody can see the page: let go of the line, so that the daemon knows to call the person over. */
@@ -117,7 +127,14 @@ class CodeStore {
     if (this.log.take(frame)) this.soon(Boolean(frame.all));
   }
 
+  /** The answer to a request may come after the news of what it set off. The newer one stays. */
+  private newer(thread: CodeThread): CodeThread {
+    const known = this.now.threads.find((t) => t.id === thread.id);
+    return known && known.rev > thread.rev ? known : thread;
+  }
+
   put(thread: CodeThread) {
+    if (this.newer(thread) !== thread) return;
     const rest = this.now.threads.filter((t) => t.id !== thread.id);
     this.set({ threads: [thread, ...rest].sort(byTime) });
     if (!this.now.projects.some((p) => p.path === thread.project)) void this.load();

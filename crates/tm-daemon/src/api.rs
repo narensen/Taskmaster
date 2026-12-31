@@ -853,6 +853,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/code/projects", post(code::add_project).delete(code::drop_project))
         .route("/api/code/find", get(code::find))
         .route("/api/code/search", get(code::search))
+        .route("/api/code/attached", get(code::attached))
         .route("/api/code/attach", post(code::attach).layer(upload))
         .route("/api/code/threads", post(code::start))
         .route("/api/code/threads/{id}", axum::routing::patch(code::change).delete(code::delete))

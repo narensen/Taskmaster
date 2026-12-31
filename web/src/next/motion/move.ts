@@ -280,6 +280,14 @@ export function useMarker(box: RefObject<HTMLElement | null>, mark: RefObject<HT
       if (!r?.width) { el.style.opacity = "0"; at = null; delete el.dataset.at; return; }
       const h = host.getBoundingClientRect();
       const now = { x: r.left - h.left - host.clientLeft, y: r.top - h.top - host.clientTop + host.scrollTop, w: r.width, h: r.height };
+      // A row that is still on its way to a new place is measured where it will arrive.
+      for (let part: HTMLElement | null = row; part && part !== host; part = part.parentElement) {
+        const { transform } = getComputedStyle(part);
+        if (transform === "none") continue;
+        const { m41, m42 } = new DOMMatrixReadOnly(transform);
+        now.x -= m41;
+        now.y -= m42;
+      }
       // A row scrolled out of its list takes the marker with it.
       const view = row!.parentElement!.getBoundingClientRect();
       el.style.opacity = r.bottom > view.top + 8 && r.top < view.bottom - 8 ? "1" : "0";

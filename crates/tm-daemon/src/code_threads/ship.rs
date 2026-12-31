@@ -1047,7 +1047,7 @@ impl Threads {
             .await
             .unwrap_or_default();
 
-        let said = self.aside(&open, &thread, thread.model.clone(), brief, WORDS_TIMEOUT).await;
+        let said = self.aside(&open, &thread, &thread.cwd, thread.model.clone(), brief, WORDS_TIMEOUT).await;
         Ok(said.as_deref().and_then(parse_words_json).unwrap_or(fallback))
     }
 
@@ -1066,7 +1066,12 @@ impl Threads {
         );
         // The smallest model is enough for this.
         let model = if thread.engine == "claude" { Some("haiku".to_string()) } else { thread.model.clone() };
-        let Some(name) = self.aside(&open, &thread, model, brief, NAME_TIMEOUT).await.as_deref().and_then(clean_name) else { return };
+        // In an empty folder: the rules of the project are about its code, and reading them costs more than the name.
+        let nowhere = self.root.join("aside");
+        if std::fs::create_dir_all(&nowhere).is_err() {
+            return;
+        }
+        let Some(name) = self.aside(&open, &thread, &nowhere, model, brief, NAME_TIMEOUT).await.as_deref().and_then(clean_name) else { return };
         // It may have been named or put into other words meanwhile.
         if open.edit(|t| (!t.named && t.title == thread.title).then(|| t.title = name)).is_some() {
             self.tell(&open);
@@ -1074,12 +1079,12 @@ impl Threads {
     }
 
     /// Ask the thread's engine something small in a session of its own that can only read.
-    async fn aside(self: &Arc<Self>, open: &Arc<Open>, thread: &Thread, model: Option<String>, brief: String, patience: Duration) -> Option<String> {
+    async fn aside(self: &Arc<Self>, open: &Arc<Open>, thread: &Thread, cwd: &Path, model: Option<String>, brief: String, patience: Duration) -> Option<String> {
         let harness = self.engine(thread).ok()?;
         let effort = self.lowest_effort(thread).await;
         let task = WorkerTask {
             brief,
-            cwd: thread.cwd.clone(),
+            cwd: cwd.to_path_buf(),
             model,
             effort,
             timeout: patience,
@@ -1087,7 +1092,7 @@ impl Threads {
             permission_mode: Some(PermissionMode::Auto),
             ..WorkerTask::default()
         };
-        let gate = Arc::new(WorktreeGate::new(&thread.cwd, Vec::new()).read_only());
+        let gate = Arc::new(WorktreeGate::new(cwd, Vec::new()).read_only());
         let (tx, mut rx) = mpsc::channel(128);
         let reader = tokio::spawn(async move {
             let mut said = String::new();

@@ -789,10 +789,16 @@ fn clip(mut input: Value) -> Value {
     input
 }
 
+/// The sentence in an error that came as JSON.
+fn plain(raw: &str) -> String {
+    let words = serde_json::from_str::<Value>(raw).ok().and_then(|v| v["message"].as_str().or_else(|| v["error"]["message"].as_str()).map(str::to_string));
+    words.map_or_else(|| raw.to_string(), |w| w.trim_start_matches("Internal error:").trim().to_string())
+}
+
 fn limit(engine: &str, hit: reply::ProviderLimit) -> Value {
     let now = live::now_unix();
     let when = hit.retry_after_secs.map(|s| now + s).or_else(|| live::reset_time(hit.reset.as_deref()?, now, crate::scheduler::local_clock_now().offset_secs));
-    json!({ "engine": engine, "kind": hit.kind, "reset": hit.reset, "after": hit.retry_after_secs, "when": when, "text": hit.raw })
+    json!({ "engine": engine, "kind": hit.kind, "reset": hit.reset, "after": hit.retry_after_secs, "when": when, "text": plain(&hit.raw) })
 }
 
 fn task(thread: &super::Thread, harness: &dyn Harness, brief: String) -> WorkerTask {
@@ -922,5 +928,14 @@ impl PermissionGate for Gate {
 
     async fn question(&self, questions: &[Question]) -> Option<Vec<live::Word>> {
         self.threads.ask_all(&self.open, questions).await
+    }
+}
+
+#[cfg(test)]
+mod says {
+    #[test]
+    fn a_limit_is_a_sentence_and_not_json() {
+        assert_eq!(super::plain(r#"{"code":-32603,"message":"Internal error: Monthly limit reached."}"#), "Monthly limit reached.");
+        assert_eq!(super::plain("Limit reached"), "Limit reached");
     }
 }

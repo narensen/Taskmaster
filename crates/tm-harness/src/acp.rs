@@ -1241,7 +1241,11 @@ impl Session {
                                 self.emit_quota_rate_limit(&hit).await;
                                 return Err(hit.into());
                             }
-                            bail!("`{method}` failed: {error}");
+                            // The engine's own sentence, when it wrote one.
+                            match error["message"].as_str().map(|m| m.trim_start_matches("Internal error:").trim()).filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("internal error")) {
+                                Some(said) => bail!("{said}"),
+                                None => bail!("`{method}` failed: {error}"),
+                            }
                         }
                         return Ok(msg["result"].clone());
                     }

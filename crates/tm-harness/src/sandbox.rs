@@ -47,13 +47,23 @@ impl Sandbox {
     }
 
     pub fn opencode() -> anyhow::Result<Self> {
-        Self::with_state_dirs(&[
-            ".opencode",
-            ".config/opencode",
-            ".local/share/opencode",
-            ".local/state/opencode",
-            ".cache/opencode",
-        ])
+        // It keeps its things where the person said such things go, and does not start when it cannot write there.
+        let place = |var: &str, usual: &str| {
+            let said = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute());
+            let dir = said.map(|p| p.join("opencode"));
+            if let Some(dir) = &dir {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            dir.unwrap_or_else(|| format!("{usual}/opencode").into()).display().to_string()
+        };
+        let all = [
+            ".opencode".to_string(),
+            place("XDG_CONFIG_HOME", ".config"),
+            place("XDG_DATA_HOME", ".local/share"),
+            place("XDG_STATE_HOME", ".local/state"),
+            place("XDG_CACHE_HOME", ".cache"),
+        ];
+        Self::with_state_dirs(&all.each_ref().map(String::as_str))
     }
 
     /// Arguments for `bwrap` that run `binary args...` confined to `worktree`.
@@ -111,6 +121,9 @@ impl Sandbox {
             }
         }
         for dir in &self.state_dirs {
+            // In the empty home any path can be made. Elsewhere a link stands already, and what it leads to is needed.
+            let real = (!dir.starts_with(&self.home)).then(|| std::fs::canonicalize(dir).ok()).flatten();
+            let dir = real.as_ref().unwrap_or(dir);
             push(&[&"--bind", dir, dir]);
         }
         let mount = if read_only { "--ro-bind" } else { "--bind" };

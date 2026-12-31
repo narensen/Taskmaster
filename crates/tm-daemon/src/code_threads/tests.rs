@@ -918,15 +918,17 @@ async fn what_is_said_now_reaches_the_agent_while_it_works_or_comes_next() {
     let open = desk.start(desk.about("say one\nlisten\nwait go")).await;
     let id = open.view().id;
     until("the agent to listen", || desk.script.line.mid.lock().unwrap().is_some()).await;
-    desk.threads.say_now(&id, said("use tabs")).await.unwrap();
+    desk.threads.say_now(&id, said("use tabs")).unwrap();
     until("the word", || texts(&open).iter().any(|t| t.contains("heard use tabs"))).await;
     assert_eq!(open.view().turns, 1, "in the same turn");
+    until("it to be told", || open.log().entries.iter().any(|e| e["mid"] == true && e["sent"].is_null())).await;
     let mid = open.log().entries.iter().find(|e| e["mid"] == true).cloned().unwrap();
     assert_eq!((&mid["kind"], &mid["text"], mid["sent"].is_null()), (&json!("person"), &json!("use tabs"), true));
 
     // Nobody listens now. It is not lost, not said twice, and the turn is not stopped for it.
-    desk.threads.say_now(&id, said("say next")).await.unwrap();
-    assert_eq!((open.view().queue.len(), open.view().turns), (1, 1));
+    desk.threads.say_now(&id, said("say next")).unwrap();
+    until("it to wait", || open.view().queue.len() == 1).await;
+    assert_eq!(open.view().turns, 1);
     std::fs::write(desk.dir.join("shop/go"), "").unwrap();
     rest(&open).await;
     assert_eq!((open.view().turns, open.view().state), (2, State::Idle));
@@ -1092,7 +1094,7 @@ async fn a_file_given_while_it_works_may_be_read_and_no_other() {
     let other = desk.threads.attach("other.txt", b"no").unwrap();
     let open = desk.start(desk.about(&format!("listen\nread {}\nread {}", given.display(), other.display()))).await;
     until("the agent to listen", || desk.script.line.mid.lock().unwrap().is_some()).await;
-    desk.threads.say_now(&open.view().id, Said { text: "look".into(), files: vec![given.display().to_string()], by: None }).await.unwrap();
+    desk.threads.say_now(&open.view().id, Said { text: "look".into(), files: vec![given.display().to_string()], by: None }).unwrap();
     rest(&open).await;
     assert!(texts(&open).concat().contains("Allow\nDeny"), "{:?}", texts(&open));
 }

@@ -262,7 +262,7 @@ pub async fn say(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json
     }
     let open = one(&app, &id)?;
     let (threads, said) = (threads(&app)?, Said { text: body.text, files: body.files, ..Default::default() });
-    if body.now { threads.say_now(&id, said).await } else { threads.say(&id, said, false) }.map_err(no)?;
+    if body.now { threads.say_now(&id, said) } else { threads.say(&id, said, false) }.map_err(no)?;
     ok(json!({ "thread": open.shown() }))
 }
 

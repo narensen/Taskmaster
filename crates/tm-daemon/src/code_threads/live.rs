@@ -83,24 +83,26 @@ impl Threads {
 
     /// Say something that should be read now. It reaches the agent while it works when the engine can do that, else the
     /// turn is stopped and this goes first.
-    pub async fn say_now(self: &Arc<Self>, id: &str, said: Said) -> anyhow::Result<()> {
+    pub fn say_now(self: &Arc<Self>, id: &str, said: Said) -> anyhow::Result<()> {
         let open = self.get(id).context("there is no such thread")?;
         if open.gear.lock().unwrap().busy
             && let Some(live) = open.line.get().filter(|l| l.offers().steer)
         {
             // Written down first, so that it stands before what the agent does about it.
             let n = open.write(json!({ "kind": "person", "text": said.text, "files": said.files, "mid": true, "sent": false }));
-            match live.steer(turn::message(&open.view(), &said, None)).await {
-                Ok(()) => {
-                    open.rewrite(n, |e| { e.as_object_mut().map(|e| e.remove("sent")); });
-                    return Ok(());
+            let (me, id) = (Arc::clone(self), id.to_string());
+            // An engine says that it has it when the agent reads it, which may be after a long command.
+            tokio::spawn(async move {
+                match live.steer(turn::message(&open.view(), &said, None)).await {
+                    Ok(()) => open.rewrite(n, |e| { e.as_object_mut().map(|e| e.remove("sent")); }),
+                    // It did not get it, so it is an ordinary message and comes next.
+                    Err(_) => {
+                        open.rewrite(n, |e| e["kind"] = json!("nothing"));
+                        let _ = me.put(&id, said, true, false);
+                    }
                 }
-                // It did not get it, so it is an ordinary message and comes next.
-                Err(_) => {
-                    open.rewrite(n, |e| e["kind"] = json!("nothing"));
-                    return self.put(id, said, true, false);
-                }
-            }
+            });
+            return Ok(());
         }
         self.say(id, said, true)
     }

@@ -47,15 +47,15 @@ use crate::code_threads::{Answer, Change, Commit, New, Open, Said, Threads, file
 /// A picture or a log; a whole video is not for a coding agent.
 const ATTACH: usize = 12 * 1024 * 1024;
 
-fn threads(app: &App) -> Result<Arc<Threads>, ApiError> {
+pub(super) fn threads(app: &App) -> Result<Arc<Threads>, ApiError> {
     app.code.clone().ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "There is no home folder to keep threads in."))
 }
 
-fn one(app: &App, id: &str) -> Result<Arc<Open>, ApiError> {
+pub(super) fn one(app: &App, id: &str) -> Result<Arc<Open>, ApiError> {
     threads(app)?.get(id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "There is no such thread."))
 }
 
-fn no(err: anyhow::Error) -> ApiError {
+pub(super) fn no(err: anyhow::Error) -> ApiError {
     let text = format!("{err:#}");
     let mut chars = text.chars();
     let first = chars.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
@@ -106,7 +106,7 @@ pub async fn admin_answer(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Stri
 }
 
 /// Git and the disk may be slow; they do not hold up anybody else's request.
-async fn aside<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
+pub(super) async fn aside<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("It stopped: {err}")))?.map_err(no)
 }
 
@@ -152,7 +152,7 @@ pub async fn drop_project(State(app): State<Arc<App>>, Query(body): Query<Folder
 }
 
 /// Only folders the person put here; asking about one is not a way to read the rest of the disk.
-fn known(app: &App, threads: &Threads, root: &PathBuf) -> Result<(), ApiError> {
+pub(super) fn known(app: &App, threads: &Threads, root: &PathBuf) -> Result<(), ApiError> {
     if threads.projects().contains(root) || *root == app.project() || threads.all().iter().any(|t| t["cwd"] == json!(root)) {
         return Ok(());
     }

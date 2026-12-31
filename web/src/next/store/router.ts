@@ -6,6 +6,8 @@ export type NextLocation =
   | { view: "room"; botId: string | null; sessionId: string | null; pageId: string | null; focusSeq: number }
   | { view: "needs" }
   | { view: "history" }
+  /** `/code` is the list, `/code/new` an empty thread. */
+  | { view: "code"; threadId: string | null; fresh: boolean }
   | { view: "promises"; focusRoutineId: string | null }
   | { view: "settings"; section: string | null };
 
@@ -33,6 +35,9 @@ function parseLocation(): NextLocation {
     cachedLoc = { view: "needs" };
   } else if (path === "/history") {
     cachedLoc = { view: "history" };
+  } else if (path === "/code" || path.startsWith("/code/")) {
+    const id = decodeURIComponent(path.slice("/code/".length));
+    cachedLoc = { view: "code", threadId: id && id !== "new" ? id : null, fresh: id === "new" };
   } else if (path === "/promises") {
     cachedLoc = { view: "promises", focusRoutineId: params.get("id") };
   } else if (path === "/settings") {

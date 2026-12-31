@@ -6,6 +6,8 @@ export function isNextRoute(pathname: string): boolean {
     path === "/needs" ||
     path === "/promises" ||
     path === "/history" ||
+    path === "/code" ||
+    path.startsWith("/code/") ||
     path === "/settings" ||
     path.startsWith("/settings/") ||
     path.startsWith("/bot/")

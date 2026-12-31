@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Bell, CalendarClock, History, Code2, MessageSquareText, Plus, Search, Send, Settings, SunMoon } from "lucide-react";
+import { Bell, CalendarClock, History, Code2, Layers, MessageSquareText, Plus, Search, Send, Settings, SunMoon } from "lucide-react";
 import { api, type SaidHit } from "../../api";
 import { isMac } from "../../desktop";
 import { Grow } from "../motion/move";
@@ -131,11 +131,27 @@ function PaletteDialog({
         run: () => { onClose(); go("/settings"); },
       },
       {
+        id: "nav:code",
+        label: "Code",
+        hint: "Coding threads in your projects",
+        keywords: "code coding threads projects git diff terminal commit branch",
+        icon: <Code2 size={15} strokeWidth={1.7} aria-hidden />,
+        run: () => { onClose(); go("/code"); },
+      },
+      {
+        id: "nav:code-new",
+        label: "New coding thread",
+        hint: "One agent, one project",
+        keywords: "new coding thread code fix bug build",
+        icon: <Plus size={15} strokeWidth={1.7} aria-hidden />,
+        run: () => { onClose(); go("/code/new"); },
+      },
+      {
         id: "nav:studio",
         label: "Studio",
-        hint: "Coding runs, reviews and files",
+        hint: "Big jobs with many agents, reviews and files",
         keywords: "studio coding runs reviews files swarm knowledge",
-        icon: <Code2 size={15} strokeWidth={1.7} aria-hidden />,
+        icon: <Layers size={15} strokeWidth={1.7} aria-hidden />,
         run: () => { onClose(); go("/runs"); },
       },
       {

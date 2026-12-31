@@ -1,0 +1,132 @@
+import { call, server, token, type Provider } from "../../api";
+
+export type Mode = "plan" | "ask" | "free" | "full";
+export type ThreadState = "idle" | "working" | "asking" | "failed" | "stopped";
+export interface Said { text: string; files?: string[] }
+export interface Ask { id: string; tool: string; command?: string | null; url?: string | null; paths?: string[]; at: string }
+
+export interface CodeThread {
+  id: string;
+  title: string;
+  project: string;
+  cwd: string;
+  branch?: string;
+  base?: string;
+  engine: string;
+  model: string | null;
+  effort: string | null;
+  mode: Mode;
+  state: ThreadState;
+  turns: number;
+  queue: Said[];
+  pinned: boolean;
+  done: boolean;
+  unread: boolean;
+  added: number;
+  removed: number;
+  tokens: number;
+  pr?: string;
+  made: string;
+  changed: string;
+  asks?: Ask[];
+}
+
+export interface Touched { path: string; added: number; removed: number }
+export interface Place { path: string; names: [string, number][] }
+
+/** One line of a thread's log. Which fields are there depends on `kind`. */
+export interface Entry {
+  n: number;
+  at: string;
+  turn: number;
+  kind: "person" | "text" | "thought" | "tool" | "places" | "end" | "restored";
+  text?: string;
+  engine?: string;
+  model?: string | null;
+  used?: string;
+  mode?: Mode;
+  /** Names of attached files for a person's message, changed files for the end of a turn. */
+  files?: string[] | Touched[];
+  id?: string;
+  name?: string;
+  input?: Record<string, unknown> | string | null;
+  /** Unset while it runs. */
+  ok?: boolean;
+  refused?: boolean;
+  out?: string;
+  diff?: string;
+  /** There is more of `out` or `diff` than was sent. */
+  more?: boolean;
+  places?: Place[];
+  secs?: number;
+  tokens?: { input: number; output: number; cached: number };
+  limit?: { engine: string; kind: "quota" | "rate_limit" | "auth" | "balance"; reset: string | null; after: number | null; text: string };
+  state?: ThreadState;
+  to?: number;
+  undo?: boolean;
+  kept?: string[];
+}
+
+export interface Project { path: string; name: string; git: boolean; branch: string | null }
+export interface Overview { projects: Project[]; threads: CodeThread[] }
+export interface Diffed { files: Touched[]; patch: string; cut: boolean; why: string | null }
+export interface GitState {
+  git: boolean;
+  branch?: string | null;
+  base?: string | null;
+  changed?: string[];
+  ahead?: number | null;
+  behind?: number | null;
+  unpushed?: number | null;
+  remote?: string | null;
+  pr?: string | null;
+}
+export interface NewThread { project: string; text: string; files: string[]; engine: string; model: string | null; effort: string | null; mode: Mode; own_branch: boolean }
+type Change = Partial<Pick<CodeThread, "title" | "engine" | "model" | "effort" | "mode" | "pinned" | "done" | "unread">>;
+
+const enc = encodeURIComponent;
+const at = (id: string, rest = "") => `/api/code/threads/${enc(id)}${rest}`;
+// Git over the network, or a merge with hooks, takes its time.
+const SLOW = 180_000;
+
+export const code = {
+  overview: () => call<Overview>("GET", "/api/code"),
+  providers: () => call<{ providers: Provider[] }>("GET", "/api/providers", undefined, 30_000).then((r) => r.providers),
+  addProject: (path: string) => call<{ path: string }>("POST", "/api/code/projects", { path }),
+  dropProject: (path: string) => call<unknown>("DELETE", `/api/code/projects?path=${enc(path)}`),
+  mention: (root: string, q: string) => call<{ places: Place[] }>("GET", `/api/code/find?root=${enc(root)}&q=${enc(q)}`).then((r) => r.places),
+  about: (root: string, q: string) => call<{ places: Place[]; ms: number }>("GET", `/api/code/find?root=${enc(root)}&q=${enc(q)}&about=1`),
+  search: (q: string) => call<{ found: { id: string; title: string; n: number; near: string }[] }>("GET", `/api/code/search?q=${enc(q)}`).then((r) => r.found),
+  start: (thread: NewThread) => call<{ thread: CodeThread }>("POST", "/api/code/threads", thread, SLOW).then((r) => r.thread),
+  change: (id: string, change: Change) => call<{ thread: CodeThread }>("PATCH", at(id), change).then((r) => r.thread),
+  remove: (id: string, sure: boolean) => call<unknown>("DELETE", at(id, sure ? "?sure=1" : "")),
+  older: (id: string, before: number) => call<{ from: number; entries: Entry[] }>("GET", at(id, `/log?before=${before}`)),
+  entry: (id: string, n: number) => call<{ entry: Entry }>("GET", at(id, `/entries/${n}`)).then((r) => r.entry),
+  say: (id: string, said: Said, now = false) => call<{ thread: CodeThread }>("POST", at(id, "/say"), { ...said, now }).then((r) => r.thread),
+  stop: (id: string) => call<unknown>("POST", at(id, "/stop"), {}),
+  answer: (id: string, ask: string, yes: boolean, all: boolean) => call<unknown>("POST", at(id, `/asks/${enc(ask)}`), { yes, all }),
+  unqueue: (id: string, i: number) => call<{ said: Said }>("DELETE", at(id, `/queue/${i}`)).then((r) => r.said),
+  diff: (id: string, turn: number | null, path?: string) => call<Diffed>("GET", at(id, `/diff?${new URLSearchParams({ ...(turn ? { turn: String(turn) } : {}), ...(path ? { path } : {}) })}`), undefined, SLOW),
+  restore: (id: string, turn: number, undo: boolean) => call<{ kept: string[] }>("POST", at(id, "/restore"), { turn, undo }, SLOW).then((r) => r.kept),
+  git: (id: string) => call<GitState>("GET", at(id, "/git")),
+  commit: (id: string, message: string) => call<{ commit: string }>("POST", at(id, "/commit"), { message }, SLOW),
+  merge: (id: string) => call<unknown>("POST", at(id, "/merge"), {}, SLOW),
+  update: (id: string) => call<{ clean: boolean }>("POST", at(id, "/update"), {}, SLOW).then((r) => r.clean),
+  pullRequest: (id: string, title: string, body: string) => call<{ url: string }>("POST", at(id, "/pull-request"), { title, body }, SLOW).then((r) => r.url),
+  attach: (name: string, data: string) => call<{ path: string }>("POST", "/api/code/attach", { name, data }, SLOW).then((r) => r.path),
+};
+
+/** The list alone, or a thread and the list on one connection. A browser allows only a few of them. */
+export function streamUrl(id: string | null): string {
+  const params = new URLSearchParams();
+  const bearer = token();
+  if (bearer) params.set("token", bearer);
+  if (id) params.set("list", "1");
+  return `${server()}${id ? at(id, "/stream") : "/api/code/events"}?${params}`;
+}
+
+/** Engines that start again for every turn and cannot stop to ask. */
+const NEVER_ASK = new Set(["claude", "codex"]);
+const TAKES_EFFORT = new Set(["claude", "codex", "grok", "openrouter"]);
+export const canAsk = (engine: string) => !NEVER_ASK.has(engine);
+export const takesEffort = (engine: string) => TAKES_EFFORT.has(engine);

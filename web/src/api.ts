@@ -1616,7 +1616,7 @@ async function checkReachability() {
   }
 }
 
-export async function call<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown, timeoutMs?: number): Promise<T> {
+export async function call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, timeoutMs?: number): Promise<T> {
   const headers: Record<string, string> = {};
   const bearer = token();
   if (bearer) headers.authorization = `Bearer ${bearer}`;
@@ -3449,9 +3449,10 @@ export const api = {
   openTerminal: (
     cols: number,
     rows: number,
-    opts?: { run_id?: string; worker_id?: string; repo_id?: string; fallback_project_root?: boolean },
+    opts?: { run_id?: string; worker_id?: string; repo_id?: string; fallback_project_root?: boolean; thread_id?: string },
   ) => {
     const body: Record<string, unknown> = { cols, rows };
+    if (opts?.thread_id) body.thread_id = opts.thread_id;
     if (opts?.run_id) body.run_id = opts.run_id;
     if (opts?.worker_id) body.worker_id = opts.worker_id;
     if (opts?.repo_id) body.repo_id = opts.repo_id;

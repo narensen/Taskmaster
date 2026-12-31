@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ArrowDownCircle, Bell, CalendarClock, History, Plus, Search, Settings, X } from "lucide-react";
+import { ArrowDownCircle, Bell, CalendarClock, Code2, History, Plus, Search, Settings, X } from "lucide-react";
 import type { Bot } from "../api";
 import { typing } from "../keys";
 import { isDesktop, MOD } from "../desktop";
@@ -45,6 +45,13 @@ import "./shell.css";
 const loadHistoryPage = () => import("./everyday/HistoryPage");
 const HistoryPage = lazy(() => loadHistoryPage().then((m) => ({ default: m.HistoryPage })));
 
+// The coding threads bring their own styles and code, which nobody pays for before they go there.
+const loadCodePage = () => import("./code/CodePage");
+const CodePage = lazy(() => loadCodePage().then((m) => ({ default: m.CodePage })));
+
+const preloadCode = () => {
+  void loadCodePage();
+};
 const preloadNeeds = () => {
   void import("./needs/NeedsPage");
 };
@@ -289,7 +296,7 @@ const Rail = memo(function Rail({
   onPick,
 }: {
   activeBotId: string | null;
-  activeView: "room" | "needs" | "promises" | "history" | "settings";
+  activeView: "room" | "needs" | "promises" | "history" | "code" | "settings";
   addingBot: boolean;
   newBotBtnRef: React.RefObject<HTMLButtonElement | null>;
   onToggleAddBot: (next: boolean) => void;
@@ -426,6 +433,19 @@ const Rail = memo(function Rail({
         >
           <History size={15} strokeWidth={1.7} aria-hidden />
           <span className="tm-rail-link-label">History</span>
+        </button>
+
+        <button
+          type="button"
+          className={`tm-rail-link ${activeView === "code" ? "is-current" : ""}`}
+          aria-current={activeView === "code" ? "page" : undefined}
+          onPointerEnter={preloadCode}
+          onFocus={preloadCode}
+          onClick={() => { onPick(); go("/code"); }}
+          data-testid="rail-code"
+        >
+          <Code2 size={15} strokeWidth={1.7} aria-hidden />
+          <span className="tm-rail-link-label">Code</span>
         </button>
       </nav>
 
@@ -567,7 +587,7 @@ export function Shell() {
 
   // A place further down the list comes from below, one further up from above.
   const stage = useRef<HTMLElement>(null);
-  const railAt = useStore((s) => (activeBotId ? s.bots.findIndex((b) => b.id === activeBotId) : 1000 + ["needs", "promises", "history", "settings"].indexOf(loc.view)));
+  const railAt = useStore((s) => (activeBotId ? s.bots.findIndex((b) => b.id === activeBotId) : 1000 + ["needs", "promises", "history", "code", "settings"].indexOf(loc.view)));
   const railWas = useRef(railAt);
   if (railWas.current !== railAt) {
     way.dir = railAt > railWas.current ? 1 : -1;
@@ -678,6 +698,12 @@ export function Shell() {
           {loc.view === "history" && (
             <Suspense fallback={<section className="tm-page" aria-busy="true" />}>
               <HistoryPage onMobileBack={openMobileList} />
+            </Suspense>
+          )}
+
+          {loc.view === "code" && (
+            <Suspense fallback={<section className="tm-page" aria-busy="true" />}>
+              <CodePage threadId={loc.threadId} fresh={loc.fresh} composerRef={composerRef} onMobileBack={openMobileList} />
             </Suspense>
           )}
 

@@ -73,7 +73,7 @@ impl ClaudeCode {
             task.permission_mode,
             Some(crate::PermissionMode::Supervised | crate::PermissionMode::AutoEdits)
         );
-        let shell = (((self.sandbox.is_some() && task.shell.is_some()) && !(commands_need_ask && !self.can_ask())) || full_access)
+        let shell = ((self.sandbox.is_some() && task.shell.is_some() && (!commands_need_ask || self.can_ask())) || full_access)
             && !task.read_only;
         let mut denied: Vec<&str> = if task.read_only {
             // With no edit tools and nobody to approve a prompt, the session can only read.

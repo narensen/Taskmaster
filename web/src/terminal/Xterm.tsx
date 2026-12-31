@@ -49,6 +49,19 @@ function useFit(term: React.MutableRefObject<Terminal | null>, fit: React.Mutabl
   }, [term, fit, host, onSize]);
 }
 
+/** Something in a terminal one can press. */
+export type TerminalLink = { url: string } | { path: string; line: number };
+const URL_IN = /https?:\/\/[^\s"'<>`)\]]+[^\s"'<>`)\].,:;!?]/g;
+// Only with a line, as in a stack trace: a name with a dot in it is not always a file.
+const PLACE_IN = /((?:~|\.{1,2})?\/?(?:[\w@.+-]+\/)*[\w@+-][\w@.+-]*\.[A-Za-z]\w{0,7})(?::|\()(\d+)/g;
+
+/** Places and addresses in one line of text, by where they stand in it. */
+export function linksIn(text: string): { from: number; to: number; link: TerminalLink }[] {
+  const urls = [...text.matchAll(URL_IN)].map((m) => ({ from: m.index, to: m.index + m[0].length, link: { url: m[0] } }));
+  const files = [...text.matchAll(PLACE_IN)].map((m) => ({ from: m.index, to: m.index + m[1]!.length + 1 + m[2]!.length, link: { path: m[1]!, line: Number(m[2]) } }));
+  return [...urls, ...files.filter((f) => !urls.some((u) => f.from < u.to && f.to > u.from))];
+}
+
 /** Imperative handle for reading selected text, searching output, or reading recent terminal lines. */
 export interface TerminalSessionHandle {
   getSelection(): string;
@@ -68,6 +81,7 @@ export function TerminalSession({
   active,
   onExit,
   onAltScreen,
+  onLink,
   handleRef,
 }: {
   id: string;
@@ -75,6 +89,8 @@ export function TerminalSession({
   onExit: (code: number | null) => void;
   /** A full-screen program (an editor, a pager) took the screen, or gave it back. */
   onAltScreen?: (on: boolean) => void;
+  /** Addresses, and files with a line, can be pressed. */
+  onLink?: (link: TerminalLink) => void;
   handleRef?: React.MutableRefObject<TerminalSessionHandle | null>;
 }) {
   const host = useRef<HTMLDivElement>(null);
@@ -85,6 +101,8 @@ export function TerminalSession({
   exitRef.current = onExit;
   const altRef = useRef(onAltScreen);
   altRef.current = onAltScreen;
+  const linkRef = useRef(onLink);
+  linkRef.current = onLink;
 
   useEffect(() => {
     const t = make(theme, true);
@@ -157,6 +175,13 @@ export function TerminalSession({
     } catch {
       // Hidden at mount: fitted on the first resize.
     }
+    if (linkRef.current) t.registerLinkProvider({
+      provideLinks: (y, give) => {
+        const text = t.buffer.active.getLine(y - 1)?.translateToString(true) ?? "";
+        const found = linksIn(text);
+        give(found.length ? found.map(({ from, to, link }) => ({ text: text.slice(from, to), range: { start: { x: from + 1, y }, end: { x: to, y } }, activate: () => linkRef.current?.(link) })) : undefined);
+      },
+    });
     // Keystrokes in one frame go as one request.
     let pending = "";
     let timer = 0;

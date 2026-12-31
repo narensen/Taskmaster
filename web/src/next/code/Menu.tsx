@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
+import { Check } from "lucide-react";
 import { Grow } from "../motion/move";
 
-export interface MenuItem { label: string; danger?: boolean; keys?: string; run: () => void }
+export interface MenuItem { label: string; danger?: boolean; /** Something that is on or off. */ on?: boolean; keys?: string; run: () => void }
 
 /** A small list of things to do, where it was asked for. */
 export function Menu({ at, title, items, onClose, children }: { at: { x: number; y: number }; title: string; items: MenuItem[]; onClose: () => void; children?: ReactNode }) {
@@ -34,7 +35,7 @@ export function Menu({ at, title, items, onClose, children }: { at: { x: number;
     >
       <Grow of={box} by={0.1} small={0.86} />
       {children}
-      {items.map((item) => <button key={item.label} type="button" role="menuitem" className={`tm-menu-item ${item.danger ? "is-danger" : ""}`} onClick={() => { onClose(); item.run(); }}>{item.label}{item.keys && <kbd>{item.keys}</kbd>}</button>)}
+      {items.map((item) => <button key={item.label} type="button" role={item.on === undefined ? "menuitem" : "menuitemcheckbox"} aria-checked={item.on} className={`tm-menu-item ${item.danger ? "is-danger" : ""}`} onClick={() => { onClose(); item.run(); }}>{item.label}{item.on && <Check size={14} strokeWidth={2.2} aria-hidden />}{item.keys && <kbd>{item.keys}</kbd>}</button>)}
     </div>
   );
 }

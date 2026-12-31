@@ -61,12 +61,14 @@ export interface CodeThread {
   limits?: Limits;
   /** Something that is not a message is going on. */
   doing?: string;
+  /** Committing, pushing and opening a pull request, while it goes on and after it failed. */
+  ship?: Shipping;
   /** Counts every change of the thread. */
   rev: number;
 }
 
 /** `theirs`: somebody else changed it while the agent worked, so it is not put back or committed. */
-export interface Touched { path: string; added: number; removed: number; theirs?: boolean }
+export interface Touched { path: string; added: number; removed: number; theirs?: boolean; status?: "added" | "changed" | "deleted" | "renamed"; was?: string; binary?: boolean }
 export interface Place { path: string; names: [string, number][] }
 
 /** One line of a thread's log. Which fields are there depends on `kind`. */
@@ -74,13 +76,13 @@ export interface Entry {
   n: number;
   at: string;
   turn: number;
-  kind: "person" | "text" | "thought" | "tool" | "places" | "end" | "restored" | "helper" | "steps" | "asked" | "compacted" | "rewound" | "split" | "nothing";
+  kind: "person" | "text" | "thought" | "tool" | "places" | "end" | "restored" | "helper" | "steps" | "asked" | "compacted" | "rewound" | "split" | "nothing" | "moved" | "shipped";
   /** The step whose subagent this comes from. */
   under?: string;
   /** Said while the agent worked. `sent` is false until it has it. */
   mid?: boolean;
   sent?: boolean;
-  steps?: { text: string; state: "waiting" | "doing" | "done" }[];
+  steps?: ({ text: string; state: "waiting" | "doing" | "done" })[];
   questions?: { title: string; text: string; said: string[] }[];
   until?: number;
   text?: string;
@@ -110,6 +112,8 @@ export interface Entry {
   tokens?: { input: number; output: number; cached: number };
   limit?: { engine: string; kind: "quota" | "rate_limit" | "auth" | "balance"; reset: string | null; after: number | null; when?: number | null; text: string };
   state?: ThreadState;
+  commit?: string | null;
+  url?: string | null;
   to?: number;
   undo?: boolean;
   kept?: string[];
@@ -120,7 +124,29 @@ export interface TreeItem { name: string; dir: boolean; ignored: boolean }
 export interface FileRead { text: string | null; why: string | null; mark: string; size: number }
 export interface Project { path: string; name: string; git: boolean; branch: string | null }
 export interface Overview { projects: Project[]; threads: CodeThread[] }
-export interface Diffed { files: Touched[]; patch: string; cut: boolean; why: string | null }
+export interface Diffed { files: Touched[]; patch: string; cut: boolean; why: string | null; mark?: string }
+/** Which changes to look at: one message, the thread, what is not committed, all a branch adds, or one commit. */
+export type Scope = { of: "thread" | "loose" | "branch" } | { of: "turn"; turn: number } | { of: "commit"; rev: string };
+export interface CommitLine { id: string; short: string; title: string; body: string; who: string; at: string; ours: boolean; pushed: boolean; added: number; removed: number }
+export interface Branch { name: string; remote: boolean; at: string; title: string; open_in: string | null; /** The branch on the server that a local one follows. */ up?: string | null }
+export interface Branches { now: string | null; main: string | null; items: Branch[] }
+export type ShipStep = "commit" | "push" | "pull";
+export interface Shipping { step: ShipStep; steps: ShipStep[]; state: "going" | "done" | "failed" | "stopped"; lines: string; error: string | null; url: string | null; commit: string | null; since: string }
+export interface Ship { commit: boolean; push: boolean; pull: boolean; message: string; paths: string[]; title: string; body: string; draft: boolean }
+export interface Check { name: string; state: "ok" | "bad" | "going" | "skipped"; url: string | null; secs: number | null; job: string | null }
+export interface Remark { id: string; who: string; at: string; text: string; path: string | null; line: number | null; url: string; resolved: boolean; outdated: boolean; bot: boolean; thread: string | null }
+/** A command of the project. One from a file of the repository runs only after the person saw it. */
+export interface Action { id: string; name: string; command: string; kind: "finite" | "long_lived"; source: string; hash: string; trusted: boolean; run_on_worktree_create: boolean; preview_url?: string; auto_open_preview: boolean }
+export interface Shell { id: string; started: string; alive: boolean; code: number | null; kind: "shell" | "finite" | "long_lived"; action_id: string | null; action_name: string | null; command: string | null; ready_url: string | null; auto_open_preview: boolean }
+export interface Runs { actions: Action[]; terminals: Shell[] }
+export type MergeHow = "squash" | "merge" | "rebase";
+export interface Pull {
+  url: string; number: number; title: string; body: string; state: "open" | "draft" | "merged" | "closed";
+  base: string; head: string; sha: string; mergeable: "yes" | "conflicts" | "unknown"; review: "approved" | "changes" | "wanted" | null;
+  /** Why it cannot be merged yet. */
+  blocked: string | null; behind: boolean; methods: MergeHow[]; checks: Check[]; comments: Remark[]; watch: boolean;
+}
+export interface PullAnswer { pull: Pull | null; why: string | null }
 export interface GitState {
   git: boolean;
   branch?: string | null;
@@ -132,7 +158,7 @@ export interface GitState {
   remote?: string | null;
   pr?: string | null;
 }
-export interface NewThread { project: string; text: string; files: string[]; engine: string; model: string | null; effort: string | null; mode: Mode; own_branch: boolean }
+export interface NewThread { project: string; text: string; files: string[]; engine: string; model: string | null; effort: string | null; mode: Mode; own_branch: boolean; from?: string | null; fetch?: boolean }
 type Change = Partial<Pick<CodeThread, "title" | "engine" | "model" | "effort" | "mode" | "pinned" | "done" | "unread">>;
 
 const enc = encodeURIComponent;
@@ -163,16 +189,35 @@ export const code = {
   later: (id: string, on: boolean) => call<unknown>("POST", at(id, "/later"), { on }),
   engine: (engine: string, root: string) => call<Catalog>("GET", `/api/code/engine?engine=${enc(engine)}&root=${enc(root)}`, undefined, 60_000),
   unqueue: (id: string, i: number) => call<{ said: Said }>("DELETE", at(id, `/queue/${i}`)).then((r) => r.said),
-  diff: (id: string, turn: number | null, path?: string) => call<Diffed>("GET", at(id, `/diff?${new URLSearchParams({ ...(turn ? { turn: String(turn) } : {}), ...(path ? { path } : {}) })}`), undefined, SLOW),
+  diff: (id: string, scope: Scope, how: { path?: string; space?: boolean; around?: number } = {}) => call<Diffed>("GET", at(id, `/diff?${new URLSearchParams({
+    ...(scope.of === "turn" ? { turn: String(scope.turn) } : scope.of === "thread" ? {} : { of: scope.of }), ...(scope.of === "commit" ? { rev: scope.rev } : {}),
+    ...(how.path ? { path: how.path } : {}), ...(how.space ? { space: "1" } : {}), ...(how.around ? { around: String(how.around) } : {}),
+  })}`), undefined, SLOW),
+  commits: (id: string, before?: string) => call<{ commits: CommitLine[]; more: boolean }>("GET", at(id, `/commits${before ? `?before=${enc(before)}` : ""}`)),
+  branches: (id: string) => call<Branches>("GET", at(id, "/branches"), undefined, 60_000),
+  branchesOf: (root: string) => call<Branches>("GET", `/api/code/branches?root=${enc(root)}`, undefined, 60_000),
+  branch: (id: string, name: string, create: boolean, from: string | null = null) => call<{ branch: string }>("POST", at(id, "/branch"), { name, create, from }, SLOW),
+  ownBranch: (id: string) => call<{ thread: CodeThread }>("POST", at(id, "/own-branch"), { name: null }, SLOW).then((r) => r.thread),
+  ship: (id: string, what: Ship) => call<unknown>("POST", at(id, "/ship"), what),
+  unship: (id: string) => call<unknown>("DELETE", at(id, "/ship")),
+  words: (id: string, what: "commit" | "pull", paths: string[]) => call<{ title: string; body: string; plain?: boolean }>("POST", at(id, "/words"), { for: what, paths }, SLOW),
+  runs: (id: string) => call<Runs>("GET", at(id, "/actions")),
+  keepAction: (id: string, own: { id?: string; name: string; command: string; long: boolean; setup: boolean }) => call<{ id: string }>("POST", at(id, "/actions"), own),
+  dropAction: (id: string, action: string) => call<unknown>("DELETE", at(id, `/actions/${enc(action)}`)),
+  runAction: (id: string, action: string, hash: string) => call<{ terminal: Shell }>("POST", at(id, `/actions/${enc(action)}`), { hash }, 60_000).then((r) => r.terminal),
+  pull: (id: string) => call<PullAnswer>("GET", at(id, "/pull"), undefined, 60_000),
+  pullLog: (id: string, job: string) => call<{ text: string; cut: boolean }>("GET", at(id, `/pull/log?job=${enc(job)}`), undefined, SLOW),
+  pullMerge: (id: string, how: MergeHow, sha: string, when_ready: boolean) => call<PullAnswer>("POST", at(id, "/pull/merge"), { how, sha, when_ready }, SLOW),
+  pullReady: (id: string) => call<PullAnswer>("POST", at(id, "/pull/ready"), {}, SLOW),
+  pullReply: (id: string, thread: string, text: string, resolve: boolean) => call<PullAnswer>("POST", at(id, "/pull/reply"), { thread, text, resolve }, SLOW),
+  pullWatch: (id: string, on: boolean) => call<unknown>("POST", at(id, "/pull/watch"), { on }),
   restore: (id: string, turn: number, undo: boolean) => call<{ kept: string[] }>("POST", at(id, "/restore"), { turn, undo }, SLOW).then((r) => r.kept),
   tree: (id: string, path: string) => call<{ items: TreeItem[]; cut: boolean }>("GET", at(id, `/tree?path=${enc(path)}`)),
   file: (id: string, path: string) => call<FileRead>("GET", at(id, `/file?path=${enc(path)}`)),
   saveFile: (id: string, path: string, text: string, was: string) => call<{ mark: string }>("POST", at(id, "/file"), { path, text, was }).then((r) => r.mark),
   git: (id: string) => call<GitState>("GET", at(id, "/git")),
-  commit: (id: string, message: string) => call<{ commit: string }>("POST", at(id, "/commit"), { message }, SLOW),
   merge: (id: string) => call<unknown>("POST", at(id, "/merge"), {}, SLOW),
   update: (id: string) => call<{ clean: boolean }>("POST", at(id, "/update"), {}, SLOW).then((r) => r.clean),
-  pullRequest: (id: string, title: string, body: string) => call<{ url: string }>("POST", at(id, "/pull-request"), { title, body }, SLOW).then((r) => r.url),
   attach: (name: string, data: string) => call<{ path: string }>("POST", "/api/code/attach", { name, data }, SLOW).then((r) => r.path),
 };
 

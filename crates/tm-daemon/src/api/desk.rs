@@ -4580,6 +4580,7 @@ pub async fn run_run_action(
         stop_on_settle: action.stop_on_settle,
         preview_url: action.preview_url,
         auto_open_preview: action.auto_open_preview,
+        port: None,
     })?;
     ok(json!({ "process": proc_view }))
 }

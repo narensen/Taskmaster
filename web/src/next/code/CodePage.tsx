@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { ArrowDown, ArrowLeft, CornerLeftUp, FileDiff, Files as FilesIcon, Folder, GitBranch, MoreHorizontal, SquareTerminal, Target, X } from "lucide-react";
+import { AppWindow, ArrowDown, ArrowLeft, CornerLeftUp, FileDiff, Files as FilesIcon, Folder, GitBranch, GitPullRequestArrow, MoreHorizontal, Play, SquareTerminal, Target, X } from "lucide-react";
 import { MOD } from "../../desktop";
 import { openLinkedFile } from "../../fileLinks";
 import { typing } from "../../keys";
@@ -10,7 +10,8 @@ import { go } from "../store/router";
 import { store } from "../store/clientStore";
 import { AdminCard } from "../ui/AdminCard";
 import { Select } from "../ui/Select";
-import { Changes } from "./Changes";
+import { BranchMenu } from "./Branches";
+import { Changes, type Want } from "./Changes";
 import { code, type CodeThread, type Place, type Said } from "./codeApi";
 import { codeStore, complain, keepChoice, readChoice, useCode, type Choice } from "./codeStore";
 import { Compose, type Setting, type Writer } from "./Compose";
@@ -21,6 +22,10 @@ import { atWork } from "./Helpers";
 import { Left, Memory, Plan } from "./Live";
 import { Menu, type MenuItem } from "./Menu";
 import { notesOf, placeOf, setNotes, useNotes, withNotes } from "./notes";
+import { Preview } from "./Preview";
+import { Pull } from "./Pull";
+import { RunMenu } from "./RunMenu";
+import { useRuns } from "./runs";
 import { shortCount, type Turn } from "./threadLog";
 import { inOrder, putAway, ThreadList } from "./ThreadList";
 import { Count, Cut, fileName, TurnView, type TurnDoes } from "./TurnView";
@@ -36,7 +41,9 @@ const places = new Map<string, { turn: string; off: number }>();
 /** Something lies over the page and takes the keys. */
 const covered = (at: EventTarget | null) => Boolean(document.querySelector("dialog[open], .tm-palette, .tm-menu-at, [role=listbox]")) || (at instanceof Element && Boolean(at.closest("[role=menu], [role=dialog]")));
 
-type Side = { show: "changes" | "terminal" | "files"; turn: number | null; path: string | null; line?: { n: number; at: number } | null } | null;
+type Shows = "changes" | "terminal" | "files" | "pull" | "preview";
+const TITLES: Record<Shows, string> = { changes: "Changes", terminal: "Terminal", files: "Files", pull: "Pull request", preview: "Preview" };
+type Side = { show: Shows; turn: number | null; path: string | null; line?: { n: number; at: number } | null; terminal?: { id: string } | null; url?: string | null } | null;
 interface Props { threadId: string | null; fresh: boolean; composerRef: React.RefObject<HTMLTextAreaElement | null>; onMobileBack: () => void }
 
 /** Coding with one agent at a time, in one project at a time. */
@@ -119,10 +126,15 @@ function Fresh({ composerRef, wants, onAddProject, problem, ready }: { composerR
     return () => { live = false; window.clearTimeout(timer); };
   }, [text, root]);
 
+  const owns = Boolean(choice.own_branch) && Boolean(project?.git);
+  /** The branch the new one starts from. Null: the one the project is on. */
+  const [from, setFrom] = useState<{ name: string; remote: boolean } | null>(null);
+  const [branches, setBranches] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => setFrom(null), [root]);
   const send = async (said: Said) => {
     if (!project) return false;
     try {
-      const thread = await code.start({ project: project.path, text: said.text, files: said.files ?? [], ...setting, own_branch: Boolean(choice.own_branch) && project.git });
+      const thread = await code.start({ project: project.path, text: said.text, files: said.files ?? [], ...setting, own_branch: owns, ...(owns && from ? { from: from.name, fetch: from.remote } : {}) });
       codeStore.put(thread);
       go(pathOf(thread.id));
       return true;
@@ -142,6 +154,8 @@ function Fresh({ composerRef, wants, onAddProject, problem, ready }: { composerR
             <h2>What should change in <Select className="tm-code-project" aria-label="Project" value={project.path} options={projects.map((p) => ({ value: p.path, label: p.name, note: p.branch ?? "" }))} onChange={(path) => put({ project: path })} data-testid="code-project" />?</h2>
             <Compose ref={writer} draftKey={`new:${project.path}`} root={project.path} engines={engines} looking={!looked} setting={setting} onSetting={put} place={project.git ? (choice.own_branch ? "branch" : "here") : null} onPlace={(p) => put({ own_branch: p === "branch" })}
               busy={false} placeholder="Say what is wrong, or what you want. @ names a file." onSend={send} onText={setText} inputRef={composerRef} />
+            {owns && <p className="tm-code-from">A new branch from <button type="button" className="tm-btn-text tm-mono" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setBranches({ x: r.left, y: r.bottom + 6 }); }} data-testid="code-from">{from?.name ?? project.branch ?? "where the project is"}</button>{from?.remote && ", as new as it is on the server"}</p>}
+            {branches && <BranchMenu at={branches} title="Start from" now={from?.name ?? project.branch} load={() => code.branchesOf(project.path)} onPick={(b) => setFrom({ name: b.name, remote: b.remote })} onClose={() => setBranches(null)} />}
             <div className="tm-code-about" data-on={seen.length > 0 || undefined} data-testid="code-about">
               {seen.length > 0 && <><p><Target size={13} strokeWidth={1.9} aria-hidden /> Likely about</p>{seen.map((p) => <button key={p.path} type="button" title={p.path} onClick={() => writer.current?.add(`${p.path} `)}><b className="tm-mono">{fileName(p.path)}</b>{p.names[0] && <small className="tm-mono">{p.names[0][0]}</small>}</button>)}</>}
             </div>
@@ -292,7 +306,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     if (title && title !== thread.title) void code.change(id, { title }).then((t) => codeStore.put(t), (e) => complain(e, "The name could not be saved."));
   };
   const leaveEnd = useCallback(() => follow.current?.release(), []);
-  const show = useCallback((what: "changes" | "terminal" | "files") => setSide((was) => (was?.show === what ? null : { show: what, turn: null, path: null })), []);
+  const show = useCallback((what: Shows) => setSide((was) => (was?.show === what ? null : { show: what, turn: null, path: null })), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "F2" && !covered(e.target)) { e.preventDefault(); return setNaming(name.current); }
@@ -347,6 +361,13 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
     build: () => void change({ mode: "free" }).then(() => send({ text: "Build it as planned." }, false)),
   }), [id, send, change]);
 
+  const ask = useCallback((text: string) => void send({ text }, false), [send]);
+  const toPreview = useCallback((url: string) => setSide({ show: "preview", turn: null, path: null, url }), []);
+  const [runMenu, setRunMenu] = useState<{ right: number; y: number } | null>(null);
+  const closeRun = useCallback(() => setRunMenu(null), []);
+  const runs = useRuns(id, false);
+  const running = runs?.terminals.filter((t) => t.alive && t.kind !== "shell") ?? [];
+  const toPull = useCallback(() => setSide({ show: "pull", turn: null, path: null }), []);
   const openHere = useCallback((path: string | null, line?: number) => setSide({ show: "files", turn: null, path, line: line ? { n: line, at: Date.now() } : null }), []);
   // The agent names files the way they are called inside the project.
   const openFile = (e: MouseEvent) => {
@@ -407,8 +428,11 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
           </div>
           <div className="tm-code-head-do">
             <button type="button" className="tm-code-tab" aria-pressed={side?.show === "changes"} onClick={() => show("changes")} data-tip="Changes" data-keys={`${MOD} E`} data-testid="code-show-changes"><FileDiff size={15} strokeWidth={1.8} aria-hidden /><span>Changes</span><Count added={thread.added} removed={thread.removed} /></button>
+            {thread.pr && <button type="button" className="tm-code-tab" aria-pressed={side?.show === "pull"} onClick={() => show("pull")} data-tip="Pull request" data-testid="code-show-pull"><GitPullRequestArrow size={15} strokeWidth={1.8} aria-hidden /><span>{/\/(\d+)$/.exec(thread.pr)?.[1] ? `#${/\/(\d+)$/.exec(thread.pr)![1]}` : "Pull request"}</span></button>}
             <button type="button" className="tm-code-tab" aria-pressed={side?.show === "files"} onClick={() => show("files")} data-tip="Files" data-keys={`${MOD} P`} data-testid="code-show-files"><FilesIcon size={15} strokeWidth={1.8} aria-hidden /><span>Files</span></button>
-            <button type="button" className="tm-code-tab" aria-pressed={side?.show === "terminal"} onClick={() => show("terminal")} data-tip="Terminal" data-keys={`${MOD} J`} data-testid="code-show-terminal"><SquareTerminal size={15} strokeWidth={1.8} aria-hidden /><span>Terminal</span></button>
+            {running.some((t) => t.ready_url) && <button type="button" className="tm-code-tab" aria-pressed={side?.show === "preview"} onClick={() => show("preview")} data-tip="Preview" data-testid="code-show-preview"><AppWindow size={15} strokeWidth={1.8} aria-hidden /><span>Preview</span></button>}
+            <button type="button" className="tm-code-tab" aria-pressed={side?.show === "terminal"} onClick={() => show("terminal")} data-tip="Terminal" data-keys={`${MOD} J`} data-testid="code-show-terminal"><SquareTerminal size={15} strokeWidth={1.8} aria-hidden /><span>Terminal</span>{running.length > 0 && <i className="tm-code-runs" title={`Running: ${running.map((t) => t.action_name).join(", ")}`} />}</button>
+            <button type="button" className="tm-icon-btn" aria-label="Run" data-tip="Run a command of the project" aria-expanded={runMenu !== null} onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setRunMenu({ right: r.right, y: r.bottom + 6 }); }} data-testid="code-run"><Play size={15} strokeWidth={1.8} aria-hidden /></button>
             <button type="button" className="tm-icon-btn" aria-label="More" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.right - 260, y: r.bottom + 6 }); }}><MoreHorizontal size={16} aria-hidden /></button>
           </div>
         </header>
@@ -448,19 +472,22 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
         </div>
       </div>
       {side && (
-        <aside className="tm-code-side" ref={panel} style={width ? { width: `${width}px` } : undefined} aria-label={side.show === "changes" ? "Changes" : side.show === "files" ? "Files" : "Terminal"} data-testid="code-side">
+        <aside className="tm-code-side" ref={panel} style={width ? { width: `${width}px` } : undefined} aria-label={TITLES[side.show]} data-testid="code-side">
           <Edge of={panel} width={width} onWidth={setWidth} />
-          {side.show === "files" ? <Files thread={thread} open={side.path === null ? null : { path: side.path, line: side.line ?? null }} onOpen={openHere} onClose={() => setSide(null)} /> : <>
+          {side.show === "files" ? <Files thread={thread} open={side.path === null ? null : { path: side.path, line: side.line ?? null }} onOpen={openHere} onClose={() => setSide(null)} />
+            : side.show === "preview" ? <Preview key={id} thread={thread} url={side.url ?? null} onClose={() => setSide(null)} />
+            : side.show === "pull" ? <Pull key={id} thread={thread} onAsk={ask} onOpen={openHere} onClose={() => setSide(null)} /> : <>
           <header className="tm-page-head tm-code-side-head">
-            <h3>{side.show === "changes" ? "Changes" : "Terminal"}</h3>
+            <h3>{TITLES[side.show]}</h3>
             <button type="button" className="tm-icon-btn" aria-label="Close" onClick={() => setSide(null)}><X size={16} aria-hidden /></button>
           </header>
           {side.show === "changes"
-            ? <Changes thread={thread} turn={side.turn} path={side.path} onTurn={(turn) => setSide({ show: "changes", turn, path: null })} onOpen={openHere} onAsk={(text) => void send({ text }, false)} />
-            : <Suspense fallback={null}><Term threadId={id} /></Suspense>}
+            ? <Changes key={id} thread={thread} want={side as Want} onOpen={openHere} onAsk={ask} onPull={toPull} />
+            : <Suspense fallback={null}><Term key={id} thread={thread} want={side.terminal ?? null} onOpen={openHere} onPreview={toPreview} /></Suspense>}
           </>}
         </aside>
       )}
+      {runMenu && <RunMenu id={id} at={runMenu} onRun={(t) => setSide({ show: "terminal", turn: null, path: null, terminal: { id: t.id } })} onClose={closeRun} />}
       {back && <Menu at={back} title="How far to go back" onClose={() => setBack(null)} items={backItems(back.turn)} />}
       {menu && <Menu at={menu} title={thread.title} onClose={() => setMenu(null)} items={[
         { label: thread.pinned ? "Unpin" : "Pin to the top", run: () => void code.change(id, { pinned: !thread.pinned }).then((t) => codeStore.put(t)) },

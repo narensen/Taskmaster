@@ -828,6 +828,11 @@ async fn reserve_port() -> std::io::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::bind("127.0.0.1:0").await
 }
 
+/// A port nobody uses now, for a server that Taskmaster does not start itself.
+pub async fn free_port() -> Option<u16> {
+    reserve_port().await.ok()?.local_addr().ok().map(|a| a.port())
+}
+
 /// Ask a process group to end, and make sure it does.
 fn kill_group(pid: u32) {
     #[cfg(unix)]

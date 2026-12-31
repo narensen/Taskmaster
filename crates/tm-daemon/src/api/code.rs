@@ -51,7 +51,7 @@ fn threads(app: &App) -> Result<Arc<Threads>, ApiError> {
     app.code.clone().ok_or_else(|| fail(StatusCode::SERVICE_UNAVAILABLE, "There is no home folder to keep threads in."))
 }
 
-fn one(app: &App, id: &str) -> Result<Arc<Open>, ApiError> {
+pub(super) fn one(app: &App, id: &str) -> Result<Arc<Open>, ApiError> {
     threads(app)?.get(id).ok_or_else(|| fail(StatusCode::NOT_FOUND, "There is no such thread."))
 }
 
@@ -106,7 +106,7 @@ pub async fn admin_answer(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Stri
 }
 
 /// Git and the disk may be slow; they do not hold up anybody else's request.
-async fn aside<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
+pub(super) async fn aside<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("It stopped: {err}")))?.map_err(no)
 }
 
@@ -214,6 +214,9 @@ pub async fn start(State(app): State<Arc<App>>, Json(mut body): Json<New>) -> Re
     let me = Arc::clone(&threads);
     let open = aside(move || me.make(body)).await?;
     let id = open.view().id;
+    if open.view().branch.is_some() {
+        super::code_run::set_up(&app, &open.view()).await;
+    }
     threads.say(&id, said, false).map_err(no)?;
     ok(json!({ "thread": open.shown() }))
 }
@@ -232,7 +235,9 @@ pub struct Sure {
 pub async fn delete(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Query(query): Query<Sure>) -> Reply {
     let threads = threads(&app)?;
     one(&app, &id)?;
+    let gone = id.clone();
     aside(move || threads.delete(&id, query.sure == 1)).await?;
+    app.terms.close_thread(&gone);
     ok(json!({ "ok": true }))
 }
 

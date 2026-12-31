@@ -226,6 +226,7 @@ pub(crate) mod alerts;
 mod call_clock;
 pub(crate) mod calls;
 mod code;
+mod code_run;
 pub(crate) mod duplex;
 pub(crate) mod auth_api;
 pub(crate) mod connect;
@@ -891,6 +892,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/code/threads/{id}/diff", get(code::diff))
         .route("/api/code/threads/{id}/restore", post(code::restore))
         .route("/api/code/threads/{id}/git", get(code::git))
+        .route("/api/code/threads/{id}/actions", get(code_run::list).post(code_run::keep))
+        .route("/api/code/threads/{id}/actions/{action}", post(code_run::run).delete(code_run::drop))
         .route("/api/code/threads/{id}/tree", get(code::tree))
         .route("/api/code/threads/{id}/file", get(code::file).post(code::save_file).layer(upload))
         .route("/api/code/threads/{id}/picture", get(code::picture))

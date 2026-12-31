@@ -558,7 +558,7 @@ pub(crate) fn resolve_terminal_cwd_for_repo(
     )
 }
 
-fn thread_place(app: &App, id: &str) -> Result<Result<ResolvedCwd, WorktreeMissing>, ApiError> {
+pub(crate) fn thread_place(app: &App, id: &str) -> Result<Result<ResolvedCwd, WorktreeMissing>, ApiError> {
     let thread = app.code.as_ref().and_then(|c| c.get(id)).ok_or_else(|| fail(StatusCode::NOT_FOUND, "There is no such thread."))?.view();
     if !thread.cwd.is_dir() {
         return Err(fail(StatusCode::CONFLICT, format!("{} is no longer there.", thread.cwd.display())));
@@ -667,9 +667,31 @@ pub(crate) struct SpawnActionSpec {
     pub stop_on_settle: bool,
     pub preview_url: Option<String>,
     pub auto_open_preview: bool,
+    /// `$PORT` of the command, so that two folders of one project can run side by side.
+    pub port: Option<u16>,
 }
 
 impl Terminals {
+    /// The thread is gone, and what ran in its folder ends with it.
+    pub(crate) fn close_thread(&self, id: &str) {
+        let me = format!("thread/{id}");
+        self.open.lock().unwrap().retain(|_, t| {
+            let mine = t.worker_id.as_deref() == Some(&me);
+            if mine {
+                t.guard.lock().unwrap().take();
+            }
+            !mine
+        });
+    }
+
+    /// The shells and commands of a coding thread, oldest first.
+    pub(crate) fn of_thread(&self, id: &str) -> Vec<Value> {
+        let me = format!("thread/{id}");
+        let mut list: Vec<(String, Value)> = self.open.lock().unwrap().values().filter(|t| t.worker_id.as_deref() == Some(&me)).map(|t| (t.started.clone(), t.view())).collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1["id"].as_str().cmp(&b.1["id"].as_str())));
+        list.into_iter().map(|(_, view)| view).collect()
+    }
+
     /// Spawn a cancellable PTY process for a worktree-scoped Test, Preview, or Project Action.
     /// Streams output over `/api/terminals/{id}/stream` and tracks actual exit status + ready URL.
     pub(crate) fn spawn_action_pty(&self, spec: SpawnActionSpec) -> Result<Value, ApiError> {
@@ -707,11 +729,8 @@ impl Terminals {
             vec!["-c".into(), spec.command.clone()]
         };
         let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-        let env = [
-            ("TERM", "xterm-256color"),
-            ("COLORTERM", "truecolor"),
-            ("TASKMASTER_ACTION", "1"),
-        ];
+        let port = spec.port.map(|p| p.to_string());
+        let env = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TASKMASTER_ACTION", "1")].into_iter().chain(port.as_deref().map(|p| ("PORT", p)));
         let child = pty::spawn(std::path::Path::new(&shell_bin), &args, &cwd, env, 24, 100)
             .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
         let id = {

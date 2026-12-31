@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { Bot, Brain, ChevronRight, CircleSlash, FileText, Globe, MessageCircleQuestion, PencilLine, RotateCcw, Search, Sparkle, Split, SquareTerminal, Target, Undo2, Wrench, X } from "lucide-react";
+import { Bot, Brain, ChevronRight, CircleSlash, FileText, GitBranch, GitCommitHorizontal, GitPullRequestArrow, Globe, MessageCircleQuestion, PencilLine, RotateCcw, Search, Sparkle, Split, SquareTerminal, Target, Undo2, Wrench, X } from "lucide-react";
 import { providerName } from "../../providers/logos";
 import { formatElapsed, formatPosted } from "../store/humanize";
 import { go } from "../store/router";
@@ -22,6 +22,17 @@ export const fileName = (path: string) => path.split("/").pop() || path;
 export function Count({ added, removed }: { added: number; removed: number }) {
   if (!added && !removed) return null;
   return <span className="tm-code-count tm-tabular">{added > 0 && <b>+{added}</b>}{removed > 0 && <i>−{removed}</i>}</span>;
+}
+
+/** What went out of the thread: a commit, a push, a pull request. */
+function Shipped({ entry }: { entry: Entry }) {
+  const steps = (entry.steps ?? []) as unknown as string[];
+  const did = [entry.commit && "Committed", steps.includes("push") && (entry.commit ? "pushed" : "Pushed")].filter(Boolean).join(" and ") || "Sent";
+  return (
+    <p className="tm-code-mark" data-testid="code-shipped">
+      {entry.url ? <GitPullRequestArrow size={13} aria-hidden /> : <GitCommitHorizontal size={13} aria-hidden />} {did}{entry.commit && <> <code className="tm-mono">{entry.commit.slice(0, 7)}</code></>}{entry.branch && <> on <code className="tm-mono">{entry.branch}</code></>}{entry.url && <> · <a href={entry.url} target="_blank" rel="noreferrer">Pull request {/\/(\d+)$/.exec(entry.url)?.[1] ?? ""}</a></>}
+    </p>
+  );
 }
 
 const ToolRow = memo(function ToolRow({ threadId, cwd, entry, live }: { threadId: string; cwd: string; entry: Entry; live: boolean }) {
@@ -328,7 +339,7 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
           {last && i === back.length - 1 && !e.undo && <button type="button" className="tm-btn-text" onClick={() => does.undo(e.to ?? 0)}><X size={12} aria-hidden /> Undo that</button>}
         </p>
       ))}
-      {notes.map((e) => e.kind === "split" ? <SplitFrom key={e.n} entry={e} /> : <p key={e.n} className="tm-code-mark">The conversation is shorter now. The agent keeps a summary of what was said.</p>)}
+      {notes.map((e) => e.kind === "split" ? <SplitFrom key={e.n} entry={e} /> : e.kind === "shipped" ? <Shipped key={e.n} entry={e} /> : e.kind === "moved" ? <p key={e.n} className="tm-code-mark"><GitBranch size={12} aria-hidden /> From here on it works on <code className="tm-mono">{e.branch}</code>, in a folder of its own.</p> : e.kind === "nothing" ? <p key={e.n} className="tm-code-mark">{e.text}</p> : <p key={e.n} className="tm-code-mark">The conversation is shorter now. The agent keeps a summary of what was said.</p>)}
     </article>
   );
 }, (a, b) => a.turn === b.turn && a.last === b.last && a.does === b.does && a.thread.engine === b.thread.engine && a.thread.id === b.thread.id && (!a.last || (a.thread.state === b.thread.state && a.thread.later === b.thread.later)));

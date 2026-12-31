@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, FolderPlus, Pin, Plus, Search, X } from "lucide-react";
+import { Check, ChevronRight, FolderPlus, GitPullRequestArrow, Pin, Plus, Search, X } from "lucide-react";
 import { isMac } from "../../desktop";
 import { useMarker, useShuffle } from "../motion/move";
 import { formatPosted } from "../store/humanize";
@@ -55,6 +55,7 @@ const Row = memo(function Row({ thread, current, nr, helpers = 0, onMenu }: { th
         <span className="tm-code-row-sub tm-tabular">
           {word ? <em>{word}</em> : formatPosted(Date.parse(thread.changed))}
           {thread.unread && !current && <span className="sr-only">New answer</span>}
+          {thread.pr && <GitPullRequestArrow size={11} aria-label="Has a pull request" />}
           <Count added={thread.added} removed={thread.removed} />
         </span>
         {nr ? <kbd className="tm-code-nr">{nr}</kbd> : thread.pinned && <Pin size={11} className="tm-code-pinned" aria-label="Pinned" />}

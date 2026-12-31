@@ -143,6 +143,19 @@ const SUPPORTED_T3_ACTION_KEYS: &[&str] = &[
 
 /// Parse `t3.json` actions and report any unsupported keys instead of silently ignoring them.
 pub fn import_t3_actions_with_warnings(project: &Path) -> anyhow::Result<(ProjectExtras, Vec<String>)> {
+    let mut extras = load_extras(project);
+    let (actions, warnings) = t3_actions(project)?;
+    for action in actions {
+        if !extras.actions.iter().any(|a| a.id == action.id) {
+            extras.actions.push(action);
+        }
+    }
+    Ok((save_extras(project, &extras)?, warnings))
+}
+
+/// The actions `t3.json` names, as they are there now. Nothing is written.
+pub fn t3_actions(project: &Path) -> anyhow::Result<(Vec<ProjectAction>, Vec<String>)> {
+    let mut actions: Vec<ProjectAction> = Vec::new();
     let Some(t3_path) = find_t3_json(project) else {
         bail!("no t3.json found in project");
     };
@@ -156,7 +169,6 @@ pub fn import_t3_actions_with_warnings(project: &Path) -> anyhow::Result<(Projec
             }
         }
     }
-    let mut extras = load_extras(project);
     let scripts = parsed
         .get("scripts")
         .or_else(|| parsed.get("actions"))
@@ -184,10 +196,10 @@ pub fn import_t3_actions_with_warnings(project: &Path) -> anyhow::Result<(Projec
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("t3-{}", idx + 1));
-        if extras.actions.iter().any(|a| a.id == id) {
+        if actions.iter().any(|a| a.id == id) {
             continue;
         }
-        extras.actions.push(ProjectAction {
+        actions.push(ProjectAction {
             id,
             name: name.to_string(),
             command: command.to_string(),
@@ -200,8 +212,7 @@ pub fn import_t3_actions_with_warnings(project: &Path) -> anyhow::Result<(Projec
             auto_open_preview: item.get("autoOpenPreview").and_then(serde_json::Value::as_bool).unwrap_or(false),
         });
     }
-    let saved = save_extras(project, &extras)?;
-    Ok((saved, warnings))
+    Ok((actions, warnings))
 }
 
 /// Canonical SHA-256 trust digest for one project action (`action_id` + exact trimmed `command`).
@@ -244,6 +255,26 @@ pub struct ResolvedAction {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_url: Option<String>,
     pub auto_open_preview: bool,
+}
+
+pub fn resolved(project: &Path, act: ProjectAction, source: &str) -> ResolvedAction {
+    let hash = action_trust_hash(&act.id, &act.command);
+    let long_lived = act.async_run || act.preview_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+    ResolvedAction {
+        trusted: is_trusted(project, &hash),
+        id: act.id,
+        name: act.name,
+        command: act.command,
+        kind: if long_lived { "long_lived".into() } else { "finite".into() },
+        source: source.into(),
+        hash,
+        run_on_worktree_create: act.run_on_worktree_create,
+        run_on_settle: act.run_on_settle,
+        stop_on_settle: act.stop_on_settle,
+        async_run: act.async_run,
+        preview_url: act.preview_url.filter(|u| !u.trim().is_empty()),
+        auto_open_preview: act.auto_open_preview,
+    }
 }
 
 /// Build the unified list of Test, Preview, and custom ProjectActions for `project` / `worktree_cwd`.
@@ -320,27 +351,9 @@ pub fn resolved_actions(project: &Path, worktree_cwd: Option<&Path>) -> (Vec<Res
     // 3. ProjectActions from `.taskmaster/project_extras.json` (including T3 imports).
     let extras = load_extras(project);
     for act in extras.actions {
-        if act.command.trim().is_empty() {
-            continue;
+        if !act.command.trim().is_empty() {
+            out.push(resolved(project, act, "project_actions"));
         }
-        let hash = action_trust_hash(&act.id, &act.command);
-        let trusted = is_trusted(project, &hash);
-        let long_lived = act.async_run || act.preview_url.as_deref().is_some_and(|u| !u.trim().is_empty());
-        out.push(ResolvedAction {
-            id: act.id,
-            name: act.name,
-            command: act.command,
-            kind: if long_lived { "long_lived".into() } else { "finite".into() },
-            source: "project_actions".into(),
-            hash,
-            trusted,
-            run_on_worktree_create: act.run_on_worktree_create,
-            run_on_settle: act.run_on_settle,
-            stop_on_settle: act.stop_on_settle,
-            async_run: act.async_run,
-            preview_url: act.preview_url.filter(|u| !u.trim().is_empty()),
-            auto_open_preview: act.auto_open_preview,
-        });
     }
     (out, warnings)
 }

@@ -126,7 +126,7 @@ export function parts(turn: Turn): { person?: Entry; told: Entry[]; helpers: Ent
   const end = turn.entries.findLast((e) => e.kind === "end");
   const back = turn.entries.filter((e) => e.kind === "restored");
   const plan = turn.entries.findLast((e) => e.kind === "steps");
-  const notes = turn.entries.filter((e) => e.kind === "split" || (e.kind === "compacted" && (!end || e.n > end.n)));
+  const notes = turn.entries.filter((e) => ["split", "shipped", "moved"].includes(e.kind) || (e.kind === "nothing" && Boolean(e.text)) || (e.kind === "compacted" && (!end || e.n > end.n)));
   // What a subagent did stands under the step that called it.
   const under = new Map<string, Entry[]>();
   for (const e of turn.entries) if (e.under) under.set(e.under, [...(under.get(e.under) ?? []), e]);

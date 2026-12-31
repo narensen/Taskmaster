@@ -1,5 +1,5 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
-import { X } from "lucide-react";
+import { UnfoldVertical, X } from "lucide-react";
 import { buildSplitRows, computeIntralineMap, DiffCodeText, parseSinglePatch, useDiffTokens } from "../../components/CodeDiff";
 import type { Note } from "./notes";
 
@@ -12,7 +12,7 @@ export interface Look { split: boolean; wrap: boolean }
 const PLAIN: Look = { split: false, wrap: false };
 
 /** The changed lines of one file. With `noting`, a press or a drag on the line numbers says something about them. */
-export const DiffLines = memo(function DiffLines({ path, patch, noting, look = PLAIN }: { path: string; patch: string; noting?: Noting; look?: Look }) {
+export const DiffLines = memo(function DiffLines({ path, patch, noting, look = PLAIN, onMore }: { path: string; patch: string; noting?: Noting; look?: Look; /** Shows more of the lines that did not change. */ onMore?: () => void }) {
   const [all, setAll] = useState(false);
   const every = useMemo(() => {
     const lines = parseSinglePatch(patch);
@@ -68,7 +68,8 @@ export const DiffLines = memo(function DiffLines({ path, patch, noting, look = P
   const gap = (text: string, i: number) => {
     // At the top of a file there is nothing left out.
     if (i === 0 && (lines[1]?.new ?? lines[1]?.old) === 1) return null;
-    return <div role="row" className="tm-dl is-hunk"><span role="cell">{/@@ .*? @@ ?(.*)$/.exec(text)?.[1] || "…"}</span></div>;
+    const where = /@@ .*? @@ ?(.*)$/.exec(text)?.[1] || "…";
+    return <div role="row" className="tm-dl is-hunk"><span role="cell">{onMore ? <button type="button" aria-label="Show more lines" data-tip="More lines around the changes" onClick={onMore}><UnfoldVertical size={12} aria-hidden /> {where}</button> : where}</span></div>;
   };
   return (
     <div className="tm-code-diff tm-mono" role="table" aria-label={`Changes in ${path}`} data-split={look.split || undefined} data-wrap={look.wrap || look.split || undefined}>

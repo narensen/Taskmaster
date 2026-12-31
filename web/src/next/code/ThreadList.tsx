@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronRight, FolderPlus, GitPullRequestArrow, Pin, Plus, Search, X } from "lucide-react";
 import { isMac } from "../../desktop";
 import { useMarker, useShuffle } from "../motion/move";
@@ -64,7 +65,7 @@ const Row = memo(function Row({ thread, current, nr, helpers = 0, onMenu, onSwee
   const word = thread.sleeps ? `Until ${wakeWords(thread.sleeps)}` : thread.behind ? "Waits its turn" : thread.admin?.length ? "Waits for you" : STATE[thread.state] ?? (helpers ? `${helpers} ${helpers === 1 ? "helper" : "helpers"} at work` : undefined);
   return (
     <div className="tm-code-row" data-state={thread.admin?.length ? "asking" : thread.state} data-under={thread.parent ? "" : undefined} data-unread={thread.unread && !current ? "" : undefined} data-id={thread.id}>
-      <button type="button" aria-current={current ? "page" : undefined} onClick={() => go(pathOf(thread.id))} onContextMenu={(e) => { e.preventDefault(); onMenu(thread, e.clientX, e.clientY); }} title={[thread.title, `${providerName(thread.engine)}${thread.model ? `, ${thread.model}` : ""}`, thread.branch ? `On ${thread.branch}` : "In the project itself"].join("\n")} data-testid={`code-thread-${thread.id}`}>
+      <button type="button" aria-current={current ? "page" : undefined} onClick={() => go(pathOf(thread.id))} onContextMenu={(e) => { e.preventDefault(); onMenu(thread, e.clientX, e.clientY); }} data-testid={`code-thread-${thread.id}`}>
         <i className="tm-code-dot" aria-hidden />
         <span className="tm-code-row-title">{thread.title}</span>
         <span className="tm-code-row-sub tm-tabular">
@@ -117,6 +118,7 @@ export function ThreadList({ current, onNew, onAddProject, back }: { current: st
   const [sure, setSure] = useState<{ thread: CodeThread; why: string; at: { x: number; y: number } } | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const mark = useRef<HTMLDivElement>(null);
+  const peek = usePeek(box, threads);
   const groups = useMemo(() => {
     const by = new Map<string, CodeThread[]>();
     for (const t of threads) by.set(t.project, [...(by.get(t.project) ?? []), t]);
@@ -206,6 +208,7 @@ export function ThreadList({ current, onNew, onAddProject, back }: { current: st
           </div>
         ) : groups.map((g) => <Group key={g.project.path} project={g.project} threads={g.threads} current={current} nrs={nrs} onMenu={onMenu} onSweep={onSweep} onNew={() => onNew(g.project.path)} />)}
       </div>
+      {peek && !menu && !sure && <Peek thread={peek.thread} at={peek.at} />}
       {menu && resting && <Menu at={menu} title="Put off until" items={snoozeItems(menu.thread)} onClose={closeMenu}><p className="tm-code-menu-says">A question or an error brings it back sooner.</p></Menu>}
       {menu && renaming === null && !resting && (
         <Menu at={menu} title={menu.thread.title} onClose={() => { if (renaming === null) setMenu(null); }} items={[
@@ -232,4 +235,60 @@ export function ThreadList({ current, onNew, onAddProject, back }: { current: st
       )}
     </nav>
   );
+}
+
+/** The row the pointer rests on. One listener for the whole list. */
+function usePeek(box: React.RefObject<HTMLElement | null>, threads: CodeThread[]) {
+  const [on, setOn] = useState<{ id: string; at: { x: number; y: number } } | null>(null);
+  useEffect(() => {
+    const el = box.current;
+    if (!el || !matchMedia("(hover: hover)").matches) return;
+    let timer = 0;
+    let now: string | null = null;
+    let open = false;
+    const off = () => { window.clearTimeout(timer); now = null; if (open) { open = false; setOn(null); } };
+    const over = (e: PointerEvent) => {
+      if (e.pointerType === "touch" || e.buttons) return off();
+      const row = (e.target as Element).closest<HTMLElement>(".tm-code-row");
+      if (!row) return off();
+      const id = row.dataset.id!;
+      if (id === now) return;
+      now = id;
+      window.clearTimeout(timer);
+      // Once one is open, the next follows at once.
+      timer = window.setTimeout(() => {
+        if (!row.isConnected) return;
+        const r = row.getBoundingClientRect();
+        open = true;
+        setOn({ id, at: { x: el.getBoundingClientRect().right + 8, y: r.top } });
+      }, open ? 60 : 550);
+    };
+    el.addEventListener("pointerover", over);
+    el.addEventListener("pointerleave", off);
+    el.addEventListener("pointerdown", off);
+    el.addEventListener("wheel", off, { passive: true });
+    window.addEventListener("keydown", off);
+    return () => { window.clearTimeout(timer); el.removeEventListener("pointerover", over); el.removeEventListener("pointerleave", off); el.removeEventListener("pointerdown", off); el.removeEventListener("wheel", off); window.removeEventListener("keydown", off); };
+  }, [box]);
+  const thread = on && threads.find((t) => t.id === on.id);
+  return thread ? { thread, at: on.at } : null;
+}
+
+/** What a thread is about and where it stands, without opening it. */
+function Peek({ thread: t, at }: { thread: CodeThread; at: { x: number; y: number } }) {
+  const card = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = card.current;
+    if (el) el.style.top = `${Math.max(10, Math.min(at.y, window.innerHeight - el.offsetHeight - 10))}px`;
+  });
+  return createPortal(
+    <div ref={card} className="tm-code-peek" style={{ left: at.x, top: at.y }} aria-hidden data-testid="code-peek">
+      <b>{t.title}</b>
+      {t.last && <p>{t.last}</p>}
+      <dl>
+        <dt>Engine</dt><dd>{providerName(t.engine)}{t.model ? `, ${t.model}` : ""}</dd>
+        <dt>{t.branch ? "Branch" : "Works in"}</dt><dd>{t.branch ? <span className="tm-mono">{t.branch}</span> : "the project itself"}</dd>
+        <dt>Messages</dt><dd className="tm-tabular">{t.turns}{t.queue.length > 0 && `, ${t.queue.length} waiting`}</dd>
+      </dl>
+    </div>, document.body);
 }

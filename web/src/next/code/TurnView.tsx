@@ -269,7 +269,7 @@ export interface TurnDoes {
   build: () => void;
 }
 
-export const TurnView = memo(function TurnView({ thread, turn, last, does }: { thread: CodeThread; turn: Turn; last: boolean; does: TurnDoes }) {
+export const TurnView = memo(function TurnView({ thread, turn, last, does, fresh }: { thread: CodeThread; turn: Turn; last: boolean; does: TurnDoes; /** The first entry that came while the person was away. */ fresh?: number }) {
   const { person, told, helpers, places, plan, steps, under, answer, end, back, notes } = parts(turn);
   const live = last && !end && (thread.state === "working" || thread.state === "asking");
   const pieces = stretches(steps);
@@ -281,9 +281,13 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
   const sent = (person?.files as string[] | undefined) ?? [];
   const shots = useMemo(() => sent.filter(isPicture).map((path) => ({ name: fileName(path), path })), [person]); // eslint-disable-line react-hooks/exhaustive-deps
   const others = sent.filter((f) => !isPicture(f));
+  // Above their own message when that is new as well, as from another window. Else above the first thing that is new.
+  const line = fresh === undefined ? null : <p className="tm-code-fresh" data-fresh data-testid="code-fresh"><span>New since you left</span></p>;
+  const freshAt = fresh === undefined ? null : turn.entries[0]!.n >= fresh ? "top" : answer.length && !steps.some((e) => e.n >= fresh) && !helpers.some((e) => e.n >= fresh) ? "answer" : "steps";
   const went = end && (end.state === "failed" || end.state === "stopped");
   return (
     <article className="tm-code-turn" data-live={live || undefined} data-went={went ? end.state : undefined} data-turn={turn.turn} data-testid="code-turn">
+      {freshAt === "top" && line}
       <i className="tm-code-knot" aria-hidden />
       {told.filter((e) => e.by && e.by !== thread.parent).map((e) => <Report key={e.n} entry={e} />)}
       {person && (!person.by || person.by === thread.parent) && (
@@ -303,9 +307,11 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
           <Target size={13} strokeWidth={1.9} aria-hidden /> Pointed at {places.places.slice(0, 3).map((p, i) => <span key={p.path}><code className="tm-mono" title={p.path} data-file={p.path}>{fileName(p.path)}</code>{i < Math.min(places.places!.length, 3) - 1 && ","}</span>)}{places.places.length > 3 && ` and ${places.places.length - 3} more`}
         </p>
       )}
+      {freshAt === "steps" && line}
       {pieces.map((piece, i) => piece[0]!.kind === "person" ? <Between key={piece[0]!.n} entry={piece[0]!} />
         : <Stretch key={piece[0]!.n} thread={thread} entries={piece} under={under} live={live && i === pieces.length - 1} secs={pieces.length === 1 ? secs : null} />)}
       {helpers.length > 0 && <div className="tm-code-helpers">{helpers.map((e) => <HelperCard key={e.n} entry={e} />)}</div>}
+      {freshAt === "answer" && line}
       {answer.map((e) => <NextMarkdown key={e.n} text={e.text ?? ""} />)}
       {live && !answer.length && thread.state === "working" && !steps.some((e) => e.kind === "tool" && e.ok === undefined) && <p className="tm-code-wait"><i /><i /><i /><span className="sr-only">Working</span></p>}
       {live && person && thread.state === "working" && <LiveFoot since={person.at} />}
@@ -342,4 +348,4 @@ export const TurnView = memo(function TurnView({ thread, turn, last, does }: { t
       {notes.map((e) => e.kind === "split" ? <SplitFrom key={e.n} entry={e} /> : e.kind === "shipped" ? <Shipped key={e.n} entry={e} /> : e.kind === "moved" ? <p key={e.n} className="tm-code-mark"><GitBranch size={12} aria-hidden /> From here on it works on <code className="tm-mono">{e.branch}</code>, in a folder of its own.</p> : e.kind === "nothing" ? <p key={e.n} className="tm-code-mark">{e.text}</p> : <p key={e.n} className="tm-code-mark">The conversation is shorter now. The agent keeps a summary of what was said.</p>)}
     </article>
   );
-}, (a, b) => a.turn === b.turn && a.last === b.last && a.does === b.does && a.thread.engine === b.thread.engine && a.thread.id === b.thread.id && (!a.last || (a.thread.state === b.thread.state && a.thread.later === b.thread.later)));
+}, (a, b) => a.turn === b.turn && a.last === b.last && a.does === b.does && a.fresh === b.fresh && a.thread.engine === b.thread.engine && a.thread.id === b.thread.id && (!a.last || (a.thread.state === b.thread.state && a.thread.later === b.thread.later)));

@@ -60,6 +60,8 @@ export interface CodeThread {
   cuts?: [number, number][];
   /** When it goes on by itself after a limit, in seconds since 1970. */
   later?: number;
+  /** The first sentence of its last answer. */
+  last?: string;
   /** Out of the way until then, in seconds since 1970. */
   sleeps?: number;
   /** While the engine is there. */

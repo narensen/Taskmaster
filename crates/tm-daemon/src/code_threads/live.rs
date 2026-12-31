@@ -359,7 +359,7 @@ impl Threads {
         let now = rfc3339_now();
         let title: String = format!("{} (2)", old.title.trim_end_matches(" (2)")).chars().take(120).collect();
         let thread = Thread {
-            id: new.clone(), title, session, sleeps: None, turns: turn, state: State::Idle, queue: Vec::new(), pinned: false, done: false, unread: false,
+            id: new.clone(), title, session, sleeps: None, last: None, turns: turn, state: State::Idle, queue: Vec::new(), pinned: false, done: false, unread: false,
             parent: None, taken: 0, waits: Vec::new(), context: None, later: None, pr_mark: None, made: now.clone(), changed: now, rev: 0,
             cuts: old.cuts.iter().copied().filter(|c| c.1 <= turn).collect(), ..old.clone()
         };

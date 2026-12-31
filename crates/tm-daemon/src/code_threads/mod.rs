@@ -109,6 +109,9 @@ pub struct Thread {
     /// Out of the way until then, in seconds since 1970. A question or a failure brings it back at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleeps: Option<u64>,
+    /// The first sentence of the last answer, for the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
     /// The project as the person knows it.
     pub project: PathBuf,
     /// Where the agent works: the project, or a folder with a branch of its own.
@@ -720,7 +723,7 @@ impl Threads {
         };
         let now = rfc3339_now();
         let thread = Thread {
-            id: id.clone(), title, named: false, sleeps: None, project, cwd, branch, base,
+            id: id.clone(), title, named: false, sleeps: None, last: None, project, cwd, branch, base,
             engine: tm_harness::canonical_name(&new.engine).to_string(), model: new.model, effort: new.effort, mode: new.mode,
             state: State::Idle, turns: 0, queue: Vec::new(), session: None, pinned: false, done: false, unread: false,
             added: 0, removed: 0, tokens: 0, pr, pr_mark: None, made: now.clone(), changed: now, theirs: Vec::new(), parent: new.parent, taken: 0, waits: Vec::new(), context: None, cuts: Vec::new(), later: None, pull_watch: pull::PullWatch::default(), began: None, rev: 0,

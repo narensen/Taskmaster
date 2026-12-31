@@ -29,6 +29,7 @@ import { RunMenu } from "./RunMenu";
 import { useRuns } from "./runs";
 import { PathMenu, placeIn } from "./PathMenu";
 import { Quote } from "./Quote";
+import { keepRead, readUpTo } from "./readUpTo";
 import { snooze, snoozeItems } from "./snooze";
 import { shortCount, type Turn } from "./threadLog";
 import { inOrder, putAway, ThreadList } from "./ThreadList";
@@ -39,6 +40,9 @@ const Term = lazy(() => import("./Term").then((m) => ({ default: m.Term })));
 const FilePicker = lazy(() => import("../ui/FilePicker").then((m) => ({ default: m.FilePicker })));
 const NO_TURNS: Turn[] = [];
 const pathOf = (id: string) => `/code/${encodeURIComponent(id)}`;
+
+/** Whether this is the turn that entry `n` came into. */
+const holds = (t: Turn, n: number) => t.entries[0]!.n <= n && t.entries.at(-1)!.n >= n;
 
 /** Where the reader was in each thread, and how much of it was there. */
 const places = new Map<string, { turn: string; off: number }>();
@@ -245,18 +249,50 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
   }, [id]);
   // Back in a thread, one is where one was reading. New answers begin at the end.
   const was = useRef<string | null>(null);
+  /** The first entry that came while nobody looked. The line above it stays until the thread is left. */
+  const [fresh, setFresh] = useState<{ id: string; n: number } | null>(null);
+  const loaded = useRef(-1);
+  // Opening it makes it read, often before its words are here.
+  const news = useRef({ id: "", unread: false });
+  if (news.current.id !== id) news.current = { id, unread: thread.unread };
+  if (mine?.ready) loaded.current = total.current - 1;
+  useEffect(() => {
+    const keep = () => { if (was.current === id) keepRead(id, loaded.current); };
+    // With the window out of sight the line of news is let go, so what comes then was not read.
+    const hide = () => document.hidden && keep();
+    window.addEventListener("pagehide", keep);
+    document.addEventListener("visibilitychange", hide);
+    return () => { keep(); window.removeEventListener("pagehide", keep); document.removeEventListener("visibilitychange", hide); loaded.current = -1; };
+  }, [id]);
   useLayoutEffect(() => {
     if (!mine?.ready || was.current === id) return;
     was.current = id;
+    const read = news.current.unread ? readUpTo(id) : null;
+    const next = read === null ? null : { id, n: read + 1 };
+    setFresh(next && next.n < total.current ? next : null);
     const place = places.get(id);
     const box = scroller.current;
-    const turn = place && !thread.unread && column.current?.querySelector<HTMLElement>(`[data-turn="${place.turn}"]`);
+    const turn = place && !news.current.unread && column.current?.querySelector<HTMLElement>(`[data-turn="${place.turn}"]`);
     if (!box || !turn) return;
     follow.current?.release();
     const there = () => { box.scrollTop += turn.getBoundingClientRect().top - box.getBoundingClientRect().top + place.off; };
     there();
     requestAnimationFrame(there);
-  }, [id, mine?.ready, thread.unread]);
+  }, [id, mine?.ready]);
+  // A long answer that came meanwhile is read from its beginning. A short one fits, and then the end is the place.
+  useLayoutEffect(() => {
+    const box = scroller.current;
+    const line = fresh?.id === id && column.current?.querySelector<HTMLElement>("[data-fresh]");
+    if (!box || !line) return;
+    const there = () => {
+      const top = line.getBoundingClientRect().top;
+      if (column.current!.getBoundingClientRect().bottom - top < box.clientHeight) return;
+      follow.current?.release();
+      box.scrollTop += top - box.getBoundingClientRect().top - 12;
+    };
+    there();
+    requestAnimationFrame(there);
+  }, [fresh, id]);
   // One look at the turns per pause in scrolling, only while the reader is away from the end.
   const noted = useRef(0);
   const note = () => {
@@ -439,6 +475,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
   const helpers = useMemo(() => all.filter((t) => t.parent === id), [all, id]);
   const working = helpers.filter(atWork).length;
   const parent = thread.parent ? all.find((t) => t.id === thread.parent) : undefined;
+  const heard = turns.findLast((t) => t.entries.some((e) => e.kind === "person" && e.engine) && !cutOf(t.turn))?.entries.findLast((e) => e.kind === "person" && e.engine)?.engine;
   const unqueue = (i: number) => void code.unqueue(id, i).then((said) => writer.current?.add(said.text, said.files), (e) => complain(e, "It was already sent."));
   return (
     <>
@@ -465,7 +502,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
         <div className="tm-code-scroll" ref={scroller} onScroll={note} tabIndex={-1} data-testid="code-scroll">
           <div className="tm-code-column" ref={column} onClickCapture={openFile} role="log" aria-label="Conversation" aria-busy={!mine?.ready}>
             {mine && mine.from > 0 && <button type="button" className="tm-btn-subtle tm-code-older" disabled={older} onClick={more}>{older ? "Reading…" : "Show earlier messages"}</button>}
-            {rows.map((r, i) => r.cut ? <Cut key={r.turns[0]!.turn} thread={thread} turns={r.turns} does={does} last={i === rows.length - 1} /> : <TurnView key={r.turns[0]!.turn} thread={thread} turn={r.turns[0]!} last={i === rows.length - 1} does={does} />)}
+            {rows.map((r, i) => r.cut ? <Cut key={r.turns[0]!.turn} thread={thread} turns={r.turns} does={does} last={i === rows.length - 1} /> : <TurnView key={r.turns[0]!.turn} thread={thread} turn={r.turns[0]!} last={i === rows.length - 1} does={does} fresh={fresh?.id === id && holds(r.turns[0]!, fresh.n) ? fresh.n : undefined} />)}
           </div>
         </div>
         <Quote column={column} onQuote={(words) => writer.current?.quote(words)} />
@@ -477,6 +514,7 @@ function ThreadRoom({ thread, composerRef }: { thread: CodeThread; composerRef: 
           {helpers.flatMap((h) => (h.asks ?? []).map((ask) => <AskCard key={ask.id} thread={h.id} ask={ask} who={`The helper “${h.title}”`} />))}
           {!busy && thread.state === "idle" && working > 0 && <p className="tm-code-behind" role="status">{working === 1 ? "A helper is" : `${working} helpers are`} still at work. It goes on when they report.</p>}
           {[thread, ...helpers].flatMap((t) => (t.admin ?? []).map((ask) => <AdminCard key={`${ask.id}/${ask.tries_left}`} ask={ask} />))}
+          {!busy && heard && heard !== thread.engine && <p className="tm-code-behind" role="status" data-testid="code-newcomer">{providerName(thread.engine)} begins anew with your next message. It is told what was said here, and sees the files as they are.</p>}
           {thread.behind && <p className="tm-code-behind" role="status" data-testid="code-behind">Waits until “{thread.behind}” is done, because both work in {fileName(thread.cwd)}. A thread on a branch of its own does not have to wait.</p>}
           <Compose ref={writer} draftKey={id} root={thread.cwd} project={thread.project} engines={engines} setting={thread} onSetting={(next) => void change(next)} busy={busy} asking={asks.length + (thread.admin?.length ?? 0) > 0}
             steers={steers} compacts={compacts && !busy ? compact : undefined} meter={<Memory thread={thread} can={Boolean(compacts) && !busy} onCompact={compact} />}

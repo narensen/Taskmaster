@@ -353,7 +353,7 @@ button.tm-select.tm-code-pick:hover { background: var(--surface-hover); }
 .tm-code-side-head h3 { margin: 0; font-family: var(--font-display); font-size: 16px; font-weight: 620; }
 .tm-code-side-bar { display: flex; align-items: center; justify-content: space-between; padding: 0 18px 8px 8px; }
 .tm-code-side-bar .tm-pick { width: auto; }
-.tm-code-changes { flex: 1; min-height: 0; overflow-y: auto; }
+.tm-code-changes { position: relative; flex: 1; min-height: 0; overflow-y: auto; }
 .tm-code-change { border-top: 1px solid var(--rule); }
 .tm-code-change-head { width: 100%; display: flex; align-items: center; gap: 7px; min-height: 36px; padding: 5px 18px 5px 12px; border: 0; background: var(--bg); text-align: left; cursor: pointer; }
 .tm-code-change-head:hover { background: var(--surface-subtle); }
@@ -635,3 +635,15 @@ button.tm-code-check-name { cursor: pointer; }
   .tm-code-said-do { flex-direction: column; }
   .tm-code-said { max-width: calc(100% - 34px); }
 }
+
+.tm-code-fresh { display: flex; align-items: center; gap: 10px; margin: 4px 0 12px; font-size: var(--text-xs); font-weight: 600; color: var(--bot-accent-ink); }
+.tm-code-fresh::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, color-mix(in srgb, var(--bot-accent) 60%, transparent), transparent); }
+.tm-code-compose[data-over] .tm-composer-box { border-color: var(--bot-accent-ink); background: color-mix(in srgb, var(--bot-accent) 9%, var(--room-surface)); }
+.tm-code-peek { position: fixed; z-index: 40; width: 300px; padding: 12px 14px; border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--lift), 0 0 0 1px var(--rule); font-size: var(--text-xs); color: var(--ink-secondary); pointer-events: none; animation: tm-peek 140ms var(--ease-out); }
+.tm-code-peek > b { display: block; font-size: var(--text-sm); font-weight: 600; line-height: 1.35; color: var(--ink); overflow-wrap: anywhere; }
+.tm-code-peek > p { margin: 5px 0 0; line-height: 1.45; overflow-wrap: anywhere; }
+.tm-code-peek dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; margin: 10px 0 0; }
+.tm-code-peek dt { color: var(--muted); }
+.tm-code-peek dd { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+@keyframes tm-peek { from { opacity: 0; transform: translateX(-4px); } }
+@media (prefers-reduced-motion: reduce) { .tm-code-peek { animation: none; } }

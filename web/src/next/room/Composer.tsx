@@ -5,6 +5,7 @@ import type { VoiceController, VoicePhase } from "../../voice";
 import { still } from "../motion/move";
 import { store, useStore } from "../store/clientStore";
 import { filesAreHere } from "../ui/filesHere";
+import { useDropped } from "../ui/useDropped";
 import { FileCards, MAX_FILE_BYTES, useFiles } from "./Files";
 
 const FilePicker = lazy(() => import("../ui/FilePicker").then((m) => ({ default: m.FilePicker })));
@@ -160,7 +161,6 @@ export const Composer = memo(function Composer({
   const [draft, setDraft] = useState(() => readSavedDraft(botId));
   const [sending, setSending] = useState(false);
   const { files, addFiles, addPicked, retryFile, dropFile, landed, settle } = useFiles();
-  const [over, setOver] = useState(false);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
   const [interim, setInterim] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
@@ -318,6 +318,7 @@ export const Composer = memo(function Composer({
   const onAfk = useCallback(() => void store.setAfk(botId, !afk), [botId, afk]);
 
   const isRunning = Boolean(runningSessionId);
+  const over = useDropped({ files: addFiles, paths: (all) => addPicked(all.map((path) => ({ name: path.split(/[\\/]/).pop() || path, path, size: 0 }) as BrowseEntry)) }, isRunning);
   const canSend = !sending && draft.trim().length > 0;
 
   return (
@@ -326,18 +327,6 @@ export const Composer = memo(function Composer({
       className="tm-composer"
       data-over={over || undefined}
       onSubmit={onFormSubmit}
-      onDragOver={(e) => {
-        if (isRunning || !e.dataTransfer.types.includes("Files")) return;
-        e.preventDefault();
-        setOver(true);
-      }}
-      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false); }}
-      onDrop={(e) => {
-        setOver(false);
-        if (isRunning || !e.dataTransfer.files.length) return;
-        e.preventDefault();
-        addFiles(e.dataTransfer.files);
-      }}
       data-testid="room-composer"
     >
       <FileCards files={files} onRetry={retryFile} onDrop={dropFile} waiting={sending} />

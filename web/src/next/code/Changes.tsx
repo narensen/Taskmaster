@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Circle, CircleCheck, Columns2, ExternalLink, ListTree, SlidersHorizontal } from "lucide-react";
 import { formatPosted } from "../store/humanize";
 import { Select, type Choice } from "../ui/Select";
@@ -44,6 +44,10 @@ export function Changes({ thread, want, onOpen, onAsk, onPull }: { thread: CodeT
   const [commits, setCommits] = useState<CommitLine[]>([]);
   const [nudge, setNudge] = useState(0);
   const box = useRef<HTMLDivElement>(null);
+  /** The file at the top edge, to stay there when files above it change. */
+  const hold = useRef<{ path: string; off: number } | null>(null);
+  /** Which files opened by themselves is decided once for each, or a new one above would fold the one being read. */
+  const byItself = useRef(new Map<string, boolean>());
   const id = thread.id;
   const busy = thread.state === "working" || thread.state === "asking";
   const at = toValue(scope);
@@ -62,6 +66,7 @@ export function Changes({ thread, want, onOpen, onAsk, onPull }: { thread: CodeT
     const read = () => code.diff(id, toScope(at), { space: look.space }).then((d) => {
       if (!live) return;
       setError(null);
+      hold.current = topOf(box.current);
       setDiff((was) => (was && d.mark && was.mark === d.mark ? was : d));
     }, (e) => live && setError(says(e, "The changes could not be read.")));
     void read();
@@ -72,7 +77,15 @@ export function Changes({ thread, want, onOpen, onAsk, onPull }: { thread: CodeT
     window.addEventListener("focus", back);
     return () => { live = false; window.clearInterval(timer); window.removeEventListener("focus", back); };
   }, [id, at, settled, busy, look.space, nudge]);
-  useEffect(() => { setFlip({}); setDiff(null); }, [id, at]);
+  useEffect(() => { setFlip({}); setDiff(null); hold.current = null; byItself.current.clear(); }, [id, at]);
+  useLayoutEffect(() => {
+    const was = hold.current;
+    hold.current = null;
+    if (!was) return;
+    const el = box.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(was.path)}"]`);
+    const by = el ? el.offsetTop - box.current!.scrollTop - was.off : 0;
+    if (by) box.current!.scrollTop += by;
+  }, [diff]);
   useEffect(() => {
     if (busy) return;
     let live = true;
@@ -102,7 +115,13 @@ export function Changes({ thread, want, onOpen, onAsk, onPull }: { thread: CodeT
   const seen = useSeen(id);
   const isSeen = (p: string) => seen[p] !== undefined && seen[p] === marks.get(p);
   const path = want.path;
-  const isOpen = (f: Touched, i: number) => flip[f.path] ?? (f.path === path || (!path && !isSeen(f.path) && i < OPEN && f.added + f.removed < LONG));
+  const isOpen = (f: Touched, i: number) => {
+    if (flip[f.path] !== undefined) return flip[f.path]!;
+    if (path) return f.path === path;
+    let yes = byItself.current.get(f.path);
+    if (yes === undefined) byItself.current.set(f.path, yes = !isSeen(f.path) && i < OPEN && f.added + f.removed < LONG);
+    return yes;
+  };
   const jump = useCallback((p: string) => {
     const el = box.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(p)}"]`);
     el?.scrollIntoView({ block: "start" });
@@ -201,6 +220,12 @@ export function Changes({ thread, want, onOpen, onAsk, onPull }: { thread: CodeT
   );
 }
 const NO_FILES: Touched[] = [];
+/** One look at the files, each time the changes are read. */
+function topOf(box: HTMLElement | null) {
+  if (!box || box.scrollTop < 4) return null;
+  const el = [...box.querySelectorAll<HTMLElement>(":scope > [data-path]")].find((s) => s.offsetTop + s.offsetHeight > box.scrollTop);
+  return el ? { path: el.dataset.path!, off: el.offsetTop - box.scrollTop } : null;
+}
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 /** One file. What did not fit in the whole patch, and more lines around a change, are asked for by themselves. */

@@ -304,6 +304,7 @@ impl Threads {
             end["mark"] = json!({ "engine": session.engine, "session": session.id, "at": at });
         }
         let mut used = 0;
+        let mut last = None;
         let state = match over {
             None => {
                 end["text"] = json!("Stopped.");
@@ -311,6 +312,7 @@ impl Threads {
             }
             Some(Over { result: Ok(summary), said }) => {
                 used = summary.usage.total();
+                last = Some(crate::notify::first_sentence(&crate::redact::redact(&said), 160)).filter(|s| !s.is_empty());
                 end["tokens"] = json!({ "input": summary.usage.input, "output": summary.usage.output, "cached": summary.usage.cache_read });
                 // Code about rate limits, or a word on a login page, is an answer like any other.
                 let worked = open.log().entries.iter().rev().take_while(|e| e["turn"] == turn).any(|e| e["kind"] == "tool");
@@ -343,6 +345,7 @@ impl Threads {
         open.edit(|t| {
             t.state = state;
             t.tokens += used;
+            t.last = last.or(t.last.take());
             (t.added, t.removed) = total;
             t.unread = !asked && open.frames.receiver_count() == 0;
             t.changed = rfc3339_now();

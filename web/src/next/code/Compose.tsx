@@ -1,10 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { ArrowUp, Command as CommandMark, FileCode2, FileText, GitBranch, GitPullRequestArrow, Folder, Paperclip, Sparkle, Square, X } from "lucide-react";
 import type { Provider } from "../../api";
-import { providerName } from "../../providers/logos";
+import { ProviderLogo, providerName } from "../../providers/logos";
 import { go } from "../store/router";
 import { Select, type Choice as Option } from "../ui/Select";
 import { filesAreHere } from "../ui/filesHere";
+import { useDropped } from "../ui/useDropped";
 import { code, takesEffort, type Command, type Mode, type OpenPull, type Place, type Said } from "./codeApi";
 import { MOD } from "../../desktop";
 import { codeStore, useCode } from "./codeStore";
@@ -227,6 +228,20 @@ export function Compose({ draftKey, root, project, engines, looking, setting, on
     requestAnimationFrame(() => { const el = inputRef.current; el?.focus(); el?.setSelectionRange(el.value.length, el.value.length); });
   };
 
+  // `@` and an engine's name: a helper on that engine gets the work.
+  const callable = useMemo(() => (at && at.q.length > 0 ? engines.filter((e) => [e.id, providerName(e.id, e.name)].some((n) => n.toLowerCase().startsWith(at.q.toLowerCase()))).slice(0, 3) : []), [at, engines]);
+  const callEngine = (id: string) => {
+    if (!at) return;
+    const el = inputRef.current;
+    const put = `a helper on ${providerName(id)} `;
+    setText(text.slice(0, at.from) + put + text.slice(el?.selectionStart ?? text.length));
+    setAt(null);
+    const end = at.from + put.length;
+    requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(end, end); });
+  };
+  const mentions = found.length + callable.length;
+  const pickMention = (i: number) => (i < found.length ? mention(found[i]!) : callEngine(callable[i - found.length]!.id));
+
   const mention = (hit: Place) => {
     if (!at) return;
     const el = inputRef.current;
@@ -268,6 +283,16 @@ export function Compose({ draftKey, root, project, engines, looking, setting, on
       read(file).then((data) => code.attach(file.name, data)).then((path) => put({ path }), () => put({ bad: "Did not arrive" }));
     }
   };
+
+  // What lies in the project is named by its path there. Everything else goes along as a file.
+  const over = useDropped({
+    files: take,
+    paths: (all) => {
+      const inside = (p: string) => Boolean(root) && p.startsWith(`${root}/`);
+      const near = all.filter((p) => inside(p) && !isPicture(p)).map((p) => p.slice(root!.length + 1));
+      add(near.length ? `${near.join(" ")} ` : "", all.filter((p) => !inside(p) || isPicture(p)));
+    },
+  });
 
   const waits = files.some((f) => !f.path && !f.bad);
   // A new thread starts once. In one that exists, the next message may follow while the last is still on its way.
@@ -336,10 +361,10 @@ export function Compose({ draftKey, root, project, engines, looking, setting, on
       if (e.key === "Tab" || (e.key === "Enter" && listed[active]!.name !== cmd.q)) { e.preventDefault(); return run(listed[active]!); }
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return setCmd(null); }
     }
-    if (at && found.length) {
+    if (at && mentions) {
       const to = { ArrowDown: active + 1, ArrowUp: active - 1 }[e.key];
-      if (to !== undefined) { e.preventDefault(); return setActive((to + found.length) % found.length); }
-      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return mention(found[active]!); }
+      if (to !== undefined) { e.preventDefault(); return setActive((to + mentions) % mentions); }
+      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); return pickMention(Math.min(active, mentions - 1)); }
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return setAt(null); }
     }
     if (hash && named.length) {
@@ -389,19 +414,24 @@ export function Compose({ draftKey, root, project, engines, looking, setting, on
   };
 
   return (
-    <form className="tm-code-compose" onSubmit={(e) => { e.preventDefault(); void send(busy && steers); }}
-      onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); }}
-      onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); take(e.dataTransfer.files); } }}
+    <form className="tm-code-compose" onSubmit={(e) => { e.preventDefault(); void send(busy && steers); }} data-over={over || undefined}
       data-testid="code-composer">
       {above}
       <div className="tm-composer-box">
-        {at && found.length > 0 && (
-          <div className="tm-code-mention" role="listbox" aria-label="Files and names" id="code-mention">
+        {at && mentions > 0 && (
+          <div className="tm-code-mention" role="listbox" aria-label="Files, names and engines" id="code-mention">
             {found.map((hit, i) => (
               <div key={hit.path} id={`code-mention-${i}`} role="option" aria-selected={i === active} className={i === active ? "is-active" : ""} onPointerMove={() => i !== active && setActive(i)} onPointerDown={(e) => { e.preventDefault(); mention(hit); }}>
                 {hit.names.length ? <FileCode2 size={14} aria-hidden /> : <FileText size={14} aria-hidden />}
                 <span>{fileName(hit.path)}</span>
                 <small className="tm-mono">{hit.names.length ? hit.names.slice(0, 2).map(([name]) => name).join(", ") : hit.path.split("/").slice(0, -1).join("/")}</small>
+              </div>
+            ))}
+            {callable.map((e, k) => [e, k + found.length] as const).map(([e, i]) => (
+              <div key={e.id} id={`code-mention-${i}`} role="option" aria-selected={i === active} className={i === active ? "is-active" : ""} onPointerMove={() => i !== active && setActive(i)} onPointerDown={(ev) => { ev.preventDefault(); callEngine(e.id); }}>
+                <ProviderLogo id={e.id} size={14} />
+                <span>{providerName(e.id, e.name)}</span>
+                <small>As a helper</small>
               </div>
             ))}
           </div>
@@ -441,7 +471,7 @@ export function Compose({ draftKey, root, project, engines, looking, setting, on
           </div>
         )}
         <div className="tm-composer-grow" data-replicated-value={text.endsWith("\n") ? `${text} ` : text}>
-          <textarea ref={inputRef} rows={1} value={text} placeholder={placeholder} aria-label={placeholder} aria-controls={cmd && listed.length ? "code-commands" : at && found.length ? "code-mention" : hash && named.length ? "code-pulls" : undefined} aria-activedescendant={cmd && listed.length ? `code-command-${active}` : at && found.length ? `code-mention-${active}` : hash && named.length ? `code-pull-${active}` : undefined}
+          <textarea ref={inputRef} rows={1} value={text} placeholder={placeholder} aria-label={placeholder} aria-controls={cmd && listed.length ? "code-commands" : at && mentions ? "code-mention" : hash && named.length ? "code-pulls" : undefined} aria-activedescendant={cmd && listed.length ? `code-command-${active}` : at && mentions ? `code-mention-${active}` : hash && named.length ? `code-pull-${active}` : undefined}
             onChange={(e) => { setText(e.target.value); setAt(mentionAt(e.target.value, e.target.selectionStart)); setCmd(commandAt(e.target.value, e.target.selectionStart)); setHash(pullAt(e.target.value, e.target.selectionStart)); }}
             onSelect={(e) => { if (cmd) setCmd(commandAt(e.currentTarget.value, e.currentTarget.selectionStart)); if (at) setAt(mentionAt(e.currentTarget.value, e.currentTarget.selectionStart)); if (hash) setHash(pullAt(e.currentTarget.value, e.currentTarget.selectionStart)); }}
             onBlur={() => { setAt(null); setCmd(null); setHash(null); }} onKeyDown={keys}

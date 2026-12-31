@@ -244,7 +244,7 @@ impl Harness for AcpHarness {
             Ok(result) => result,
             Err(_) => Err(anyhow!("{} timed out after {timeout:?}", self.id)),
         };
-        self.finish(session, proc, result, keep).await
+        self.finish(session, proc, task, result, keep).await
     }
 }
 
@@ -272,11 +272,12 @@ impl AcpHarness {
         };
         let mut session = self.session(&task, io, gate, events);
         let timeout = task.timeout;
+        let saved_task = task.clone();
         let result = match tokio::time::timeout(timeout, session.drive(task, resume)).await {
             Ok(result) => result,
             Err(_) => Err(anyhow!("{} timed out after {timeout:?}", self.id)),
         };
-        self.finish(session, proc, result, keep).await
+        self.finish(session, proc, saved_task, result, keep).await
     }
 
     fn session(&self, task: &WorkerTask, io: crate::child::AgentIo, gate: Arc<dyn PermissionGate>, events: mpsc::Sender<HarnessEvent>) -> Session {
@@ -313,6 +314,7 @@ impl AcpHarness {
         &self,
         mut session: Session,
         proc: crate::child::AgentProc,
+        task: WorkerTask,
         result: anyhow::Result<RunSummary>,
         keep: bool,
     ) -> (anyhow::Result<RunSummary>, Option<Box<dyn crate::Session>>) {
@@ -322,7 +324,7 @@ impl AcpHarness {
             session.events = closed_sender();
             // Between turns it is not handed off to a next daemon.
             session.io.set_in_turn(false);
-            let kept = Kept { session, proc: Some(proc), harness: self.id };
+            let kept = Kept { session, proc: Some(proc), harness: self.clone(), task };
             return (result, Some(Box::new(kept)));
         }
         // The turn is over, finished or not: send graceful ACP `session/cancel` before killing.
@@ -343,26 +345,95 @@ fn closed_sender() -> mpsc::Sender<HarnessEvent> {
 struct Kept {
     session: Session,
     proc: Option<crate::child::AgentProc>,
-    harness: &'static str,
+    harness: AcpHarness,
+    task: WorkerTask,
+}
+
+impl Kept {
+    fn is_dead(&mut self) -> bool {
+        self.proc.as_mut().is_some_and(crate::child::AgentProc::is_dead) || self.session.io.is_dead()
+    }
+
+    /// Replace a warm process that died while idle by restarting the engine and loading its
+    /// session via `session/load`. If loading fails before anything is sent, returns
+    /// [`crate::WarmSessionDead`] so the caller can safely start fresh.
+    async fn recover_and_prompt(
+        &mut self,
+        text: String,
+        events: mpsc::Sender<HarnessEvent>,
+        timeout: Duration,
+    ) -> anyhow::Result<RunSummary> {
+        if let Some(proc) = self.proc.take() {
+            proc.release().await;
+        }
+        let Some(session_id) = self.session.id.clone() else {
+            return Err(crate::WarmSessionDead { reason: "no session id to reload".into() }.into());
+        };
+        let mut command = self.harness.command(&self.task).map_err(|e| crate::WarmSessionDead {
+            reason: format!("{e:#}"),
+        })?;
+        let (proc, io) = crate::child::start(&mut command, true, self.task.hold.as_ref())
+            .await
+            .map_err(|e| crate::WarmSessionDead { reason: format!("{e}") })?;
+        let mut fresh = self.harness.session(&self.task, io, Arc::clone(&self.session.gate), events);
+        let load_res = tokio::time::timeout(timeout, fresh.load_session(&self.task, session_id)).await;
+        match load_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                drop(fresh);
+                proc.release().await;
+                return Err(crate::WarmSessionDead { reason: format!("{err:#}") }.into());
+            }
+            Err(_) => {
+                fresh.cancel().await;
+                drop(fresh);
+                proc.release().await;
+                return Err(crate::WarmSessionDead {
+                    reason: format!("{} timed out reloading session", self.harness.id),
+                }
+                .into());
+            }
+        }
+        fresh.io.set_in_turn(true);
+        let turn = fresh.prompt(text);
+        let result = match tokio::time::timeout(timeout, turn).await {
+            Ok(result) => result,
+            Err(_) => {
+                fresh.cancel().await;
+                Err(anyhow!("{} timed out after {timeout:?}", self.harness.id))
+            }
+        };
+        fresh.events = closed_sender();
+        fresh.io.set_in_turn(false);
+        self.session = fresh;
+        self.proc = Some(proc);
+        result
+    }
 }
 
 #[async_trait]
 impl crate::Session for Kept {
     async fn follow_up(&mut self, text: String, events: mpsc::Sender<HarnessEvent>, timeout: Duration) -> anyhow::Result<RunSummary> {
-        self.session.events = events;
+        if self.is_dead() {
+            return self.recover_and_prompt(text, events, timeout).await;
+        }
+        self.session.events = events.clone();
         self.session.denied = 0;
         self.session.io.set_in_turn(true);
-        let turn = self.session.prompt(text);
+        let turn = self.session.prompt(text.clone());
         let result = match tokio::time::timeout(timeout, turn).await {
             Ok(result) => result,
             Err(_) => {
                 self.session.cancel().await;
-                Err(anyhow!("{} timed out after {timeout:?}", self.harness))
+                Err(anyhow!("{} timed out after {timeout:?}", self.harness.id))
             }
         };
         // Let go of this turn's channel, so the caller's reader finishes.
         self.session.events = closed_sender();
         self.session.io.set_in_turn(false);
+        if result.as_ref().err().is_some_and(|e| e.downcast_ref::<crate::WarmSessionDead>().is_some()) {
+            return self.recover_and_prompt(text, events, timeout).await;
+        }
         result
     }
 
@@ -603,19 +674,7 @@ impl Drop for Session {
 }
 
 impl Session {
-    async fn drive(&mut self, task: WorkerTask, resume: Option<(String, String)>) -> anyhow::Result<RunSummary> {
-        let can_write = self.client_caps.fs && !self.read_only && !self.code_mode;
-        let can_term = self.client_caps.terminal && !self.read_only && !self.code_mode;
-        let init = json!({
-            "protocolVersion": 1,
-            "clientCapabilities": {
-                "fs": { "readTextFile": self.client_caps.fs, "writeTextFile": can_write },
-                "terminal": can_term
-            },
-            "clientInfo": { "name": "taskmaster", "version": env!("CARGO_PKG_VERSION") },
-        });
-        self.call("initialize", init).await?;
-
+    fn mcp_servers(task: &WorkerTask) -> Vec<Value> {
         let mut mcp_servers: Vec<Value> = task
             .dictionary
             .iter()
@@ -642,86 +701,60 @@ impl Session {
                 "env": env,
             }));
         }
+        mcp_servers
+    }
 
+    async fn initialize(&mut self) -> anyhow::Result<()> {
+        let can_write = self.client_caps.fs && !self.read_only && !self.code_mode;
+        let can_term = self.client_caps.terminal && !self.read_only && !self.code_mode;
+        let init = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": self.client_caps.fs, "writeTextFile": can_write },
+                "terminal": can_term
+            },
+            "clientInfo": { "name": "taskmaster", "version": env!("CARGO_PKG_VERSION") },
+        });
+        self.call("initialize", init).await?;
+        Ok(())
+    }
+
+    async fn load_session(&mut self, task: &WorkerTask, session_id: String) -> anyhow::Result<()> {
+        self.initialize().await?;
+        let mcp_servers = Self::mcp_servers(task);
+        let load = json!({ "sessionId": session_id, "cwd": task.cwd, "mcpServers": mcp_servers });
+        // The agent replays the old conversation while it loads. That is not this turn's reply.
+        self.loading = true;
+        let loaded = self.call("session/load", load).await;
+        self.loading = false;
+        let loaded = loaded?;
+        let selected_model = self.apply_model_and_effort(&loaded, &session_id, task).await?;
+        self.model_used = selected_model.clone();
+        let _ = self.events.send(HarnessEvent::SessionStarted { session_id: session_id.clone() }).await;
+        if let Some(used) = selected_model {
+            let _ = self
+                .events
+                .send(HarnessEvent::ModelSelected { requested: task.model.clone(), used })
+                .await;
+        }
+        self.id = Some(session_id);
+        Ok(())
+    }
+
+    async fn drive(&mut self, task: WorkerTask, resume: Option<(String, String)>) -> anyhow::Result<RunSummary> {
         if let Some((session_id, prompt)) = resume {
-            let load = json!({ "sessionId": session_id, "cwd": task.cwd, "mcpServers": mcp_servers });
-            // The agent replays the old conversation while it loads. That is not this turn's reply.
-            self.loading = true;
-            let loaded = self.call("session/load", load).await;
-            self.loading = false;
-            let loaded = loaded?;
-            let used = loaded["models"]["currentModelId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| task.model.clone());
-            self.model_used = used.clone();
-            let _ = self.events.send(HarnessEvent::SessionStarted { session_id: session_id.clone() }).await;
-            if let Some(used) = used {
-                let _ = self
-                    .events
-                    .send(HarnessEvent::ModelSelected { requested: task.model.clone(), used })
-                    .await;
-            }
-            self.id = Some(session_id);
+            self.load_session(&task, session_id).await?;
             return self.prompt(prompt).await;
         }
 
+        self.initialize().await?;
+        let mcp_servers = Self::mcp_servers(&task);
         let new = json!({ "cwd": task.cwd, "mcpServers": mcp_servers });
         let session = self.call("session/new", new).await?;
         let session_id =
             session["sessionId"].as_str().context("session/new returned no sessionId")?.to_string();
 
-        let avail = available_models(&session);
-        let mut selected_model = session["models"]["currentModelId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if let Some(requested_model) = &task.model {
-            let effective = if self.harness_id == "antigravity" {
-                resolve_antigravity_model(requested_model, task.effort.as_deref(), &avail)
-            } else {
-                requested_model.clone()
-            };
-            match self.select_model(&session, &session_id, &effective).await {
-                Ok(()) => {
-                    selected_model = Some(effective);
-                }
-                Err(err) => {
-                    if effective != *requested_model {
-                        // The effort-mapped variant was rejected by the live server: fall back cleanly
-                        // to the caller's explicit model so `--worker-model` never breaks.
-                        self.select_model(&session, &session_id, requested_model)
-                            .await
-                            .with_context(|| format!("could not select model `{requested_model}` (after effort variant `{effective}` failed: {err})"))?;
-                        selected_model = Some(requested_model.clone());
-                    } else {
-                        return Err(err).with_context(|| format!("could not select model `{requested_model}`"));
-                    }
-                }
-            }
-        }
-        if let Some(effort) = task.effort.as_deref() {
-            if let Some((config_id, values)) = effort_option(&session) {
-                let norm = effort.trim().to_ascii_lowercase();
-                if values.is_empty() || values.iter().any(|v| v.eq_ignore_ascii_case(&norm)) {
-                    let _ = self
-                        .call(
-                            "session/set_config_option",
-                            json!({ "sessionId": session_id, "configId": config_id, "value": norm }),
-                        )
-                        .await;
-                }
-            } else if task.model.is_none()
-                && self.harness_id == "antigravity"
-                && let Some(current) = session["models"]["currentModelId"].as_str()
-            {
-                let effective = resolve_antigravity_model(current, Some(effort), &avail);
-                if effective != current && self.select_model(&session, &session_id, &effective).await.is_ok() {
-                    selected_model = Some(effective);
-                }
-            }
-        }
+        let selected_model = self.apply_model_and_effort(&session, &session_id, &task).await?;
         self.model_used = selected_model.clone();
 
         let _ = self.events.send(HarnessEvent::SessionStarted { session_id: session_id.clone() }).await;
@@ -737,6 +770,70 @@ impl Session {
             None => "run_code".to_string(),
         };
         self.prompt(task.framed_brief_for(&run_code_tool)).await
+    }
+
+    async fn apply_model_and_effort(
+        &mut self,
+        session: &Value,
+        session_id: &str,
+        task: &WorkerTask,
+    ) -> anyhow::Result<Option<String>> {
+        let avail = available_models(session);
+        let current_model = session["models"]["currentModelId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut selected_model = current_model.clone();
+        if let Some(requested_model) = &task.model {
+            let effective = if self.harness_id == "antigravity" {
+                resolve_antigravity_model(requested_model, task.effort.as_deref(), &avail)
+            } else {
+                requested_model.clone()
+            };
+            if current_model.as_deref() != Some(effective.as_str()) {
+                match self.select_model(session, session_id, &effective).await {
+                    Ok(()) => {
+                        selected_model = Some(effective);
+                    }
+                    Err(err) => {
+                        if effective != *requested_model {
+                            // The effort-mapped variant was rejected by the live server: fall back cleanly
+                            // to the caller's explicit model so `--worker-model` never breaks.
+                            self.select_model(session, session_id, requested_model)
+                                .await
+                                .with_context(|| format!("could not select model `{requested_model}` (after effort variant `{effective}` failed: {err})"))?;
+                            selected_model = Some(requested_model.clone());
+                        } else {
+                            return Err(err).with_context(|| format!("could not select model `{requested_model}`"));
+                        }
+                    }
+                }
+            } else {
+                selected_model = Some(effective);
+            }
+        }
+        if let Some(effort) = task.effort.as_deref() {
+            if let Some((config_id, values)) = effort_option(session) {
+                let norm = effort.trim().to_ascii_lowercase();
+                if values.is_empty() || values.iter().any(|v| v.eq_ignore_ascii_case(&norm)) {
+                    let _ = self
+                        .call(
+                            "session/set_config_option",
+                            json!({ "sessionId": session_id, "configId": config_id, "value": norm }),
+                        )
+                        .await;
+                }
+            } else if task.model.is_none()
+                && self.harness_id == "antigravity"
+                && let Some(current) = session["models"]["currentModelId"].as_str()
+            {
+                let effective = resolve_antigravity_model(current, Some(effort), &avail);
+                if effective != current && self.select_model(session, session_id, &effective).await.is_ok() {
+                    selected_model = Some(effective);
+                }
+            }
+        }
+        Ok(selected_model)
     }
 
     async fn select_model(&mut self, session: &Value, session_id: &str, model: &str) -> anyhow::Result<()> {
@@ -853,8 +950,21 @@ impl Session {
     async fn call(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
-            .await?;
+        if let Err(err) = self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await {
+            if method == "session/prompt"
+                && err.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::NotConnected
+                    )
+                })
+            {
+                return Err(crate::WarmSessionDead { reason: format!("{err}") }.into());
+            }
+            return Err(self.io.with_stderr(format!("failed sending `{method}`: {err}")).await);
+        }
         self.wait(id, method).await
     }
 
@@ -869,7 +979,9 @@ impl Session {
                 },
                 None => next.await,
             };
-            let line = line?.ok_or_else(|| anyhow!("agent closed its output during `{method}`"))?;
+            let Some(line) = line? else {
+                return Err(self.io.with_stderr(format!("agent closed its output during `{method}`")).await);
+            };
             trace("<", &line);
             let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
             if msg.get("method").is_some() {
@@ -1214,7 +1326,7 @@ impl Session {
             Ok(pair) => pair,
             Err(e) => return self.send_rpc_error(id, -32000, &format!("spawn failed: {e}")).await,
         };
-        let pgid = guard.0;
+        let pgid = guard.pgid();
         std::mem::forget(guard);
         let limit = params["outputByteLimit"].as_u64().unwrap_or(128 * 1024).clamp(1024, 1024 * 1024) as usize;
         let state = Arc::new(StdMutex::new(AcpTerminalBuffer {
@@ -3095,6 +3207,201 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
         assert!(decisions.contains(&("fs/write_text_file".into(), false)));
         assert!(decisions.contains(&("terminal/create".into(), true)));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_load_applies_changed_model_and_effort() {
+        let dir = std::env::temp_dir().join(format!("tm-acp-load-opts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpc_log = dir.join("rpc.log");
+        let script = format!(
+            r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"models":{{"currentModelId":"old-model","availableModels":[{{"modelId":"old-model"}},{{"modelId":"new-model"}}]}},"configOptions":[{{"id":"effort","category":"thought_level","currentValue":"low","options":[{{"value":"low"}},{{"value":"high"}}]}}]}}}}'
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
+      echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"stopReason":"end_turn"}}}}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            log = rpc_log.display()
+        );
+        let harness = AcpHarness {
+            id: "grok-build",
+            binary: "sh".into(),
+            args: vec!["-c".into(), script],
+            ..AcpHarness::fake()
+        };
+        let task = WorkerTask {
+            brief: "follow up".into(),
+            cwd: dir.clone(),
+            model: Some("new-model".into()),
+            effort: Some("high".into()),
+            timeout: std::time::Duration::from_secs(10),
+            ..WorkerTask::default()
+        };
+        let gate: Arc<dyn PermissionGate> = Arc::new(crate::gate::WorktreeGate::new(dir.clone(), vec![]));
+        let (tx, mut rx) = mpsc::channel(32);
+        let (res, kept) = harness.resume_kept("sess-1", "follow up".into(), task, gate, tx).await;
+        assert!(res.unwrap().ok);
+        if let Some(s) = kept {
+            s.close().await;
+        }
+        let log = std::fs::read_to_string(&rpc_log).unwrap();
+        assert!(log.contains("\"method\":\"session/set_model\""), "expected set_model after session/load:\n{log}");
+        assert!(log.contains("\"modelId\":\"new-model\""), "expected new-model in set_model:\n{log}");
+        assert!(log.contains("\"method\":\"session/set_config_option\""), "expected set_config_option for effort:\n{log}");
+        assert!(log.contains("\"value\":\"high\""), "expected high effort:\n{log}");
+        let mut selected = None;
+        while let Some(ev) = rx.recv().await {
+            if let HarnessEvent::ModelSelected { used, .. } = ev {
+                selected = Some(used);
+            }
+        }
+        assert_eq!(selected.as_deref(), Some("new-model"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dead_warm_session_recovers_via_session_load_without_losing_message() {
+        let dir = std::env::temp_dir().join(format!("tm-acp-dead-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prompts = dir.join("prompts.log");
+        let script = format!(
+            r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"sessionId":"sess-warm"}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" >> '{prompts}'
+      echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"reply-ok"}}}}}}}}'
+      echo '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"stopReason":"end_turn"}}}}'
+      # Exit immediately after finishing the turn so the warm process dies while idle.
+      exit 0
+      ;;
+  esac
+done
+"#,
+            prompts = prompts.display()
+        );
+        let harness = AcpHarness {
+            id: "grok-build",
+            binary: "sh".into(),
+            args: vec!["-c".into(), script],
+            ..AcpHarness::fake()
+        };
+        let task = WorkerTask {
+            brief: "turn 1".into(),
+            cwd: dir.clone(),
+            timeout: std::time::Duration::from_secs(10),
+            ..WorkerTask::default()
+        };
+        let gate: Arc<dyn PermissionGate> = Arc::new(crate::gate::WorktreeGate::new(dir.clone(), vec![]));
+        let (tx, _rx) = mpsc::channel(32);
+        let (res, kept) = harness.run_kept(task, gate, tx).await;
+        assert!(res.unwrap().ok);
+        let mut session = kept.expect("kept session");
+        // Give the fake engine a moment to finish exiting while idle.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let res2 = session
+            .follow_up("turn 2".into(), tx2, std::time::Duration::from_secs(10))
+            .await;
+        let summary2 = res2.expect("dead warm session should recover via session/load");
+        assert!(summary2.ok);
+        let mut text = String::new();
+        while let Some(ev) = rx2.recv().await {
+            if let HarnessEvent::Text { text: t } = ev {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "reply-ok");
+        let count = std::fs::read_to_string(&prompts).unwrap().lines().count();
+        assert_eq!(count, 2, "expected exactly 2 prompts (no lost or doubled message)");
+        session.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dead_warm_session_returns_warm_session_dead_when_load_fails() {
+        let dir = std::env::temp_dir().join(format!("tm-acp-dead-warm-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{}}'
+      ;;
+    *'"method":"session/new"'*)
+      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"sess-gone"}}'
+      ;;
+    *'"method":"session/load"'*)
+      echo '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32001,"message":"session not found"}}'
+      exit 1
+      ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}'
+      exit 0
+      ;;
+  esac
+done
+"#;
+        let harness = AcpHarness {
+            id: "grok-build",
+            binary: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            ..AcpHarness::fake()
+        };
+        let task = WorkerTask {
+            brief: "turn 1".into(),
+            cwd: dir.clone(),
+            timeout: std::time::Duration::from_secs(10),
+            ..WorkerTask::default()
+        };
+        let gate: Arc<dyn PermissionGate> = Arc::new(crate::gate::WorktreeGate::new(dir.clone(), vec![]));
+        let (tx, _rx) = mpsc::channel(32);
+        let (res, kept) = harness.run_kept(task, gate, tx).await;
+        assert!(res.unwrap().ok);
+        let mut session = kept.expect("kept session");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let (tx2, _rx2) = mpsc::channel(32);
+        let err = session
+            .follow_up("turn 2".into(), tx2, std::time::Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::WarmSessionDead>().is_some(),
+            "expected WarmSessionDead when reload fails, got: {err:#}"
+        );
+        session.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

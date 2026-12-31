@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -67,7 +67,14 @@ impl ClaudeCode {
             args.push("--no-session-persistence".into());
         }
         let full_access = !task.read_only && task.permission_mode == Some(crate::PermissionMode::FullAccess);
-        let shell = ((self.sandbox.is_some() && task.shell.is_some()) || full_access) && !task.read_only;
+        // One-way stream cannot pause to ask; when a mode requires approval for commands,
+        // refuse Bash rather than allowing it silently. Runs (Auto/None) and bots (read_only) are unaffected.
+        let commands_need_ask = matches!(
+            task.permission_mode,
+            Some(crate::PermissionMode::Supervised | crate::PermissionMode::AutoEdits)
+        );
+        let shell = ((self.sandbox.is_some() && task.shell.is_some() && (!commands_need_ask || self.can_ask())) || full_access)
+            && !task.read_only;
         let mut denied: Vec<&str> = if task.read_only {
             // With no edit tools and nobody to approve a prompt, the session can only read.
             vec!["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"]
@@ -248,7 +255,7 @@ impl Stream {
                 return Ok((summary, self.session_id.clone(), self.model_used.clone()));
             }
         }
-        bail!("claude exited without a result event")
+        Err(io.with_stderr("claude exited without a result event").await)
     }
 
     /// Take in one line, sending its events when there is somewhere to send them (a replay of
@@ -707,6 +714,40 @@ mod tests {
         let reader = with(FullAccess, true);
         assert_eq!(after(&reader, "--permission-mode"), ["default"]);
         assert!(after(&reader, "--disallowedTools").contains(&"Bash"));
+    }
+
+    #[test]
+    fn asking_modes_refuse_bash_when_claude_cannot_ask() {
+        use crate::PermissionMode::*;
+        let harness = sandboxed();
+        assert!(!harness.can_ask());
+        for mode in [Supervised, AutoEdits] {
+            let mut t = task(false, true, false);
+            t.permission_mode = Some(mode);
+            let args = harness.args(&t);
+            assert!(
+                after(&args, "--disallowedTools").contains(&"Bash"),
+                "mode {mode:?} must refuse Bash when adapter cannot ask: {args:?}"
+            );
+            assert!(
+                !after(&args, "--allowedTools").contains(&"Bash"),
+                "mode {mode:?} must not allow Bash silently: {args:?}"
+            );
+        }
+        // Runs (Auto / None) and FullAccess keep sandboxed Bash working.
+        for mode in [None, Some(Auto), Some(FullAccess)] {
+            let mut t = task(false, true, false);
+            t.permission_mode = mode;
+            let args = harness.args(&t);
+            assert!(
+                after(&args, "--allowedTools").contains(&"Bash"),
+                "mode {mode:?} should still allow Bash: {args:?}"
+            );
+            assert!(
+                !after(&args, "--disallowedTools").contains(&"Bash"),
+                "mode {mode:?} should not disallow Bash: {args:?}"
+            );
+        }
     }
 
     #[test]

@@ -323,9 +323,16 @@ mod unix {
             })
         }
 
+        /// Fetch the bounded stderr tail of a held agent.
+        pub async fn stderr(&self, key: &str) -> io::Result<String> {
+            let reply = self.call(json!({ "op": "stderr", "key": key }), false).await?;
+            Ok(reply["stderr"].as_str().unwrap_or_default().to_string())
+        }
+
         /// Start `cmd` in the holder under `key`, with this daemon's environment as the command
         /// would have had it. The connection that comes back owns the agent.
         pub async fn spawn(&self, key: &str, cmd: &tokio::process::Command, stdin: bool, meta: Value) -> io::Result<HeldIo> {
+            let env_secrets = Arc::new(crate::child::collect_env_secrets(Some(cmd)));
             let std = cmd.as_std();
             let mut env: HashMap<String, String> = std::env::vars_os()
                 .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
@@ -370,6 +377,8 @@ mod unix {
                 pending: VecDeque::new(),
                 tracked,
                 exit: None,
+                stderr: None,
+                env_secrets,
             })
         }
 
@@ -405,6 +414,8 @@ mod unix {
                 pending,
                 tracked,
                 exit: None,
+                stderr: None,
+                env_secrets: Arc::new(crate::child::collect_env_secrets(None)),
             };
             Ok((io, history))
         }
@@ -454,6 +465,8 @@ mod unix {
         pending: VecDeque<String>,
         tracked: Arc<Tracked>,
         exit: Option<Option<i32>>,
+        stderr: Option<String>,
+        env_secrets: Arc<Vec<String>>,
     }
 
     impl HeldIo {
@@ -467,6 +480,21 @@ mod unix {
 
         pub fn holder(&self) -> &Holder {
             &self.holder
+        }
+
+        /// True if the held agent is known to have exited.
+        pub fn is_dead(&self) -> bool {
+            if self.exit.is_some() {
+                return true;
+            }
+            if self.pid > 1 {
+                // SAFETY: signal 0 only probes existence.
+                let rc = unsafe { libc::kill(self.pid as libc::pid_t, 0) };
+                if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    return true;
+                }
+            }
+            false
         }
 
         /// Whether the agent is inside a turn: only then is it kept through a hand-off.
@@ -501,6 +529,9 @@ mod unix {
                 }
                 if frame.get("exit").is_some() {
                     self.exit = Some(frame["exit"].as_i64().map(|c| c as i32));
+                    if let Some(err) = frame["stderr"].as_str().filter(|s| !s.is_empty()) {
+                        self.stderr = Some(err.to_string());
+                    }
                     return Ok(None);
                 }
                 if read == 0 {
@@ -518,6 +549,18 @@ mod unix {
             self.writer.write_all(frame.as_bytes()).await?;
             self.writer.flush().await
         }
+
+        /// Redacted last lines of the held agent's stderr, if any were written.
+        pub async fn stderr_tail(&self) -> Option<String> {
+            if let Some(raw) = &self.stderr {
+                return crate::child::format_stderr_tail(raw, &self.env_secrets);
+            }
+            let raw = tokio::time::timeout(Duration::from_millis(250), self.holder.stderr(&self.key))
+                .await
+                .ok()?
+                .ok()?;
+            crate::child::format_stderr_tail(&raw, &self.env_secrets)
+        }
     }
 
     impl Drop for HeldIo {
@@ -531,6 +574,7 @@ mod unix {
     /// One agent the holder runs.
     struct Agent {
         pid: u32,
+        start_time: Option<u64>,
         meta: Value,
         log: Vec<Logged>,
         bytes: usize,
@@ -543,6 +587,7 @@ mod unix {
         keep_until: Option<Instant>,
         /// Set once it has exited, with its code when it had one.
         exit: Option<Option<i32>>,
+        stderr: crate::child::StderrTail,
         killed: bool,
     }
 
@@ -684,12 +729,13 @@ mod unix {
         }
     }
 
-    fn kill_now(agent: &Arc<Mutex<Agent>>) {
+    fn kill_now(agent: &Arc<Mutex<Agent>>) -> Vec<(u32, u64)> {
         let mut agent = agent.lock().unwrap();
         if agent.exit.is_none() && !agent.killed {
             agent.killed = true;
-            crate::kill_group(agent.pid);
+            return crate::kill_tree(agent.pid, agent.start_time);
         }
+        Vec::new()
     }
 
     async fn write_line(write: &mut OwnedWriteHalf, value: Value) {
@@ -755,6 +801,16 @@ mod unix {
                 };
                 write_line(&mut write, json!({ "ok": true, "freed": { "processes": freed.processes, "lingering": freed.lingering } })).await;
             }
+            Some("stderr") => {
+                let stderr = shared
+                    .agents
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map(|agent| agent.lock().unwrap().stderr.snapshot())
+                    .unwrap_or_default();
+                write_line(&mut write, json!({ "ok": true, "stderr": stderr })).await;
+            }
             Some("spawn") => match spawn_agent(shared, &key, &request) {
                 Ok(agent) => own(shared, agent, false, reader, write).await,
                 Err(err) => write_line(&mut write, json!({ "ok": false, "error": format!("could not start the agent: {err}") })).await,
@@ -792,15 +848,18 @@ mod unix {
         let stdin = request["stdin"] == true;
         cmd.stdin(if stdin { std::process::Stdio::piped() } else { std::process::Stdio::null() })
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .process_group(0)
             .kill_on_drop(false);
         let mut child = cmd.spawn()?;
         let pid = child.id().unwrap_or(0);
+        let start_time = crate::proc_start_time(pid);
         let stdout = child.stdout.take().ok_or_else(|| bad("no output"))?;
+        let stderr_pipe = child.stderr.take();
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         let agent = Arc::new(Mutex::new(Agent {
             pid,
+            start_time,
             meta: request["meta"].clone(),
             log: Vec::new(),
             bytes: 0,
@@ -812,6 +871,7 @@ mod unix {
             // Until its connection takes it over, a moment later, the sweeper leaves it alone.
             keep_until: Some(Instant::now() + Duration::from_secs(10)),
             exit: None,
+            stderr: crate::child::StderrTail::default(),
             killed: false,
         }));
         if let Some(mut pipe) = child.stdin.take() {
@@ -825,6 +885,24 @@ mod unix {
             });
         }
         let eof = Arc::new(tokio::sync::Notify::new());
+        let stderr_eof = Arc::new(tokio::sync::Notify::new());
+        if let Some(mut err_pipe) = stderr_pipe {
+            let err_agent = agent.clone();
+            let err_done = stderr_eof.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match err_pipe.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => err_agent.lock().unwrap().stderr.push(&chunk[..n]),
+                    }
+                }
+                err_done.notify_one();
+            });
+        } else {
+            stderr_eof.notify_one();
+        }
         let output = agent.clone();
         let at_eof = eof.clone();
         tokio::spawn(async move {
@@ -852,10 +930,16 @@ mod unix {
             let status = child.wait().await;
             // A grandchild may hold the output open: give its last lines a moment, not forever.
             let _ = tokio::time::timeout(Duration::from_secs(1), eof.notified()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), stderr_eof.notified()).await;
             let code = status.ok().and_then(|s| s.code());
             let mut agent = exited.lock().unwrap();
             agent.exit = Some(code);
-            agent.send(json!({ "exit": code }));
+            let stderr = agent.stderr.snapshot();
+            if stderr.is_empty() {
+                agent.send(json!({ "exit": code }));
+            } else {
+                agent.send(json!({ "exit": code, "stderr": stderr }));
+            }
             // The owner's writer ends with its sender, and the client sees the end.
             agent.owner = agent.owner.take().map(|(id, _)| (id, mpsc::unbounded_channel().0));
         });
@@ -891,7 +975,12 @@ mod unix {
             a.keep_until = None;
             a.owner = Some((conn, tx));
             if let Some(code) = a.exit {
-                a.send(json!({ "exit": code }));
+                let stderr = a.stderr.snapshot();
+                if stderr.is_empty() {
+                    a.send(json!({ "exit": code }));
+                } else {
+                    a.send(json!({ "exit": code, "stderr": stderr }));
+                }
             }
         }
         let writer = tokio::spawn(async move {
@@ -939,11 +1028,11 @@ mod unix {
         writer.abort();
     }
 
-    /// Kill an agent's whole group, wait for it, and count what is left of the group.
+    /// Kill an agent's whole tree, wait for it, and count what is left.
     async fn kill_and_reap(agent: &Arc<Mutex<Agent>>) -> crate::Freed {
         let pid = agent.lock().unwrap().pid;
-        let processes = crate::group_members(pid);
-        kill_now(agent);
+        let targets = kill_now(agent);
+        let processes = targets.len().max(crate::group_members(pid));
         for _ in 0..40 {
             if agent.lock().unwrap().exit.is_some() {
                 break;
@@ -952,12 +1041,13 @@ mod unix {
         }
         let mut lingering = 0usize;
         for attempt in 0..20 {
-            if !crate::group_alive(pid) {
+            let alive_targets = crate::count_alive_targets(&targets);
+            if !crate::group_alive(pid) && alive_targets == 0 {
                 lingering = 0;
                 break;
             }
             if attempt == 19 {
-                lingering = crate::group_members(pid);
+                lingering = crate::group_members(pid).max(alive_targets);
             } else {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

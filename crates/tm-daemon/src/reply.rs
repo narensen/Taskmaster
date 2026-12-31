@@ -1404,7 +1404,44 @@ pub fn limit_from_error(err: &anyhow::Error) -> Option<ProviderLimit> {
             raw: q.raw.clone(),
         });
     }
-    limit_of(&format!("{err:#}"))
+    let text = format!("{err:#}");
+    if let Some(hit) = limit_of(&text) {
+        return Some(hit);
+    }
+    // An error with an attached stderr tail can have a trailing help or exit line after
+    // the real auth/limit line, so check each non-empty line of the error text.
+    let raw = text.trim();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lower = line.to_ascii_lowercase();
+        let kind = if balance_failure(&lower) {
+            Some(LimitKind::Balance)
+        } else if auth_failure(&lower) {
+            Some(LimitKind::Auth)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let mut cut = raw.chars().take(2000).collect::<String>();
+            if raw.chars().count() > 2000 {
+                cut.push('…');
+            }
+            let reset = tm_harness::extract_reset_time(line);
+            let retry_after_secs = reset
+                .as_deref()
+                .and_then(tm_harness::parse_retry_after_secs)
+                .or_else(|| tm_harness::parse_retry_after_secs(line));
+            return Some(ProviderLimit { kind, reset, retry_after_secs, raw: cut });
+        }
+        if let Some(hit) = tm_harness::detect_quota_or_rate_limit(line) {
+            return Some(ProviderLimit {
+                kind: if hit.is_rate_limit { LimitKind::RateLimit } else { LimitKind::Quota },
+                reset: hit.reset,
+                retry_after_secs: hit.retry_after_secs,
+                raw: hit.raw,
+            });
+        }
+    }
+    None
 }
 
 /// A quota, rate-limit, or auth failure in a harness reply. A plan, a review, or an
@@ -1460,13 +1497,83 @@ pub fn limit_of(text: &str) -> Option<ProviderLimit> {
     })
 }
 
-/// The same for the reply of a turn that ended well. "You're not signed in yet: Google needs your
-/// password" is the bot talking about a website. An engine that is itself signed out, or out of
-/// credit, says so in a line or two and has done nothing before it.
+/// The same for the reply of a turn that ended well. An ordinary coding answer that talks
+/// about rate limits, quotas, or sign-in (especially after real work, with code blocks, or
+/// across multiple lines) is not a provider limit.
 pub fn limit_of_answer(text: &str, worked: bool) -> Option<ProviderLimit> {
-    let hit = limit_of(text)?;
-    let own_words = worked || text.lines().filter(|l| !l.trim().is_empty()).count() > 2;
-    (!own_words || !matches!(hit.kind, LimitKind::Auth | LimitKind::Balance)).then_some(hit)
+    let raw = text.trim();
+    let hit = limit_of(raw)?;
+    let non_empty_lines = raw.lines().filter(|l| !l.trim().is_empty()).count();
+    let has_code_block = raw.contains("```");
+    if matches!(hit.kind, LimitKind::Auth | LimitKind::Balance) {
+        let own_words = worked || non_empty_lines > 2 || has_code_block;
+        return (!own_words).then_some(hit);
+    }
+    let tail = raw.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(raw);
+    if has_code_block || non_empty_lines > 2 || raw.chars().count() > 320 {
+        // Multi-line, long, or code-bearing answers only count as a limit when the provider
+        // appended its own unmistakable limit banner as the final line (e.g. Antigravity's ⚠ notice).
+        return (is_provider_limit_banner(tail) && tm_harness::detect_quota_or_rate_limit(tail).is_some())
+            .then_some(hit);
+    }
+    let looks_like_provider_notice = hit.reset.is_some()
+        || hit.retry_after_secs.is_some()
+        || raw.lines().any(is_provider_limit_banner);
+    looks_like_provider_notice.then_some(hit)
+}
+
+/// True when `line` is phrased as a provider-emitted quota/rate-limit banner rather than
+/// agent prose talking about rate limits or quotas.
+fn is_provider_limit_banner(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('⚠') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "agy_error:",
+        "error:",
+        "api error",
+        "http 429",
+        "status 429",
+        "status: 429",
+        "429 ",
+        "resource_exhausted",
+        "you've hit your",
+        "you have hit your",
+        "claude is at its usage limit",
+        "individual quota reached",
+        "quota reached",
+        "quota exceeded",
+        "quota exhausted",
+        "rate limit exceeded",
+        "rate limit reached",
+        "too many requests",
+        "credit balance is too low",
+        "out of credits",
+        "usage limit",
+        "spend limit",
+        "insufficient_quota",
+        "rate_limit",
+    ];
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    const UNMISTAKABLE: &[&str] = &[
+        "individual quota reached",
+        "you've hit your usage",
+        "you have hit your usage",
+        "agy_error:",
+        "resource_exhausted",
+        "insufficient_quota",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "credit balance is too low",
+    ];
+    UNMISTAKABLE.iter().any(|p| lower.contains(p))
 }
 
 fn has_answer_json(text: &str) -> bool {
@@ -1487,24 +1594,43 @@ fn has_answer_json(text: &str) -> bool {
 fn auth_failure(text: &str) -> bool {
     const PHRASES: &[&str] = &[
         "please run /login",
+        "run /login",
         "please log in",
         "not logged in",
         "not signed in",
         "sign in to",
         "sign in again",
         "auth login",
+        "codex login",
+        "grok login",
         "failed to authenticate",
         "authentication required",
+        "authentication failed",
+        "authenticationerror",
+        "ai.error.authentication",
+        "unauthenticated",
         "login reached its time limit",
         "session expired",
         "auth expired",
         "authentication expired",
         "oauth token expired",
         "token has expired",
+        "token has been expired or revoked",
+        "token expired",
+        "credentials expired",
+        "login expired",
+        "access token could not be refreshed",
+        "refresh_token_reused",
+        "invalid_grant",
         "invalid api key",
         "invalid_api_key",
+        "api key is missing",
+        "missing api key",
         "authentication_error",
         "401 unauthorized",
+        "status 401",
+        "status: 401",
+        "http 401",
     ];
     PHRASES.iter().any(|phrase| text.contains(phrase))
 }
@@ -1884,5 +2010,118 @@ Ready to start once you approve!
 
         let auth = limit_of("401 unauthorized: API key missing").unwrap();
         assert_eq!(auth.disposition(0, 120), LimitDisposition::FatalAuth { kind: LimitKind::Auth });
+    }
+
+    #[test]
+    fn recognizes_signed_out_and_expired_login_for_all_engines() {
+        let cases = [
+            // Claude (stdout result + stderr with trailing line)
+            ("claude", "Not logged in · Please run /login"),
+            (
+                "claude",
+                "claude exited without a result event\nFailed to authenticate: this login reached its time limit and cannot be renewed.\nSee `claude --help`.",
+            ),
+            // Codex (empty-HOME stderr + expired token)
+            (
+                "codex",
+                "codex exited without completing its turn\nWARNING: proceeding...\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.",
+            ),
+            (
+                "codex",
+                "codex: Your access token could not be refreshed. Run `codex login`.",
+            ),
+            // Antigravity (ACP -32000 + OAuth UNAUTHENTICATED/invalid_grant with trailing line)
+            (
+                "agy",
+                r#"`session/new` failed: {"code":-32000,"message":"Authentication required"}"#,
+            ),
+            (
+                "agy",
+                "agent closed its output during `initialize`\nUNAUTHENTICATED: invalid_grant: Token has been expired or revoked.\nprocess exited with status 1",
+            ),
+            // Grok (ACP -32000 + binary auth strings)
+            (
+                "grok",
+                r#"`session/new` failed: {"code":-32000,"message":"Authentication required","data":"no auth method id provided"}"#,
+            ),
+            (
+                "grok",
+                "agent closed its output during `session/new`\nRun `grok login` to sign in with the required team.\nFor more info see docs.",
+            ),
+            (
+                "grok",
+                "could not renew it in the background. Run /login to sign in again.",
+            ),
+            // OpenCode (binary auth strings + stderr with trailing line)
+            (
+                "opencode",
+                "agent closed its output during `session/prompt`\nAuthentication failed. Check your credentials\nSee `opencode auth --help`.",
+            ),
+            (
+                "opencode",
+                "API key is missing. Pass it as the 'apiKey' parameter",
+            ),
+            ("opencode", "Authentication expired"),
+        ];
+        for (engine, text) in cases {
+            let err = anyhow::anyhow!("{text}");
+            let hit = limit_from_error(&err)
+                .unwrap_or_else(|| panic!("expected LimitKind::Auth for {engine}: {text:?}"));
+            assert_eq!(hit.kind, LimitKind::Auth, "wrong kind for {engine}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn coding_answers_mentioning_rate_limit_or_quota_are_not_limits() {
+        let not_limits = [
+            // Short summary after real work
+            ("I added rate limit middleware in src/http.rs.", true),
+            ("Fixed the quota exceeded error handler and ran cargo test.", true),
+            ("Done. The API now returns HTTP 429 when the rate limit is hit.", true),
+            // Plain prose explaining a concept
+            ("A rate limit caps how many requests a client can send in a window.", false),
+            // Code block with limit words on first and last lines
+            (
+                "Here is the rate limit middleware:\n```rust\nfn check_rate_limit() -> u16 { 429 }\n```\nThe quota exceeded branch is covered by unit tests.",
+                true,
+            ),
+            (
+                "Here is the rate limit middleware:\n```rust\nfn check_rate_limit() -> u16 { 429 }\n```\nThe quota exceeded branch is covered by unit tests.",
+                false,
+            ),
+            // Long multi-line coding answer mentioning rate limit on first line and quota on last line
+            (
+                "Added rate limit handling across the API client.\n\n1. Added retry backoff.\n2. Updated docs.\n\nAll tests pass, including the quota exceeded case.",
+                true,
+            ),
+            (
+                "Added rate limit handling across the API client.\n\n1. Added retry backoff.\n2. Updated docs.\n\nAll tests pass, including the quota exceeded case.",
+                false,
+            ),
+        ];
+        for (text, worked) in not_limits {
+            assert!(
+                limit_of_answer(text, worked).is_none(),
+                "coding answer (worked={worked}) falsely flagged as limit: {text:?}"
+            );
+        }
+
+        // Real provider limits still surface.
+        assert_eq!(
+            limit_of_answer("You've hit your usage limit. Resets 6:30 PM.", true).unwrap().kind,
+            LimitKind::Quota
+        );
+        assert_eq!(
+            limit_of_answer("Rate limit exceeded. Try again in 30s.", true).unwrap().kind,
+            LimitKind::RateLimit
+        );
+        let agy = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 135h35m54s.";
+        assert_eq!(limit_of_answer(agy, true).unwrap().kind, LimitKind::Quota);
+        let appended = format!("Updated `src/api.rs` with tests.\n\n```rust\nfn f() {{}}\n```\n\n{agy}");
+        assert_eq!(limit_of_answer(&appended, true).unwrap().kind, LimitKind::Quota);
+        assert_eq!(
+            limit_of_answer("Not logged in. Please run /login", false).unwrap().kind,
+            LimitKind::Auth
+        );
     }
 }

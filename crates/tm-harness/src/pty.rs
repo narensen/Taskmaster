@@ -230,7 +230,7 @@ where
     // The parent's copies of the terminal's far end close here, so a read sees the end
     // once the program exits.
     drop(cmd);
-    let guard = GroupGuard(child.id().unwrap_or(0));
+    let guard = GroupGuard::new(child.id().unwrap_or(0));
     let reader = File::from(master.try_clone()?);
     let writer = PtyWriter { file: Arc::new(Mutex::new(File::from(master))) };
     let (tx, output) = mpsc::channel(256);

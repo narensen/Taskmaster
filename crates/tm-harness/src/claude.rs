@@ -658,7 +658,8 @@ mod tests {
             shell: shell.then(crate::ShellScope::default),
             permission_mode: None,
             native_search: false,
-            hold: None, output_schema: None, user_mcp_servers: Vec::new()
+            hold: None, output_schema: None, user_mcp_servers: Vec::new(),
+            live: None,
         }
     }
 

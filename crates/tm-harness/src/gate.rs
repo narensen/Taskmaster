@@ -44,6 +44,16 @@ pub trait PermissionGate: Send + Sync {
     async fn decide_async(&self, request: &PermissionRequest) -> Decision {
         self.decide(request)
     }
+
+    /// The same with the person's reason for a no, which a live engine passes on to the agent.
+    async fn answer(&self, request: &PermissionRequest) -> (Decision, Option<String>) {
+        (self.decide_async(request).await, None)
+    }
+
+    /// The agent asks the person something. `None` when nobody is there to answer: the agent then goes on without.
+    async fn question(&self, _questions: &[crate::live::Question]) -> Option<Vec<crate::live::Said>> {
+        None
+    }
 }
 
 /// Confines a worker to its worktree: file access inside `root` only, a shell only when the

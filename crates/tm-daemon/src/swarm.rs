@@ -355,6 +355,7 @@ impl SwarmTools {
             hold: None,
             output_schema: None,
             user_mcp_servers: Vec::new(),
+            live: None,
         };
         let dict_prefixes = vec![
             "dictionary__".into(),
@@ -721,6 +722,7 @@ impl SwarmTools {
                 hold: None,
                 output_schema: None,
                 user_mcp_servers: Vec::new(),
+                live: None,
             };
             let wf_prefixes = vec![
                 "dictionary__".into(),

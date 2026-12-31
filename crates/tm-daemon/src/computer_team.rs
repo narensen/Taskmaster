@@ -5283,6 +5283,7 @@ impl ComputerTeamManager {
                     hold: None,
                     output_schema: None,
                     user_mcp_servers: Vec::new(),
+                    live: None,
                 };
                 // read_only closes the provider's own shell and edits. With Computer off, as after a
                 // fresh install, the bot still has its terminal, and must not be told it can only read.
@@ -6247,6 +6248,7 @@ impl TeamTools {
             hold: None,
             output_schema: None,
             user_mcp_servers: Vec::new(),
+            live: None,
         };
         worker_task.act_as_bot();
 

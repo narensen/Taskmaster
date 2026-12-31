@@ -199,6 +199,7 @@ impl AcpPromptRunner for TaskmasterPromptRunner {
             hold: None,
             output_schema: None,
             user_mcp_servers: req.user_mcp_servers.clone(),
+            live: None,
         };
         let mut wgate = WorktreeGate::new(&req.cwd, Vec::new()).with_shell();
         if harness.has_native_search() {

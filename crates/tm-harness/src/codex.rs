@@ -639,6 +639,7 @@ mod tests {
             hold: Some(crate::hold::HoldSpec { holder: holder.clone(), key: "p/r/page:c".into(), meta: json!({}) }),
             output_schema: None,
             user_mcp_servers: Vec::new(),
+            live: None,
         };
         let gate: Arc<dyn PermissionGate> = Arc::new(crate::gate::WorktreeGate::new(&dir, vec![]));
         let (tx, mut rx) = mpsc::channel(32);
@@ -721,7 +722,8 @@ mod tests {
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None, output_schema: None, user_mcp_servers: Vec::new()
+            hold: None, output_schema: None, user_mcp_servers: Vec::new(),
+            live: None,
         };
         let stateless = harness.args_with(&task, "initial", false, None);
         assert!(stateless.contains(&"--ephemeral".to_string()));
@@ -758,7 +760,8 @@ mod tests {
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None, output_schema: None, user_mcp_servers: Vec::new()
+            hold: None, output_schema: None, user_mcp_servers: Vec::new(),
+            live: None,
         };
         let args = harness.args_with(&task, "build", false, None);
         assert!(args.windows(2).any(|w| w == ["--disable", "shell_tool"]), "{args:?}");
@@ -861,7 +864,8 @@ mod tests {
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None, output_schema: None, user_mcp_servers: Vec::new()
+            hold: None, output_schema: None, user_mcp_servers: Vec::new(),
+            live: None,
         };
         let gate: Arc<dyn PermissionGate> = Arc::new(crate::gate::WorktreeGate::new(&dir, vec![]));
         let (tx, _rx) = mpsc::channel(8);
@@ -894,7 +898,8 @@ mod tests {
                 shell: None,
                 permission_mode: None,
             native_search: false,
-                hold: None, output_schema: None, user_mcp_servers: Vec::new()
+                hold: None, output_schema: None, user_mcp_servers: Vec::new(),
+                live: None,
             };
             let args = harness.args_with(&task, "build", false, None);
             assert!(

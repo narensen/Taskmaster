@@ -258,7 +258,8 @@ async fn run_one_arm_in_dir(
         shell: None,
         permission_mode: None,
         native_search: false,
-        hold: None, output_schema: None, user_mcp_servers: Vec::new()
+        hold: None, output_schema: None, user_mcp_servers: Vec::new(),
+        live: None,
     };
 
     let (tx, mut rx) = mpsc::channel::<HarnessEvent>(1024);

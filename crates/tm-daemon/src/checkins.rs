@@ -1943,6 +1943,7 @@ pub async fn execute_follow_up_routine(
         hold: None,
         output_schema: None,
         user_mcp_servers: Vec::new(),
+        live: None,
     };
     if desktop_ok {
         worker_task.act_as_bot();

@@ -47,7 +47,8 @@ async fn main() -> anyhow::Result<()> {
         shell: None,
         permission_mode: None,
         native_search: false,
-        hold: None, output_schema: None, user_mcp_servers: Vec::new()
+        hold: None, output_schema: None, user_mcp_servers: Vec::new(),
+        live: None,
     };
 
     let (tx, mut rx) = mpsc::channel(64);
@@ -66,7 +67,11 @@ async fn main() -> anyhow::Result<()> {
                 HarnessEvent::Thought { .. }
                 | HarnessEvent::SessionStarted { .. }
                 | HarnessEvent::ModelSelected { .. }
-                | HarnessEvent::RateLimit(_) => {}
+                | HarnessEvent::RateLimit(_)
+                | HarnessEvent::Steps(_)
+                | HarnessEvent::Context(_)
+                | HarnessEvent::Compacted
+                | HarnessEvent::Inside { .. } => {}
                 HarnessEvent::ToolResult { id, text, diff } => {
                     let text: String = text.chars().take(120).collect();
                     println!("result {id} {text}");

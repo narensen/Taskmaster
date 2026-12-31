@@ -12,6 +12,7 @@ pub mod claude;
 pub mod codex;
 pub mod gate;
 pub mod hold;
+pub mod live;
 pub mod native_agent;
 pub mod openrouter;
 pub mod paths;
@@ -576,6 +577,8 @@ pub struct WorkerTask {
     pub output_schema: Option<Value>,
     /// User-configured stdio MCP servers enabled for this role.
     pub user_mcp_servers: Vec<UserMcpSpec>,
+    /// Asks for the two-way protocol of the engine, and is where its handle is found. See [`live`].
+    pub live: Option<live::Line>,
 }
 
 /// Standing instruction added when Code Mode (`run_code`) is active for a read-only agent.
@@ -1194,6 +1197,14 @@ pub enum HarnessEvent {
     ModelSelected { requested: Option<String>, used: String },
     /// Rate-limit / usage window reported by the provider CLI (O4).
     RateLimit(RateLimitReport),
+    /// The agent's own to-do list, whole, each time it changes.
+    Steps(Vec<live::Step>),
+    /// How full the context is now.
+    Context(live::ContextUse),
+    /// The engine made the conversation shorter, by itself or because it was asked.
+    Compacted,
+    /// Something a subagent of the engine did, under the tool call `under` that started it.
+    Inside { under: String, event: Box<HarnessEvent> },
 }
 
 /// Keep a tool result small enough for the transcript. The cut is marked, and nothing is added.

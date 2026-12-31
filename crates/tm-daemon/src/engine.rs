@@ -353,6 +353,7 @@ impl AgentRequest {
             hold: self.hold.clone(),
             output_schema: self.output_schema.clone(),
             user_mcp_servers: self.user_mcp_servers.clone(),
+            live: None,
         }
     }
 
@@ -11428,6 +11429,8 @@ fn collect_events_full(
                             live.usage.record_report(provider, report);
                         }
                     }
+                    // Only a live line sends these, and a run never asks for one.
+                    HarnessEvent::Steps(_) | HarnessEvent::Context(_) | HarnessEvent::Compacted | HarnessEvent::Inside { .. } => {}
                 }
             }
             if let HarnessEvent::Text { text: chunk } = event

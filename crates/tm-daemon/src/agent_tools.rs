@@ -951,6 +951,7 @@ impl AgentTools {
             hold: None,
             output_schema: None,
             user_mcp_servers: Vec::new(),
+            live: None,
         };
         if wants_computer {
             worker_task.act_as_bot();

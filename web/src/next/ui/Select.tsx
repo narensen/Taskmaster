@@ -63,22 +63,29 @@ export function Select({
     if (choice.value !== value) onChange(choice.value);
   };
 
-  useLayoutEffect(() => {
+  /** Beside its button. False when the button is out of sight. */
+  const place = useCallback(() => {
     const list = pop.current;
     const anchor = btn.current?.getBoundingClientRect();
-    if (!open || !list || !anchor) return;
-    list.showPopover?.();
+    if (!list || !anchor || anchor.bottom < 0 || anchor.top > window.innerHeight) return false;
     list.style.minWidth = `${anchor.width}px`;
     const below = window.innerHeight - anchor.bottom - GAP - EDGE;
     const above = anchor.top - GAP - EDGE;
     const up = below < Math.min(280, list.scrollHeight) && above > below;
     list.style.maxHeight = `${Math.min(360, up ? above : below)}px`;
     list.dataset.side = up ? "top" : "bottom";
-    if (up) list.style.bottom = `${window.innerHeight - anchor.top + GAP}px`;
-    else list.style.top = `${anchor.bottom + GAP}px`;
+    list.style.bottom = up ? `${window.innerHeight - anchor.top + GAP}px` : "";
+    list.style.top = up ? "" : `${anchor.bottom + GAP}px`;
     list.style.left = `${Math.max(EDGE, Math.min(anchor.left, window.innerWidth - list.offsetWidth - EDGE))}px`;
-    list.querySelector("input")?.focus();
-  }, [open]);
+    return true;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    pop.current?.showPopover?.();
+    place();
+    pop.current?.querySelector("input")?.focus();
+  }, [open, place]);
 
   useEffect(() => {
     if (!open) return;
@@ -86,18 +93,22 @@ export function Select({
       const at = e.target as Node;
       if (!pop.current?.contains(at) && !btn.current?.contains(at)) close(false);
     };
+    // The page may still be moving to bring the button into view when it is pressed. So the list goes along with it.
+    const moved = (e: Event) => {
+      if (!pop.current?.contains(e.target as Node) && !place()) close(false);
+    };
     const away = () => close(false);
     window.addEventListener("pointerdown", outside, true);
-    window.addEventListener("scroll", outside, { capture: true, passive: true });
+    window.addEventListener("scroll", moved, { capture: true, passive: true });
     window.addEventListener("resize", away);
     window.addEventListener("blur", away);
     return () => {
       window.removeEventListener("pointerdown", outside, true);
-      window.removeEventListener("scroll", outside, true);
+      window.removeEventListener("scroll", moved, true);
       window.removeEventListener("resize", away);
       window.removeEventListener("blur", away);
     };
-  }, [open, close]);
+  }, [open, close, place]);
 
   useEffect(() => {
     if (open) pop.current?.querySelector(`[data-at="${active}"]`)?.scrollIntoView({ block: "nearest" });

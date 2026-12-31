@@ -574,6 +574,7 @@ mod unix {
     /// One agent the holder runs.
     struct Agent {
         pid: u32,
+        start_time: Option<u64>,
         meta: Value,
         log: Vec<Logged>,
         bytes: usize,
@@ -728,12 +729,13 @@ mod unix {
         }
     }
 
-    fn kill_now(agent: &Arc<Mutex<Agent>>) {
+    fn kill_now(agent: &Arc<Mutex<Agent>>) -> Vec<(u32, u64)> {
         let mut agent = agent.lock().unwrap();
         if agent.exit.is_none() && !agent.killed {
             agent.killed = true;
-            crate::kill_group(agent.pid);
+            return crate::kill_tree(agent.pid, agent.start_time);
         }
+        Vec::new()
     }
 
     async fn write_line(write: &mut OwnedWriteHalf, value: Value) {
@@ -851,11 +853,13 @@ mod unix {
             .kill_on_drop(false);
         let mut child = cmd.spawn()?;
         let pid = child.id().unwrap_or(0);
+        let start_time = crate::proc_start_time(pid);
         let stdout = child.stdout.take().ok_or_else(|| bad("no output"))?;
         let stderr_pipe = child.stderr.take();
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         let agent = Arc::new(Mutex::new(Agent {
             pid,
+            start_time,
             meta: request["meta"].clone(),
             log: Vec::new(),
             bytes: 0,
@@ -1024,11 +1028,11 @@ mod unix {
         writer.abort();
     }
 
-    /// Kill an agent's whole group, wait for it, and count what is left of the group.
+    /// Kill an agent's whole tree, wait for it, and count what is left.
     async fn kill_and_reap(agent: &Arc<Mutex<Agent>>) -> crate::Freed {
         let pid = agent.lock().unwrap().pid;
-        let processes = crate::group_members(pid);
-        kill_now(agent);
+        let targets = kill_now(agent);
+        let processes = targets.len().max(crate::group_members(pid));
         for _ in 0..40 {
             if agent.lock().unwrap().exit.is_some() {
                 break;
@@ -1037,12 +1041,13 @@ mod unix {
         }
         let mut lingering = 0usize;
         for attempt in 0..20 {
-            if !crate::group_alive(pid) {
+            let alive_targets = crate::count_alive_targets(&targets);
+            if !crate::group_alive(pid) && alive_targets == 0 {
                 lingering = 0;
                 break;
             }
             if attempt == 19 {
-                lingering = crate::group_members(pid);
+                lingering = crate::group_members(pid).max(alive_targets);
             } else {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

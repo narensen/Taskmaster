@@ -1326,7 +1326,7 @@ impl Session {
             Ok(pair) => pair,
             Err(e) => return self.send_rpc_error(id, -32000, &format!("spawn failed: {e}")).await,
         };
-        let pgid = guard.0;
+        let pgid = guard.pgid();
         std::mem::forget(guard);
         let limit = params["outputByteLimit"].as_u64().unwrap_or(128 * 1024).clamp(1024, 1024 * 1024) as usize;
         let state = Arc::new(StdMutex::new(AcpTerminalBuffer {

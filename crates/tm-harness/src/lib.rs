@@ -33,13 +33,19 @@ use tokio::sync::mpsc;
 pub use gate::{Decision, PermissionGate, PermissionRequest, ToolKind, WorktreeGate, host_of};
 pub use providers::{ModelChoice, ProviderReport, provider_report, provider_reports, require_model, slow_report};
 
-/// Kills a spawned agent's whole process group when dropped, so a cancelled, timed-out or
-/// finished run leaves no grandchildren (language servers, shells, browsers) behind.
-pub struct GroupGuard(u32);
+/// Kills a spawned agent's whole process group and any Linux descendants (including
+/// `setsid` children) when dropped, so a cancelled, timed-out or finished run leaves no
+/// grandchildren (language servers, shells, browsers) behind.
+pub struct GroupGuard {
+    pgid: u32,
+    start_time: Option<u64>,
+}
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        kill_group(self.0);
+        if self.pgid > 1 {
+            kill_tree(self.pgid, self.start_time);
+        }
     }
 }
 
@@ -53,27 +59,193 @@ pub struct Freed {
 }
 
 impl GroupGuard {
-    /// Free the agent and everything it started: kill the whole group, reap the leader, and
-    /// check that no process of the group is still running.
+    pub(crate) fn new(pgid: u32) -> Self {
+        Self { pgid, start_time: proc_start_time(pgid) }
+    }
+
+    pub(crate) fn pgid(&self) -> u32 {
+        self.pgid
+    }
+
+    /// Free the agent and everything it started: walk descendants, kill the whole tree, reap
+    /// the leader, and check that no process of the tree is still running.
     pub async fn release(mut self, child: &mut tokio::process::Child) -> Freed {
-        let pgid = std::mem::take(&mut self.0);
-        let processes = group_members(pgid);
-        kill_group(pgid);
+        let pgid = std::mem::take(&mut self.pgid);
+        let start_time = self.start_time.take();
+        let targets = kill_tree(pgid, start_time);
+        let processes = targets.len().max(group_members(pgid));
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         let mut lingering = 0usize;
         for attempt in 0..20 {
-            if !group_alive(pgid) {
+            let alive_targets = count_alive_targets(&targets);
+            if !group_alive(pgid) && alive_targets == 0 {
                 lingering = 0;
                 break;
             }
             if attempt == 19 {
-                lingering = group_members(pgid);
+                lingering = group_members(pgid).max(alive_targets);
             } else {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
         Freed { processes, lingering }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProcEntry {
+    pid: u32,
+    ppid: u32,
+    pgrp: u32,
+    start_time: u64,
+    zombie: bool,
+}
+
+fn parse_proc_stat(pid: u32, stat: &str) -> Option<ProcEntry> {
+    // `pid (comm) state ppid pgrp ... starttime`; comm may hold spaces or `)`, so split after the last `)`.
+    let rest = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if fields.len() <= 19 {
+        return None;
+    }
+    Some(ProcEntry {
+        pid,
+        ppid: fields[1].parse().ok()?,
+        pgrp: fields[2].parse().ok()?,
+        start_time: fields[19].parse().ok()?,
+        zombie: fields[0] == "Z",
+    })
+}
+
+/// Process start time in Linux clock ticks from `/proc/<pid>/stat`, used to guard against PID reuse.
+pub(crate) fn proc_start_time(pid: u32) -> Option<u64> {
+    if pid <= 1 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(pid, &stat).map(|p| p.start_time)
+}
+
+fn proc_alive_with_start(pid: u32, expected_start: u64) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    parse_proc_stat(pid, &stat).is_some_and(|p| !p.zombie && p.start_time == expected_start)
+}
+
+pub(crate) fn count_alive_targets(targets: &[(u32, u64)]) -> usize {
+    targets.iter().filter(|&&(pid, start)| proc_alive_with_start(pid, start)).count()
+}
+
+/// Walk `/proc` to collect `(pid, start_time)` for all non-zombie processes in `pgid`'s
+/// process group or descended from it (including children that called `setsid`).
+/// Guards against PID reuse via `start_time` and never includes our own PID.
+fn collect_descendants(pgid: u32, root_start: Option<u64>) -> Vec<(u32, u64)> {
+    if pgid <= 1 {
+        return Vec::new();
+    }
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let self_pid = std::process::id();
+    let entries: Vec<ProcEntry> = dir
+        .flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_str()?.parse::<u32>().ok()?;
+            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+            parse_proc_stat(pid, &stat)
+        })
+        .collect();
+
+    if let Some(expected) = root_start
+        && let Some(root) = entries.iter().find(|p| p.pid == pgid)
+        && root.start_time != expected
+    {
+        // Root PID was reused by an unrelated process; refuse to touch it.
+        return Vec::new();
+    }
+
+    let mut included: std::collections::HashMap<u32, ProcEntry> = std::collections::HashMap::new();
+    for &p in &entries {
+        if p.pid <= 1 || p.pid == self_pid {
+            continue;
+        }
+        let is_root = p.pid == pgid && root_start.is_none_or(|rs| p.start_time == rs);
+        let in_group = p.pgrp == pgid && root_start.is_none_or(|rs| p.start_time >= rs);
+        if is_root || in_group {
+            included.insert(p.pid, p);
+        }
+    }
+
+    loop {
+        let mut added = false;
+        for &p in &entries {
+            if p.pid <= 1 || p.pid == self_pid || included.contains_key(&p.pid) {
+                continue;
+            }
+            // A real child cannot have started before its parent.
+            if let Some(parent) = included.get(&p.ppid)
+                && p.start_time >= parent.start_time
+            {
+                included.insert(p.pid, p);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    included
+        .into_values()
+        .filter(|p| !p.zombie)
+        .map(|p| (p.pid, p.start_time))
+        .collect()
+}
+
+/// Walk descendants before killing so `setsid` children are captured before reparenting,
+/// then SIGKILL the process group and each verified `(pid, start_time)` descendant.
+pub(crate) fn kill_tree(pgid: u32, root_start: Option<u64>) -> Vec<(u32, u64)> {
+    if pgid <= 1 {
+        return Vec::new();
+    }
+    #[cfg(unix)]
+    {
+        // Guard against root PID reuse before sending killpg.
+        if let Some(expected) = root_start
+            && let Some(actual) = proc_start_time(pgid)
+            && actual != expected
+        {
+            return Vec::new();
+        }
+        let targets = collect_descendants(pgid, root_start);
+        // SAFETY: killpg only sends SIGKILL to our verified process group.
+        unsafe {
+            libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+        }
+        let self_pid = std::process::id();
+        for &(pid, expected_start) in &targets {
+            if pid <= 1 || pid == self_pid {
+                continue;
+            }
+            // Re-verify start_time immediately before killing to guard against PID reuse.
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+            let Some(cur) = parse_proc_stat(pid, &stat) else { continue };
+            if cur.start_time != expected_start {
+                continue;
+            }
+            // SAFETY: pid's start_time matched our recorded descendant.
+            unsafe {
+                if cur.pgrp == pid {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        targets
+    }
+    #[cfg(windows)]
+    {
+        let _ = root_start;
+        kill_group(pgid);
+        Vec::new()
     }
 }
 
@@ -120,14 +292,13 @@ pub fn group_members(pgid: u32) -> usize {
         .count()
 }
 
-/// Send SIGKILL to every process in the group led by `pgid` (Unix), or terminate the
-/// process tree rooted at `pgid` via `taskkill /T /F /PID` (Windows).
+/// Send SIGKILL to every process in the group led by `pgid` and its Linux descendants (Unix),
+/// or terminate the process tree rooted at `pgid` via `taskkill /T /F /PID` (Windows).
 pub fn kill_group(pgid: u32) {
     if pgid > 1 {
-        // SAFETY: killpg only sends a signal; a stale group id fails with ESRCH.
         #[cfg(unix)]
-        unsafe {
-            libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+        {
+            let _ = kill_tree(pgid, None);
         }
         #[cfg(windows)]
         {
@@ -160,7 +331,8 @@ pub fn spawn_grouped(cmd: &mut tokio::process::Command) -> std::io::Result<(toki
         cmd.env_remove(name);
     }
     let child = cmd.spawn()?;
-    let guard = GroupGuard(child.id().unwrap_or(0));
+    let pgid = child.id().unwrap_or(0);
+    let guard = GroupGuard { pgid, start_time: proc_start_time(pgid) };
     Ok((child, guard))
 }
 
@@ -1306,6 +1478,75 @@ mod group_tests {
         tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(out), &mut line).await.unwrap();
         let freed = guard.release(&mut child).await;
         assert_eq!(freed, Freed { processes: 3, lingering: 0 });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn release_kills_setsid_descendant_without_killing_unrelated_process() {
+        let mut bystander = std::process::Command::new("sleep")
+            .arg("300")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let bystander_pid = bystander.id() as i32;
+
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "setsid sh -c 'echo $$; exec sleep 300' </dev/null & wait"])
+            .stdout(std::process::Stdio::piped());
+        let (mut child, guard) = spawn_grouped(&mut cmd).unwrap();
+        let root_pid = child.id().unwrap();
+        let mut line = String::new();
+        let out = child.stdout.take().unwrap();
+        tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(out), &mut line).await.unwrap();
+        let setsid_pid: i32 = line.trim().parse().expect("setsid child pid");
+        assert!(alive(setsid_pid));
+        // Confirm the child actually left the parent's process group via setsid.
+        let stat = std::fs::read_to_string(format!("/proc/{setsid_pid}/stat")).unwrap();
+        let pgrp: u32 = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(2).unwrap().parse().unwrap();
+        assert_ne!(pgrp, root_pid, "child did not start a new session/process group");
+
+        let freed = guard.release(&mut child).await;
+        let mut setsid_dead = false;
+        for _ in 0..30 {
+            if !alive(setsid_pid) {
+                setsid_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let bystander_alive = alive(bystander_pid);
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        if !setsid_dead {
+            unsafe {
+                libc::kill(setsid_pid, libc::SIGKILL);
+            }
+        }
+        assert!(bystander_alive, "unrelated process must never be killed");
+        assert!(setsid_dead, "setsid descendant survived release");
+        assert_eq!(freed.lingering, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_tree_refuses_to_kill_when_root_start_time_does_not_match() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("300")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let actual_start = proc_start_time(pid).expect("proc start time");
+        // Simulate PID reuse: wrong start_time must leave the live process untouched.
+        let targets = kill_tree(pid, Some(actual_start.wrapping_add(1)));
+        assert!(targets.is_empty());
+        assert!(alive(pid as i32), "process with mismatched start_time must not be killed");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
